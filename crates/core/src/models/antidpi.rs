@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::inline_domains::normalize_inline_domains;
 use super::validation::ValidationError;
 
 /// Upper bound on the strategy list. The helper rotates the chains it is
@@ -37,6 +38,8 @@ pub struct AntiDpiConfig {
     pub strategies: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostlist_path: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
 }
 
 impl Default for AntiDpiConfig {
@@ -46,12 +49,13 @@ impl Default for AntiDpiConfig {
             queue: DEFAULT_ANTIDPI_QUEUE,
             strategies: Vec::new(),
             hostlist_path: None,
+            domains: Vec::new(),
         }
     }
 }
 
 impl AntiDpiConfig {
-    /// Shape-only validation: the strategy DSL belongs to the helper, which
+    /// Validates settings. The strategy DSL belongs to the helper, which
     /// the UI consults via `check --strategy`.
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.queue == 0 {
@@ -85,7 +89,9 @@ impl AntiDpiConfig {
                 "hostlist path must not be blank when set".to_string(),
             ));
         }
-        Ok(())
+        normalize_inline_domains(&self.domains)
+            .map(|_| ())
+            .map_err(ValidationError::InvalidAntiDpiConfig)
     }
 }
 
@@ -99,6 +105,8 @@ struct AntiDpiConfigWire {
     strategies: Vec<String>,
     #[serde(default)]
     hostlist_path: Option<String>,
+    #[serde(default)]
+    domains: Vec<String>,
 }
 
 fn default_queue() -> u16 {
@@ -112,6 +120,8 @@ impl From<AntiDpiConfigWire> for AntiDpiConfig {
             queue: wire.queue,
             strategies: wire.strategies,
             hostlist_path: wire.hostlist_path,
+            // Keep invalid edits visible so validation can reject the connection.
+            domains: normalize_inline_domains(&wire.domains).unwrap_or(wire.domains),
         }
     }
 }
@@ -127,6 +137,7 @@ mod tests {
         assert_eq!(antidpi.queue, 200);
         assert!(antidpi.strategies.is_empty());
         assert!(antidpi.hostlist_path.is_none());
+        assert!(antidpi.domains.is_empty());
     }
 
     #[test]
@@ -134,11 +145,13 @@ mod tests {
         let antidpi: AntiDpiConfig = toml::from_str("").unwrap();
         assert_eq!(antidpi, AntiDpiConfig::default());
 
-        let partial: AntiDpiConfig = toml::from_str("enabled = true\n").unwrap();
+        let partial: AntiDpiConfig =
+            toml::from_str("enabled = true\nhostlist_path = '/example/hosts.txt'\n").unwrap();
         assert!(partial.enabled);
         assert_eq!(partial.queue, 200);
         assert!(partial.strategies.is_empty());
-        assert!(partial.hostlist_path.is_none());
+        assert_eq!(partial.hostlist_path.as_deref(), Some("/example/hosts.txt"));
+        assert!(partial.domains.is_empty());
     }
 
     #[test]
@@ -158,6 +171,7 @@ mod tests {
                 "multisplit:pos=2,midsld:seqovl=1".to_string(),
             ],
             hostlist_path: Some("/etc/v2ray-rs/hosts.txt".to_string()),
+            domains: vec!["example.com".into()],
         };
         let toml_str = toml::to_string(&antidpi).unwrap();
         let parsed: AntiDpiConfig = toml::from_str(&toml_str).unwrap();
@@ -171,6 +185,7 @@ mod tests {
             queue: 200,
             strategies: Vec::new(),
             hostlist_path: None,
+            domains: Vec::new(),
         };
         let toml_str = toml::to_string(&antidpi).unwrap();
         let parsed: AntiDpiConfig = toml::from_str(&toml_str).unwrap();

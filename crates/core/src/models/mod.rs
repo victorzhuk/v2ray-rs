@@ -1,6 +1,7 @@
 mod antidpi;
 mod dns;
 mod imported_profile;
+mod inline_domains;
 mod manual_node;
 mod presets;
 mod proxy;
@@ -20,6 +21,7 @@ pub use dns::{
     HostOverride, builtin_dns_presets,
 };
 pub use imported_profile::{ImportedProfile, resolve_effective_config, uses_imported_profile};
+pub use inline_domains::normalize_inline_domains;
 pub use manual_node::ManualNode;
 pub use presets::{Preset, builtin_presets};
 pub use proxy::{

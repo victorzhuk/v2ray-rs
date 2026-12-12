@@ -6,6 +6,7 @@ use relm4::{adw, gtk};
 
 use v2ray_rs_core::models::{
     AntiDpiConfig, AppSettings, MAX_ANTIDPI_STRATEGIES, MAX_ANTIDPI_STRATEGY_LEN,
+    normalize_inline_domains,
 };
 
 use crate::i18n::tr;
@@ -66,7 +67,7 @@ pub(super) fn build_antidpi_page(
     let primary = adw::PreferencesGroup::builder()
         .title(tr("Anti-DPI engine"))
         .description(tr(
-            "Inspects the early TLS and QUIC packets of flows to port 443 on host egress; works with every backend, with or without TUN. The optional hostlist matches TLS SNI or HTTP Host, never QUIC. There is no guarantee that the first packet is covered, and IPv6 traffic passes through unprocessed",
+            "Inspects early outgoing TLS and QUIC packets on port 443 with any backend, with or without TUN. A domain filter uses TLS SNI or HTTP Host and excludes QUIC. First-packet coverage can vary. IPv6 traffic passes through unchanged.",
         ))
         .build();
 
@@ -107,6 +108,45 @@ pub(super) fn build_antidpi_page(
         .build();
     primary.add(&hostlist_row);
     page.add(&primary);
+
+    let domains_group = adw::PreferencesGroup::builder()
+        .title(tr("Inline domains"))
+        .description(tr(
+            "A match in either list includes the domain and its subdomains. Inline names appear in the helper's command line. Changes apply on the next connection.",
+        ))
+        .build();
+    let domain_entry = adw::EntryRow::builder().title(tr("Add a domain")).build();
+    let add_domain_button = gtk::Button::builder()
+        .label(tr("Add"))
+        .valign(gtk::Align::Center)
+        .build();
+    domain_entry.add_suffix(&add_domain_button);
+    domains_group.add(&domain_entry);
+    page.add(&domains_group);
+
+    let domains_rows = RefCell::new(Vec::new());
+    let initial_domains = state.borrow().antidpi.domains.clone();
+    render_domain_rows(&domains_group, &domains_rows, &initial_domains, state, cb);
+    {
+        let state = state.clone();
+        let cb = cb.clone();
+        let toast = toast_cb.clone();
+        let entry = domain_entry.downgrade();
+        add_domain_button.connect_clicked(move |_| {
+            if let Some(entry) = entry.upgrade() {
+                add_inline_domain(&entry, &state, &cb, &toast);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let cb = cb.clone();
+        let toast = toast_cb.clone();
+        domain_entry.connect_entry_activated(move |entry| {
+            add_inline_domain(entry, &state, &cb, &toast);
+        });
+    }
+    domain_entry.connect_changed(|entry| entry.remove_css_class("error"));
 
     // --- Strategies ----------------------------------------------------------
     let strategies_group = adw::PreferencesGroup::builder()
@@ -337,11 +377,86 @@ pub(super) fn build_antidpi_page(
     // reconciled back to the persisted snapshot: the observer renders under
     // the rollback guards and never re-enters the commit path.
     let observer_rows = rows.clone();
+    let observer_state = state.clone();
+    let observer_cb = cb.clone();
     subscribe_settings(observers, move |settings| {
         observer_rows.render(&settings.antidpi);
+        render_domain_rows(
+            &domains_group,
+            &domains_rows,
+            &settings.antidpi.domains,
+            &observer_state,
+            &observer_cb,
+        );
     });
 
     (page, rows)
+}
+
+fn add_inline_domain(
+    entry: &adw::EntryRow,
+    state: &Rc<RefCell<AppSettings>>,
+    cb: &SettingsCallback,
+    toast_cb: &ToastCallback,
+) {
+    let result = apply_antidpi_mutation(state, cb, |settings| {
+        settings.antidpi.domains.push(entry.text().to_string());
+        settings.antidpi.domains = normalize_inline_domains(&settings.antidpi.domains)?;
+        Ok(())
+    });
+    match result {
+        Ok(()) => entry.set_text(""),
+        Err(message) => {
+            entry.add_css_class("error");
+            toast_cb(&gtk::glib::markup_escape_text(&message));
+        }
+    }
+}
+
+fn render_domain_rows(
+    group: &adw::PreferencesGroup,
+    rows: &RefCell<Vec<(String, adw::ActionRow)>>,
+    domains: &[String],
+    state: &Rc<RefCell<AppSettings>>,
+    cb: &SettingsCallback,
+) {
+    let mut rows = rows.borrow_mut();
+    if rows.iter().map(|(domain, _)| domain).eq(domains) {
+        return;
+    }
+    for (_, row) in rows.drain(..) {
+        group.remove(&row);
+    }
+    for (index, domain) in domains.iter().enumerate() {
+        let display = domain.replace('\0', "�");
+        let label = tr("Remove");
+        let button = gtk::Button::builder()
+            .label(&label)
+            .valign(gtk::Align::Center)
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{label} {display}"
+        ))]);
+        let row = adw::ActionRow::builder()
+            .title(display)
+            .use_markup(false)
+            .build();
+        row.add_suffix(&button);
+        let state = state.clone();
+        let cb = cb.clone();
+        let expected = domain.clone();
+        button.connect_clicked(move |_| {
+            let current = state.borrow().antidpi.domains.get(index) == Some(&expected);
+            if current {
+                let _ = apply_antidpi_mutation(&state, &cb, |settings| {
+                    settings.antidpi.domains.remove(index);
+                    Ok(())
+                });
+            }
+        });
+        group.add(&row);
+        rows.push((domain.clone(), row));
+    }
 }
 
 /// Parses the strategy editor's text into chains. Only the exactly empty

@@ -19,12 +19,14 @@ fn build_antidpi_runtime_gates_on_the_enabled_switch() {
     settings.antidpi.queue = 9;
     settings.antidpi.strategies = vec!["fake:blob=quic:repeats=11".to_string()];
     settings.antidpi.hostlist_path = Some("/tmp/hosts.txt".to_string());
+    settings.antidpi.domains = vec![" Example.COM. ".into(), "example.net".into()];
     let rt = build_antidpi_runtime(&settings, antidpi_stub_path())
         .expect("valid settings build a runtime")
         .expect("enabled settings build a runtime");
     assert_eq!(rt.queue, 9);
     assert_eq!(rt.strategies, ["fake:blob=quic:repeats=11"]);
     assert_eq!(rt.hostlist, Some(PathBuf::from("/tmp/hosts.txt")));
+    assert_eq!(rt.domains, ["example.com", "example.net"]);
     assert!(!rt.helper_path.as_os_str().is_empty());
 }
 
@@ -42,6 +44,16 @@ fn build_antidpi_runtime_rejects_an_invalid_hand_edited_config() {
     let err = build_antidpi_runtime(&settings, antidpi_stub_path())
         .expect_err("17 strategies must fail the candidate");
     assert!(err.contains("strategies"), "{err}");
+
+    settings.antidpi.strategies.clear();
+    for domains in [
+        vec!["https://example.com".into()],
+        vec!["example.com".into(), " Example.COM. ".into()],
+    ] {
+        settings.antidpi.domains = domains;
+        build_antidpi_runtime(&settings, antidpi_stub_path())
+            .expect_err("invalid inline domains must fail the candidate");
+    }
 }
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -1224,6 +1236,7 @@ exec sleep 30"#,
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -1328,6 +1341,7 @@ exec sleep 30"#,
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -1431,6 +1445,7 @@ remove-rules) exit 0 ;; esac\nexit 0\n",
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -1545,6 +1560,7 @@ remove-rules) exit 0 ;; esac\nexit 0\n",
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -1650,6 +1666,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -1888,6 +1905,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -2009,6 +2027,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );
@@ -2131,6 +2150,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
                 queue: 200,
                 strategies: vec![],
                 hostlist: None,
+                domains: Vec::new(),
             }))
         },
     );

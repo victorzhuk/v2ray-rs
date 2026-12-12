@@ -1,13 +1,17 @@
 //! `v2ray-rs-antidpi` CLI: installs the NFQUEUE rules, runs the engine loop,
 //! tears everything down on exit. See `docs/antidpi-registry.md`.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 use std::time::Duration;
 use v2ray_rs_antidpi::engine::{Engine, Rotation};
 use v2ray_rs_antidpi::error::{Error, Result};
 use v2ray_rs_antidpi::fw;
 use v2ray_rs_antidpi::state;
 use v2ray_rs_antidpi::strategy::DEFAULT_CHAINS;
+
+#[path = "../../core/src/models/inline_domains.rs"]
+mod inline_domains;
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +22,16 @@ use v2ray_rs_antidpi::strategy::DEFAULT_CHAINS;
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
+}
+
+#[derive(Args, Default)]
+struct HostFilter {
+    /// Hostlist file with one domain per line.
+    #[arg(long = "hosts", value_name = "PATH")]
+    file: Option<PathBuf>,
+    /// Domain to match alongside any file entries. May be repeated.
+    #[arg(long = "host", value_name = "DOMAIN")]
+    domains: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -36,9 +50,8 @@ enum Cmd {
         /// Strategy chain strings (repeatable; rotated on failure).
         #[arg(short, long = "strategy", default_values_t = DEFAULT_CHAINS.iter().map(|s| s.to_string()).collect::<Vec<_>>())]
         strategies: Vec<String>,
-        /// Hostlist file: one domain per line; fire only for these hosts.
-        #[arg(long)]
-        hosts: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        hosts: HostFilter,
         /// Circular rotation: failures within the window before rotating.
         #[arg(long, default_value = "fails=2:time=300")]
         rotation: String,
@@ -57,9 +70,8 @@ enum Cmd {
         /// Strategy chain strings (repeatable) to validate up front.
         #[arg(short, long = "strategy")]
         strategies: Vec<String>,
-        /// Hostlist file to validate up front (readability + parse).
-        #[arg(long)]
-        hosts: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        hosts: HostFilter,
         /// Owning controller as PID:START; default: this process's parent.
         #[arg(long)]
         owner: Option<String>,
@@ -151,19 +163,31 @@ fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Parses strategy chains and the hostlist. Pure validation: no netlink, no
-/// procfs writes — every caller runs this before its first kernel mutation.
+/// Validate strategies and both domain sources before any kernel mutation.
 fn validate_inputs(
     strategies: &[String],
-    hosts: Option<&std::path::Path>,
+    hosts: &HostFilter,
 ) -> Result<(Vec<v2ray_rs_antidpi::strategy::Chain>, Option<Vec<String>>)> {
     let mut chains = Vec::new();
     for s in strategies {
         chains.push(v2ray_rs_antidpi::strategy::parse_chain(s)?);
     }
-    let hosts_list = match hosts {
-        Some(p) => Some(load_hosts(p)?),
-        None => None,
+    let domains =
+        inline_domains::normalize_inline_domains(&hosts.domains).map_err(Error::Strategy)?;
+    let hosts_list = match &hosts.file {
+        Some(path) => {
+            let mut list = load_hosts(path).map_err(|error| match error {
+                Error::Io(error) => Error::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("read hostlist {}: {error}", path.display()),
+                )),
+                other => other,
+            })?;
+            list.extend(domains);
+            Some(list)
+        }
+        None if domains.is_empty() => None,
+        None => Some(domains),
     };
     Ok((chains, hosts_list))
 }
@@ -182,27 +206,14 @@ fn main() {
             rotation,
             no_fw,
             session_id,
-        } => cmd_run(
-            queue,
-            &strategies,
-            hosts.as_deref(),
-            &rotation,
-            no_fw,
-            session_id,
-        ),
+        } => cmd_run(queue, &strategies, &hosts, &rotation, no_fw, session_id),
         Cmd::InstallRules {
             queue,
             strategies,
             hosts,
             owner,
             session_id,
-        } => cmd_install_rules(
-            queue,
-            &strategies,
-            hosts.as_deref(),
-            owner.as_deref(),
-            session_id,
-        ),
+        } => cmd_install_rules(queue, &strategies, &hosts, owner.as_deref(), session_id),
         Cmd::RemoveRules {
             sweep,
             owner,
@@ -333,7 +344,7 @@ fn run_verified_engine(
 fn cmd_run(
     queue: u16,
     strategies: &[String],
-    hosts: Option<&std::path::Path>,
+    hosts: &HostFilter,
     rotation: &str,
     no_fw: bool,
     session_id: Option<uuid::Uuid>,
@@ -423,7 +434,7 @@ unsafe fn set_signal_handlers() {
 fn cmd_install_rules(
     queue: u16,
     strategies: &[String],
-    hosts: Option<&std::path::Path>,
+    hosts: &HostFilter,
     owner: Option<&str>,
     session_id: Option<uuid::Uuid>,
 ) -> Result<()> {
@@ -474,11 +485,10 @@ fn cmd_remove_rules(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Cmd, DEFAULT_CHAINS, load_hosts, parent_gone, parse_rotation, validate_inputs,
-        verify_plan,
+        Cli, Cmd, DEFAULT_CHAINS, HostFilter, cmd_install_rules, cmd_run, load_hosts, parent_gone,
+        parse_rotation, validate_inputs, verify_plan,
     };
     use clap::Parser;
-    use std::path::Path;
 
     #[test]
     fn rotation_rejects_a_zero_failure_threshold() {
@@ -488,15 +498,39 @@ mod tests {
 
     #[test]
     fn invalid_strategy_is_rejected_before_any_kernel_call() {
-        assert!(validate_inputs(&["".to_owned()], None).is_err());
-        assert!(validate_inputs(&["not-a-known-attack".to_owned()], None).is_err());
+        assert!(validate_inputs(&["".to_owned()], &HostFilter::default()).is_err());
+        assert!(
+            validate_inputs(&["not-a-known-attack".to_owned()], &HostFilter::default()).is_err()
+        );
     }
 
     #[test]
-    fn missing_hostlist_is_rejected_before_any_kernel_call() {
-        assert!(
-            validate_inputs(&[], Some(Path::new("/nonexistent/v2ray-rs-test-hostlist"))).is_err()
-        );
+    fn invalid_filter_inputs_fail_before_install_or_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                HostFilter {
+                    domains: vec!["*.example.com".into()],
+                    ..HostFilter::default()
+                },
+                "domain",
+            ),
+            (
+                HostFilter {
+                    file: Some(dir.path().join("missing-hostlist")),
+                    domains: vec!["example.org".into()],
+                },
+                "missing-hostlist",
+            ),
+        ];
+        for (hosts, detail) in cases {
+            for error in [
+                cmd_install_rules(200, &[], &hosts, Some("invalid owner"), None).unwrap_err(),
+                cmd_run(200, &[], &hosts, "invalid rotation", false, None).unwrap_err(),
+            ] {
+                assert!(error.to_string().contains(detail), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -506,9 +540,62 @@ mod tests {
         std::fs::write(&hosts, "# comment\nexample.com\n\n").unwrap();
         let default_strategies: Vec<String> =
             DEFAULT_CHAINS.iter().map(|s| s.to_string()).collect();
-        let (chains, hosts_list) = validate_inputs(&default_strategies, Some(&hosts)).unwrap();
+        let file = HostFilter {
+            file: Some(hosts),
+            ..HostFilter::default()
+        };
+        let (chains, hosts_list) = validate_inputs(&default_strategies, &file).unwrap();
         assert_eq!(chains.len(), DEFAULT_CHAINS.len());
         assert_eq!(hosts_list, Some(vec!["example.com".to_owned()]));
+    }
+
+    #[test]
+    fn both_commands_parse_repeated_inline_hosts_with_a_hostlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host list");
+        std::fs::write(&file, "# file entries\n  example.com\n").unwrap();
+        for command in ["install-rules", "run"] {
+            let cli = Cli::try_parse_from([
+                "v2ray-rs-antidpi",
+                command,
+                "--host",
+                " EXAMPLE.ORG. ",
+                "--hosts",
+                file.to_str().unwrap(),
+                "--host",
+                "example.net",
+            ])
+            .unwrap();
+            let hosts = match cli.command {
+                Cmd::Run { hosts, .. } | Cmd::InstallRules { hosts, .. } => hosts,
+                _ => panic!("expected run or install-rules"),
+            };
+            assert_eq!(hosts.file.as_deref(), Some(file.as_path()));
+            let (_, filter) = validate_inputs(&[], &hosts).unwrap();
+            assert_eq!(
+                filter.unwrap(),
+                ["example.com", "example.org", "example.net"]
+            );
+        }
+    }
+
+    #[test]
+    fn distinguishes_no_filter_an_empty_file_and_inline_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hosts");
+        std::fs::write(&file, "").unwrap();
+        let mut hosts = HostFilter::default();
+        assert_eq!(validate_inputs(&[], &hosts).unwrap().1, None);
+
+        hosts.file = Some(file);
+        assert_eq!(validate_inputs(&[], &hosts).unwrap().1, Some(vec![]));
+
+        hosts.file = None;
+        hosts.domains = vec!["Example.ORG.".into()];
+        assert_eq!(
+            validate_inputs(&[], &hosts).unwrap().1,
+            Some(vec!["example.org".to_owned()])
+        );
     }
 
     #[test]

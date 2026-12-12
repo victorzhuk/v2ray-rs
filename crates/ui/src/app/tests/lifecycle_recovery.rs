@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use relm4::component::Connector;
 use relm4::prelude::*;
 use v2ray_rs_core::models::{AppSettings, BackendType, ManualNode, ProxyNode, ShadowsocksConfig};
-use v2ray_rs_core::persistence::AppPaths;
+use v2ray_rs_core::persistence::{AppPaths, load_settings, save_settings};
 use v2ray_rs_core::profile::AppProfile;
-use v2ray_rs_process::{AntiDpiRuntime, HelperAccess, HostProbe, ProcessState};
+use v2ray_rs_process::{HelperAccess, HostProbe, ProcessState};
 use v2ray_rs_tray::TraySnapshot;
 
 use super::*;
@@ -75,7 +75,7 @@ fn fixture(make_body: impl FnOnce(&Path) -> String) -> Fixture {
     settings.auto_update_subscriptions = false;
     settings.antidpi.enabled = true;
     settings.antidpi.queue = 200;
-    v2ray_rs_core::persistence::save_settings(&paths, &settings).unwrap();
+    save_settings(&paths, &settings).unwrap();
 
     let node = ManualNode::new(ProxyNode::Shadowsocks(ShadowsocksConfig {
         address: "203.0.113.1".into(),
@@ -109,6 +109,15 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'cleanup failed' >&2; ex
 esac\nexit 0",
             gate = gate.display()
         )
+    })
+}
+
+fn working_helper() -> Fixture {
+    fixture(|_| {
+        "case \"$1\" in \
+run) trap 'exit 0' TERM; echo 'v2ray-rs-antidpi: ready queue=200'; while :; do sleep 0.1; done ;; \
+esac\nexit 0"
+            .to_string()
     })
 }
 
@@ -192,6 +201,13 @@ fn session_id(line: &str) -> Option<&str> {
     line.split("--session-id ").nth(1).map(str::trim)
 }
 
+fn flag_values<'a>(line: &'a str, flag: &str) -> Vec<&'a str> {
+    let args: Vec<_> = line.split_whitespace().collect();
+    args.windows(2)
+        .filter_map(|pair| (pair[0] == flag).then_some(pair[1]))
+        .collect()
+}
+
 /// The main action button is the only `gtk::Button` whose child is an
 /// `adw::ButtonContent`; its visible label lives on that child, not on the
 /// button's own (empty) `label` property. Per-node menus also say "Connect",
@@ -241,12 +257,7 @@ fn arm_manager(fixture: &Fixture) {
             helper: helper.clone(),
             helper_access: Some(HelperAccess::Ready),
         })
-        .with_antidpi(Some(AntiDpiRuntime {
-            helper_path: helper.clone(),
-            queue: 200,
-            strategies: Vec::new(),
-            hostlist: None,
-        }))
+        .with_antidpi_helper_path(helper.clone())
     }));
 }
 
@@ -295,15 +306,15 @@ fn preferences_dialog(window: &gtk::Window) -> Option<adw::PreferencesDialog> {
     None
 }
 
-fn find_switch_row(widget: &gtk::Widget, title: &str) -> Option<adw::SwitchRow> {
-    if let Some(row) = widget.downcast_ref::<adw::SwitchRow>()
+fn find_preferences_row(widget: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
+    if let Some(row) = widget.downcast_ref::<adw::PreferencesRow>()
         && row.title() == title
     {
         return Some(row.clone());
     }
     let mut child = widget.first_child();
     while let Some(current) = child {
-        if let Some(found) = find_switch_row(&current, title) {
+        if let Some(found) = find_preferences_row(&current, title) {
             return Some(found);
         }
         child = current.next_sibling();
@@ -339,6 +350,17 @@ fn toplevel_dump() -> String {
 }
 
 fn open_anti_dpi(controller: &Connector<App>, window: &gtk::Window) -> adw::SwitchRow {
+    let dialog = open_anti_dpi_dialog(controller, window);
+    find_preferences_row(dialog.upcast_ref(), "Enable anti-DPI")
+        .expect("anti-DPI switch")
+        .downcast()
+        .expect("switch row")
+}
+
+fn open_anti_dpi_dialog(
+    controller: &Connector<App>,
+    window: &gtk::Window,
+) -> adw::PreferencesDialog {
     // Drive the component's real input path instead of the window action
     // proxy: the action is installed on the Relm4 root widget, and the
     // direct message needs no window-action namespace lookup to succeed.
@@ -353,7 +375,7 @@ fn open_anti_dpi(controller: &Connector<App>, window: &gtk::Window) -> adw::Swit
     let dialog = preferences_dialog(window).expect("preferences dialog");
     dialog.set_visible_page_name(crate::preferences::ANTIDPI_PAGE_NAME);
     pump_for(Duration::from_millis(50));
-    find_switch_row(dialog.upcast_ref(), "Enable anti-DPI").expect("anti-DPI switch")
+    dialog
 }
 
 /// Makes the settings write fail without changing the warmed snapshot: the
@@ -396,42 +418,245 @@ fn with_app(
     + 'static,
 ) {
     crate::gtk_test::run(move || {
-        // The production bootstrap installs the rustls provider before any
-        // HTTP client is built; these tests launch `App` directly, so they
-        // must repeat that one-time process initialization.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let _guard = rt.enter();
-        let (snapshot_tx, mut snapshot_rx) = tokio::sync::watch::channel(TraySnapshot::initial());
-        *TRAY_SNAPSHOT_TX.lock().unwrap() = Some(snapshot_tx);
-
-        // The app no longer loads the workspace on the GTK thread: the store
-        // is warmed once here, after this test's fixture files exist, exactly
-        // as bootstrap does after the instance lock.
-        let store = WorkspaceStore::new(fixture.paths.clone());
-        let warm = store.warm().unwrap();
-        let controller = App::builder().launch(AppInit {
-            paths: fixture.paths.clone(),
-            store: store.clone(),
-            warm,
-            tray_action_rx: None,
+        let paths = fixture.paths.clone();
+        drive_app(&paths, |controller, window, snapshot, store| {
+            body(fixture, controller, window, snapshot, store);
         });
-        let window = controller.widget();
-        let window: &gtk::Window = window.upcast_ref();
-        // The production bootstrap presents the window from the application's
-        // `activate` handler; a directly launched `App` has no such handler,
-        // so the harness supplies the same activation step.
-        window.set_visible(true);
-        window.present();
-        body(fixture, &controller, window, &mut snapshot_rx, &store);
+    });
+}
 
-        drop(controller);
-        pump_for(Duration::from_millis(50));
-        *TRAY_SNAPSHOT_TX.lock().unwrap() = None;
+fn drive_app(
+    paths: &AppPaths,
+    body: impl FnOnce(
+        &Connector<App>,
+        &gtk::Window,
+        &mut tokio::sync::watch::Receiver<TraySnapshot>,
+        &WorkspaceStore,
+    ),
+) {
+    // The production bootstrap installs the rustls provider before any
+    // HTTP client is built; these tests launch `App` directly, so they
+    // must repeat that one-time process initialization.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    let (snapshot_tx, mut snapshot_rx) = tokio::sync::watch::channel(TraySnapshot::initial());
+    *TRAY_SNAPSHOT_TX.lock().unwrap() = Some(snapshot_tx);
+
+    // The app no longer loads the workspace on the GTK thread: the store
+    // is warmed once here, after this test's fixture files exist, exactly
+    // as bootstrap does after the instance lock.
+    let store = WorkspaceStore::new(paths.clone());
+    let warm = store.warm().unwrap();
+    let controller = App::builder().launch(AppInit {
+        paths: paths.clone(),
+        store: store.clone(),
+        warm,
+        tray_action_rx: None,
+    });
+    let window = controller.widget();
+    let window: &gtk::Window = window.upcast_ref();
+    // The production bootstrap presents the window from the application's
+    // `activate` handler; a directly launched `App` has no such handler,
+    // so the harness supplies the same activation step.
+    window.set_visible(true);
+    window.present();
+    body(&controller, window, &mut snapshot_rx, &store);
+
+    drop(controller);
+    pump_for(Duration::from_millis(50));
+    *TRAY_SNAPSHOT_TX.lock().unwrap() = None;
+}
+
+fn domain_entry(dialog: &adw::PreferencesDialog, title: &str) -> adw::EntryRow {
+    find_preferences_row(dialog.upcast_ref(), title)
+        .unwrap_or_else(|| panic!("missing {title}"))
+        .downcast()
+        .expect("entry row")
+}
+
+fn add_domain(entry: &adw::EntryRow, domain: &str) {
+    entry.set_text(domain);
+    find_button(entry.upcast_ref(), "Add")
+        .expect("add domain button")
+        .emit_clicked();
+}
+
+fn remove_domain(dialog: &adw::PreferencesDialog, domain: &str) {
+    let row = find_preferences_row(dialog.upcast_ref(), domain).expect("inline domain row");
+    find_button(row.upcast_ref(), "Remove")
+        .expect("remove domain button")
+        .emit_clicked();
+}
+
+fn restart_banner_revealed(widget: &gtk::Widget) -> bool {
+    if let Some(banner) = widget.downcast_ref::<adw::Banner>()
+        && banner.button_label().as_deref() == Some("Apply & Restart")
+    {
+        return banner.is_revealed();
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if restart_banner_revealed(&current) {
+            return true;
+        }
+        child = current.next_sibling();
+    }
+    false
+}
+
+fn assert_helper_session(
+    fixture: &Fixture,
+    count: usize,
+    domains: &[&str],
+    hostlist: &[&str],
+) -> String {
+    let installs = installs(fixture);
+    let runs = call_lines(&fixture.calls, "run");
+    assert_eq!(installs.len(), count, "{installs:?}");
+    assert_eq!(runs.len(), count, "{runs:?}");
+    let install = &installs[count - 1];
+    let run = &runs[count - 1];
+    let id = session_id(install).expect("install session ID");
+    assert_eq!(session_id(run), Some(id));
+    for call in [install, run] {
+        assert_eq!(flag_values(call, "--host"), domains, "{call}");
+        assert_eq!(flag_values(call, "--hosts"), hostlist, "{call}");
+    }
+    id.to_string()
+}
+
+fn apply_and_restart(
+    fixture: &Fixture,
+    window: &gtk::Window,
+    dialog: &adw::PreferencesDialog,
+    snapshot: &tokio::sync::watch::Receiver<TraySnapshot>,
+) {
+    dialog.close();
+    assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+    assert!(pump_until(STEP, || restart_banner_revealed(
+        window.upcast_ref()
+    )));
+    assert_eq!(installs(fixture).len(), 1);
+    assert!(removals(fixture).is_empty());
+    arm_manager(fixture);
+    press(window, "Apply & Restart");
+    assert!(pump_until(STEP, || {
+        installs(fixture).len() == 2 && matches!(snapshot.borrow().state, ProcessState::Running)
+    }));
+    assert!(!restart_banner_revealed(window.upcast_ref()));
+}
+
+fn quit_app(window: &gtk::Window) {
+    window.close();
+    assert!(pump_until(STEP, || !window.is_visible()));
+}
+
+#[test]
+fn inline_domains_persist_and_apply_on_restart_alongside_hostlist() {
+    let fixture = working_helper();
+    let hostlist = fixture.helper.with_file_name("hosts.txt");
+    let hostlist_text = b"# Local hostlist\nfile.example\n";
+    std::fs::write(&hostlist, hostlist_text).unwrap();
+    let hostlist_path = hostlist.to_str().unwrap().to_string();
+    let mut settings = load_settings(&fixture.paths).unwrap();
+    settings.antidpi.domains = vec!["old.example".into()];
+    settings.antidpi.hostlist_path = Some(hostlist_path.clone());
+    save_settings(&fixture.paths, &settings).unwrap();
+
+    crate::gtk_test::run(move || {
+        let host_arg = [hostlist_path.as_str()];
+        drive_app(&fixture.paths, |controller, window, snapshot, _store| {
+            connect(window, &fixture);
+            assert!(pump_until(STEP, || matches!(
+                snapshot.borrow().state,
+                ProcessState::Running
+            )));
+            let first_id = assert_helper_session(&fixture, 1, &["old.example"], &host_arg);
+            let dialog = open_anti_dpi_dialog(controller, window);
+            let entry = domain_entry(&dialog, "Add a domain");
+            let hostlist_entry = domain_entry(&dialog, "Hostlist file");
+            assert_eq!(hostlist_entry.text(), hostlist_path);
+
+            add_domain(&entry, " New.EXAMPLE. ");
+            assert!(pump_until(STEP, || {
+                load_settings(&fixture.paths).unwrap().antidpi.domains
+                    == ["old.example", "new.example"]
+                    && restart_banner_revealed(window.upcast_ref())
+            }));
+            assert!(find_preferences_row(dialog.upcast_ref(), "new.example").is_some());
+            let saved = std::fs::read(fixture.paths.settings_path()).unwrap();
+
+            for input in [" NEW.example. ", "https://invalid.example"] {
+                add_domain(&entry, input);
+                assert!(entry.has_css_class("error"), "{input}");
+                pump_for(Duration::from_millis(350));
+                assert_eq!(std::fs::read(fixture.paths.settings_path()).unwrap(), saved);
+                assert_eq!(hostlist_entry.text(), hostlist_path);
+            }
+
+            remove_domain(&dialog, "old.example");
+            assert!(pump_until(STEP, || {
+                load_settings(&fixture.paths).unwrap().antidpi.domains == ["new.example"]
+            }));
+            assert!(find_preferences_row(dialog.upcast_ref(), "old.example").is_none());
+            assert!(find_preferences_row(dialog.upcast_ref(), "new.example").is_some());
+            assert_helper_session(&fixture, 1, &["old.example"], &host_arg);
+
+            apply_and_restart(&fixture, window, &dialog, snapshot);
+            let second_id = assert_helper_session(&fixture, 2, &["new.example"], &host_arg);
+            assert_ne!(first_id, second_id);
+            assert_eq!(session_id(&removals(&fixture)[0]), Some(first_id.as_str()));
+            assert_eq!(std::fs::read(&hostlist).unwrap(), hostlist_text);
+            quit_app(window);
+        });
+
+        drive_app(&fixture.paths, |controller, window, _snapshot, _store| {
+            let dialog = open_anti_dpi_dialog(controller, window);
+            assert!(find_preferences_row(dialog.upcast_ref(), "new.example").is_some());
+            assert!(find_preferences_row(dialog.upcast_ref(), "old.example").is_none());
+            assert_eq!(domain_entry(&dialog, "Hostlist file").text(), hostlist_path);
+            assert_eq!(std::fs::read(&hostlist).unwrap(), hostlist_text);
+            dialog.close();
+            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+            quit_app(window);
+        });
+    });
+}
+
+#[test]
+fn removing_last_inline_domain_restarts_without_domain_arguments() {
+    let fixture = working_helper();
+    let mut settings = load_settings(&fixture.paths).unwrap();
+    settings.antidpi.domains = vec!["only.example".into()];
+    save_settings(&fixture.paths, &settings).unwrap();
+
+    with_app(fixture, |fixture, controller, window, snapshot, _store| {
+        connect(window, &fixture);
+        assert!(pump_until(STEP, || matches!(
+            snapshot.borrow().state,
+            ProcessState::Running
+        )));
+        let first_id = assert_helper_session(&fixture, 1, &["only.example"], &[]);
+        let dialog = open_anti_dpi_dialog(controller, window);
+        remove_domain(&dialog, "only.example");
+        assert!(pump_until(STEP, || load_settings(&fixture.paths)
+            .unwrap()
+            .antidpi
+            .domains
+            .is_empty()));
+        assert!(find_preferences_row(dialog.upcast_ref(), "only.example").is_none());
+        assert_helper_session(&fixture, 1, &["only.example"], &[]);
+
+        apply_and_restart(&fixture, window, &dialog, snapshot);
+        let second_id = assert_helper_session(&fixture, 2, &[], &[]);
+        assert_ne!(first_id, second_id);
+        assert_eq!(session_id(&removals(&fixture)[0]), Some(first_id.as_str()));
+        quit_app(window);
     });
 }
 

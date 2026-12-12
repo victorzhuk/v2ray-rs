@@ -514,6 +514,14 @@ impl ProcessManager {
         self
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_antidpi_helper_path(mut self, path: PathBuf) -> Self {
+        if let Some(runtime) = &mut self.antidpi {
+            runtime.helper_path = path;
+        }
+        self
+    }
+
     fn host_pinned(&self) -> bool {
         #[cfg(any(test, feature = "test-utils"))]
         return self.host_probe.is_some();

@@ -180,6 +180,13 @@ TUN mode creates a virtual network interface that becomes the system default rou
 
 TUN requires `CAP_NET_ADMIN` on the backend binary. The TUN preferences page offers a one-time **Grant TUN privileges** action (`setcap` via `pkexec`) and re-checks capabilities before each start. The Arch package installs `v2ray-rs-netctl` and grants it `cap_net_admin` via its install hook; from source, build the workspace so the helper sits alongside the UI binary.
 
+### Anti-DPI
+
+Enable it in **Preferences → Anti-DPI**. Add individual domains, choose a
+hostlist file, or use both. A match in either list includes the domain and
+its subdomains. See [Anti-DPI setup](docs/antidpi-registry.md#configure-anti-dpi-in-preferences)
+for filtering, command-line visibility and helper privileges.
+
 ### Configuration
 
 Settings are stored in `~/.config/v2ray-rs/settings.toml`:

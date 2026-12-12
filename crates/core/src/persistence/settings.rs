@@ -398,6 +398,7 @@ address = "1.1.1.1"
                     .chain(std::iter::once(long_chain))
                     .collect(),
                 hostlist_path: Some("   ".into()),
+                domains: Vec::new(),
             },
             ..AppSettings::default()
         };
@@ -427,6 +428,7 @@ address = "1.1.1.1"
                     .map(|i| format!("fake:blob=tls:sni=h{i}.example.com:tcp_seq=10000"))
                     .collect(),
                 hostlist_path: Some("/etc/v2ray-rs/hosts.txt".into()),
+                domains: vec!["example.com".into()],
             },
             ..AppSettings::default()
         };
@@ -434,6 +436,43 @@ address = "1.1.1.1"
         save_settings(&paths, &settings).unwrap();
         let loaded = load_settings(&paths).unwrap();
         assert_eq!(loaded.antidpi, settings.antidpi);
+    }
+
+    #[test]
+    fn test_load_settings_normalizes_valid_inline_domains_and_preserves_invalid_edits() {
+        let (_tmp, paths) = super::super::test_paths();
+        let valid = AppSettings {
+            antidpi: AntiDpiConfig {
+                enabled: true,
+                hostlist_path: Some("/example/hosts.txt".into()),
+                domains: vec![" Example.COM. ".into()],
+                ..AntiDpiConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        save_settings(&paths, &valid).unwrap();
+        let loaded = load_settings(&paths).unwrap();
+        assert_eq!(loaded.antidpi.domains, ["example.com"]);
+        assert_eq!(loaded.antidpi.hostlist_path, valid.antidpi.hostlist_path);
+
+        for domain in ["https://example.com", "example.com"] {
+            let mut edited = valid.clone();
+            edited.antidpi.domains.push(domain.into());
+            let manual_edit = toml::to_string(&edited).unwrap();
+            fs::write(paths.settings_path(), &manual_edit).unwrap();
+
+            let loaded = load_settings(&paths).unwrap();
+            assert!(loaded.antidpi.enabled);
+            assert_eq!(loaded.antidpi.domains, edited.antidpi.domains);
+            assert!(matches!(
+                save_settings(&paths, &loaded),
+                Err(PersistenceError::InvalidSettings(_))
+            ));
+            assert_eq!(
+                fs::read_to_string(paths.settings_path()).unwrap(),
+                manual_edit
+            );
+        }
     }
 
     #[test]

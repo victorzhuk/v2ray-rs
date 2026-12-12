@@ -458,6 +458,10 @@ mod tests {
 
         settings.antidpi.strategies = vec!["multisplit:pos=2".to_string()];
         assert!(snapshot.diverges_from(&settings, &RoutingRuleSet::new(), &[], &[]));
+
+        settings.antidpi = AntiDpiConfig::default();
+        settings.antidpi.domains = vec!["example.com".into()];
+        assert!(snapshot.diverges_from(&settings, &RoutingRuleSet::new(), &[], &[]));
     }
 
     #[test]
@@ -467,6 +471,7 @@ mod tests {
             queue: 7,
             strategies: vec!["fake:blob=quic:repeats=11".to_string()],
             hostlist_path: Some("/etc/v2ray-rs/hosts.txt".to_string()),
+            domains: vec!["example.com".into()],
         };
         let snapshot = RuntimeConfigSnapshot {
             antidpi: antidpi.clone(),

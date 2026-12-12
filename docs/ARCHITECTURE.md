@@ -285,6 +285,13 @@ types with `tun-session`, not the TUN journal payload. A live controller removes
 its own rules with its owner and session identity. `--sweep` is offline recovery
 for a provably dead owner, not live-controller cleanup.
 
+The session copies inline domains and the optional hostlist path from
+`AntiDpiConfig`. Both `install-rules` and `run` receive one `--host` per
+domain and the same optional `--hosts` path. Core and the helper compile
+the same standalone domain validator. The helper loads the file separately
+and combines both sources for the existing matcher. A configured empty file
+keeps filtering active. Edits take effect on the next connection.
+
 ### `tray` (`v2ray-rs-tray`)
 
 Depends only on `core` (no `process` dependency). Implements the

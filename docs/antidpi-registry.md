@@ -224,9 +224,75 @@ firewall rules. Port 80 is not queued by the current implementation.
 
 ## 7. Operator reference
 
+### Configure Anti-DPI in Preferences
+
+1. Open **Menu → Preferences → Anti-DPI** and turn on **Enable anti-DPI**.
+   Keep **NFQUEUE number** at `200` unless another service uses that queue.
+   If the helper lacks capabilities, use **Preferences → TUN → Grant TUN
+   privileges**. TUN mode itself can stay off.
+2. Leave **Strategy chains** blank to use the built-in strategies. To start
+   without a domain filter, leave **Inline domains** and **Hostlist file** empty.
+3. If connected, choose **Apply & Restart** or reconnect to apply changes.
+
+Under **Inline domains**, enter one bare domain in **Add a domain** and
+select **Add**. Use **Remove** next to a saved name to delete just that
+entry. Neither action edits the hostlist file or changes its path.
+
+Enter up to 128 distinct ASCII names. Use punycode for international names.
+Each label may contain 1–63 letters, digits or hyphens and must start and
+end with a letter or digit. The limit is 253 bytes after trimming whitespace,
+lowercasing and removing one final dot. The app rejects IP addresses, URLs,
+wildcards and duplicates such as `Example.COM.` after `example.com`.
+
+**Hostlist file** takes the path to a readable UTF-8 file with one bare
+domain per line. For example, this file lists two domains.
+
+```text
+# One domain per line
+example.com
+example.org
+```
+
+Enter the file's absolute path and click **Apply**. The helper ignores blank
+lines and lines beginning with `#`. A match in either source is enough.
+`example.com` matches itself and its subdomains. Filtering uses TLS SNI
+or HTTP Host on eligible traffic and leaves QUIC unchanged. An empty file
+with no inline entries matches nothing. Clear the path and remove all inline
+entries to turn off filtering.
+
+**Strategy chains** controls what the helper does to eligible traffic.
+Leave it blank to use the defaults. A nonempty list replaces all built-ins.
+Enter one chain per line with no blank lines between chains. Within a chain,
+use `:key=value` for parameters and `+` to join steps. For example, this
+shipped chain sends a decoy TLS ClientHello, then splits the real one:
+
+```text
+fake:blob=tls:tls_mod=rnd,dupsid,sni=fonts.google.com:tcp_seq=10000+multisplit:pos=2,midsld:seqovl=1
+```
+
+Click outside the editor to save before closing Preferences, then reconnect.
+The editor checks length and count. The helper checks strategy syntax and
+reads the file at connect time. A bad chain or unreadable file blocks startup.
+
+If editing `settings.toml` directly, quit the app first and update the existing
+`[antidpi]` table. Omit `hostlist_path` for inline-only filtering.
+Older settings without `domains` keep their file-only or unfiltered behavior.
+
+```toml
+[antidpi]
+enabled = true
+queue = 200
+hostlist_path = "/absolute/path/to/antidpi-hosts.txt"
+domains = ["example.net"]
+strategies = []
+```
+
+### Helper lifecycle
+
 The app installs rules before starting the backend. The helper parses every
-supplied strategy and loads the hostlist before any kernel mutation. Invalid
-strategies or an unreadable hostlist fail before backend startup.
+supplied strategy, validates inline domains and loads the configured file
+before any kernel mutation. An unreadable file blocks startup even when
+inline names are valid.
 Parsing is strict: an unknown or duplicate parameter, a mistyped boolean,
 `repeats` outside 1..=64, `seqovl` above 1500, or a malformed hex blob is an
 error (`sni=` belongs inside `tls_mod=`). Chains are partitioned by protocol
@@ -238,10 +304,16 @@ list, so it remains on its first chain.
 
 ```text
 v2ray-rs-antidpi check --strategy S
-v2ray-rs-antidpi install-rules --queue N [--strategy S]... [--hosts PATH] [--owner PID:START] [--session-id UUID]
-v2ray-rs-antidpi run --queue N --no-fw [--strategy S]... [--hosts PATH] [--session-id UUID]
+v2ray-rs-antidpi install-rules --queue N [--strategy S]... [--hosts PATH] [--host DOMAIN]... [--owner PID:START] [--session-id UUID]
+v2ray-rs-antidpi run --queue N --no-fw [--strategy S]... [--hosts PATH] [--host DOMAIN]... [--session-id UUID]
 v2ray-rs-antidpi remove-rules [--sweep | --session-id UUID] [--owner PID:START]
 ```
+
+Each `--host` value is visible to anyone who can read the helper's command
+line. Use only `--hosts` to keep names out of process arguments. Update
+the app and helper together. An older helper rejects `--host` and the app
+does not retry without the filter. Before downgrading, move inline names
+into the configured file.
 
 `--strategy` is repeatable. `--owner` identifies the controller by PID and
 process start ticks; when omitted, the helper uses its parent process. An

@@ -3,6 +3,7 @@
 //! emulator (NFQUEUE in namespace B) while the engine runs in namespace A.
 //! Everything is torn down on drop, so the host network stack is untouched.
 //! Requires root, `ip`, `iptables`, `openssl`, `nft`, and `ethtool`.
+//! The domain filter scenario also needs `python3` for the UDP witness.
 //!
 //! Run with:
 //! `sudo -E cargo test --features privileged-tests -p v2ray-rs-antidpi`
@@ -361,6 +362,10 @@ fn start_engine(lab: &mut Lab, strategies: &[&str]) {
 /// keeps the ClientHello small enough to fit a single TCP segment, so the
 /// per-packet/latch censor models see a complete record at baseline.
 fn handshake(lab: &Lab) -> String {
+    handshake_for(lab, DOMAIN)
+}
+
+fn handshake_for(lab: &Lab, domain: &str) -> String {
     let (_, out) = ns_output(
         &lab.ns_a,
         "timeout",
@@ -371,7 +376,7 @@ fn handshake(lab: &Lab) -> String {
             "-connect",
             &format!("{IP_B}:443"),
             "-servername",
-            DOMAIN,
+            domain,
             "-groups",
             "X25519",
             "-brief",
@@ -1112,4 +1117,180 @@ fn installed_rules_queue_the_first_packets_and_leave_ipv6_alone() {
         "unparseable packets reached the queue: {counts}"
     );
     assert_eq!(quic, 1, "expected exactly one quic fake burst: {counts}");
+}
+
+#[test]
+fn inline_and_file_domains_filter_queued_traffic() {
+    if !prerequisites_met(
+        traffic_unsupported_reason().or_else(|| missing_tool_reason(&["python3"])),
+    ) {
+        return;
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    private_dir(dir.path());
+    let mut lab = Lab::new("domains", dir.path());
+    for ns in [&lab.ns_a, &lab.ns_b] {
+        assert!(ns_exec(
+            ns,
+            "sysctl",
+            &[
+                "-qw",
+                "net.netfilter.nf_conntrack_acct=1",
+                "net.netfilter.nf_conntrack_tcp_be_liberal=1",
+            ]
+        ));
+    }
+    start_server(&mut lab);
+    let baseline = handshake_until(&lab, Duration::from_secs(8));
+    assert!(
+        handshake_ok(&baseline),
+        "TLS server unavailable: {baseline}"
+    );
+
+    let hosts = dir.path().join("hosts.txt");
+    std::fs::write(&hosts, "example.com\n").unwrap();
+    let filter_args = ["--hosts", hosts.to_str().unwrap(), "--host", "example.org"];
+    let journal = dir.path().join("antidpi.v1.json");
+    let session = uuid::Uuid::new_v4().to_string();
+    let install_path = lab.log_path("install");
+    let mut install = KillOnDrop(
+        Command::new("ip")
+            .args(["netns", "exec", &lab.ns_a, BIN])
+            .args(["install-rules", "--session-id", &session])
+            .args(filter_args)
+            .env("V2RAYRS_ANTIDPI_STATE", &journal)
+            .stderr(Stdio::from(std::fs::File::create(&install_path).unwrap()))
+            .spawn()
+            .expect("install filter rules"),
+    );
+    assert!(
+        wait_exit(&mut install.0, Duration::from_secs(8)).is_some_and(|s| s.success()),
+        "filter rule installation failed: {}",
+        std::fs::read_to_string(install_path).unwrap()
+    );
+
+    let engine_path = lab.log_path("engine");
+    let engine_log = std::fs::File::create(&engine_path).unwrap();
+    let mut engine = KillOnDrop(
+        Command::new("ip")
+            .args(["netns", "exec", &lab.ns_a, BIN])
+            .args(["run", "--no-fw", "--session-id", &session])
+            .args(filter_args)
+            .env("V2RAYRS_ANTIDPI_STATE", &journal)
+            .env("RUST_LOG", "trace")
+            .stdout(Stdio::from(engine_log.try_clone().unwrap()))
+            .stderr(Stdio::from(engine_log))
+            .spawn()
+            .expect("start filtered engine"),
+    );
+    await_log(
+        &mut engine.0,
+        &engine_path,
+        &format!("{}200", v2ray_rs_antidpi::engine::READY_SENTINEL_PREFIX),
+    );
+
+    let log = || std::fs::read_to_string(&engine_path).unwrap();
+    let mut offset = log().len();
+    for (domain, matches) in [
+        ("www.example.com", true),
+        ("www.example.org", true),
+        ("notexample.com", false),
+    ] {
+        let out = handshake_for(&lab, domain);
+        assert!(
+            handshake_ok(&out),
+            "TLS handshake for {domain} failed: {out}"
+        );
+        let trace = log();
+        let flow = &trace[offset..];
+        let processed = flow.contains("segments:") && flow.contains("complete true");
+        assert_eq!(processed, matches, "TLS filter result for {domain}: {flow}");
+        assert_eq!(
+            flow.contains("host excluded; passing original through"),
+            !matches,
+            "TLS filter verdict for {domain}: {flow}"
+        );
+        eprintln!("TLS {domain}: handshake complete, processed={processed}");
+        offset = trace.len();
+    }
+
+    let receiver_path = lab.log_path("quic");
+    let receiver_log = std::fs::File::create(&receiver_path).unwrap();
+    let mut receiver = KillOnDrop(
+        Command::new("ip")
+            .args(["netns", "exec", &lab.ns_b, "python3", "-u", "-c"])
+            .arg(
+                r#"import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind(('10.205.0.1', 443))
+    sock.settimeout(5)
+    print('ready')
+    print(sock.recv(65535).hex())
+    sock.settimeout(0.5)
+    try:
+        print(sock.recv(65535).hex())
+    except TimeoutError:
+        pass
+"#,
+            )
+            .stdout(Stdio::from(receiver_log.try_clone().unwrap()))
+            .stderr(Stdio::from(receiver_log))
+            .spawn()
+            .expect("start QUIC receiver"),
+    );
+    await_log(&mut receiver.0, &receiver_path, "ready\n");
+    let initial = v2ray_rs_antidpi::quic::craft_quic_initial(
+        &mut v2ray_rs_antidpi::tls::rand_bytes::Counter(0),
+    );
+    let payload_hex = initial
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let (code, out) = ns_output(
+        &lab.ns_a,
+        "timeout",
+        &[
+            "8",
+            "python3",
+            "-c",
+            r#"import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.sendto(bytes.fromhex(sys.argv[1]), ('10.205.0.1', 443))
+"#,
+            &payload_hex,
+        ],
+    );
+    assert_eq!(code, 0, "QUIC sender failed: {out}");
+    let status = wait_exit(&mut receiver.0, Duration::from_secs(6));
+    let received = std::fs::read_to_string(receiver_path).unwrap();
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "QUIC receiver failed: {received}"
+    );
+    assert_eq!(received, format!("ready\n{payload_hex}\n"));
+    let trace = log();
+    let flow = &trace[offset..];
+    assert!(
+        flow.contains("queued: out udp"),
+        "QUIC was not queued: {flow}"
+    );
+    assert!(
+        !flow.contains("quic fake sent"),
+        "QUIC decoys were sent: {flow}"
+    );
+    eprintln!("QUIC: one queued datagram delivered byte for byte");
+}
+
+fn await_log(child: &mut Child, path: &std::path::Path, sentinel: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let log = std::fs::read_to_string(path).unwrap();
+        if log.contains(sentinel) {
+            return;
+        }
+        assert!(child.try_wait().unwrap().is_none(), "child exited: {log}");
+        assert!(Instant::now() < deadline, "missing {sentinel:?}: {log}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Add or remove individual domains in Anti-DPI preferences. The filter matches names from either the inline list or the existing hostlist file.
+
 ### Fixed
 - Request TCP keepalive after 30 idle seconds to help prevent dropped connections behind NATs and firewalls. Set the idle time in Network preferences or use zero to disable the override.
 

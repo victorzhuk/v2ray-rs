@@ -688,6 +688,7 @@ mod tests {
                 queue: 5,
                 strategies: vec!["multisplit:pos=midsld".to_string()],
                 hostlist_path: Some("/etc/v2ray-rs/hosts.txt".to_string()),
+                domains: vec!["example.com".into()],
             },
             ..AppSettings::default()
         };

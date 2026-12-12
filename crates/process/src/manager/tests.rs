@@ -835,6 +835,7 @@ fn antidpi_rt(helper: PathBuf) -> crate::antidpi::AntiDpiRuntime {
         queue: 200,
         strategies: vec!["multisplit:pos=midsld".to_string()],
         hostlist: None,
+        domains: Vec::new(),
     }
 }
 
@@ -2934,6 +2935,7 @@ async fn failed_cleanup_composes_both_errors_until_the_retry() {
             queue: 200,
             strategies: Vec::new(),
             hostlist: None,
+            domains: Vec::new(),
         }));
     let _ = mgr.start().await;
     // Mark the obligation a live session would have installed, so the

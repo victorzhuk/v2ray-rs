@@ -44,6 +44,7 @@ pub struct AntiDpiRuntime {
     /// default chains.
     pub strategies: Vec<String>,
     pub hostlist: Option<PathBuf>,
+    pub domains: Vec<String>,
 }
 
 /// Resolves the anti-DPI helper for execution.
@@ -65,8 +66,8 @@ pub fn relocated_antidpi_path() -> PathBuf {
 
 /// Arguments for the one-shot `install-rules` invocation that must run before
 /// any backend traffic flows. The helper validates every strategy chain and
-/// the hostlist before touching the kernel, so passing them here moves that
-/// validation ahead of the backend spawn.
+/// both domain sources before touching the kernel, so passing them here moves
+/// that validation ahead of the backend spawn.
 pub(crate) fn antidpi_install_args(
     rt: &AntiDpiRuntime,
     owner: Option<&str>,
@@ -77,12 +78,7 @@ pub(crate) fn antidpi_install_args(
         "--queue".to_string(),
         rt.queue.to_string(),
     ];
-    for strategy in &rt.strategies {
-        args.extend(["--strategy".to_string(), strategy.clone()]);
-    }
-    if let Some(hosts) = &rt.hostlist {
-        args.extend(["--hosts".to_string(), hosts.display().to_string()]);
-    }
+    append_filter_args(&mut args, rt);
     if let Some(owner) = owner {
         args.extend(["--owner".to_string(), owner.to_string()]);
     }
@@ -114,11 +110,8 @@ pub(crate) fn ready_sentinel(queue: u16) -> String {
 /// the helper: the app owns rule installation, so the engine never touches the
 /// firewall itself and stop stays deterministic.
 ///
-/// Every element — including each strategy chain and the hostlist path — is
-/// pushed as one entry of the argv vector handed to `Command::args()`. Nothing
-/// is ever interpolated into a shell string: a strategy containing quotes or
-/// metacharacters reaches the helper as a single argument, exactly like the
-/// TUN exclusion CIDRs in `tun::xray_up_args`.
+/// Each strategy chain, hostlist path, and inline domain reaches the helper
+/// as a single argument.
 pub(crate) fn antidpi_run_args(rt: &AntiDpiRuntime, session_id: &str) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
@@ -126,17 +119,24 @@ pub(crate) fn antidpi_run_args(rt: &AntiDpiRuntime, session_id: &str) -> Vec<Str
         rt.queue.to_string(),
         "--no-fw".to_string(),
     ];
+    append_filter_args(&mut args, rt);
+    args.extend(["--session-id".to_string(), session_id.to_string()]);
+    args
+}
+
+fn append_filter_args(args: &mut Vec<String>, rt: &AntiDpiRuntime) {
     for strategy in &rt.strategies {
         args.extend(["--strategy".to_string(), strategy.clone()]);
     }
     if let Some(hosts) = &rt.hostlist {
         args.extend(["--hosts".to_string(), hosts.display().to_string()]);
     }
-    args.extend(["--session-id".to_string(), session_id.to_string()]);
-    args
+    for domain in &rt.domains {
+        args.extend(["--host".to_string(), domain.clone()]);
+    }
 }
 
-/// Runs `antidpi install-rules --queue N --strategy ... [--hosts ...]
+/// Runs `antidpi install-rules --queue N --strategy ... [--hosts ...] [--host ...]
 /// --owner ... --session-id ...`. Bounded by `HELPER_TIMEOUT` like every
 /// other helper invocation.
 pub(crate) async fn antidpi_install_rules(rt: &AntiDpiRuntime, session_id: &str) -> HelperRun {
@@ -202,6 +202,7 @@ mod tests {
             queue: 200,
             strategies: Vec::new(),
             hostlist: None,
+            domains: Vec::new(),
         }
     }
 
@@ -227,6 +228,7 @@ mod tests {
             "multisplit:pos=2,midsld:seqovl=1".to_string(),
         ];
         custom.hostlist = Some(PathBuf::from("/etc/v2ray-rs/hosts.txt"));
+        custom.domains = vec!["example.com".into(), "example.net".into()];
         assert_eq!(
             antidpi_install_args(&custom, Some("4242:12345"), SESSION),
             [
@@ -239,6 +241,10 @@ mod tests {
                 "multisplit:pos=2,midsld:seqovl=1",
                 "--hosts",
                 "/etc/v2ray-rs/hosts.txt",
+                "--host",
+                "example.com",
+                "--host",
+                "example.net",
                 "--owner",
                 "4242:12345",
                 "--session-id",
@@ -306,9 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn run_args_pass_the_hostlist_path_verbatim() {
+    fn run_args_pass_both_domain_sources_as_separate_arguments() {
         let mut custom = rt();
-        custom.hostlist = Some(PathBuf::from("/etc/v2ray-rs/hosts.txt"));
+        custom.hostlist = Some(PathBuf::from("/etc/v2ray-rs/my hosts.txt"));
+        custom.domains = vec!["example.com".into(), "example.net".into()];
         assert_eq!(
             antidpi_run_args(&custom, SESSION),
             [
@@ -317,7 +324,11 @@ mod tests {
                 "200",
                 "--no-fw",
                 "--hosts",
-                "/etc/v2ray-rs/hosts.txt",
+                "/etc/v2ray-rs/my hosts.txt",
+                "--host",
+                "example.com",
+                "--host",
+                "example.net",
                 "--session-id",
                 SESSION,
             ]

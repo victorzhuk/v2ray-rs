@@ -434,6 +434,7 @@ pub(super) fn build_antidpi_runtime(
         return Ok(None);
     }
     settings.antidpi.validate().map_err(|e| e.to_string())?;
+    let domains = v2ray_rs_core::models::normalize_inline_domains(&settings.antidpi.domains)?;
     Ok(Some(AntiDpiRuntime {
         helper_path: antidpi_path.to_path_buf(),
         queue: settings.antidpi.queue,
@@ -443,6 +444,7 @@ pub(super) fn build_antidpi_runtime(
             .hostlist_path
             .as_deref()
             .map(std::path::PathBuf::from),
+        domains,
     }))
 }
 
