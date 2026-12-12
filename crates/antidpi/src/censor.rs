@@ -291,7 +291,7 @@ fn main() {
                             _ => None,
                         };
                         match key {
-                            Some(k) if pkt.udp.is_some() => {
+                            Some(_) if pkt.udp.is_some() => {
                                 let data = pkt.udp.as_ref().unwrap().payload;
                                 guard.handle_udp(data)
                             }

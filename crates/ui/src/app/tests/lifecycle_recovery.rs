@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use relm4::component::Connector;
-use relm4::prelude::*;
 use v2ray_rs_core::models::{AppSettings, BackendType, ManualNode, ProxyNode, ShadowsocksConfig};
 use v2ray_rs_core::persistence::{AppPaths, load_settings, save_settings};
 use v2ray_rs_core::profile::AppProfile;

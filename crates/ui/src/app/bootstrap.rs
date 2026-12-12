@@ -160,7 +160,7 @@ pub(super) fn retire_stopped_tun_journal(
 pub(super) async fn recover_tun_session(
     paths: &AppPaths,
     helper: &std::path::Path,
-) -> Result<(), RecoveryFailure> {
+) -> Result<(), Box<RecoveryFailure>> {
     let session = v2ray_rs_core::persistence::load_tun_session_result(paths).map_err(|error| {
         log::warn!("read TUN recovery journal: {error}");
         RecoveryFailure {
@@ -178,10 +178,12 @@ pub(super) async fn recover_tun_session(
     // forever. Retiring only removes or replaces the journal file; it never
     // mutates kernel state.
     if v2ray_rs_core::persistence::retirable_tun_session(&session) {
-        return v2ray_rs_core::persistence::clear_tun_session(paths).map_err(|_| RecoveryFailure {
-            session: Some(session),
-            timed_out: false,
-            journal_file: None,
+        return v2ray_rs_core::persistence::clear_tun_session(paths).map_err(|_| {
+            Box::new(RecoveryFailure {
+                session: Some(session),
+                timed_out: false,
+                journal_file: None,
+            })
         });
     }
     if ownership.is_none_or(|ownership| ownership.verify_epoch().is_err()) {
@@ -190,21 +192,21 @@ pub(super) async fn recover_tun_session(
             "TUN ownership cannot be established. Explicit operator recovery is required. \
              Unverifiable journal: {journal_file}"
         );
-        return Err(RecoveryFailure {
+        return Err(Box::new(RecoveryFailure {
             session: Some(session),
             timed_out: false,
             journal_file: Some(journal_file),
-        });
+        }));
     }
     if session.backend != BackendType::Xray {
         log::warn!(
             "sing-box recovery has no verifiable ownership. Explicit operator recovery is required"
         );
-        return Err(RecoveryFailure {
+        return Err(Box::new(RecoveryFailure {
             session: Some(session),
             timed_out: false,
             journal_file: None,
-        });
+        }));
     }
     let args = [
         "recover".to_string(),
@@ -249,11 +251,11 @@ pub(super) async fn recover_tun_session(
     });
     match result {
         Ok(()) => Ok(()),
-        Err(_) => Err(RecoveryFailure {
+        Err(_) => Err(Box::new(RecoveryFailure {
             session: Some(session),
             timed_out: run.timed_out,
             journal_file: None,
-        }),
+        })),
     }
 }
 

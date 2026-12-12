@@ -23,11 +23,8 @@ fn render_svg(svg_str: &str) -> Option<Icon> {
 
     let rgba = pixmap.data();
     let mut argb = Vec::with_capacity(rgba.len());
-    for chunk in rgba.chunks_exact(4) {
-        argb.push(chunk[3]); // A
-        argb.push(chunk[0]); // R
-        argb.push(chunk[1]); // G
-        argb.push(chunk[2]); // B
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        argb.extend_from_slice(&[a, r, g, b]);
     }
 
     Some(Icon {
