@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "renderer-trial"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
