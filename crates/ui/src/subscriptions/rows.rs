@@ -1,27 +1,18 @@
 use super::*;
-pub(super) fn refresh_node_widgets(
+pub(super) fn refresh_probe_labels(
     node_widgets: &HashMap<(Uuid, Uuid), NodeWidgets>,
-    subscriptions: &[Subscription],
+    subscription: &Subscription,
     egress_samples: &HashMap<(Uuid, Uuid), EgressSample>,
 ) {
-    for (&(sub_id, node_id), widgets) in node_widgets {
-        let Some(node) = subscriptions
-            .iter()
-            .find(|sub| sub.id == sub_id)
-            .and_then(|sub| sub.nodes.iter().find(|node| node.id == node_id))
-        else {
+    for node in &subscription.nodes {
+        let key = (subscription.id, node.id);
+        let Some(widgets) = node_widgets.get(&key) else {
             continue;
         };
 
-        if widgets.toggle.is_active() != node.enabled {
-            widgets.toggle.set_active(node.enabled);
-        }
-        widgets
-            .row
-            .set_opacity(if node.enabled { 1.0 } else { 0.5 });
         widgets.row.set_subtitle(&format_node_subtitle(
             &widgets.address,
-            egress_samples.get(&(sub_id, node_id)),
+            egress_samples.get(&key),
         ));
         update_latency_label(&widgets.latency, node.last_latency_ms);
         update_real_delay_label(&widgets.real_delay, node.last_real_delay_ms);
@@ -162,6 +153,7 @@ pub(super) fn render_list(
     sender: &ComponentSender<SubscriptionsPage>,
     sub_expanders: &mut HashMap<Uuid, adw::ExpanderRow>,
     node_widgets: &mut HashMap<(Uuid, Uuid), NodeWidgets>,
+    subscription_menus: &mut HashMap<Uuid, gtk::MenuButton>,
     state: RenderState<'_>,
 ) {
     while let Some(child) = container.first_child() {
@@ -169,6 +161,7 @@ pub(super) fn render_list(
     }
     sub_expanders.clear();
     node_widgets.clear();
+    subscription_menus.clear();
 
     if subs.is_empty() {
         let empty = adw::StatusPage::builder()
@@ -186,8 +179,15 @@ pub(super) fn render_list(
     }
 
     for (idx, sub) in subs.iter().enumerate() {
-        let expander =
-            build_subscription_group(sub, idx, sender, &state, sub_expanders, node_widgets);
+        let expander = build_subscription_group(
+            sub,
+            idx,
+            sender,
+            &state,
+            sub_expanders,
+            node_widgets,
+            subscription_menus,
+        );
         container.append(&expander);
     }
 }
@@ -199,12 +199,20 @@ pub(super) fn build_subscription_group(
     state: &RenderState<'_>,
     sub_expanders: &mut HashMap<Uuid, adw::ExpanderRow>,
     node_widgets: &mut HashMap<(Uuid, Uuid), NodeWidgets>,
+    subscription_menus: &mut HashMap<Uuid, gtk::MenuButton>,
 ) -> adw::ExpanderRow {
     let expander = build_expander_header(sub, state.expanded_subs.contains(&sub.id), sender);
     attach_drag_handle(&expander, sub_idx, sender, state.locked);
     attach_subscription_toggle(&expander, sub.id, sub.enabled, sender, state.locked);
-    let menu = build_subscription_menu(sub, sender, state);
+    let menu = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .valign(gtk::Align::Center)
+        .has_frame(false)
+        .build();
+    menu.add_css_class("flat");
+    menu.set_popover(Some(&build_subscription_popover(sub, sender, state)));
     expander.add_suffix(&menu);
+    subscription_menus.insert(sub.id, menu);
     sub_expanders.insert(sub.id, expander.clone());
 
     for (idx, node) in sub.nodes.iter().enumerate() {
@@ -369,11 +377,11 @@ pub(super) fn attach_profile_toggle(
     expander.add_row(&row);
 }
 
-pub(super) fn build_subscription_menu(
+pub(super) fn build_subscription_popover(
     sub: &Subscription,
     sender: &ComponentSender<SubscriptionsPage>,
     state: &RenderState<'_>,
-) -> gtk::MenuButton {
+) -> gtk::Popover {
     let is_testing = state.testing_latency.contains(&sub.id);
     let is_testing_real_delay = state.testing_real_delay.contains_key(&sub.id);
     let real_delay_available = state.real_delay_available;
@@ -384,13 +392,6 @@ pub(super) fn build_subscription_menu(
         .nodes
         .iter()
         .any(|n| state.verdicts.contains_key(&(sub.id, n.id)));
-
-    let menu_btn = gtk::MenuButton::builder()
-        .icon_name("view-more-symbolic")
-        .valign(gtk::Align::Center)
-        .has_frame(false)
-        .build();
-    menu_btn.add_css_class("flat");
 
     let popover = gtk::Popover::new();
     let popover_box = gtk::Box::builder()
@@ -647,9 +648,7 @@ pub(super) fn build_subscription_menu(
     popover_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     popover_box.append(&delete_btn);
     popover.set_child(Some(&popover_box));
-    menu_btn.set_popover(Some(&popover));
-
-    menu_btn
+    popover
 }
 
 pub(super) fn build_node_row(

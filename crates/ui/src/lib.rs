@@ -2,6 +2,7 @@ pub(crate) mod app;
 mod cli;
 mod config_preview;
 mod connection;
+mod desktop;
 pub(crate) mod failure_streak;
 mod geodata_service;
 #[cfg(test)]

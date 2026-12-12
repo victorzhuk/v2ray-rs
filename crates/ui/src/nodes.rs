@@ -1739,6 +1739,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_barrier_reports_failed_node_edit_before_the_view_reads_its_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = v2ray_rs_core::persistence::AppPaths::for_profile_in(
+            v2ray_rs_core::profile::AppProfile::Test,
+            tmp.path(),
+        );
+        paths.ensure_dirs().unwrap();
+        let store = WorkspaceStore::new(paths.clone());
+        assert!(store.manual_nodes_snapshot().unwrap().is_empty());
+        std::fs::create_dir(paths.custom_nodes_path()).unwrap();
+
+        let latch = store.test_writer_latch();
+        latch.arm();
+        let edit = store.enqueue_update_manual_nodes(|nodes| {
+            NodeOp::Add(manual_node("queued")).apply(nodes);
+        });
+        latch.wait_until_parked();
+        let quit_barrier = store.enqueue_barrier();
+        latch.release();
+
+        let error = quit_barrier.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("manual nodes"), "{error}");
+        assert!(edit.await.unwrap().is_err());
+        assert!(store.manual_nodes_snapshot().unwrap().is_empty());
+        store.enqueue_barrier().await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn node_write_receipts_deliver_the_durable_list() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = v2ray_rs_core::persistence::AppPaths::for_profile_in(

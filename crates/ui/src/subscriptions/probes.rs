@@ -1,20 +1,115 @@
 use super::*;
-pub(super) fn probe_targets(nodes: &[v2ray_rs_core::models::SubscriptionNode]) -> Vec<ProbeTarget> {
-    nodes
-        .iter()
-        .map(|node| ProbeTarget {
-            node_id: node.id,
-            connection: node.node.clone(),
-        })
-        .collect()
+use crate::desktop::ProbeResults;
+use v2ray_rs_core::resolve::LatencySnapshot;
+
+#[derive(Debug)]
+pub(super) struct ProbeBatch {
+    pub(super) targets: Vec<ProbeTarget>,
+    pub(super) report: RealDelayReport,
 }
+
+pub(super) type ProbeMailbox = Arc<std::sync::Mutex<ProbeResults<Arc<ProbeBatch>>>>;
 
 pub(super) async fn run_latency_probe(
     nodes: Vec<v2ray_rs_core::models::SubscriptionNode>,
-) -> (Vec<ProbeTarget>, Vec<Option<u64>>) {
+) -> ProbeBatch {
     let targets = probe_targets(&nodes);
     let results = v2ray_rs_subscription::ping_nodes(&nodes).await;
-    (targets, results)
+    ProbeBatch {
+        targets,
+        report: RealDelayReport {
+            results,
+            egress: Vec::new(),
+            verdicts: Vec::new(),
+            diagnostic: None,
+        },
+    }
+}
+
+pub(super) fn start_probe(
+    sender: &ComponentSender<SubscriptionsPage>,
+    mailbox: ProbeMailbox,
+    store: WorkspaceStore,
+    job: ProbeJob,
+    work: impl Future<Output = ProbeBatch> + Send + 'static,
+) {
+    sender.command(move |output, shutdown| {
+        shutdown
+            .register(async move {
+                let batch = Arc::new(work.await);
+                let (receipt, wake) = {
+                    let mut pending = mailbox.lock().unwrap();
+                    let receipt = pending.accepts(job).then(|| {
+                        let store_for_write = store.clone();
+                        let batch = batch.clone();
+                        store.enqueue_update_latency_snapshot(move |snapshot| {
+                            let Ok(subscriptions) = store_for_write.subscriptions_snapshot() else {
+                                return;
+                            };
+                            let Some(subscription) =
+                                subscriptions.iter().find(|sub| sub.id == job.source)
+                            else {
+                                return;
+                            };
+                            persist_probe_samples(snapshot, subscription, job, &batch);
+                        })
+                    });
+                    let wake = pending.finish(job, batch);
+                    (receipt, wake)
+                };
+                if wake {
+                    output.emit(SubscriptionsCmdOutput::ProbeResultsReady);
+                }
+                if let Some(receipt) = receipt {
+                    let result = match receipt.await {
+                        Ok(result) => result.map(|_| ()),
+                        Err(_) => Err(PersistenceError::CorruptConfig(writer_stopped_message())),
+                    };
+                    if let Err(error) = result {
+                        output.emit(SubscriptionsCmdOutput::SnapshotSaved(Err(error)));
+                    }
+                }
+            })
+            .drop_on_shutdown()
+    });
+}
+
+fn persist_probe_samples(
+    snapshot: &mut LatencySnapshot,
+    subscription: &Subscription,
+    job: ProbeJob,
+    batch: &ProbeBatch,
+) {
+    let now = chrono::Utc::now();
+    for (idx, target) in current_probe_targets(subscription, &batch.targets) {
+        let node = ConnectionNodeRef::Subscription {
+            subscription_id: job.source,
+            node_id: target.node_id,
+        };
+        let time = batch.report.results.get(idx).copied().flatten();
+        if job.kind == ProbeKind::Latency {
+            if let Some(time) = time {
+                snapshot.upsert(node, time, now);
+            }
+            continue;
+        }
+        if let Some(time) = time {
+            snapshot.upsert_real_delay(node, time, now);
+        }
+        if let Some(sample) = batch.report.egress.get(idx).and_then(Option::as_ref) {
+            snapshot.upsert_egress(
+                node,
+                sample.address.clone(),
+                sample.location.clone(),
+                sample.checked_at,
+            );
+        }
+        if job.kind == ProbeKind::Availability
+            && let Some(verdicts) = batch.report.verdicts.get(idx).filter(|map| !map.is_empty())
+        {
+            snapshot.upsert_verdicts(node, verdicts.clone(), now);
+        }
+    }
 }
 
 pub(super) fn report_subscription_persist_error(
@@ -36,9 +131,7 @@ pub(super) fn node_by_probe_target<'a>(
     idx: usize,
 ) -> Option<&'a mut v2ray_rs_core::models::SubscriptionNode> {
     let target = targets.get(idx)?;
-    sub.nodes
-        .iter_mut()
-        .find(|n| n.id == target.node_id && same_connection(&target.connection, &n.node))
+    sub.nodes.iter_mut().find(|node| target.matches(node))
 }
 
 pub(super) fn apply_latency_by_ids(

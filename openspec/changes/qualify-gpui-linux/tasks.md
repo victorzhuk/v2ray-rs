@@ -18,4 +18,4 @@
 
 ## 3. Decide
 
-- [x] 3.1 Record pass, hold or reject against every requirement with reproducible commands, dependency pins, limitations and the chosen controls. Verify any missing result prevents progression to `extract-desktop-controller`. Remove temporary build output and verify the production tree is unchanged.
+- [x] 3.1 Record pass, hold or reject against every requirement with reproducible commands, dependency pins, limitations and the chosen controls. Verify any missing result blocks GPUI adoption from `add-gpui-shell` onward. Remove temporary build output and verify the production tree is unchanged by the trial.

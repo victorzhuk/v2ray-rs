@@ -455,7 +455,7 @@ fn drive_app(
         paths: paths.clone(),
         store: store.clone(),
         warm,
-        tray_action_rx: None,
+        runner: ServiceRunner::default(),
     });
     let window = controller.widget();
     let window: &gtk::Window = window.upcast_ref();
@@ -722,6 +722,44 @@ fn removing_last_inline_domain_restarts_without_domain_arguments() {
         assert_ne!(first_id, second_id);
         assert_eq!(session_id(&removals(&fixture)[0]), Some(first_id.as_str()));
         quit_app(window);
+    });
+}
+
+#[test]
+fn tray_stop_parks_cleanup_while_the_gtk_loop_is_paused() {
+    use crate::desktop::runner::TrayAdmission;
+    use v2ray_rs_tray::TrayAction;
+
+    with_app(fail_once(), |fixture, controller, window, snapshot, _| {
+        let runner = controller.model().runner.clone();
+        connect(window, &fixture);
+        assert!(pump_until(STEP, || snapshot.borrow().state == ProcessState::Running));
+        window.set_visible(false);
+        assert_eq!(
+            runner.submit_tray(TrayAction::Disconnect),
+            TrayAdmission::Accepted
+        );
+        // Do not iterate the GTK context until the supervisor has reported cleanup.
+        let start = Instant::now();
+        while !runner.cleanup_blocks_connect() && start.elapsed() < STEP {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(runner.cleanup_blocks_connect());
+        assert_eq!(
+            runner.submit_tray(TrayAction::Connect),
+            TrayAdmission::Blocked
+        );
+        assert_eq!(removals(&fixture).len(), 1);
+        assert_eq!(
+            runner.submit_tray(TrayAction::Quit),
+            TrayAdmission::Accepted
+        );
+        assert!(pump_until(STEP, || snapshot.borrow().cleanup_pending
+            && window.is_visible()));
+        press(window, "Retry cleanup");
+        assert!(pump_until(STEP, || !window.is_visible()));
+        assert_eq!(removals(&fixture).len(), 2);
+        assert_eq!(installs(&fixture).len(), 1);
     });
 }
 

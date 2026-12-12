@@ -1,25 +1,41 @@
-use v2ray_rs_process::session::{EventSender, SessionEvent};
+use std::sync::Arc;
+
+use tokio::runtime::Handle;
+use v2ray_rs_process::session::{EventSender, SessionEvent, SessionStopError};
 
 use crate::app::AppMsg;
+use crate::desktop::runner::ServiceRunner;
+use crate::logs::LogsMsg;
 
 pub use v2ray_rs_process::session::{
     HealthTiming, SessionHandle as ConnectionHandle, SessionRequest as ConnectionRequest,
     TunLifecycle, v2ray_tun_warning,
 };
 
-/// Starts a session supervisor and forwards its events into the Relm4 message
-/// loop. All connection logic lives in `v2ray_rs_process::session`; this module
-/// only translates the transport.
-pub fn spawn(request: ConnectionRequest, sender: relm4::Sender<AppMsg>) -> ConnectionHandle {
-    let (events, mut events_rx) = EventSender::channel();
-    let handle = session_spawn(request, events);
-
-    tokio::spawn(async move {
-        while let Some(event) = events_rx.recv().await {
-            sender.emit(to_app_msg(event));
-        }
+pub fn spawn(
+    runtime: &Handle,
+    runner: &ServiceRunner,
+    request: ConnectionRequest,
+    sender: relm4::Sender<AppMsg>,
+    paint: relm4::Sender<LogsMsg>,
+) -> Arc<ConnectionHandle> {
+    let generation = request.generation;
+    let events = runner.session_events(
+        runtime,
+        generation,
+        move || paint.emit(LogsMsg::Paint),
+        move |source, event| {
+            sender.emit(AppMsg::SessionControl(Box::new(to_app_msg(source, event))))
+        },
+    );
+    let _runtime = runtime.enter();
+    let handle = Arc::new(session_spawn(request, events));
+    let stop = Arc::downgrade(&handle);
+    runner.set_stop_handler(generation, move |reason| {
+        stop.upgrade()
+            .ok_or(SessionStopError::SessionGone)?
+            .stop(reason)
     });
-
     handle
 }
 
@@ -59,13 +75,13 @@ fn session_spawn(request: ConnectionRequest, events: EventSender) -> ConnectionH
     }
 }
 
-fn to_app_msg(event: SessionEvent) -> AppMsg {
+fn to_app_msg(source: u64, event: SessionEvent) -> AppMsg {
     match event {
         SessionEvent::State(generation, state, connection) => {
             AppMsg::ProcessStateConnection(generation, state, connection)
         }
-        SessionEvent::LogLines(generation, lines) => AppMsg::ProcessLogLines(generation, lines),
-        SessionEvent::Toast(text) => AppMsg::ShowToast(text),
+        SessionEvent::LogLines(..) => unreachable!("log batches use the paint wake"),
+        SessionEvent::Toast(text) => AppMsg::SessionToast(source, text),
         SessionEvent::Health(generation, health) => AppMsg::ConnectionHealth(generation, health),
         SessionEvent::DnsHealth(generation, failing) => AppMsg::DnsHealth(generation, failing),
         SessionEvent::TunGrantRequired(generation) => AppMsg::TunGrantRequired(generation),
@@ -83,6 +99,7 @@ fn to_app_msg(event: SessionEvent) -> AppMsg {
             subscription_id,
             message,
         } => AppMsg::OfferSubscriptionRefresh {
+            generation: source,
             subscription_id,
             message,
         },

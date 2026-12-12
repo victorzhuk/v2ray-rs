@@ -636,8 +636,9 @@ pub(super) fn try_run() -> Result<(), String> {
 
     let should_install_icons =
         profile == AppProfile::Production || overrides.install_icons.unwrap_or(false);
-    let tray_action_rx = if should_install_icons {
-        let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel::<TrayAction>();
+    let runner = runner::ServiceRunner::default();
+    if should_install_icons {
+        let tray_runner = runner.clone();
         let notifier = v2ray_rs_tray::Notifier::new(startup_settings.notifications_enabled);
         let tray_id = tray_id(
             &profile,
@@ -649,7 +650,7 @@ pub(super) fn try_run() -> Result<(), String> {
                 snapshot_rx,
                 notifier,
                 move |action| {
-                    let _ = tray_tx.send(action);
+                    tray_runner.submit_tray(action);
                 },
                 tray_id,
             )
@@ -659,16 +660,10 @@ pub(super) fn try_run() -> Result<(), String> {
                 if let Ok(mut guard) = TRAY_HANDLE.lock() {
                     *guard = Some(handle);
                 }
-                Some(tray_rx)
             }
-            Err(err) => {
-                log::warn!("failed to start tray service: {err}");
-                None
-            }
+            Err(err) => log::warn!("failed to start tray service: {err}"),
         }
-    } else {
-        None
-    };
+    }
 
     let resource_bytes =
         glib::Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/icons.gresource")));
@@ -780,7 +775,7 @@ pub(super) fn try_run() -> Result<(), String> {
         paths,
         store,
         warm,
-        tray_action_rx,
+        runner,
     });
 
     if let Ok(mut guard) = TRAY_HANDLE.lock()

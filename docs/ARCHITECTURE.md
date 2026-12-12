@@ -317,12 +317,35 @@ during quit and restart. Connection history always comes from the writer.
 If another dialog saved different preferences, the writer rejects the stale
 edit. The current dialog restores the saved values and offers a retry.
 
-`crates/ui/src/app/` splits `App` across `mod.rs` (state and update loop),
-`bootstrap.rs` (startup, recovery, tray wiring), `session_bridge.rs` (connect,
-failover, reconnect policy, and applying `SessionEvent::NodePins`),
-`config_regen.rs` (coalesced regeneration), and `dialogs.rs` (quit/disconnect
-and toast plans). `connection.rs` is the thin Relm4 bridge starting
-`v2ray_rs_process::session::spawn`. The main window uses a `gtk::Paned`
+One `desktop::Desktop` belongs to the running instance, including while its
+window is hidden. The GTK adapter in `app/mod.rs` translates window, tray,
+signal, timer, writer and session messages into ordered calls on that owner.
+The private modules in `crates/ui/src/desktop/` contain the decisions.
+
+- `intents.rs` validates direct targets before stopping a session. It tracks
+  the target through restart and limits retries to three five-second timers.
+  Generation checks discard obsolete timers and session reports.
+- `projection.rs` updates health and connection state. Each accepted
+  transition can notify once before the tray watch replaces its snapshot.
+- `persistence.rs` orders editor receipts by submission sequence and checks
+  dialog and revision identity before reconciling a draft. A writer barrier
+  waits for covered settings and routing receipts. The writer also reports
+  unresolved manual-node and subscription edit failures at the barrier.
+- `recovery.rs` gives quit priority over restart. Failed cleanup keeps the
+  session available for retry or requires explicit operator recovery.
+  Ordinary exit waits for both durable edits and verified cleanup.
+
+`app/bootstrap.rs` creates the Tokio runtime before starting the tray and
+entering Relm4. `connection.rs` attaches the event consumer to that runtime
+before spawning the process supervisor. The runner retains the last 10,000
+log lines behind one pending paint request. The process layer writes durable
+logs independently. Probe jobs share a bounded queue and one pending view
+wake. Results match the source, node and connection that launched the job.
+Stop and quit retain tray admission even when ordinary requests fill the
+queue. After ordinary exit the tray listener shuts down before the runtime.
+
+GTK owns dialogs, focus, selection and translated text. `app/config_regen.rs`
+coalesces requests for generated configuration. The main window uses a `gtk::Paned`
 (subscriptions/nodes above, logs below); routing and settings live in an
 `adw::PreferencesDialog` (`crates/ui/src/preferences/` covering `system.rs`,
 `network.rs`, `routing.rs`, `tun.rs`, and `dns/{mod.rs,servers.rs,rules.rs,hosts.rs,effective.rs}`)
@@ -545,7 +568,7 @@ hostname. Three mechanisms break it, in order of consultation:
 1. **Connect-time pin.** `crates/process/src/session/mod.rs` resolves every
    hostname-addressed node through the OS resolver before the route helper runs
    and writes the answers, both families, into `dns.hosts` of the effective
-   settings (emitting `SessionEvent::NodePins` back to `app/session_bridge.rs`). The xray generator
+   settings (emitting `SessionEvent::NodePins` back to `desktop/projection.rs`). The xray generator
    keeps the family its `queryStrategy` uses (`Prefer*` collapses to one there)
    and drops a domain left with nothing usable, since a `hosts` hit is an
    authoritative answer rather than a fall-through; sing-box takes both families

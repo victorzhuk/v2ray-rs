@@ -29,10 +29,10 @@ pub(crate) use tun::TUN_PAGE_NAME;
 use tun::build_tun_page;
 
 pub(crate) type SettingsCallback = Rc<dyn Fn(AppSettings)>;
-pub(crate) type RoutingCallback = Rc<dyn Fn(RoutingRuleSet)>;
-/// Reports a committed routing reset. The reset page already persisted the
-/// empty set, so the app must adopt it without enqueuing another save.
-pub(crate) type RoutingResetCallback = Rc<dyn Fn(RoutingRuleSet)>;
+pub(crate) type RoutingCallback = Rc<dyn Fn(u64, RoutingRuleSet)>;
+pub(crate) type RoutingResetReply = tokio::sync::oneshot::Sender<Result<(), String>>;
+pub(crate) type RoutingResetReceipt = tokio::sync::oneshot::Receiver<Result<(), String>>;
+pub(crate) type RoutingResetCallback = Rc<dyn Fn() -> RoutingResetReceipt>;
 pub(crate) type ToastCallback = Rc<dyn Fn(&str)>;
 pub(crate) type SettingsObserver = Rc<dyn Fn(&AppSettings)>;
 pub(crate) type SettingsObservers = Rc<RefCell<Vec<SettingsObserver>>>;
@@ -82,6 +82,10 @@ impl PreferencesHandle {
     pub fn apply_committed_routing(&self, rules: &RoutingRuleSet) {
         self.routing_editor.apply_committed(rules);
     }
+
+    pub(crate) fn acknowledge_routing_edit(&self, revision: u64) -> bool {
+        self.routing_editor.acknowledge(revision)
+    }
 }
 
 pub fn show_preferences(
@@ -89,8 +93,8 @@ pub fn show_preferences(
     store: &WorkspaceStore,
     settings: &AppSettings,
     on_settings_changed: impl Fn(u64, AppSettings, SettingsBaseline) + 'static,
-    on_routing_changed: impl Fn(RoutingRuleSet) + 'static,
-    on_routing_reset: impl Fn(RoutingRuleSet) + 'static,
+    on_routing_changed: impl Fn(u64, RoutingRuleSet) + 'static,
+    on_routing_reset: impl Fn() -> RoutingResetReceipt + 'static,
     on_toast: impl Fn(&str) + 'static,
 ) -> PreferencesHandle {
     let dialog = adw::PreferencesDialog::new();
@@ -120,8 +124,6 @@ pub fn show_preferences(
     );
     let routing_observers: RoutingObservers = Rc::new(RefCell::new(Vec::new()));
     let routing_cb: RoutingCallback = Rc::new(on_routing_changed);
-    // The reset page persists its own empty set, so its report must not
-    // re-enter the edit callback and enqueue a second write.
     let routing_reset_cb: RoutingResetCallback = Rc::new(on_routing_reset);
     let routing_editor = RoutingEditor::new(
         routing_state.clone(),
@@ -149,7 +151,7 @@ pub fn show_preferences(
 
     let routing_page = match routing_result {
         Ok(_) => build_routing_page(store, &settings_state, &routing_editor),
-        Err(err) => build_routing_error_page(store, &routing_reset_cb, err.to_string()),
+        Err(err) => build_routing_error_page(&routing_reset_cb, err.to_string()),
     };
     dialog.add(&routing_page);
 

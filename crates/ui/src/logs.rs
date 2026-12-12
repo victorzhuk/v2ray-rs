@@ -1,26 +1,26 @@
 use adw::prelude::*;
 use relm4::prelude::*;
 
+use crate::desktop::runner::{LogDelivery, MAX_LOG_LINES};
 use crate::i18n::tr;
-
-const MAX_LOG_LINES: i32 = 10_000;
 
 pub struct LogsPage {
     running: bool,
+    logs: LogDelivery,
     log_buffer: gtk::TextBuffer,
     text_view: gtk::TextView,
 }
 
 #[derive(Debug)]
 pub enum LogsMsg {
-    AppendLines(Vec<String>),
+    Paint,
     Clear,
     SetRunning(bool),
 }
 
 #[relm4::component(pub)]
 impl SimpleComponent for LogsPage {
-    type Init = ();
+    type Init = LogDelivery;
     type Input = LogsMsg;
     type Output = ();
 
@@ -86,7 +86,7 @@ impl SimpleComponent for LogsPage {
     }
 
     fn init(
-        _init: Self::Init,
+        logs: Self::Init,
         _root: Self::Root,
         _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -95,6 +95,7 @@ impl SimpleComponent for LogsPage {
 
         let model = LogsPage {
             running: false,
+            logs,
             log_buffer: log_buffer.clone(),
             text_view: text_view.clone(),
         };
@@ -106,11 +107,15 @@ impl SimpleComponent for LogsPage {
 
     fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
         match msg {
-            LogsMsg::AppendLines(lines) => {
-                if lines.is_empty() {
+            LogsMsg::Paint => {
+                let update = self.logs.take_update();
+                if update.replace {
+                    self.log_buffer.set_text("");
+                }
+                if update.lines.is_empty() {
                     return;
                 }
-                let text = lines.join("\n");
+                let text = update.lines.join("\n");
                 let mut end_iter = self.log_buffer.end_iter();
                 if self.log_buffer.char_count() > 0 {
                     self.log_buffer.insert(&mut end_iter, "\n");
@@ -119,8 +124,8 @@ impl SimpleComponent for LogsPage {
                 self.log_buffer.insert(&mut end_iter, &text);
 
                 let line_count = self.log_buffer.line_count();
-                if line_count > MAX_LOG_LINES {
-                    let excess = line_count - MAX_LOG_LINES;
+                if line_count > MAX_LOG_LINES as i32 {
+                    let excess = line_count - MAX_LOG_LINES as i32;
                     let mut start = self.log_buffer.start_iter();
                     if let Some(mut trim_to) = self.log_buffer.iter_at_line(excess) {
                         self.log_buffer.delete(&mut start, &mut trim_to);
@@ -134,9 +139,8 @@ impl SimpleComponent for LogsPage {
                 }
             }
             LogsMsg::Clear => {
-                let mut start = self.log_buffer.start_iter();
-                let mut end = self.log_buffer.end_iter();
-                self.log_buffer.delete(&mut start, &mut end);
+                self.logs.clear();
+                self.log_buffer.set_text("");
             }
             LogsMsg::SetRunning(running) => {
                 self.running = running;

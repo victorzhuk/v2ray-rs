@@ -18,10 +18,6 @@ pub(super) fn restart_banner_visible_for_state(
     restart_required && runtime_process_active(state)
 }
 
-pub(super) fn reconnect_after_stop(state: &ProcessState, reconnect_pending: bool) -> bool {
-    reconnect_pending && matches!(state, ProcessState::Stopped | ProcessState::Error(_))
-}
-
 /// v2ray and xray read `geoip:`/`geosite:` references from local .dat files and
 /// refuse to start without them; sing-box rule-sets are fetched per tag elsewhere.
 pub(super) fn missing_geodata(
@@ -86,27 +82,6 @@ pub(super) fn tun_active_for(
 /// when a terminal state keeps them installed awaiting reconnect or release.
 pub(super) fn parked_tun_release(state: &ProcessState, marker_present: bool) -> bool {
     matches!(state, ProcessState::Error(_) | ProcessState::Stopped) && marker_present
-}
-
-/// Whether the requested TUN session would fight the parked journal: a
-/// different backend or interface cannot reuse the recorded session, so the
-/// parked routes must release before that connect starts. No journal means
-/// nothing is parked to conflict with.
-pub(super) fn parked_tun_conflicts(
-    settings: &AppSettings,
-    journal: Option<&v2ray_rs_core::persistence::TunSession>,
-) -> bool {
-    let Some(journal) = journal else {
-        return false;
-    };
-    journal.backend != settings.backend.backend_type || journal.iface != settings.tun.interface_name
-}
-
-/// Whether a session launched from these settings carries TUN. Mirrors the
-/// backend restriction of `tun_active_for`: only v2ray cannot do TUN.
-pub(super) fn connect_carries_tun(settings: &AppSettings) -> bool {
-    settings.tun.enabled
-        && settings.backend.backend_type != v2ray_rs_core::models::BackendType::V2ray
 }
 
 /// Routing-rules load guard for config regeneration: the caller reports this

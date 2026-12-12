@@ -2,8 +2,7 @@ use adw::prelude::*;
 use ipnet::IpNet;
 use relm4::adw;
 use relm4::gtk;
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::str::FromStr;
 use uuid::Uuid;
@@ -18,20 +17,19 @@ use v2ray_rs_core::persistence::{self, AppPaths};
 use crate::i18n::tr;
 use crate::workspace::WorkspaceStore;
 
-use super::{RoutingCallback, RoutingObservers, RoutingResetCallback};
+use super::{RoutingCallback, RoutingObservers, RoutingResetCallback, RoutingResetReceipt};
 
 /// Shared routing editor state.
 ///
 /// Row widgets render the draft; the app only receives drafts. A draft is
 /// published to `committed` (the effective-DNS preview and any other observer)
 /// after the app confirms its durable write, so the dialog never presents an
-/// unacknowledged edit as stored. The app serializes routing writes, so one
-/// receipt settles each submitted set in order.
+/// unacknowledged edit as stored.
 pub(super) struct RoutingEditor {
     committed: Rc<RefCell<RoutingRuleSet>>,
     draft: Rc<RefCell<RoutingRuleSet>>,
-    /// Drafts handed to the app whose receipts have not arrived yet.
-    outstanding: RefCell<VecDeque<RoutingRuleSet>>,
+    revision: Cell<u64>,
+    pending: Cell<Option<u64>>,
     on_changed: RoutingCallback,
     committed_observers: RoutingObservers,
     row_renderers: RefCell<Vec<Rc<dyn Fn()>>>,
@@ -47,7 +45,8 @@ impl RoutingEditor {
         Rc::new(Self {
             committed,
             draft,
-            outstanding: RefCell::new(VecDeque::new()),
+            revision: Cell::new(0),
+            pending: Cell::new(None),
             on_changed,
             committed_observers,
             row_renderers: RefCell::new(Vec::new()),
@@ -64,33 +63,25 @@ impl RoutingEditor {
         self.row_renderers.borrow_mut().push(Rc::new(render));
     }
 
-    /// Hands the current draft to the app and records it as outstanding.
     fn submit(&self) {
+        let revision = self.revision.get().wrapping_add(1);
+        self.revision.set(revision);
+        self.pending.set(Some(revision));
         let draft = self.draft.borrow().clone();
-        self.outstanding.borrow_mut().push_back(draft.clone());
-        (self.on_changed)(draft);
+        (self.on_changed)(revision, draft);
     }
 
-    /// Settles one routing receipt with the rules the store now holds.
-    ///
-    /// A set that matches an outstanding submission was acknowledged; the
-    /// draft stays. A set that matches none is a rejected write: the draft
-    /// rolls back only when no newer submission is still in flight, so a late
-    /// failure never discards a later staged edit.
+    pub(super) fn acknowledge(&self, revision: u64) -> bool {
+        if self.pending.get() != Some(revision) {
+            return false;
+        }
+        self.pending.set(None);
+        true
+    }
+
     pub(super) fn apply_committed(&self, rules: &RoutingRuleSet) {
-        let matched = {
-            let mut outstanding = self.outstanding.borrow_mut();
-            match outstanding.iter().position(|submitted| submitted == rules) {
-                Some(position) => {
-                    outstanding.drain(..=position);
-                    true
-                }
-                None => false,
-            }
-        };
         *self.committed.borrow_mut() = rules.clone();
-        let rollback = !matched && self.outstanding.borrow().is_empty();
-        if rollback {
+        if self.pending.get().is_none() && *self.draft.borrow() != *rules {
             *self.draft.borrow_mut() = rules.clone();
             let renderers: Vec<_> = self.row_renderers.borrow().iter().cloned().collect();
             for render in renderers {
@@ -178,7 +169,6 @@ pub(super) fn build_routing_page(
 }
 
 pub(super) fn build_routing_error_page(
-    store: &WorkspaceStore,
     on_reset: &RoutingResetCallback,
     error: String,
 ) -> adw::PreferencesPage {
@@ -210,17 +200,15 @@ pub(super) fn build_routing_error_page(
         .build();
     row.add_suffix(&reset_btn);
 
-    let store = store.clone();
     let on_reset = on_reset.clone();
     reset_btn.connect_clicked(move |button| {
         button.set_sensitive(false);
         status.set_label("Resetting routing rules...");
-        let store = store.clone();
-        let on_reset = on_reset.clone();
+        let receipt = on_reset();
         let status = status.clone();
         let button = button.clone();
         gtk::glib::spawn_future_local(async move {
-            match reset_routing_rules(&store, &on_reset).await {
+            match await_routing_reset(receipt).await {
                 Ok(()) => {
                     status.set_label("Routing rules reset. Reopen Preferences to continue.");
                 }
@@ -237,21 +225,10 @@ pub(super) fn build_routing_error_page(
     page
 }
 
-/// Resets the stored routing rules on the workspace writer and reports the
-/// committed empty set only after the durable receipt. A failed write leaves
-/// the broken file in place and returns the error for the status row.
-async fn reset_routing_rules(
-    store: &WorkspaceStore,
-    on_reset: &RoutingResetCallback,
-) -> Result<(), String> {
-    match store.enqueue_reset_routing_rules().await {
-        Ok(Ok(rules)) => {
-            on_reset((*rules).clone());
-            Ok(())
-        }
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("workspace writer stopped".to_string()),
-    }
+async fn await_routing_reset(receipt: RoutingResetReceipt) -> Result<(), String> {
+    receipt
+        .await
+        .unwrap_or_else(|_| Err("routing reset request was not delivered".to_string()))
 }
 
 #[derive(Clone)]
@@ -1187,6 +1164,20 @@ mod routing_row_tests {
         paths
     }
 
+    async fn reset_routing_rules(
+        store: &WorkspaceStore,
+        on_committed: impl FnOnce(&RoutingRuleSet),
+    ) -> Result<(), String> {
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        let result =
+            crate::app::App::routing_write_result(store.enqueue_reset_routing_rules()).await;
+        if let Ok(rules) = &result {
+            on_committed(rules);
+        }
+        reply.send(result.map(|_| ())).unwrap();
+        await_routing_reset(receipt).await
+    }
+
     #[tokio::test]
     async fn routing_reset_reports_only_after_the_durable_receipt() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1196,11 +1187,11 @@ mod routing_row_tests {
 
         let reported = Rc::new(RefCell::new(None));
         let sink = reported.clone();
-        let on_reset: RoutingResetCallback = Rc::new(move |rules| {
-            *sink.borrow_mut() = Some(rules);
-        });
-
-        reset_routing_rules(&store, &on_reset).await.unwrap();
+        reset_routing_rules(&store, move |rules| {
+            *sink.borrow_mut() = Some(rules.clone());
+        })
+        .await
+        .unwrap();
 
         assert!(
             reported
@@ -1227,9 +1218,9 @@ mod routing_row_tests {
 
         let published = Rc::new(RefCell::new(false));
         let sink = published.clone();
-        let on_reset: RoutingResetCallback = Rc::new(move |_| *sink.borrow_mut() = true);
-
-        let error = reset_routing_rules(&store, &on_reset).await.unwrap_err();
+        let error = reset_routing_rules(&store, move |_| *sink.borrow_mut() = true)
+            .await
+            .unwrap_err();
 
         assert!(!error.is_empty());
         assert!(
@@ -1237,6 +1228,32 @@ mod routing_row_tests {
             "a failed reset is not a committed one"
         );
         assert!(paths.routing_rules_path().is_dir());
+    }
+
+    #[test]
+    fn rejection_restores_committed_rules_only_for_the_latest_routing_edit() {
+        let committed = RoutingRuleSet::default();
+        let editor = RoutingEditor::new(
+            Rc::new(RefCell::new(committed.clone())),
+            Rc::new(|_, _| {}),
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        {
+            let mut draft = editor.draft.borrow_mut();
+            draft
+                .add_validated(rule(RuleMatch::DomainFull {
+                    domain: "example.com".into(),
+                }))
+                .unwrap();
+        }
+        editor.submit();
+        editor.submit();
+        assert!(!editor.acknowledge(1));
+        editor.apply_committed(&committed);
+        assert_eq!(editor.draft.borrow().rules().len(), 1);
+        assert!(editor.acknowledge(2));
+        editor.apply_committed(&committed);
+        assert!(editor.draft.borrow().rules().is_empty());
     }
 
     fn rule(m: RuleMatch) -> RoutingRule {

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use crate::desktop::*;
 use std::sync::{Arc, Mutex};
 
 use adw::prelude::*;
@@ -9,6 +9,7 @@ use relm4::adw;
 use relm4::prelude::*;
 
 use crate::cli::CliArgs;
+use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::i18n::tr;
 use v2ray_rs_core::cli::PathOverrides;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
@@ -17,29 +18,23 @@ use v2ray_rs_core::instance::{
     CompatibilityResult, InstanceError, InstanceLock, InstanceStamp, check_compatibility,
 };
 use v2ray_rs_core::models::{
-    AppSettings, AutoResolveStrategy, BackendType, ConnectionMetadata, ConnectionNodeRef,
-    DnsConfig, DnsRuleMatch, HostOverride, LastSuccessMetadata, ManualNode, RoutingRule,
-    RoutingRuleSet, RuleMatch, Subscription, SubscriptionSource, TunConfig,
-    resolve_effective_config, uses_imported_profile,
+    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, DnsConfig, DnsRuleMatch,
+    HostOverride, ManualNode, RoutingRule, RoutingRuleSet, RuleMatch, Subscription,
+    SubscriptionSource, resolve_effective_config, uses_imported_profile,
 };
 use v2ray_rs_core::persistence::{AppPaths, TunSession};
 use v2ray_rs_core::profile::{AppProfile, StdEnv};
-use v2ray_rs_core::resolve::{
-    ConnectionCandidate, ConnectionPlanner, LatencySnapshot, resolve_candidate,
-};
+use v2ray_rs_core::resolve::{ConnectionCandidate, ConnectionPlanner, LatencySnapshot};
 use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_process::{PidFile, ProcessState, StopReason};
-use v2ray_rs_tray::{TrayAction, TrayHandle, TraySnapshot};
+use v2ray_rs_tray::{TrayHandle, TraySnapshot};
 
 static TRAY_HANDLE: Mutex<Option<TrayHandle>> = Mutex::new(None);
 static TRAY_SNAPSHOT_TX: Mutex<Option<tokio::sync::watch::Sender<TraySnapshot>>> = Mutex::new(None);
 
 const DEFAULT_WINDOW_WIDTH: i32 = 900;
 const DEFAULT_WINDOW_HEIGHT: i32 = 650;
-const MAX_AUTO_RECONNECTS: u32 = 3;
-const AUTO_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
-
 pub struct AppInit {
     pub paths: AppPaths,
     /// The warmed workspace store. Bootstrap creates it after the instance
@@ -47,7 +42,7 @@ pub struct AppInit {
     pub store: WorkspaceStore,
     /// Startup load results, already published into `store`.
     pub warm: WarmResult,
-    pub tray_action_rx: Option<tokio::sync::mpsc::UnboundedReceiver<TrayAction>>,
+    pub runner: ServiceRunner,
 }
 
 use v2ray_rs_process::session::Health;
@@ -66,15 +61,15 @@ use crate::workspace::{SettingsBaseline, WarmResult, WorkspaceStore};
 mod bootstrap;
 mod config_regen;
 mod dialogs;
-mod session_bridge;
 pub use bootstrap::run;
 use bootstrap::*;
 use config_regen::*;
 use dialogs::*;
-use session_bridge::*;
 
 pub struct App {
-    settings: AppSettings,
+    desktop: Desktop,
+    runtime: tokio::runtime::Handle,
+    runner: ServiceRunner,
     paths: AppPaths,
     store: WorkspaceStore,
     subscriptions_page: Controller<SubscriptionsPage>,
@@ -84,99 +79,25 @@ pub struct App {
     settings_load_error: Option<String>,
     wizard: Controller<OnboardingWizard>,
     window: adw::ApplicationWindow,
-    process_handle: Option<ConnectionHandle>,
+    process_handle: Option<Arc<ConnectionHandle>>,
     tun_lifecycle: crate::connection::TunLifecycle,
-    connection_generation: u64,
-    grant_generation: Option<u64>,
-    last_good_pins: Vec<HostOverride>,
-    process_state: ProcessState,
-    health: Option<Health>,
-    dns_failing: bool,
-    reconnect_pending: bool,
-    connected: bool,
-    button_sensitive: bool,
-    has_active_nodes: bool,
-    connection_status: Option<ConnectionMetadata>,
     status_label: gtk::Label,
     status_details: gtk::Label,
     toast_overlay: adw::ToastOverlay,
     preferences_dialog: Option<crate::preferences::PreferencesHandle>,
     config_preview: Option<Controller<ConfigPreviewDialog>>,
-    runtime_snapshot: Option<RuntimeConfigSnapshot>,
-    restart_required: bool,
     current_view: usize,
     geodata_service: GeodataRefreshService,
-    pending_exit: bool,
-    pending_direct_target: Option<ConnectionNodeRef>,
-    deferred_connect: Option<DeferredConnect>,
-    session_target: Option<SessionTarget>,
-    settings_debounce: Option<glib::SourceId>,
-    pending_settings: Option<PendingSettings>,
-    /// Monotonic submission order for settings transactions. Completions can
-    /// arrive in any GLib poll order, so only a newer sequence may replace the
-    /// applied snapshot.
-    settings_seq: u64,
-    settings_applied_seq: u64,
-    /// The newest accepted settings edit whose write failed, keyed by
-    /// submission order. A quit or restart barrier must not report success
-    /// while such an edit is still unsaved; a newer successful transaction
-    /// that carries the same dialog state clears it.
-    settings_save_error: Option<(u64, String)>,
-    /// Submission order of accepted settings edits whose receipts the app has
-    /// not observed yet. A no-op barrier reports its own success even when an
-    /// earlier accepted edit failed, so a quit or restart waits for these
-    /// receipts before it treats the barrier as durable.
-    settings_writes_in_flight: BTreeSet<u64>,
-    /// A quit or restart whose barrier resolved while accepted settings edits
-    /// were still unresolved. The continuation resumes when the last covered
-    /// receipt lands.
-    settings_flush_wait: Option<SettingsFlushWait>,
-    /// Identity of the open preferences dialog. Revision counters restart at
-    /// zero per dialog, so rollback needs this identity as well.
-    preferences_dialog_id: u64,
-    /// The quit or restart continuation waiting behind the writer barrier.
-    persistence_flush: Option<PersistenceKind>,
-    /// A teardown that failed while the quit was flushing has already
-    /// presented its recovery control; the flush completion must not retry it.
-    quit_flush_abandoned: bool,
-    routing_save_in_flight: bool,
-    pending_routing: Option<RoutingRuleSet>,
-    auto_reconnect_attempts: u32,
-    status_prev: ProcessState,
-    connection_origin: ConnectOrigin,
-    health_failover: HealthFailover,
-    reconnect_generation: u32,
-    tun_release_in_flight: bool,
-    tun_operator_in_flight: bool,
-    cleanup_pending: bool,
-    /// Set with `cleanup_pending` when the failure is operator recovery:
-    /// the banner stays, but Retry is disabled by contract.
-    cleanup_recovery: bool,
-    /// The parked cleanup failure the cleanup banner owns; its error toast
-    /// stays suppressed while pending, and other errors keep toasting.
-    cleanup_error: Option<String>,
-    degraded_generation: Option<u64>,
+    settings_debounce: Option<tokio::task::JoinHandle<()>>,
     regen: RegenScheduler,
     _signal_sources: Vec<glib::SourceId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectOrigin {
-    /// Started by the user: cancels a pending auto-reconnect.
-    User,
-    /// Fired by the reconnect timer: keeps the attempt budget intact.
-    AutoReconnect,
-    /// Applies-and-restarts the anchored session: keeps the chosen node and
-    /// falls back to the configured strategy when it no longer resolves.
-    Restart,
-}
-
-/// A connect request received while the previous session is still tearing
-/// down. Replaying it on `Stopped` keeps a stop and a start from overlapping.
-#[derive(Debug, Clone)]
-enum DeferredConnect {
-    Plan(ConnectOrigin),
-    Node(ConnectionNodeRef, ConnectOrigin),
+#[cfg(test)]
+/// The message a terminal state reconnects with: an anchored session goes
+/// back to its own node; a plan without a target replans.
+fn reconnect_msg(target: Option<SessionTarget>, origin: ConnectOrigin) -> AppMsg {
+    DeferredConnect::for_session(target, origin).into_msg()
 }
 
 impl DeferredConnect {
@@ -188,29 +109,16 @@ impl DeferredConnect {
     }
 }
 
-/// One accepted preferences edit waiting for the debounce or a flush.
-#[derive(Debug, Clone)]
-struct PendingSettings {
-    dialog_id: u64,
-    revision: u64,
-    settings: AppSettings,
-    baseline: SettingsBaseline,
-}
-
-/// A quit or restart whose barrier resolved while accepted settings edits were
-/// still unresolved. The continuation resumes when the last covered receipt
-/// lands, so a failed edit is never hidden behind the barrier's own success.
-struct SettingsFlushWait {
-    kind: PersistenceKind,
-    /// Highest submission order the barrier covers.
-    through: u64,
-}
-
-/// The action that resumes once the writer barrier resolves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PersistenceKind {
-    Quit,
-    Restart,
+#[derive(Debug)]
+pub enum RoutingWrite {
+    Draft {
+        dialog_id: u64,
+        revision: u64,
+    },
+    Reset {
+        dialog_id: u64,
+        reply: crate::preferences::RoutingResetReply,
+    },
 }
 
 #[derive(Debug)]
@@ -246,17 +154,15 @@ pub enum AppMsg {
         result: Result<Arc<AppSettings>, String>,
     },
     /// A serialized routing-rules write finished.
-    RoutingPersisted(Result<Arc<RoutingRuleSet>, String>),
-    /// The writer barrier behind a quit or restart resolved. `committed` is
-    /// the settings snapshot the flush persisted, when it had a pending edit.
+    RoutingPersisted {
+        seq: u64,
+        write: RoutingWrite,
+        result: Result<Arc<RoutingRuleSet>, String>,
+    },
+    /// The writer barrier resolves after disk work, even if an earlier job failed.
     PersistenceFlushed {
         kind: PersistenceKind,
-        committed: Option<Arc<AppSettings>>,
-        seq: Option<u64>,
-        dialog: Option<(u64, u64)>,
-        /// Highest accepted settings submission the barrier covers. The flush
-        /// waits for these receipts instead of trusting the barrier's own
-        /// success.
+        /// Highest accepted write covered by the barrier.
         awaiting: Option<u64>,
         error: Option<String>,
     },
@@ -265,12 +171,12 @@ pub enum AppMsg {
     ConnectToNode(ConnectionNodeRef, ConnectOrigin),
     Disconnect,
     CloseRequested,
-    TrayShowWindow,
-    TrayQuit,
+    TrayReady,
+    SessionControl(Box<AppMsg>),
     QuitSignal,
     ActiveNodesChanged(bool),
     ProcessStateConnection(u64, ProcessState, Option<ConnectionMetadata>),
-    ProcessLogLines(u64, Vec<String>),
+    SessionToast(u64, String),
     ConnectionHealth(u64, Health),
     DnsHealth(u64, bool),
     OpenPreferences(Option<&'static str>),
@@ -278,11 +184,8 @@ pub enum AppMsg {
     PreferencesClosed,
     ResetBrokenSettings,
     QuitAfterSettingsError,
-    /// The preferences routing page reset the broken rules file itself; the
-    /// committed empty set arrives through this notification, which must not
-    /// enqueue a second write.
-    RoutingResetCommitted(RoutingRuleSet),
-    RoutingChanged(RoutingRuleSet),
+    RoutingResetRequested(u64, crate::preferences::RoutingResetReply),
+    RoutingChanged(u64, u64, RoutingRuleSet),
     ManualNodesChanged,
     SubscriptionsChanged,
     SubscriptionsPersisted,
@@ -313,6 +216,7 @@ pub enum AppMsg {
     /// A classified connect failure offers a refresh of the subscription that
     /// owns the failed node; the refresh itself stays user-initiated.
     OfferSubscriptionRefresh {
+        generation: u64,
         subscription_id: uuid::Uuid,
         message: String,
     },
@@ -350,35 +254,11 @@ impl App {
     }
 
     fn apply_state(&mut self, state: &ProcessState) {
-        let from = self.process_state.clone();
-        self.status_prev = from.clone();
-        (self.connected, self.button_sensitive) = connect_toggle(state);
-        if let ProcessState::Error(msg) = state {
-            // An armed TUN grant is consumed here; the caller replaces the
-            // plain toast with the actionable one while the sender is alive.
-            // A pending cleanup failure is the banner's message instead.
-            if error_toast_action(self.connection_generation, self.grant_generation.take())
-                .is_none()
-                && !cleanup_error_toast_suppressed(
-                    self.cleanup_pending,
-                    self.cleanup_error.as_deref(),
-                    msg,
-                )
-            {
-                self.show_toast(&format!("Error: {msg}"));
-            }
+        let transition = self.desktop.project(state);
+        if let Some(message) = transition.error.as_deref() {
+            self.show_toast(&format!("Error: {message}"));
         }
-        self.process_state = state.clone();
-        if !matches!(state, ProcessState::Running) {
-            self.health = None;
-            self.dns_failing = false;
-        }
-
-        let node_ref = if matches!(state, ProcessState::Running) {
-            self.connection_status.as_ref().map(|meta| meta.node_ref)
-        } else {
-            None
-        };
+        let node_ref = transition.active;
         let (sub_active, manual_active) = match node_ref {
             Some(ConnectionNodeRef::Subscription {
                 subscription_id,
@@ -393,8 +273,10 @@ impl App {
 
         self.sync_tun_probe_gate();
 
+        if transition.notify {
+            self.notify_tray_transition(&self.desktop.status_prev, state);
+        }
         self.sync_tray_snapshot();
-        self.notify_tray_transition(&from, state);
         self.update_status_labels();
     }
 
@@ -405,11 +287,7 @@ impl App {
         if let Ok(guard) = TRAY_SNAPSHOT_TX.lock()
             && let Some(tx) = guard.as_ref()
         {
-            tx.send_replace(TraySnapshot {
-                state: self.process_state.clone(),
-                connection: self.connection_status.clone(),
-                cleanup_pending: self.cleanup_pending,
-            });
+            tx.send_replace(self.desktop.tray_snapshot());
         }
     }
 
@@ -420,9 +298,6 @@ impl App {
     /// duplicating the pending-cleanup recovery banner is suppressed; the
     /// notification setting stays with the notifier.
     fn notify_tray_transition(&self, from: &ProcessState, to: &ProcessState) {
-        if !transition_notification_allowed(from, to, self.cleanup_pending) {
-            return;
-        }
         if let Ok(guard) = TRAY_HANDLE.lock()
             && let Some(handle) = guard.as_ref()
         {
@@ -432,98 +307,154 @@ impl App {
 
     fn update_status_labels(&self) {
         let (primary, details) = status_texts(&StatusView {
-            state: &self.process_state,
-            prev_state: &self.status_prev,
-            meta: self.connection_status.as_ref(),
-            health: self.health.as_ref(),
-            dns_failing: self.dns_failing,
-            origin: self.connection_origin,
-            attempt: self.auto_reconnect_attempts,
+            state: &self.desktop.process_state,
+            prev_state: &self.desktop.status_prev,
+            meta: self.desktop.connection_status.as_ref(),
+            health: self.desktop.health.as_ref(),
+            dns_failing: self.desktop.dns_failing,
+            origin: self.desktop.connection_origin,
+            attempt: self.desktop.auto_reconnect_attempts,
         });
         self.status_label.set_text(&primary);
         self.status_details.set_text(&details);
     }
 
     fn restart_banner_visible(&self) -> bool {
-        restart_banner_visible_for_state(self.restart_required, &self.process_state)
+        restart_banner_visible_for_state(self.desktop.restart_required, &self.desktop.process_state)
     }
 
     /// Stops the running session without touching the health failover, which
     /// relies on its exclusion and budget surviving into the reconnect.
     fn stop_session(&mut self, sender: &ComponentSender<Self>) {
-        let reconnect_pending = self.reconnect_pending;
-        self.session_target = session_target_after_stop(self.session_target, reconnect_pending);
-        // Keep the launched snapshot until the terminal state applies: the
-        // probe gate reads it while the backend tears the TUN routes down.
-        self.restart_required = false;
-        self.cancel_auto_reconnect();
-        match disconnect_plan(self.process_handle.is_some(), self.tun_marker_present()) {
-            DisconnectPlan::Stop => {
+        let marker_present = self.tun_marker_present();
+        let effect = self
+            .desktop
+            .stop_effect(self.process_handle.is_some(), marker_present);
+        match effect {
+            StopEffect::Stop(reason) => {
                 self.apply_state(&ProcessState::Stopping);
-                // The handle stays: a failed cleanup keeps the session task
-                // parked on this generation, and the retry must reach it
-                // without minting a new session identity.
-                if let Some(handle) = self.process_handle.as_ref()
-                    && let Err(err) = handle.stop(stop_reason_for(
-                        self.pending_exit,
-                        self.health_failover.reconnect_pending,
-                        reconnect_pending,
-                        self.pending_direct_target.is_some(),
-                    ))
-                {
+                if let Err(err) = self.runner.stop(self.desktop.connection_generation, reason) {
                     log::warn!("stop request not delivered: {err:?}");
                 }
             }
-            DisconnectPlan::Release => {
-                self.reconnect_pending = false;
-                self.health_failover.reconnect_pending = false;
-                // Release first: the probe gate must report an owned state
-                // straight through Stopped while routes are still parked.
+            StopEffect::Release => {
                 self.release_tun_session(sender);
                 self.apply_state(&ProcessState::Stopped);
             }
-            DisconnectPlan::Nothing => {
-                self.reconnect_pending = false;
-                self.health_failover.reconnect_pending = false;
-                self.show_toast("Not connected");
-            }
+            StopEffect::Idle => self.show_toast("Not connected"),
         }
     }
 
-    // Deliberately leaves `reconnect_pending` alone: restart flows set it right
-    // before dispatching Disconnect, and the stopped-state handler runs this
-    // cleanup before the flag is consumed. It runs only on terminal states so
-    // probes stay gated while routes tear down.
-    fn clear_restart_flow(&mut self) {
-        self.runtime_snapshot = None;
-        self.restart_required = false;
+    fn connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
+        if self.runner.cleanup_blocks_connect() {
+            return;
+        }
+        let direct = matches!(request, DeferredConnect::Node(..));
+        if !self
+            .desktop
+            .admit_connect(&request, self.process_handle.is_some())
+        {
+            return;
+        }
+        if !direct && self.release_before_connect(&request, sender) {
+            return;
+        }
+        let subscriptions = match self.store.load_subscriptions() {
+            Ok(subscriptions) => subscriptions,
+            Err(err) => {
+                self.show_toast(&format!("Failed to load subscriptions: {err}"));
+                self.release_parked_tun_if_idle(sender);
+                return;
+            }
+        };
+        let manual_nodes = match self.store.load_manual_nodes() {
+            Ok(manual_nodes) => manual_nodes,
+            Err(err) => {
+                self.show_toast(&format!("Failed to load manual nodes: {err}"));
+                self.release_parked_tun_if_idle(sender);
+                return;
+            }
+        };
+        let (snapshot, _) = self.load_pruned_latency_snapshot(&subscriptions, &manual_nodes);
+        let candidates = match self.desktop.prepare_connect(
+            &request,
+            &subscriptions,
+            &manual_nodes,
+            snapshot,
+            self.process_handle.is_some(),
+        ) {
+            ConnectPreparation::Start(candidates) => candidates,
+            ConnectPreparation::SwitchNode => {
+                sender.input(AppMsg::Disconnect);
+                return;
+            }
+            ConnectPreparation::UsePlanner => {
+                self.show_toast(
+                    "Chosen node is unavailable, reconnecting with the configured strategy",
+                );
+                sender.input(AppMsg::Connect(request.origin()));
+                return;
+            }
+            ConnectPreparation::UnavailableNode => {
+                self.show_toast("Node not available or disabled");
+                self.release_parked_tun_if_idle(sender);
+                return;
+            }
+            ConnectPreparation::NoEnabledNodes => {
+                self.show_toast("No enabled proxy nodes — add a subscription or manual node first");
+                self.release_parked_tun_if_idle(sender);
+                return;
+            }
+        };
+        if direct && self.release_before_connect(&request, sender) {
+            return;
+        }
+        let started = self
+            .start_connection(
+                request.origin(),
+                direct,
+                candidates,
+                subscriptions,
+                manual_nodes,
+                sender,
+            )
+            .is_ok();
+        if !started {
+            self.release_parked_tun_if_idle(sender);
+        }
+        self.desktop.connection_start_result(request, started);
     }
 
-    /// Cancels any pending auto-reconnect and resets the attempt budget. Bumping
-    /// the generation invalidates timers that were already scheduled.
-    fn cancel_auto_reconnect(&mut self) {
-        self.auto_reconnect_attempts = 0;
-        self.reconnect_generation = self.reconnect_generation.wrapping_add(1);
-    }
-
-    /// Schedules a bounded retry after the backend gives up (terminal Error),
-    /// so a flaky upstream reconnects on its own and can pick a fresh candidate.
-    fn schedule_auto_reconnect(&mut self, sender: &ComponentSender<Self>) -> bool {
-        if !auto_reconnect_allowed(self.pending_exit, self.auto_reconnect_attempts) {
-            log::info!("{}", auto_reconnect_exhausted_line());
+    fn release_before_connect(
+        &mut self,
+        request: &DeferredConnect,
+        sender: &ComponentSender<Self>,
+    ) -> bool {
+        if !self.parked_tun_idle() {
             return false;
         }
-        self.auto_reconnect_attempts += 1;
+        let journal = if connect_carries_tun(&self.desktop.settings) {
+            v2ray_rs_core::persistence::load_tun_session(&self.paths)
+        } else {
+            None
+        };
+        if !self.desktop.defer_for_parked_tun(request, journal.as_ref()) {
+            return false;
+        }
+        self.release_tun_session(sender);
+        true
+    }
+
+    fn schedule_auto_reconnect(&self, timer: ReconnectTimer, sender: &ComponentSender<Self>) {
         log::info!(
             "{}",
-            auto_reconnect_line(self.auto_reconnect_attempts, MAX_AUTO_RECONNECTS)
+            auto_reconnect_line(timer.attempt, MAX_AUTO_RECONNECTS)
         );
-        let generation = self.reconnect_generation;
-        let s = sender.clone();
-        glib::timeout_add_local_once(AUTO_RECONNECT_DELAY, move || {
-            s.input(AppMsg::AutoReconnect(generation));
+        let s = sender.input_sender().clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(timer.delay).await;
+            s.emit(AppMsg::AutoReconnect(timer.generation));
         });
-        true
     }
 
     fn tun_marker_present(&self) -> bool {
@@ -539,8 +470,8 @@ impl App {
         match v2ray_rs_core::persistence::load_tun_session(&self.paths) {
             Some(session) => (session.iface, session.backend),
             None => (
-                self.settings.tun.interface_name.clone(),
-                self.settings.backend.backend_type,
+                self.desktop.settings.tun.interface_name.clone(),
+                self.desktop.settings.backend.backend_type,
             ),
         }
     }
@@ -549,10 +480,10 @@ impl App {
     /// clean stop. Takes the lifecycle lock like the startup pass so it cannot
     /// flush routes from under a connection that is starting.
     fn release_tun_session(&mut self, sender: &ComponentSender<Self>) {
-        if self.tun_release_in_flight {
+        if self.desktop.tun_release_in_flight {
             return;
         }
-        self.tun_release_in_flight = true;
+        self.desktop.tun_release_in_flight = true;
         self.sync_tun_probe_gate();
         let paths = self.paths.clone();
         let lifecycle = self.tun_lifecycle.clone();
@@ -571,7 +502,7 @@ impl App {
     /// session: the only state where a declined or aborted connect may
     /// release them.
     fn parked_tun_idle(&self) -> bool {
-        parked_tun_release(&self.process_state, self.tun_marker_present())
+        parked_tun_release(&self.desktop.process_state, self.tun_marker_present())
     }
 
     fn release_parked_tun_if_idle(&mut self, sender: &ComponentSender<Self>) {
@@ -582,98 +513,61 @@ impl App {
 
     fn sync_tun_probe_gate(&mut self) {
         let tun_active = tun_active_for(
-            &self.process_state,
-            self.runtime_snapshot.as_ref(),
-            self.tun_release_in_flight || self.tun_operator_in_flight,
+            &self.desktop.process_state,
+            self.desktop.runtime_snapshot.as_ref(),
+            self.desktop.tun_release_in_flight || self.desktop.tun_operator_in_flight,
             self.tun_marker_present(),
         );
         self.subscriptions_page
             .emit(SubscriptionsMsg::SetTunActive(tun_active));
     }
 
-    /// Parks the UI in non-retryable recovery: admission stays closed, the
-    /// banner carries the detail, and a pending quit is presented its
-    /// recovery control instead of closing. Only an explicit force exit
-    /// closes from here.
     fn park_recovery(&mut self, detail: &str) {
-        self.cleanup_pending = true;
-        self.cleanup_recovery = true;
-        self.cleanup_error = Some(detail.to_string());
-        self.window.set_visible(true);
-        self.window.present();
+        self.desktop.park_recovery(detail);
+        self.present_recovery();
         self.sync_tray_snapshot();
     }
 
-    fn quit(&mut self, sender: &ComponentSender<Self>, signal: bool) {
-        if force_exit(self.pending_exit, signal) || (signal && self.persistence_flush.is_some()) {
-            log::warn!("quit signal received again while exit is pending, exiting now");
-            std::process::exit(1);
-        }
-        if self.persistence_flush.is_some() || self.settings_flush_wait.is_some() {
-            // A quit wins over an in-flight restart flush, but neither
-            // continuation may enqueue a second barrier behind this one.
-            self.pending_exit = true;
-            return;
-        }
-        self.cancel_auto_reconnect();
-        self.pending_exit = true;
-        self.quit_flush_abandoned = false;
-        self.begin_persistence_flush(sender, PersistenceKind::Quit);
+    fn present_recovery(&self) {
+        self.window.set_visible(true);
+        self.window.present();
     }
 
-    /// Runs the quit state machine once every earlier workspace transaction
-    /// and the pending settings edit are durable.
+    fn quit(&mut self, sender: &ComponentSender<Self>, signal: bool) {
+        match self.desktop.request_quit(signal) {
+            QuitRequest::Await => {}
+            QuitRequest::Flush => self.begin_persistence_flush(sender, PersistenceKind::Quit),
+            QuitRequest::Force => {
+                log::warn!("quit signal received again while exit is pending, exiting now");
+                std::process::exit(1);
+            }
+        }
+    }
+
     fn finish_quit(&mut self, sender: &ComponentSender<Self>) {
-        if self.quit_flush_abandoned {
-            // A teardown failed while this quit was flushing; it already
-            // presented the recovery control. The next ordinary quit retries.
-            self.quit_flush_abandoned = false;
-            self.window.set_visible(true);
-            self.window.present();
-            return;
-        }
-        if self.cleanup_pending {
-            // A pending quit waits with the session's recovery control, not a
-            // second stop: the parked cleanup owns this state, and repeated
-            // ordinary quits only re-present it.
-            self.window.set_visible(true);
-            self.window.present();
-            return;
-        }
-        if let Some((_, error)) = self.settings_save_error.take() {
-            // An earlier asynchronous write failed after the barrier was
-            // queued: closing now would hide an unsaved edit. Report once;
-            // the next quit is not blocked by a failure already surfaced.
-            self.pending_exit = false;
-            self.show_toast(&format!(
-                "Failed to save settings: {error}. Your edits were not saved"
-            ));
-            self.window.set_visible(true);
-            self.window.present();
-            return;
-        }
-        if self.tun_release_in_flight || self.tun_operator_in_flight {
-            return;
-        }
-        let plan = quit_plan(
-            self.process_handle.is_some(),
-            &self.process_state,
-            self.tun_marker_present(),
-        );
+        let marker_present = self.tun_marker_present();
+        let effect = self
+            .desktop
+            .finish_quit(self.process_handle.is_some(), marker_present);
+        let plan = match effect {
+            QuitEffect::PresentRecovery => {
+                self.present_recovery();
+                return;
+            }
+            QuitEffect::ReportUnsavedSettings(error) => {
+                self.report_unsaved_settings(&error);
+                return;
+            }
+            QuitEffect::Proceed(plan) => plan,
+        };
         log::info!("{}", quit_line(&plan));
         match plan {
             QuitPlan::Stop => {
-                // Borrowed like Disconnect: a parked-cleanup retry still
-                // needs this handle, and only a terminal state clears it.
-                if let Some(handle) = self.process_handle.as_ref()
-                    && let Err(err) = handle.stop(StopReason::AppQuit)
+                if let Err(err) = self
+                    .runner
+                    .stop(self.desktop.connection_generation, StopReason::AppQuit)
                 {
                     log::warn!("stop request not delivered: {err:?}");
-                    // An undeliverable first stop is loss of the
-                    // controller, not a successful quit: no terminal
-                    // event will arrive. Park in non-retryable recovery
-                    // with the quit still pending — only an explicit
-                    // force exit closes now.
                     self.park_recovery(&tr(
                         "the session task has exited; the stop request could not be delivered",
                     ));
@@ -686,40 +580,39 @@ impl App {
         }
     }
 
+    fn apply_recovery_continuation(
+        &mut self,
+        continuation: RecoveryContinuation,
+        sender: &ComponentSender<Self>,
+    ) {
+        match continuation {
+            RecoveryContinuation::Await => {}
+            RecoveryContinuation::PresentRecovery => self.present_recovery(),
+            RecoveryContinuation::FinishQuit => {
+                let decision = self.desktop.resume_flush(PersistenceKind::Quit, None);
+                self.run_persistence_decision(sender, decision);
+            }
+            RecoveryContinuation::Replay(connect) => sender.input(connect.into_msg()),
+        }
+    }
+
+    fn apply_cleanup_failure(&mut self, generation: u64, message: String, recovery_required: bool) {
+        if self
+            .desktop
+            .accept_cleanup_failure(generation, &message, recovery_required)
+        {
+            if self.desktop.pending_exit {
+                self.present_recovery();
+            }
+            self.apply_state(&ProcessState::Error(message));
+        }
+    }
+
     fn take_pending_settings(&mut self) -> Option<PendingSettings> {
         if let Some(id) = self.settings_debounce.take() {
-            id.remove();
+            id.abort();
         }
-        self.pending_settings.take()
-    }
-
-    fn next_settings_seq(&mut self) -> u64 {
-        self.settings_seq = self.settings_seq.wrapping_add(1);
-        self.settings_seq
-    }
-
-    /// Records the newest failed settings transaction. Only a newer one may
-    /// replace the detail an unsaved edit still owns.
-    fn note_settings_failed(&mut self, seq: u64, error: &str) {
-        if self
-            .settings_save_error
-            .as_ref()
-            .is_none_or(|(failed, _)| *failed <= seq)
-        {
-            self.settings_save_error = Some((seq, error.to_string()));
-        }
-    }
-
-    /// Clears the failure clock when a transaction that carries the same or
-    /// newer dialog state becomes durable.
-    fn note_settings_saved(&mut self, seq: u64) {
-        if self
-            .settings_save_error
-            .as_ref()
-            .is_some_and(|(failed, _)| *failed <= seq)
-        {
-            self.settings_save_error = None;
-        }
+        self.desktop.pending_settings.take()
     }
 
     /// The rules the store last published. Used to settle the editor after a
@@ -750,12 +643,12 @@ impl App {
         self.geodata_service
             .update(GeodataRefreshConfig::from_settings(
                 &self.paths,
-                &self.settings,
+                &self.desktop.settings,
                 rules,
                 &subscriptions,
             ));
-        self.restart_required = self.check_restart_required();
-        if self.process_handle.is_none() && !self.pending_exit {
+        self.desktop.restart_required = self.check_restart_required();
+        if self.process_handle.is_none() && !self.desktop.pending_exit {
             self.regenerate_config_disconnected(sender);
         }
     }
@@ -764,74 +657,26 @@ impl App {
     /// `kind` after the writer resolves both. The GTK loop stays free while
     /// the disk operation runs.
     fn begin_persistence_flush(&mut self, sender: &ComponentSender<Self>, kind: PersistenceKind) {
-        let pending = self.take_pending_settings().map(|pending| {
-            let seq = self.next_settings_seq();
-            let receipt = self
-                .store
-                .enqueue_preferences(pending.baseline, pending.settings);
-            (seq, pending.dialog_id, pending.revision, receipt)
-        });
+        if let Some(pending) = self.take_pending_settings() {
+            self.commit_settings(pending, sender);
+        }
         // A routing draft staged behind an in-flight write would otherwise be
         // enqueued after this barrier and lost with the window. Queue it now,
         // in submission order, so the barrier covers it.
-        if let Some(rules) = self.pending_routing.take() {
+        if let Some(rules) = self.desktop.pending_routing.take() {
             self.enqueue_routing_save(rules, sender);
         }
-        // A barrier is a no-op transaction: it reports its own success even
-        // when an earlier accepted edit failed. Carry that failure into the
-        // quit so a save error never hides behind a later write.
-        let earlier_error = if pending.is_some() {
-            // The pending transaction carries the same dialog state and its
-            // own receipt reports the outcome.
-            None
-        } else {
-            self.settings_save_error.clone()
-        };
+        let awaiting = self.desktop.begin_workspace_barrier(kind);
         let barrier = self.store.enqueue_barrier();
-        // Accepted edits still in flight resolve after this barrier's job but
-        // may report their result in a later GLib poll. Remember the highest
-        // covered order so the flush waits for those receipts instead of
-        // treating the no-op barrier's own success as durability.
-        let awaiting = self.settings_writes_in_flight.iter().next_back().copied();
-        self.persistence_flush = Some(kind);
         let s = sender.input_sender().clone();
-        glib::spawn_future_local(async move {
-            let mut committed = None;
-            let mut seq = None;
-            let mut dialog = None;
-            let mut error = None;
-            if let Some((order, dialog_id, revision, receipt)) = pending {
-                seq = Some(order);
-                dialog = Some((dialog_id, revision));
-                match receipt.await {
-                    Ok(Ok(settings)) => committed = Some(settings),
-                    Ok(Err(err)) => error = Some(err.to_string()),
-                    Err(_) => error = Some("workspace writer stopped".to_string()),
-                }
-            }
-            match barrier.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if error.is_none() {
-                        error = Some(err.to_string());
-                    }
-                }
-                Err(_) => {
-                    if error.is_none() {
-                        error = Some("workspace writer stopped".to_string());
-                    }
-                }
-            }
-            if error.is_none()
-                && let Some((_, earlier)) = earlier_error
-            {
-                error = Some(earlier);
-            }
+        self.runtime.spawn(async move {
+            let error = match barrier.await {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(_) => Some("workspace writer stopped".to_string()),
+            };
             s.emit(AppMsg::PersistenceFlushed {
                 kind,
-                committed,
-                seq,
-                dialog,
                 awaiting,
                 error,
             });
@@ -842,7 +687,6 @@ impl App {
     /// the interactive window in front of the user.
     fn report_unsaved_settings(&mut self, error: &str) {
         log::error!("save settings: {error}");
-        self.pending_exit = false;
         self.show_toast(&format!(
             "Failed to save settings: {error}. Your edits were not saved"
         ));
@@ -850,81 +694,65 @@ impl App {
         self.window.present();
     }
 
-    /// Resumes quit or restart work once its barrier and every accepted
-    /// settings receipt it covers have resolved.
-    fn resume_persistence_flush(&mut self, sender: &ComponentSender<Self>, kind: PersistenceKind) {
-        if let Some((_, error)) = self.settings_save_error.take() {
-            self.report_unsaved_settings(&error);
-            return;
-        }
-        match kind {
-            PersistenceKind::Quit => self.quit_after_flush(sender),
-            PersistenceKind::Restart => {
-                if self.pending_exit {
-                    self.quit_after_flush(sender);
-                    return;
+    fn run_persistence_decision(
+        &mut self,
+        sender: &ComponentSender<Self>,
+        decision: FlushDecision,
+    ) {
+        match decision {
+            FlushDecision::Wait => {}
+            FlushDecision::Unsaved {
+                workspace,
+                settings,
+                routing,
+            } => {
+                if let Some(error) = workspace {
+                    self.show_toast(&format!(
+                        "Failed to save workspace changes: {error}. Your edits were not saved"
+                    ));
+                    self.window.set_visible(true);
+                    self.window.present();
                 }
-                self.restart_required = false;
-                self.reconnect_pending = true;
-                sender.input(AppMsg::Disconnect);
+                if let Some(error) = settings {
+                    self.report_unsaved_settings(&error);
+                }
+                if let Some(error) = routing {
+                    self.show_toast(&format!(
+                        "Failed to save routing rules: {error}. Your edits were not saved"
+                    ));
+                    self.window.set_visible(true);
+                    self.window.present();
+                }
             }
+            FlushDecision::FlushAgain => {
+                self.begin_persistence_flush(sender, PersistenceKind::Quit);
+            }
+            FlushDecision::Quit => self.finish_quit(sender),
+            FlushDecision::Restart => sender.input(AppMsg::Disconnect),
         }
-    }
-
-    fn quit_after_flush(&mut self, sender: &ComponentSender<Self>) {
-        // Edits accepted while the barrier was in flight still belong to
-        // this quit, and their receipts must resolve before it closes.
-        if self.pending_settings.is_some()
-            || self.settings_debounce.is_some()
-            || !self.settings_writes_in_flight.is_empty()
-        {
-            self.begin_persistence_flush(sender, PersistenceKind::Quit);
-        } else {
-            self.finish_quit(sender);
-        }
-    }
-
-    /// Continues a quit or restart whose barrier resolved early, once the
-    /// accepted settings receipts it covers are observed.
-    fn resume_deferred_flush(&mut self, sender: &ComponentSender<Self>) {
-        let Some(wait) = self.settings_flush_wait.as_ref() else {
-            return;
-        };
-        if self
-            .settings_writes_in_flight
-            .iter()
-            .any(|seq| *seq <= wait.through)
-        {
-            return;
-        }
-        let kind = wait.kind;
-        self.settings_flush_wait = None;
-        self.resume_persistence_flush(sender, kind);
     }
 
     fn reconcile_rejected_edit(&self, dialog: Option<(u64, u64)>) {
-        if let Some((dialog_id, revision)) = dialog
-            && self.preferences_dialog_id == dialog_id
+        if let Some(revision) = self.desktop.rejected_edit_revision(dialog)
             && let Some(prefs) = &self.preferences_dialog
         {
             // The writer may already have published a newer snapshot whose
             // receipt is still queued in the GTK event loop.
             let current = self.store.settings_snapshot().ok();
             prefs.reconcile_settings_if_current(
-                current.as_deref().unwrap_or(&self.settings),
+                current.as_deref().unwrap_or(&self.desktop.settings),
                 revision,
             );
         }
     }
 
     fn commit_settings(&mut self, pending: PendingSettings, sender: &ComponentSender<Self>) {
-        let seq = self.next_settings_seq();
-        self.settings_writes_in_flight.insert(seq);
+        let seq = self.desktop.begin_settings_write();
         let receipt = self
             .store
             .enqueue_preferences(pending.baseline, pending.settings);
         let s = sender.input_sender().clone();
-        glib::spawn_future_local(async move {
+        self.runtime.spawn(async move {
             let result = match receipt.await {
                 Ok(Ok(settings)) => Ok(settings),
                 Ok(Err(err)) => Err(err.to_string()),
@@ -939,63 +767,75 @@ impl App {
     }
 
     fn flush_pending_settings(&mut self, sender: &ComponentSender<Self>) {
-        if self.persistence_flush.is_some() {
-            // The quit or restart flush re-checks pending edits when it
-            // finishes; a second writer barrier would only delay it.
-            return;
-        }
-        if let Some(pending) = self.take_pending_settings() {
+        if self.desktop.settings_ready_to_flush()
+            && let Some(pending) = self.take_pending_settings()
+        {
             self.commit_settings(pending, sender);
         }
     }
 
-    /// Adopts a committed snapshot only when it is newer than the applied
-    /// one. Receipts can be polled in any order, but submissions reach the
-    /// writer in sequence, so an older completion must never roll back the UI.
-    fn adopt_committed_settings(&mut self, seq: u64, committed: &AppSettings) -> bool {
-        if seq <= self.settings_applied_seq {
-            return false;
-        }
-        self.settings_applied_seq = seq;
-        self.settings = committed.clone();
-        true
-    }
-
     fn sync_settings_dependents(&mut self) {
-        update_tray_notification_setting(self.settings.notifications_enabled);
+        update_tray_notification_setting(self.desktop.settings.notifications_enabled);
         self.geodata_service
             .update(GeodataRefreshConfig::from_settings(
                 &self.paths,
-                &self.settings,
+                &self.desktop.settings,
                 &self.store.load_routing_rules().unwrap_or_default(),
                 &self.store.load_subscriptions().unwrap_or_default(),
             ));
         self.subscriptions_page
             .emit(SubscriptionsMsg::SyncSettings {
-                auto_update_enabled: self.settings.auto_update_subscriptions,
-                auto_update_interval_secs: self.settings.subscription_update_interval_secs,
-                backend_type: self.settings.backend.backend_type,
-                binary_path: self.settings.backend.binary_path.clone(),
-                real_delay_settings: self.settings.real_delay.clone(),
+                auto_update_enabled: self.desktop.settings.auto_update_subscriptions,
+                auto_update_interval_secs: self.desktop.settings.subscription_update_interval_secs,
+                backend_type: self.desktop.settings.backend.backend_type,
+                binary_path: self.desktop.settings.backend.binary_path.clone(),
+                real_delay_settings: self.desktop.settings.real_delay.clone(),
             });
-        self.restart_required = self.check_restart_required();
+        self.desktop.restart_required = self.check_restart_required();
     }
 
-    /// Serializes routing edits: only one write is in flight, and the latest
-    /// candidate replaces any older pending one, so the final durable rules
-    /// match the final editor state.
-    fn enqueue_routing_save(&mut self, rules: RoutingRuleSet, sender: &ComponentSender<Self>) {
-        self.routing_save_in_flight = true;
-        let receipt = self.store.enqueue_save_routing_rules(rules);
+    fn enqueue_routing_save(&mut self, draft: RoutingDraft, sender: &ComponentSender<Self>) {
+        let receipt = self.store.enqueue_save_routing_rules(draft.rules);
+        self.observe_routing_write(
+            receipt,
+            RoutingWrite::Draft {
+                dialog_id: draft.dialog_id,
+                revision: draft.revision,
+            },
+            sender,
+        );
+    }
+
+    fn observe_routing_write(
+        &mut self,
+        receipt: crate::workspace::PersistenceReceipt<Arc<RoutingRuleSet>>,
+        write: RoutingWrite,
+        sender: &ComponentSender<Self>,
+    ) {
+        let seq = self.desktop.begin_routing_write();
         let s = sender.input_sender().clone();
-        glib::spawn_future_local(async move {
-            let result = match receipt.await {
-                Ok(Ok(rules)) => Ok(rules),
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(_) => Err("workspace writer stopped".to_string()),
-            };
-            s.emit(AppMsg::RoutingPersisted(result));
+        self.runtime.spawn(async move {
+            let result = Self::routing_write_result(receipt).await;
+            s.emit(AppMsg::RoutingPersisted { seq, write, result });
         });
+    }
+
+    pub(crate) async fn routing_write_result(
+        receipt: crate::workspace::PersistenceReceipt<Arc<RoutingRuleSet>>,
+    ) -> Result<Arc<RoutingRuleSet>, String> {
+        match receipt.await {
+            Ok(Ok(rules)) => Ok(rules),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err("workspace writer stopped".to_string()),
+        }
+    }
+
+    fn acknowledge_routing_draft(&self, dialog_id: u64, revision: u64) -> bool {
+        self.desktop.preferences_dialog_id == dialog_id
+            && self
+                .preferences_dialog
+                .as_ref()
+                .is_some_and(|prefs| prefs.acknowledge_routing_edit(revision))
     }
 
     fn load_latency_snapshot_or_default(&self) -> LatencySnapshot {
@@ -1009,8 +849,8 @@ impl App {
     }
 
     fn handle_manual_node_changed(&mut self, sender: &ComponentSender<Self>) {
-        if runtime_process_active(&self.process_state) {
-            self.restart_required = self.check_restart_required();
+        if runtime_process_active(&self.desktop.process_state) {
+            self.desktop.restart_required = self.check_restart_required();
         } else {
             self.regenerate_config_disconnected(sender);
         }
@@ -1021,24 +861,25 @@ impl App {
             Ok(s) => s,
             Err(err) => {
                 log::warn!("load subscriptions: {err}");
-                self.has_active_nodes = false;
+                self.desktop.has_active_nodes = false;
                 return;
             }
         };
         let manual_nodes = self.store.load_manual_nodes_or_default();
 
-        self.has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
+        self.desktop.has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
 
         self.geodata_service
             .update(GeodataRefreshConfig::from_settings(
                 &self.paths,
-                &self.settings,
+                &self.desktop.settings,
                 &self.store.load_routing_rules().unwrap_or_default(),
                 &subscriptions,
             ));
 
-        if runtime_process_active(&self.process_state) {
-            self.restart_required = self.check_restart_required_with(&subscriptions, &manual_nodes);
+        if runtime_process_active(&self.desktop.process_state) {
+            self.desktop.restart_required =
+                self.check_restart_required_with(&subscriptions, &manual_nodes);
         } else {
             self.regenerate_config_with(&subscriptions, &manual_nodes, sender);
         }
@@ -1058,10 +899,10 @@ impl App {
         subscriptions: &[Subscription],
         manual_nodes: &[ManualNode],
     ) -> bool {
-        if !runtime_process_active(&self.process_state) {
+        if !runtime_process_active(&self.desktop.process_state) {
             return false;
         }
-        let Some(snapshot) = &self.runtime_snapshot else {
+        let Some(snapshot) = &self.desktop.runtime_snapshot else {
             return false;
         };
 
@@ -1070,7 +911,12 @@ impl App {
             Err(_) => return false,
         };
 
-        snapshot.diverges_from(&self.settings, &current_rules, manual_nodes, subscriptions)
+        snapshot.diverges_from(
+            &self.desktop.settings,
+            &current_rules,
+            manual_nodes,
+            subscriptions,
+        )
     }
 
     fn refresh_has_active_nodes(&mut self) {
@@ -1078,7 +924,7 @@ impl App {
             Ok(subscriptions) => subscriptions,
             Err(err) => {
                 log::warn!("load subscriptions for active state: {err}");
-                self.has_active_nodes = false;
+                self.desktop.has_active_nodes = false;
                 return;
             }
         };
@@ -1086,11 +932,12 @@ impl App {
             Ok(manual_nodes) => manual_nodes,
             Err(err) => {
                 log::warn!("load manual nodes for active state: {err}");
-                self.has_active_nodes = subscriptions.iter().any(Subscription::has_enabled_nodes);
+                self.desktop.has_active_nodes =
+                    subscriptions.iter().any(Subscription::has_enabled_nodes);
                 return;
             }
         };
-        self.has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
+        self.desktop.has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
     }
 
     fn regenerate_config_disconnected(&mut self, sender: &ComponentSender<Self>) {
@@ -1112,11 +959,13 @@ impl App {
         sender: &ComponentSender<Self>,
     ) {
         let planner = ConnectionPlanner::new(
-            self.settings.auto_resolve_strategy,
-            self.settings.last_success.clone(),
+            self.desktop.settings.auto_resolve_strategy,
+            self.desktop.settings.last_success.clone(),
             self.load_latency_snapshot_or_default(),
         )
-        .with_real_delay_for_lowest_latency(self.settings.real_delay.use_for_lowest_latency);
+        .with_real_delay_for_lowest_latency(
+            self.desktop.settings.real_delay.use_for_lowest_latency,
+        );
         let Some(candidate) = planner.runtime_candidate(subscriptions, manual_nodes) else {
             log::debug!("No enabled nodes, skipping config regeneration");
             return;
@@ -1135,7 +984,7 @@ impl App {
             &candidate.node_ref,
             subscriptions,
             &enabled_rules,
-            &self.settings,
+            &self.desktop.settings,
         );
         let mut nodes = vec![candidate.node.clone()];
         nodes.extend(v2ray_rs_core::resolve::resolve_via_nodes(
@@ -1144,7 +993,7 @@ impl App {
             manual_nodes,
         ));
 
-        let tun_enabled = self.settings.backend.backend_type == BackendType::SingBox
+        let tun_enabled = self.desktop.settings.backend.backend_type == BackendType::SingBox
             && effective_settings.tun.enabled;
         let tun_iface = effective_settings.tun.interface_name.clone();
         if !self.regen.request() {
@@ -1152,7 +1001,7 @@ impl App {
             return;
         }
 
-        let settings = self.settings.clone();
+        let settings = self.desktop.settings.clone();
         let paths = self.paths.clone();
         let nodes = nodes.clone();
         let rules = effective_rules.clone();
@@ -1199,7 +1048,7 @@ impl App {
         manual_nodes: Vec<ManualNode>,
         sender: &ComponentSender<Self>,
     ) -> Result<(), String> {
-        let binary_path = match &self.settings.backend.binary_path {
+        let binary_path = match &self.desktop.settings.backend.binary_path {
             Some(p) if p.exists() => p.clone(),
             Some(p) => {
                 self.show_toast(&format!(
@@ -1216,15 +1065,15 @@ impl App {
 
         let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
         if tun_ipv6_unavailable(
-            &self.settings.tun,
-            self.settings.backend.backend_type,
+            &self.desktop.settings.tun,
+            self.desktop.settings.backend.backend_type,
             host_has_ipv6,
         ) {
             self.show_toast(TUN_IPV6_DISABLED);
             return Err(TUN_IPV6_DISABLED.into());
         }
 
-        if let Some(warning) = crate::connection::v2ray_tun_warning(&self.settings) {
+        if let Some(warning) = crate::connection::v2ray_tun_warning(&self.desktop.settings) {
             self.show_toast(&warning);
         }
 
@@ -1251,10 +1100,10 @@ impl App {
             .collect();
         let geodata = GeodataManager::new(&self.paths);
         if missing_geodata(
-            self.settings.backend.backend_type,
+            self.desktop.settings.backend.backend_type,
             &enabled_rules,
             &candidate_subscriptions,
-            &self.settings.dns,
+            &self.desktop.settings.dns,
             geodata.geoip_path().exists(),
             geodata.geosite_path().exists(),
         ) {
@@ -1273,7 +1122,7 @@ impl App {
             connect_line(
                 origin,
                 direct,
-                self.settings.auto_resolve_strategy,
+                self.desktop.settings.auto_resolve_strategy,
                 candidates.len(),
                 candidates
                     .iter()
@@ -1283,49 +1132,51 @@ impl App {
 
         let connection_subscriptions = subscriptions.clone();
         let connection_manual_nodes = manual_nodes.clone();
-        self.connection_generation = self.connection_generation.wrapping_add(1);
-        self.grant_generation = None;
-        self.degraded_generation = None;
-        let generation = self.connection_generation;
+        let generation = self.desktop.begin_session();
 
-        self.runtime_snapshot = Some(RuntimeConfigSnapshot {
-            backend_type: self.settings.backend.backend_type,
-            binary_path: self.settings.backend.binary_path.clone(),
-            config_output_dir: self.settings.backend.config_output_dir.clone(),
-            socks_port: self.settings.socks_port,
-            http_port: self.settings.http_port,
-            listen_address: self.settings.listen_address.clone(),
-            dns: self.settings.dns.clone(),
+        self.desktop.runtime_snapshot = Some(RuntimeConfigSnapshot {
+            backend_type: self.desktop.settings.backend.backend_type,
+            binary_path: self.desktop.settings.backend.binary_path.clone(),
+            config_output_dir: self.desktop.settings.backend.config_output_dir.clone(),
+            socks_port: self.desktop.settings.socks_port,
+            http_port: self.desktop.settings.http_port,
+            listen_address: self.desktop.settings.listen_address.clone(),
+            dns: self.desktop.settings.dns.clone(),
             routing: rules,
             manual_nodes,
             subscriptions,
-            auto_resolve_strategy: self.settings.auto_resolve_strategy,
-            use_real_delay_for_lowest_latency: self.settings.real_delay.use_for_lowest_latency,
-            tun: self.settings.tun.clone(),
-            antidpi: self.settings.antidpi.clone(),
-            idle_timeout_secs: self.settings.idle_timeout_secs,
-            ws_heartbeat_secs: self.settings.ws_heartbeat_secs,
-            tcp_keepalive_secs: self.settings.tcp_keepalive_secs,
-            logging: self.settings.logging,
+            auto_resolve_strategy: self.desktop.settings.auto_resolve_strategy,
+            use_real_delay_for_lowest_latency: self
+                .desktop
+                .settings
+                .real_delay
+                .use_for_lowest_latency,
+            tun: self.desktop.settings.tun.clone(),
+            antidpi: self.desktop.settings.antidpi.clone(),
+            idle_timeout_secs: self.desktop.settings.idle_timeout_secs,
+            ws_heartbeat_secs: self.desktop.settings.ws_heartbeat_secs,
+            tcp_keepalive_secs: self.desktop.settings.tcp_keepalive_secs,
+            logging: self.desktop.settings.logging,
             timestamp: chrono::Utc::now().timestamp(),
         });
 
-        let writer = ConfigWriter::new(&self.settings, &self.paths);
+        let writer = ConfigWriter::new(&self.desktop.settings, &self.paths);
         let pid_path = self.paths.pid_file_path();
         let geodata_dir = self.paths.geodata_dir();
 
-        self.connection_origin = origin;
+        self.desktop.connection_origin = origin;
         self.apply_state(&ProcessState::Starting);
         // A fresh connect replacing a live session is not a crash respawn.
-        if matches!(self.status_prev, ProcessState::Running) {
-            self.status_prev = ProcessState::Stopped;
+        if matches!(self.desktop.status_prev, ProcessState::Running) {
+            self.desktop.status_prev = ProcessState::Stopped;
             self.update_status_labels();
         }
         self.logs_page.emit(LogsMsg::SetRunning(true));
-        self.logs_page.emit(LogsMsg::Clear);
 
-        let settings = self.settings.clone();
+        let settings = self.desktop.settings.clone();
         let handle = crate::connection::spawn(
+            &self.runtime,
+            &self.runner,
             ConnectionRequest {
                 binary_path,
                 candidates,
@@ -1341,9 +1192,10 @@ impl App {
                 generation,
                 host_has_ipv6,
                 health_timing: HealthTiming::default(),
-                last_good_pins: self.last_good_pins.clone(),
+                last_good_pins: self.desktop.last_good_pins.clone(),
             },
             sender.input_sender().clone(),
+            self.logs_page.sender().clone(),
         );
         self.process_handle = Some(handle);
         Ok(())
@@ -1492,18 +1344,18 @@ impl SimpleComponent for App {
                                 set_margin_start: 6,
                                 set_margin_end: 6,
                                 #[watch]
-                                set_visible: model.cleanup_pending,
+                                set_visible: model.desktop.cleanup_pending,
 
                                 adw::Banner {
                                     set_hexpand: true,
                                     #[watch]
                                     set_title: &cleanup_banner_title(
-                                        model.cleanup_recovery,
-                                        model.cleanup_error.as_deref(),
+                                        model.desktop.cleanup_recovery,
+                                        model.desktop.cleanup_error.as_deref(),
                                     ),
                                     set_button_label: Some(&tr("Retry cleanup")),
                                     #[watch]
-                                    set_revealed: model.cleanup_pending,
+                                    set_revealed: model.desktop.cleanup_pending,
 
                                     connect_button_clicked[sender] => move |_| {
                                         sender.input(AppMsg::RetryCleanup);
@@ -1594,28 +1446,28 @@ impl SimpleComponent for App {
                             #[wrap(Some)]
                             set_child = &adw::ButtonContent {
                                 #[watch]
-                                set_icon_name: if model.connected {
+                                set_icon_name: if model.desktop.connected {
                                     "network-wired-disconnected-symbolic"
                                 } else {
                                     "network-wired-symbolic"
                                 },
                                 #[watch]
-                                set_label: &tr(if model.connected { "Disconnect" } else { "Connect" }),
+                                set_label: &tr(if model.desktop.connected { "Disconnect" } else { "Connect" }),
                             },
                             #[watch]
-                            set_sensitive: model.button_sensitive
-                                && !model.cleanup_pending
-                                && (model.connected || model.has_active_nodes),
+                            set_sensitive: model.desktop.button_sensitive
+                                && !model.desktop.cleanup_pending
+                                && (model.desktop.connected || model.desktop.has_active_nodes),
                             #[watch]
-                            set_tooltip_text: Some(&tr(if !model.connected && !model.has_active_nodes {
+                            set_tooltip_text: Some(&tr(if !model.desktop.connected && !model.desktop.has_active_nodes {
                                 "No enabled proxy nodes"
-                            } else if model.connected {
+                            } else if model.desktop.connected {
                                 "Disconnect from proxy"
                             } else {
                                 "Connect to proxy"
                             })),
                             #[watch]
-                            set_css_classes: &["pill", if model.connected { "destructive-action" } else { "suggested-action" }],
+                            set_css_classes: &["pill", if model.desktop.connected { "destructive-action" } else { "suggested-action" }],
                             connect_clicked => AppMsg::ToggleConnection,
                         },
                     },
@@ -1636,21 +1488,10 @@ impl SimpleComponent for App {
             paths,
             store,
             warm,
-            tray_action_rx,
+            runner,
         } = init;
-        if let Some(mut rx) = tray_action_rx {
-            let s = sender.input_sender().clone();
-            glib::spawn_future_local(async move {
-                while let Some(action) = rx.recv().await {
-                    match action {
-                        TrayAction::ShowWindow => s.emit(AppMsg::TrayShowWindow),
-                        TrayAction::Quit => s.emit(AppMsg::TrayQuit),
-                        TrayAction::Connect => s.emit(AppMsg::Connect(ConnectOrigin::User)),
-                        TrayAction::Disconnect => s.emit(AppMsg::Disconnect),
-                    }
-                }
-            });
-        }
+        let input = sender.input_sender().clone();
+        runner.set_tray_waker(move || input.emit(AppMsg::TrayReady));
 
         let WarmResult {
             settings,
@@ -1760,7 +1601,7 @@ impl SimpleComponent for App {
                 NodesOutput::Notice(message) => AppMsg::ShowToast(message),
             });
 
-        let logs_page = LogsPage::builder().launch(()).detach();
+        let logs_page = LogsPage::builder().launch(runner.logs()).detach();
 
         let wizard = OnboardingWizard::builder()
             .launch(settings.clone())
@@ -1790,7 +1631,12 @@ impl SimpleComponent for App {
         });
 
         let model = App {
-            settings,
+            desktop: Desktop {
+                has_active_nodes,
+                ..Desktop::new(settings)
+            },
+            runtime: tokio::runtime::Handle::current(),
+            runner,
             paths,
             store,
             subscriptions_page,
@@ -1801,54 +1647,15 @@ impl SimpleComponent for App {
             wizard,
             window: root.clone(),
             process_handle: None,
-            cleanup_pending: false,
-            cleanup_recovery: false,
-            cleanup_error: None,
-            degraded_generation: None,
             tun_lifecycle,
-            connection_generation: 0,
-            grant_generation: None,
-            last_good_pins: Vec::new(),
-            process_state: ProcessState::Stopped,
-            health: None,
-            dns_failing: false,
-            health_failover: HealthFailover::default(),
-            reconnect_pending: false,
-            connected: false,
-            button_sensitive: true,
-            has_active_nodes,
-            connection_status: None,
             status_label: status_label.clone(),
             status_details: status_details.clone(),
             toast_overlay: toast_overlay.clone(),
             preferences_dialog: None,
             config_preview: None,
-            runtime_snapshot: None,
-            restart_required: false,
             current_view: 0,
             geodata_service,
-            pending_exit: false,
-            pending_direct_target: None,
-            deferred_connect: None,
-            session_target: None,
             settings_debounce: None,
-            pending_settings: None,
-            settings_seq: 0,
-            settings_applied_seq: 0,
-            settings_save_error: None,
-            settings_writes_in_flight: BTreeSet::new(),
-            settings_flush_wait: None,
-            preferences_dialog_id: 0,
-            persistence_flush: None,
-            quit_flush_abandoned: false,
-            routing_save_in_flight: false,
-            pending_routing: None,
-            auto_reconnect_attempts: 0,
-            status_prev: ProcessState::Stopped,
-            connection_origin: ConnectOrigin::User,
-            reconnect_generation: 0,
-            tun_release_in_flight: false,
-            tun_operator_in_flight: false,
             regen: RegenScheduler::default(),
             _signal_sources: signal_sources,
         };
@@ -1887,12 +1694,45 @@ impl SimpleComponent for App {
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
+        self.runner.suspend_early_stop();
+        self.handle_input(msg, sender);
+        self.runner.set_controller_gate(
+            self.desktop.may_stop_from_tray(),
+            self.desktop.cleanup_pending,
+            self.desktop.pending_exit || self.desktop.exit_issued,
+        );
+    }
+}
+
+impl App {
+    fn handle_input(&mut self, msg: AppMsg, sender: ComponentSender<Self>) {
         match msg {
+            AppMsg::SessionControl(event) => {
+                self.runner.ack_control();
+                self.handle_input(*event, sender);
+            }
+            AppMsg::TrayReady => match self.runner.take_tray_input() {
+                Some(TrayInput::ShowWindow) => self.window.present(),
+                Some(TrayInput::Quit) => self.quit(&sender, false),
+                Some(TrayInput::Connect) => {
+                    self.connect(DeferredConnect::Plan(ConnectOrigin::User), &sender)
+                }
+                Some(TrayInput::Disconnect(generation))
+                    if generation
+                        .map_or(self.process_handle.is_none(), |id| self.desktop.accepts(id)) =>
+                {
+                    if self.desktop.stop_requested() {
+                        self.stop_session(&sender);
+                    }
+                }
+                Some(TrayInput::Saturated) => self.show_toast("Too many tray requests. Try again."),
+                _ => {}
+            },
             AppMsg::OnboardingComplete(settings, subscription) => {
-                let seq = self.next_settings_seq();
+                let seq = self.desktop.begin_settings_write();
                 let receipt = self.store.enqueue_save_settings(settings);
                 let s = sender.input_sender().clone();
-                glib::spawn_future_local(async move {
+                self.runtime.spawn(async move {
                     let result = match receipt.await {
                         Ok(Ok(settings)) => Ok(settings),
                         Ok(Err(err)) => Err(err.to_string()),
@@ -1909,52 +1749,60 @@ impl SimpleComponent for App {
                 seq,
                 subscription,
                 result,
-            } => match result {
-                Ok(settings) => {
-                    self.note_settings_saved(seq);
-                    if self.adopt_committed_settings(seq, &settings) {
-                        self.sync_settings_dependents();
+            } => {
+                self.desktop.finish_settings_write(seq);
+                match result {
+                    Ok(settings) => {
+                        self.desktop.note_settings_saved(seq);
+                        if self.desktop.adopt_committed_settings(seq, &settings) {
+                            self.sync_settings_dependents();
+                        }
+                        self.show_wizard = false;
+                        self.settings_load_error = None;
+                        self.nodes_page.emit(NodesMsg::Reload);
+                        if let Some((name, source)) = subscription {
+                            let source_input = match source {
+                                SubscriptionSource::Url { url } => {
+                                    SubscriptionSourceInput::Url(url)
+                                }
+                                SubscriptionSource::File { path } => {
+                                    SubscriptionSourceInput::File(path)
+                                }
+                            };
+                            self.subscriptions_page
+                                .emit(SubscriptionsMsg::AddSubscription(name, source_input));
+                        }
                     }
-                    self.show_wizard = false;
-                    self.settings_load_error = None;
-                    self.nodes_page.emit(NodesMsg::Reload);
-                    if let Some((name, source)) = subscription {
-                        let source_input = match source {
-                            SubscriptionSource::Url { url } => SubscriptionSourceInput::Url(url),
-                            SubscriptionSource::File { path } => {
-                                SubscriptionSourceInput::File(path)
-                            }
-                        };
-                        self.subscriptions_page
-                            .emit(SubscriptionsMsg::AddSubscription(name, source_input));
+                    Err(err) => {
+                        log::error!("save settings: {err}");
+                        if self.desktop.note_settings_failed(seq, &err)
+                            && !self.desktop.flush_will_report_failure(seq)
+                        {
+                            self.show_toast(&onboarding_persist_error_message(&err));
+                        }
                     }
                 }
-                Err(err) => {
-                    log::error!("save settings: {err}");
-                    self.note_settings_failed(seq, &err);
-                    self.show_toast(&onboarding_persist_error_message(&err));
-                }
-            },
+                let decision = self.desktop.resume_deferred_flush();
+                self.run_persistence_decision(&sender, decision);
+            }
             AppMsg::SettingsChanged(dialog_id, revision, settings, baseline) => {
                 if let Some(id) = self.settings_debounce.take() {
-                    id.remove();
+                    id.abort();
                 }
-                self.pending_settings = Some(PendingSettings {
+                self.desktop.stage_settings(PendingSettings {
                     dialog_id,
                     revision,
                     settings,
                     baseline,
                 });
-                let s = sender.clone();
-                self.settings_debounce = Some(glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(300),
-                    move || s.input(AppMsg::FlushSettings(dialog_id, revision)),
-                ));
+                let s = sender.input_sender().clone();
+                self.settings_debounce = Some(self.runtime.spawn(async move {
+                    tokio::time::sleep(SETTINGS_DEBOUNCE).await;
+                    s.emit(AppMsg::FlushSettings(dialog_id, revision));
+                }));
             }
             AppMsg::FlushSettings(dialog_id, revision) => {
-                if let Some(pending) = self.pending_settings.take_if(|pending| {
-                    (pending.dialog_id, pending.revision) == (dialog_id, revision)
-                }) {
+                if let Some(pending) = self.desktop.settings_timer_elapsed(dialog_id, revision) {
                     self.settings_debounce = None;
                     self.commit_settings(pending, &sender);
                 }
@@ -1964,116 +1812,140 @@ impl SimpleComponent for App {
                 dialog,
                 result,
             } => {
-                self.settings_writes_in_flight.remove(&seq);
+                self.desktop.finish_settings_write(seq);
                 match result {
                     Ok(settings) => {
-                        self.note_settings_saved(seq);
-                        if self.adopt_committed_settings(seq, &settings) {
+                        self.desktop.note_settings_saved(seq);
+                        if self.desktop.adopt_committed_settings(seq, &settings) {
                             self.sync_settings_dependents();
-                            if self.process_handle.is_none() {
+                            if self.process_handle.is_none() && !self.desktop.pending_exit {
                                 self.regenerate_config_disconnected(&sender);
                             }
                         }
                     }
                     Err(err) => {
-                        log::error!("save settings: {err}");
-                        self.note_settings_failed(seq, &err);
-                        // A pending quit or a flush that is still covering
-                        // this receipt reports the unsaved edit once when it
-                        // resumes; a second toast here would double-post.
-                        let reported_by_flush = self.pending_exit
-                            || self.persistence_flush.is_some()
-                            || self
-                                .settings_flush_wait
-                                .as_ref()
-                                .is_some_and(|wait| seq <= wait.through);
-                        if !reported_by_flush {
-                            self.show_toast(&format!("Failed to save settings: {err}"));
+                        if self.desktop.note_settings_failed(seq, &err) {
+                            log::error!("save settings: {err}");
+                            if !self.desktop.flush_will_report_failure(seq) {
+                                self.show_toast(&format!("Failed to save settings: {err}"));
+                            }
+                            self.reconcile_rejected_edit(dialog);
                         }
-                        self.reconcile_rejected_edit(dialog);
                     }
                 }
-                self.resume_deferred_flush(&sender);
+                let decision = self.desktop.resume_deferred_flush();
+                self.run_persistence_decision(&sender, decision);
             }
-            AppMsg::LastSuccessCommitted { seq, result } => match result {
-                Ok(settings) => {
-                    self.adopt_committed_settings(seq, &settings);
-                }
-                Err(err) => log::error!("save settings: {err}"),
-            },
-            AppMsg::SettingsReset { seq, result } => match result {
-                Ok(settings) => {
-                    self.note_settings_saved(seq);
-                    self.adopt_committed_settings(seq, &settings);
-                    self.settings_load_error = None;
-                    self.show_wizard = true;
-                    self.wizard
-                        .emit(crate::wizard::WizardMsg::ResetSettings(Box::new(
-                            self.settings.clone(),
-                        )));
-                    self.sync_settings_dependents();
-                }
-                Err(err) => {
-                    self.show_toast(&format!("Failed to reset settings: {err}"));
-                }
-            },
-            AppMsg::RoutingPersisted(result) => {
-                self.routing_save_in_flight = false;
+            AppMsg::LastSuccessCommitted { seq, result } => {
+                self.desktop.finish_settings_write(seq);
                 match result {
-                    Ok(rules) => {
-                        log::info!("Routing rules changed");
-                        self.apply_routing_commit(&rules, &sender);
+                    Ok(settings) => {
+                        if self.desktop.adopt_history(seq, &settings) {
+                            self.sync_settings_dependents();
+                        }
+                    }
+                    Err(err) => log::error!("save settings: {err}"),
+                }
+                let decision = self.desktop.resume_deferred_flush();
+                self.run_persistence_decision(&sender, decision);
+            }
+            AppMsg::SettingsReset { seq, result } => {
+                self.desktop.finish_settings_write(seq);
+                match result {
+                    Ok(settings) => {
+                        self.desktop.note_settings_saved(seq);
+                        self.desktop.adopt_committed_settings(seq, &settings);
+                        self.settings_load_error = None;
+                        self.show_wizard = true;
+                        self.wizard
+                            .emit(crate::wizard::WizardMsg::ResetSettings(Box::new(
+                                self.desktop.settings.clone(),
+                            )));
+                        self.sync_settings_dependents();
                     }
                     Err(err) => {
-                        log::error!("save routing rules: {err}");
-                        self.show_toast(&format!("Failed to save routing rules: {err}"));
-                        // Settle the editor on the last durable set: a draft
-                        // must never be presented as persisted.
-                        let committed = self.last_committed_routing();
-                        self.settle_routing_editor(&committed);
+                        if self.desktop.note_settings_failed(seq, &err)
+                            && !self.desktop.flush_will_report_failure(seq)
+                        {
+                            self.show_toast(&format!("Failed to reset settings: {err}"));
+                        }
                     }
                 }
-                if let Some(next) = self.pending_routing.take() {
+                let decision = self.desktop.resume_deferred_flush();
+                self.run_persistence_decision(&sender, decision);
+            }
+            AppMsg::RoutingPersisted { seq, write, result } => {
+                let (acknowledged, reported_locally) = match write {
+                    RoutingWrite::Draft {
+                        dialog_id,
+                        revision,
+                    } => (self.acknowledge_routing_draft(dialog_id, revision), false),
+                    RoutingWrite::Reset { dialog_id, reply } => {
+                        let delivered =
+                            reply.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                        (
+                            false,
+                            delivered.is_ok()
+                                && self.desktop.preferences_dialog_id == dialog_id
+                                && self.preferences_dialog.is_some(),
+                        )
+                    }
+                };
+                if self
+                    .desktop
+                    .finish_routing_write(seq, result.as_ref().err().map(String::as_str))
+                {
+                    match result {
+                        Ok(rules) => {
+                            log::info!("Routing rules changed");
+                            let committed = self.store.routing_rules_snapshot().unwrap_or(rules);
+                            self.apply_routing_commit(&committed, &sender);
+                        }
+                        Err(err) => {
+                            log::error!("save routing rules: {err}");
+                            if !reported_locally && !self.desktop.flush_will_report_failure(seq) {
+                                self.show_toast(&format!("Failed to save routing rules: {err}"));
+                            }
+                            let committed = self.last_committed_routing();
+                            self.settle_routing_editor(&committed);
+                        }
+                    }
+                } else if acknowledged {
+                    let committed = self.last_committed_routing();
+                    self.settle_routing_editor(&committed);
+                }
+                if let Some(next) = self.desktop.take_ready_routing() {
                     self.enqueue_routing_save(next, &sender);
                 }
+                let decision = self.desktop.resume_deferred_flush();
+                self.run_persistence_decision(&sender, decision);
             }
-            AppMsg::RoutingResetCommitted(rules) => {
-                // The preferences page already performed the durable reset;
-                // this only settles the dependent state.
-                self.apply_routing_commit(&rules, &sender);
+            AppMsg::RoutingResetRequested(dialog_id, reply) => {
+                if !self.desktop.routing_write_allowed() {
+                    let _ = reply.send(Err(tr(
+                        "Routing changes are paused while saving before restart or quit.",
+                    )));
+                    return;
+                }
+                if let Some(draft) = self.desktop.pending_routing.take() {
+                    self.enqueue_routing_save(draft, &sender);
+                }
+                let receipt = self.store.enqueue_reset_routing_rules();
+                self.observe_routing_write(
+                    receipt,
+                    RoutingWrite::Reset { dialog_id, reply },
+                    &sender,
+                );
             }
             AppMsg::PersistenceFlushed {
                 kind,
-                committed,
-                seq,
-                dialog,
                 awaiting,
                 error,
             } => {
-                self.persistence_flush = None;
-                if let (Some(settings), Some(seq)) = (committed, seq) {
-                    self.note_settings_saved(seq);
-                    self.adopt_committed_settings(seq, &settings);
-                }
-                if let Some(error) = error {
-                    self.note_settings_failed(seq.unwrap_or(self.settings_seq), &error);
-                    self.reconcile_rejected_edit(dialog);
-                    self.report_unsaved_settings(&error);
-                    return;
-                }
-                // The barrier is a no-op transaction: it succeeded even when
-                // an accepted edit it covers failed. Wait for those receipts
-                // before treating the quit or restart as durable.
-                if let Some(through) = awaiting
-                    && self
-                        .settings_writes_in_flight
-                        .iter()
-                        .any(|in_flight| *in_flight <= through)
-                {
-                    self.settings_flush_wait = Some(SettingsFlushWait { kind, through });
-                    return;
-                }
-                self.resume_persistence_flush(&sender, kind);
+                let decision = self
+                    .desktop
+                    .workspace_barrier_resolved(kind, awaiting, error);
+                self.run_persistence_decision(&sender, decision);
             }
             AppMsg::ActiveNodesChanged(_has) => {
                 self.refresh_has_active_nodes();
@@ -2081,10 +1953,19 @@ impl SimpleComponent for App {
             AppMsg::ShowToast(message) => {
                 self.show_toast(&message);
             }
+            AppMsg::SessionToast(generation, message) => {
+                if self.desktop.accepts(generation) {
+                    self.show_toast(&message);
+                }
+            }
             AppMsg::OfferSubscriptionRefresh {
+                generation,
                 subscription_id,
                 message,
             } => {
+                if !self.desktop.accepts(generation) {
+                    return;
+                }
                 let toast = adw::Toast::builder()
                     .title(&message)
                     .button_label("Refresh subscription")
@@ -2104,8 +1985,8 @@ impl SimpleComponent for App {
             }
             AppMsg::ConfirmRecoverTunOperator => {
                 let (iface, _) = self.operator_recovery_target();
-                if self.tun_release_in_flight
-                    || self.tun_operator_in_flight
+                if self.desktop.tun_release_in_flight
+                    || self.desktop.tun_operator_in_flight
                     || self.process_handle.is_some()
                 {
                     self.show_toast("Stop the connection before recovering TUN routes");
@@ -2114,15 +1995,15 @@ impl SimpleComponent for App {
                 show_recover_tun_dialog(&self.window, &iface, &sender);
             }
             AppMsg::RecoverTunOperator => {
-                if self.tun_release_in_flight
-                    || self.tun_operator_in_flight
+                if self.desktop.tun_release_in_flight
+                    || self.desktop.tun_operator_in_flight
                     || self.process_handle.is_some()
                 {
                     self.show_toast("Stop the connection before recovering TUN routes");
                     return;
                 }
                 let (iface, backend) = self.operator_recovery_target();
-                self.tun_operator_in_flight = true;
+                self.desktop.tun_operator_in_flight = true;
                 self.sync_tun_probe_gate();
                 let paths = self.paths.clone();
                 let lifecycle = self.tun_lifecycle.clone();
@@ -2148,29 +2029,16 @@ impl SimpleComponent for App {
                 });
             }
             AppMsg::TunOperatorRecovered(recovered) => {
-                self.tun_operator_in_flight = false;
+                let continuation = self
+                    .desktop
+                    .recovery_finished(RecoveryKind::Operator, recovered);
                 self.sync_tun_probe_gate();
-                if self.pending_exit {
-                    if self.persistence_flush.is_some() {
-                        return;
-                    }
-                    self.pending_exit = false;
-                    self.window.destroy();
-                    return;
-                }
-                if recovered {
-                    if let Some(deferred) = self.deferred_connect.take() {
-                        sender.input(deferred.into_msg());
-                    }
-                } else {
-                    // The journal survives a failed recovery: a queued connect
-                    // must not start over the leaked state.
-                    self.deferred_connect = None;
-                }
+                self.sync_tray_snapshot();
+                self.apply_recovery_continuation(continuation, &sender);
             }
             AppMsg::DownloadGeodata => {
                 let paths = self.paths.clone();
-                let backend = self.settings.backend.backend_type;
+                let backend = self.desktop.settings.backend.backend_type;
                 let s = sender.input_sender().clone();
                 tokio::spawn(async move {
                     let message = match tokio::task::spawn_blocking(move || {
@@ -2185,259 +2053,30 @@ impl SimpleComponent for App {
                     s.emit(AppMsg::ShowToast(message));
                 });
             }
-            AppMsg::ToggleConnection => {
-                if self.connected {
-                    sender.input(AppMsg::Disconnect);
-                } else if cleanup_blocks_new_session(self.cleanup_pending) {
-                    // The retry action owns the parked session until its
-                    // cleanup succeeds.
-                } else {
-                    sender.input(AppMsg::Connect(ConnectOrigin::User));
-                }
-            }
-            AppMsg::Connect(origin) => {
-                if matches!(self.process_state, ProcessState::Stopping) {
-                    self.deferred_connect = Some(DeferredConnect::Plan(origin));
-                    return;
-                }
-                if cleanup_blocks_new_session(self.cleanup_pending) {
-                    return;
-                }
-                if self.process_handle.is_some() {
-                    return;
-                }
-                if self.tun_release_in_flight || self.tun_operator_in_flight {
-                    // Route release or operator recovery owns the host right
-                    // now; replay the request once it finishes cleanly.
-                    if cancels_auto_reconnect(origin) {
-                        self.cancel_auto_reconnect();
-                    }
-                    self.deferred_connect = Some(DeferredConnect::Plan(origin));
-                    return;
-                }
-                // A connect that cannot reuse the parked fail-closed journal
-                // must not start over parked routes: a non-TUN connect or a
-                // differently configured TUN connect releases first and
-                // replays after success.
-                if self.parked_tun_idle()
-                    && (!connect_carries_tun(&self.settings)
-                        || parked_tun_conflicts(
-                            &self.settings,
-                            v2ray_rs_core::persistence::load_tun_session(&self.paths).as_ref(),
-                        ))
-                {
-                    if cancels_auto_reconnect(origin) {
-                        self.cancel_auto_reconnect();
-                    }
-                    self.deferred_connect = Some(DeferredConnect::Plan(origin));
-                    self.release_tun_session(&sender);
-                    return;
-                }
-
-                let subscriptions = match self.store.load_subscriptions() {
-                    Ok(subscriptions) => subscriptions,
-                    Err(err) => {
-                        self.show_toast(&format!("Failed to load subscriptions: {err}"));
-                        self.release_parked_tun_if_idle(&sender);
-                        return;
-                    }
-                };
-                let manual_nodes = match self.store.load_manual_nodes() {
-                    Ok(manual_nodes) => manual_nodes,
-                    Err(err) => {
-                        self.show_toast(&format!("Failed to load manual nodes: {err}"));
-                        self.release_parked_tun_if_idle(&sender);
-                        return;
-                    }
-                };
-                let (snapshot, _pruned) =
-                    self.load_pruned_latency_snapshot(&subscriptions, &manual_nodes);
-
-                let planner = ConnectionPlanner::new(
-                    self.settings.auto_resolve_strategy,
-                    self.settings.last_success.clone(),
-                    snapshot,
-                )
-                .with_real_delay_for_lowest_latency(
-                    self.settings.real_delay.use_for_lowest_latency,
-                );
-                if cancels_auto_reconnect(origin) {
-                    self.health_failover.cancel();
-                }
-                let planned = planner.plan(&subscriptions, &manual_nodes);
-                self.health_failover.candidates = planned.len();
-                let candidates = exclude_candidate(planned, self.health_failover.excluded.take());
-
-                if candidates.is_empty() {
-                    self.show_toast(
-                        "No enabled proxy nodes — add a subscription or manual node first",
-                    );
-                    self.release_parked_tun_if_idle(&sender);
-                    return;
-                }
-
-                if cancels_auto_reconnect(origin) {
-                    self.cancel_auto_reconnect();
-                }
-                if self
-                    .start_connection(
-                        origin,
-                        false,
-                        candidates,
-                        subscriptions,
-                        manual_nodes,
-                        &sender,
-                    )
-                    .is_err()
-                {
-                    self.release_parked_tun_if_idle(&sender);
-                }
-                self.session_target = None;
-            }
-            AppMsg::ConnectToNode(target, origin) => {
-                if cleanup_blocks_new_session(self.cleanup_pending) {
-                    return;
-                }
-                if matches!(self.process_state, ProcessState::Stopping) {
-                    self.deferred_connect = Some(DeferredConnect::Node(target, origin));
-                    return;
-                }
-                if self.tun_release_in_flight || self.tun_operator_in_flight {
-                    // Route release or operator recovery owns the host right
-                    // now; replay the request once it finishes cleanly.
-                    if cancels_auto_reconnect(origin) {
-                        self.cancel_auto_reconnect();
-                    }
-                    self.deferred_connect = Some(DeferredConnect::Node(target, origin));
-                    return;
-                }
-                // Resolve the requested node before touching any connection state.
-                // An invalid target must toast and exit without canceling reconnects,
-                // setting a pending target, or tearing down an existing session.
-                let subscriptions = match self.store.load_subscriptions() {
-                    Ok(subscriptions) => subscriptions,
-                    Err(err) => {
-                        self.show_toast(&format!("Failed to load subscriptions: {err}"));
-                        self.release_parked_tun_if_idle(&sender);
-                        return;
-                    }
-                };
-                let manual_nodes = match self.store.load_manual_nodes() {
-                    Ok(manual_nodes) => manual_nodes,
-                    Err(err) => {
-                        self.show_toast(&format!("Failed to load manual nodes: {err}"));
-                        self.release_parked_tun_if_idle(&sender);
-                        return;
-                    }
-                };
-                let (snapshot, _) =
-                    self.load_pruned_latency_snapshot(&subscriptions, &manual_nodes);
-
-                let Some(candidate) =
-                    resolve_candidate(target, &subscriptions, &manual_nodes, &snapshot)
-                else {
-                    if falls_back_to_planner(origin) {
-                        self.show_toast(
-                            "Chosen node is unavailable, reconnecting with the configured strategy",
-                        );
-                        self.session_target = None;
-                        sender.input(AppMsg::Connect(origin));
-                    } else {
-                        self.show_toast("Node not available or disabled");
-                        self.release_parked_tun_if_idle(&sender);
-                    }
-                    return;
-                };
-
-                if cancels_auto_reconnect(origin) {
-                    self.health_failover.cancel();
-                }
-                if self.process_handle.is_some() {
-                    if cancels_auto_reconnect(origin) {
-                        self.cancel_auto_reconnect();
-                    }
-                    self.reconnect_pending = false;
-                    self.pending_direct_target = Some(target);
-                    sender.input(AppMsg::Disconnect);
-                    return;
-                }
-
-                if cancels_auto_reconnect(origin) {
-                    self.cancel_auto_reconnect();
-                }
-                self.reconnect_pending = false;
-
-                // A direct connect that cannot reuse the parked fail-closed
-                // journal must not start over parked routes: release first,
-                // replay on success.
-                if self.parked_tun_idle()
-                    && (!connect_carries_tun(&self.settings)
-                        || parked_tun_conflicts(
-                            &self.settings,
-                            v2ray_rs_core::persistence::load_tun_session(&self.paths).as_ref(),
-                        ))
-                {
-                    self.deferred_connect = Some(DeferredConnect::Node(target, origin));
-                    self.release_tun_session(&sender);
-                    return;
-                }
-                self.session_target = match self.start_connection(
-                    origin,
-                    true,
-                    vec![candidate],
-                    subscriptions,
-                    manual_nodes,
-                    &sender,
-                ) {
-                    Ok(()) => Some(direct_session(target, origin)),
-                    Err(_) => {
-                        self.release_parked_tun_if_idle(&sender);
-                        None
-                    }
-                };
+            AppMsg::ToggleConnection => match self.desktop.toggle_effect() {
+                Some(ToggleEffect::Connect) => sender.input(AppMsg::Connect(ConnectOrigin::User)),
+                Some(ToggleEffect::Disconnect) => sender.input(AppMsg::Disconnect),
+                None => {}
+            },
+            AppMsg::Connect(origin) => self.connect(DeferredConnect::Plan(origin), &sender),
+            AppMsg::ConnectToNode(node, origin) => {
+                self.connect(DeferredConnect::Node(node, origin), &sender);
             }
             AppMsg::Disconnect => {
-                self.health_failover.cancel();
-                if matches!(self.process_state, ProcessState::Stopping) {
-                    self.pending_direct_target = None;
-                    return;
+                if self.desktop.stop_requested() {
+                    self.stop_session(&sender);
                 }
-                self.stop_session(&sender);
             }
             AppMsg::ProcessStateConnection(generation, state, connection) => {
-                // A superseded connection keeps reporting until its teardown
-                // finishes; acting on its terminal state would clear the handle
-                // of the connection that replaced it.
-                if !is_current_generation(generation, self.connection_generation) {
+                let Some(change) = self.desktop.session_state(generation, &state, connection)
+                else {
                     return;
-                }
-                let was_stopping = matches!(self.process_state, ProcessState::Stopping);
-                let stopped = matches!(state, ProcessState::Stopped | ProcessState::Error(_));
-                // A parked cleanup is ending with this terminal event; whether
-                // its removal was verified decides what a pending quit may do.
-                let cleanup_was_pending = stopped && self.cleanup_pending;
-                // A parked cleanup that reports its retained failure as
-                // terminal never verified the resources clean: re-arm the
-                // recovery surface before the state applies, so the banner
-                // carries the message and the duplicate toast stays
-                // suppressed. Admission stays closed and a pending quit keeps
-                // waiting for an explicit force exit.
-                let recovery_terminal = stopped
-                    && self.pending_exit
-                    && cleanup_was_pending
-                    && matches!(state, ProcessState::Error(_));
-                if recovery_terminal && let ProcessState::Error(detail) = &state {
-                    self.cleanup_pending = true;
-                    self.cleanup_recovery = true;
-                    self.cleanup_error = Some(detail.clone());
-                }
+                };
+                let was_stopping = change.was_stopping;
+                let stopped = change.stopped;
                 if stopped {
                     self.process_handle = None;
-                    self.cleanup_pending = false;
-                    self.cleanup_recovery = false;
-                    self.cleanup_error = None;
                     self.logs_page.emit(LogsMsg::SetRunning(false));
-                    self.clear_restart_flow();
                     // Retire the TUN journal only on a clean stop, and only
                     // when it holds no kernel state. On Error the routes stay
                     // installed as a kill switch while a retry follows; the
@@ -2449,34 +2088,25 @@ impl SimpleComponent for App {
                         let _ = retire_stopped_tun_journal(&self.paths);
                     }
                 }
-                if connection.is_some() {
-                    self.connection_status = connection;
-                    let last_success = self
-                        .connection_status
-                        .clone()
-                        .filter(|_| records_last_success(&state, self.connection_status.as_ref()));
-                    if let Some(meta) = last_success {
-                        // Computed from the latest committed value inside the
-                        // transaction, so a concurrent user edit queued before
-                        // this write is never clobbered.
-                        let seq = self.next_settings_seq();
-                        let receipt = self.store.enqueue_update_settings(move |settings| {
-                            *settings = last_success_settings(settings, &meta);
-                        });
-                        let s = sender.input_sender().clone();
-                        glib::spawn_future_local(async move {
-                            let result = match receipt.await {
-                                Ok(Ok(((), settings))) => Ok(settings),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(_) => Err("workspace writer stopped".to_string()),
-                            };
-                            s.emit(AppMsg::LastSuccessCommitted { seq, result });
-                        });
-                    }
-                } else if matches!(state, ProcessState::Stopped | ProcessState::Error(_)) {
-                    self.connection_status = None;
+                if let Some(meta) = change.last_success {
+                    // Computed from the latest committed value inside the
+                    // transaction, so a concurrent user edit queued before
+                    // this write is never clobbered.
+                    let seq = self.desktop.begin_settings_write();
+                    let receipt = self.store.enqueue_update_settings(move |settings| {
+                        *settings = last_success_settings(settings, &meta);
+                    });
+                    let s = sender.input_sender().clone();
+                    self.runtime.spawn(async move {
+                        let result = match receipt.await {
+                            Ok(Ok(((), settings))) => Ok(settings),
+                            Ok(Err(err)) => Err(err.to_string()),
+                            Err(_) => Err("workspace writer stopped".to_string()),
+                        };
+                        s.emit(AppMsg::LastSuccessCommitted { seq, result });
+                    });
                 }
-                let grant_action = error_toast_action(generation, self.grant_generation);
+                let grant_action = change.grant;
                 self.apply_state(&state);
                 if let (Some(ToastAction::GrantTun), ProcessState::Error(msg)) =
                     (grant_action, &state)
@@ -2493,270 +2123,110 @@ impl SimpleComponent for App {
                     });
                     self.toast_overlay.add_toast(toast);
                 }
-                if stopped && self.pending_exit {
-                    if self.persistence_flush.is_some() {
-                        // The flush continuation closes or presents once the
-                        // writer barrier resolves; do not race it.
-                        return;
-                    }
-                    if recovery_terminal {
-                        self.window.set_visible(true);
-                        self.window.present();
-                        return;
-                    }
-                    if matches!(state, ProcessState::Error(_)) && self.tun_marker_present() {
-                        self.release_tun_session(&sender);
-                        return;
-                    }
-                    // Stopped is emitted only after a verified removal, and an
-                    // Error without parked cleanup followed a verified
-                    // candidate teardown: either way the quit closes here.
-                    self.pending_exit = false;
-                    self.window.destroy();
+                if stopped && self.desktop.pending_exit {
+                    let continuation = self.desktop.after_session_terminal();
+                    self.apply_recovery_continuation(continuation, &sender);
                     return;
                 }
-                if let Some(target) =
-                    consume_terminal_direct_state(&state, &mut self.pending_direct_target)
-                {
-                    self.reconnect_pending = false;
-                    self.cancel_auto_reconnect();
-                    sender.input(AppMsg::ConnectToNode(target, ConnectOrigin::User));
-                    return;
-                }
-                if stopped && let Some(deferred) = self.deferred_connect.take() {
-                    self.reconnect_pending = false;
-                    sender.input(deferred.into_msg());
-                    return;
-                }
-                if stopped && !self.reconnect_pending {
+                let continuation = self.desktop.session_continuation(&state, was_stopping);
+                if continuation.regenerate {
                     self.regenerate_config_disconnected(&sender);
                 }
-                if stopped && self.health_failover.reconnect_pending {
-                    self.health_failover.reconnect_pending = false;
-                    sender.input(AppMsg::Connect(ConnectOrigin::AutoReconnect));
-                    return;
-                }
-                if reconnect_after_stop(&state, self.reconnect_pending) {
-                    self.reconnect_pending = false;
-                    sender.input(reconnect_msg(self.session_target, ConnectOrigin::Restart));
-                } else {
-                    match &state {
-                        ProcessState::Running => {
-                            self.cancel_auto_reconnect();
-                            self.session_target = session_target_after_running(self.session_target);
-                        }
-                        ProcessState::Error(_) => {
-                            let left =
-                                MAX_AUTO_RECONNECTS.saturating_sub(self.auto_reconnect_attempts);
-                            let retry = retry_after_error(self.session_target, was_stopping, left)
-                                && self.schedule_auto_reconnect(&sender);
-                            if !retry {
-                                self.session_target = None;
-                                if self.tun_marker_present() {
-                                    self.release_tun_session(&sender);
-                                }
-                            }
-                        }
-                        ProcessState::Stopped => {
-                            self.session_target = session_target_after_stop(
-                                self.session_target,
-                                self.reconnect_pending,
-                            );
-                        }
-                        _ => {}
+                match continuation.follow_up {
+                    Some(SessionFollowUp::Connect(request)) => sender.input(request.into_msg()),
+                    Some(SessionFollowUp::Retry(timer)) => {
+                        self.schedule_auto_reconnect(timer, &sender)
                     }
+                    Some(SessionFollowUp::ReleaseParkedTun) if self.tun_marker_present() => {
+                        self.release_tun_session(&sender);
+                    }
+                    _ => {}
                 }
             }
             AppMsg::AutoReconnect(generation) => {
-                if auto_reconnect_fires(
-                    generation,
-                    self.reconnect_generation,
-                    self.process_handle.is_some(),
-                ) {
-                    sender.input(reconnect_msg(
-                        self.session_target,
-                        ConnectOrigin::AutoReconnect,
-                    ));
+                if let Some(request) = self
+                    .desktop
+                    .reconnect_timer_fired(generation, self.process_handle.is_some())
+                {
+                    self.connect(request, &sender);
                 }
             }
             AppMsg::TunReleased(released) => {
-                self.tun_release_in_flight = false;
+                let continuation = self
+                    .desktop
+                    .recovery_finished(RecoveryKind::Release, released);
                 self.sync_tun_probe_gate();
-                if self.pending_exit {
-                    if released {
-                        if self.persistence_flush.is_some() {
-                            // The quit resumes after the barrier; the routes
-                            // are verified gone, so it may close then.
-                            return;
-                        }
-                        // The parked routes are confirmed gone: the quit's
-                        // cleanup is verified, so the window may close.
-                        self.pending_exit = false;
-                        self.window.destroy();
-                    } else {
-                        if self.persistence_flush.is_some() {
-                            // This failure already presented the recovery
-                            // control; the flush must not auto-retry it.
-                            self.quit_flush_abandoned = true;
-                        }
-                        // The release failed: closing now would abandon
-                        // unverified kernel state. The failure toast is
-                        // already shown; keep the window and the pending
-                        // quit — an ordinary quit re-attempts the release,
-                        // a second signal force-exits.
-                        self.window.set_visible(true);
-                        self.window.present();
-                    }
-                    return;
-                }
-                if released {
-                    if let Some(deferred) = self.deferred_connect.take() {
-                        sender.input(deferred.into_msg());
-                    }
-                } else {
-                    // Parked routes remain: a queued connect must not start
-                    // over them, so drop it after the failure toast.
-                    self.deferred_connect = None;
-                }
+                self.sync_tray_snapshot();
+                self.apply_recovery_continuation(continuation, &sender);
             }
-            AppMsg::TunGrantRequired(generation) => {
-                // A superseded connection's grant report arms nothing.
-                if is_current_generation(generation, self.connection_generation) {
-                    self.grant_generation = Some(generation);
-                }
-            }
+            AppMsg::TunGrantRequired(generation) => self.desktop.arm_grant(generation),
             AppMsg::CleanupPending(generation, message) => {
-                // A superseded session's parked manager arms nothing: its
-                // generation no longer owns the handle slot.
-                if !is_current_generation(generation, self.connection_generation) {
-                    return;
-                }
-                // The banner carries the warning and the retry action, so the
-                // matching error toast stays suppressed in `apply_state`.
-                self.cleanup_pending = true;
-                self.cleanup_recovery = false;
-                self.cleanup_error = Some(message.clone());
-                // A pending quit must surface the recovery control even when
-                // it was initiated from the tray with the window hidden.
-                if self.pending_exit {
-                    self.window.set_visible(true);
-                    self.window.present();
-                }
-                self.apply_state(&ProcessState::Error(message.clone()));
+                self.apply_cleanup_failure(generation, message, false);
             }
             AppMsg::CleanupRecoveryRequired(generation, message) => {
-                // Same generation discipline as CleanupPending: a superseded
-                // session's report arms nothing.
-                if !is_current_generation(generation, self.connection_generation) {
-                    return;
-                }
-                self.cleanup_pending = true;
-                self.cleanup_recovery = true;
-                self.cleanup_error = Some(message.clone());
-                if self.pending_exit {
-                    self.window.set_visible(true);
-                    self.window.present();
-                }
-                self.apply_state(&ProcessState::Error(message.clone()));
+                self.apply_cleanup_failure(generation, message, true);
             }
             AppMsg::RetryCleanup => {
-                if !cleanup_retry_available(
-                    self.cleanup_pending,
-                    self.process_handle.is_some(),
-                    self.cleanup_recovery,
-                ) {
+                if !self
+                    .desktop
+                    .request_cleanup_retry(self.process_handle.is_some())
+                {
                     return;
                 }
-                if let Some(handle) = self.process_handle.as_ref()
-                    && let Err(err) = handle.stop(StopReason::UserStop)
+                if let Err(err) = self
+                    .runner
+                    .retry_cleanup(self.desktop.connection_generation)
                 {
                     log::warn!("cleanup retry stop not delivered: {err:?}");
-                    // A retry that cannot reach the session task would only
-                    // enqueue into the void: park as non-retryable recovery
-                    // with admission closed and the pending quit preserved.
                     self.park_recovery(&tr(
                         "the session task has exited; the cleanup retry could not be delivered",
                     ));
                 }
             }
             AppMsg::EngineDegraded(generation, detail) => {
-                if !engine_degraded_notice_fires(
-                    self.degraded_generation,
-                    generation,
-                    self.connection_generation,
-                    &self.process_state,
-                ) {
-                    return;
+                if self.desktop.accept_degradation(generation) {
+                    self.show_toast(&degraded_notice(&detail));
                 }
-                self.degraded_generation = Some(generation);
-                self.show_toast(&degraded_notice(&detail));
             }
-            AppMsg::NodePins(generation, pins) => {
-                apply_node_pins(
-                    &mut self.last_good_pins,
-                    generation,
-                    self.connection_generation,
-                    pins,
-                );
-            }
-            AppMsg::ProcessLogLines(generation, lines) => {
-                // A superseded connection keeps streaming until its teardown
-                // finishes; drop what it logged meanwhile.
-                if !is_current_generation(generation, self.connection_generation) {
-                    return;
-                }
-                self.logs_page.emit(LogsMsg::AppendLines(lines));
-            }
+            AppMsg::NodePins(generation, pins) => self.desktop.node_pins(generation, pins),
             AppMsg::ConnectionHealth(generation, health) => {
-                if !is_current_generation(generation, self.connection_generation) {
+                let Some(effect) =
+                    self.desktop
+                        .observe_health(generation, health, self.process_handle.is_some())
+                else {
                     return;
-                }
-                // Captured before the failover's Disconnect clears the status.
-                let node = self.connection_status.as_ref().map(|meta| meta.node_ref);
-                let unhealthy = matches!(health, Health::Unhealthy(_));
-                if !unhealthy {
-                    self.health_failover.count = 0;
-                }
-                if let Health::Unhealthy(reason) = &health
-                    && should_announce(self.health.as_ref(), &health)
-                {
+                };
+                if let Some(reason) = effect.announce {
                     self.show_toast(&format!("Proxy not responding: {reason}"));
-                    if self.settings.notifications_enabled {
-                        notify_tray("Proxy not responding", reason);
+                    if self.desktop.settings.notifications_enabled {
+                        notify_tray("Proxy not responding", &reason);
                     }
                 }
-                self.health = Some(health);
                 self.update_status_labels();
-                if unhealthy
-                    && self.process_handle.is_some()
-                    && !cleanup_blocks_new_session(self.cleanup_pending)
-                    && health_failover_allowed(
-                        self.settings.health_check.failover,
-                        self.session_target,
-                        &self.health_failover,
-                    )
-                {
-                    self.health_failover.begin(node);
+                if effect.failover {
                     let name = self
+                        .desktop
                         .connection_status
                         .as_ref()
                         .map_or("unknown", |meta| meta.node_name.as_str());
                     log::info!(
                         "{}",
-                        health_failover_line(name, self.health_failover.count, MAX_AUTO_RECONNECTS)
+                        health_failover_line(
+                            name,
+                            self.desktop.health_failover.count,
+                            MAX_AUTO_RECONNECTS
+                        )
                     );
                     self.stop_session(&sender);
                 }
             }
             AppMsg::DnsHealth(generation, failing) => {
-                if !is_current_generation(generation, self.connection_generation) {
-                    return;
+                if self.desktop.observe_dns(generation, failing) {
+                    self.update_status_labels();
                 }
-                self.dns_failing = failing;
-                self.update_status_labels();
             }
             AppMsg::CloseRequested => {
-                if self.settings.minimize_to_tray
+                if self.desktop.settings.minimize_to_tray
                     && tray_available()
                     && status_notifier_host_registered()
                 {
@@ -2764,13 +2234,6 @@ impl SimpleComponent for App {
                 } else {
                     self.quit(&sender, false);
                 }
-            }
-            AppMsg::TrayShowWindow => {
-                self.window.set_visible(true);
-                self.window.present();
-            }
-            AppMsg::TrayQuit => {
-                self.quit(&sender, false);
             }
             AppMsg::QuitSignal => {
                 self.quit(&sender, true);
@@ -2784,9 +2247,10 @@ impl SimpleComponent for App {
                     return;
                 }
 
-                self.preferences_dialog_id = self.preferences_dialog_id.wrapping_add(1);
-                let dialog_id = self.preferences_dialog_id;
-                let settings = self.settings.clone();
+                self.desktop.preferences_dialog_id =
+                    self.desktop.preferences_dialog_id.wrapping_add(1);
+                let dialog_id = self.desktop.preferences_dialog_id;
+                let settings = self.desktop.settings.clone();
                 let window = self.window.clone();
                 let s = sender.input_sender().clone();
                 let s1 = s.clone();
@@ -2804,11 +2268,13 @@ impl SimpleComponent for App {
                             baseline,
                         ));
                     },
-                    move |rules| {
-                        s1.emit(AppMsg::RoutingChanged(rules));
+                    move |revision, rules| {
+                        s1.emit(AppMsg::RoutingChanged(dialog_id, revision, rules));
                     },
-                    move |rules| {
-                        s2.emit(AppMsg::RoutingResetCommitted(rules));
+                    move || {
+                        let (reply, receipt) = tokio::sync::oneshot::channel();
+                        s2.emit(AppMsg::RoutingResetRequested(dialog_id, reply));
+                        receipt
                     },
                     move |msg| {
                         toast_overlay.add_toast(adw::Toast::new(msg));
@@ -2830,8 +2296,8 @@ impl SimpleComponent for App {
                 self.preferences_dialog = None;
             }
             AppMsg::ViewGeneratedConfig => {
-                let backend = self.settings.backend.backend_type;
-                let writer = ConfigWriter::new(&self.settings, &self.paths);
+                let backend = self.desktop.settings.backend.backend_type;
+                let writer = ConfigWriter::new(&self.desktop.settings, &self.paths);
                 let path = writer.output_path(backend);
                 if let Some(dialog) = &self.config_preview {
                     dialog.emit(ConfigPreviewInput::SetPath(path));
@@ -2845,10 +2311,10 @@ impl SimpleComponent for App {
                 self.config_preview = Some(dialog);
             }
             AppMsg::ResetBrokenSettings => {
-                let seq = self.next_settings_seq();
+                let seq = self.desktop.begin_settings_write();
                 let receipt = self.store.enqueue_reset_settings();
                 let s = sender.input_sender().clone();
-                glib::spawn_future_local(async move {
+                self.runtime.spawn(async move {
                     let result = match receipt.await {
                         Ok(Ok(settings)) => Ok(settings),
                         Ok(Err(err)) => Err(err.to_string()),
@@ -2858,24 +2324,26 @@ impl SimpleComponent for App {
                 });
             }
             AppMsg::QuitAfterSettingsError => {
-                self.window.destroy();
+                self.quit(&sender, false);
             }
-            AppMsg::RoutingChanged(rules) => {
-                if self.persistence_flush.is_some() || self.pending_exit {
-                    // A write accepted now would land after the quit barrier.
-                    // Block the edit and settle the editor on the last
-                    // durable set instead of staging it behind the exit.
-                    let committed = self.last_committed_routing();
-                    self.settle_routing_editor(&committed);
-                    return;
+            AppMsg::RoutingChanged(dialog_id, revision, rules) => {
+                let draft = RoutingDraft {
+                    dialog_id,
+                    revision,
+                    rules,
+                };
+                match self.desktop.stage_routing(draft) {
+                    RoutingEdit::RestoreCommitted => {
+                        self.acknowledge_routing_draft(dialog_id, revision);
+                        let committed = self.last_committed_routing();
+                        self.settle_routing_editor(&committed);
+                        self.show_toast(&tr(
+                            "Routing changes are paused while saving before restart or quit.",
+                        ));
+                    }
+                    RoutingEdit::Deferred => {}
+                    RoutingEdit::Save(draft) => self.enqueue_routing_save(draft, &sender),
                 }
-                if self.routing_save_in_flight {
-                    // Stage the newest editor state; the completion starts the
-                    // next write, so the final durable rules are the last ones.
-                    self.pending_routing = Some(rules);
-                    return;
-                }
-                self.enqueue_routing_save(rules, &sender);
             }
             AppMsg::ManualNodesChanged => {
                 self.refresh_has_active_nodes();
@@ -2909,7 +2377,7 @@ impl SimpleComponent for App {
                 }
             }
             AppMsg::ApplyAndRestart => {
-                if self.persistence_flush.is_some() || self.settings_flush_wait.is_some() {
+                if !self.desktop.can_restart() {
                     return;
                 }
                 // Disconnect only after every earlier write and the pending
@@ -3004,51 +2472,9 @@ fn degraded_notice(detail: &str) -> String {
         .replace("{detail}", detail)
 }
 
-/// Whether an accepted transition deserves the desktop notification: a real
-/// state change from the previously applied state, never a re-announce of
-/// an unchanged state, and never the error that duplicates the
-/// pending-cleanup recovery banner.
-fn transition_notification_allowed(
-    from: &ProcessState,
-    to: &ProcessState,
-    cleanup_pending: bool,
-) -> bool {
-    from != to && !(cleanup_pending && matches!(to, ProcessState::Error(_)))
-}
-
-/// The node the current session attempt is anchored to, and whether it ever
-/// reached `Running`. An established target survives backend errors and is
-/// retried within the auto-reconnect budget; an unestablished one surfaces
-/// the failure immediately. A session the user ended drops it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SessionTarget {
-    node: ConnectionNodeRef,
-    established: bool,
-}
-
-/// Health failover progress for the strategy-picked session. `candidates` is
-/// the size of the last plan, before the failed node was excluded.
-#[derive(Debug, Default)]
-struct HealthFailover {
-    count: u32,
-    excluded: Option<ConnectionNodeRef>,
-    reconnect_pending: bool,
-    candidates: usize,
-}
-
-impl HealthFailover {
-    fn begin(&mut self, node: Option<ConnectionNodeRef>) {
-        self.excluded = node;
-        self.count += 1;
-        self.reconnect_pending = true;
-    }
-
-    fn cancel(&mut self) {
-        self.count = 0;
-        self.excluded = None;
-        self.reconnect_pending = false;
-    }
-}
+#[cfg(test)]
+#[path = "tests/desktop_reference.rs"]
+mod desktop_reference;
 
 #[cfg(test)]
 #[path = "tests/lifecycle_recovery.rs"]
@@ -3063,6 +2489,7 @@ mod tests {
         AntiDpiConfig, AutoResolveStrategy, BackendType, DnsConfig, ProxyNode, SubscriptionNode,
         TransportSettings, TunConfig, VlessConfig,
     };
+    use v2ray_rs_core::{models::LastSuccessMetadata, resolve::resolve_candidate};
 
     #[test]
     fn restart_banner_only_visible_while_runtime_is_active() {

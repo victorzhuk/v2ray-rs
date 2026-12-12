@@ -1,0 +1,237 @@
+use std::collections::HashMap;
+
+use uuid::Uuid;
+use v2ray_rs_core::models::{ProxyNode, Subscription, SubscriptionNode};
+use v2ray_rs_subscription::same_connection;
+
+const MAX_PROBE_JOBS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ProbeKind {
+    Latency,
+    RealDelay,
+    Availability,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ProbeJob {
+    pub(crate) source: Uuid,
+    pub(crate) kind: ProbeKind,
+    generation: u64,
+}
+
+impl ProbeJob {
+    pub(crate) fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProbeTarget {
+    pub(crate) node_id: Uuid,
+    pub(crate) connection: ProxyNode,
+}
+
+impl ProbeTarget {
+    pub(crate) fn matches(&self, node: &SubscriptionNode) -> bool {
+        self.node_id == node.id && same_connection(&self.connection, &node.node)
+    }
+}
+
+pub(crate) fn probe_targets(nodes: &[SubscriptionNode]) -> Vec<ProbeTarget> {
+    nodes
+        .iter()
+        .map(|node| ProbeTarget {
+            node_id: node.id,
+            connection: node.node.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn current_probe_targets<'a>(
+    subscription: &Subscription,
+    targets: &'a [ProbeTarget],
+) -> impl Iterator<Item = (usize, &'a ProbeTarget)> {
+    let nodes: HashMap<_, _> = subscription
+        .nodes
+        .iter()
+        .map(|node| (node.id, node))
+        .collect();
+    targets.iter().enumerate().filter(move |(_, target)| {
+        nodes
+            .get(&target.node_id)
+            .is_some_and(|node| target.matches(node))
+    })
+}
+
+pub(crate) struct ProbeResults<T> {
+    generation: u64,
+    jobs: HashMap<ProbeJob, bool>,
+    ready: Vec<(ProbeJob, T)>,
+    wake_pending: bool,
+}
+
+impl<T> Default for ProbeResults<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            jobs: HashMap::new(),
+            ready: Vec::new(),
+            wake_pending: false,
+        }
+    }
+}
+
+impl<T> ProbeResults<T> {
+    pub(crate) fn available(&self) -> usize {
+        MAX_PROBE_JOBS - self.jobs.len()
+    }
+
+    pub(crate) fn admit(&mut self, source: Uuid, kind: ProbeKind) -> Option<ProbeJob> {
+        if self.available() == 0
+            || self
+                .jobs
+                .iter()
+                .any(|(job, current)| *current && job.source == source && job.kind == kind)
+        {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let job = ProbeJob {
+            source,
+            kind,
+            generation: self.generation,
+        };
+        self.jobs.insert(job, true);
+        Some(job)
+    }
+
+    pub(crate) fn accepts(&self, job: ProbeJob) -> bool {
+        self.jobs.get(&job) == Some(&true)
+    }
+
+    pub(crate) fn invalidate_backend_jobs(&mut self) {
+        for (job, current) in &mut self.jobs {
+            if job.kind != ProbeKind::Latency {
+                *current = false;
+            }
+        }
+        self.ready.retain(|(job, _)| {
+            let current = job.kind == ProbeKind::Latency;
+            if !current {
+                self.jobs.remove(job);
+            }
+            current
+        });
+    }
+
+    /// True only when the view needs a wake. Admission holds the slot until
+    /// the view takes the completion, even if the worker has finished.
+    pub(crate) fn finish(&mut self, job: ProbeJob, result: T) -> bool {
+        match self.jobs.get(&job) {
+            Some(false) => {
+                self.jobs.remove(&job);
+                return false;
+            }
+            None => return false,
+            Some(true) => {}
+        }
+        if self.ready.iter().any(|(ready, _)| *ready == job) {
+            return false;
+        }
+        self.ready.push((job, result));
+        !std::mem::replace(&mut self.wake_pending, true)
+    }
+
+    pub(crate) fn take_ready(&mut self) -> Vec<(ProbeJob, T)> {
+        self.wake_pending = false;
+        let ready = std::mem::take(&mut self.ready);
+        for (job, _) in &ready {
+            self.jobs.remove(job);
+        }
+        ready
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use v2ray_rs_core::models::ShadowsocksConfig;
+
+    #[test]
+    fn probe_burst_holds_one_wake_while_view_is_suspended() {
+        let mut results = ProbeResults::default();
+        let source = Uuid::from_u128(1);
+        let first = results.admit(source, ProbeKind::Latency).unwrap();
+        assert!(results.finish(first, 1));
+        for _ in 0..6_000 {
+            assert!(results.admit(source, ProbeKind::Latency).is_none());
+            assert!(!results.finish(first, 0));
+        }
+        for index in 2..=MAX_PROBE_JOBS {
+            let job = results
+                .admit(Uuid::from_u128(index as u128), ProbeKind::Latency)
+                .unwrap();
+            assert!(!results.finish(job, index));
+        }
+        assert!(results.admit(Uuid::nil(), ProbeKind::Latency).is_none());
+        let ready = results.take_ready();
+        assert_eq!(
+            ready
+                .into_iter()
+                .map(|(_, sample)| sample)
+                .collect::<Vec<_>>(),
+            (1..=MAX_PROBE_JOBS).collect::<Vec<_>>(),
+        );
+        let next = results.admit(source, ProbeKind::Latency).unwrap();
+        assert!(results.finish(next, 0));
+    }
+
+    #[test]
+    fn obsolete_backend_completions_cannot_replace_the_new_run() {
+        let mut results = ProbeResults::default();
+        let source = Uuid::nil();
+        let obsolete = results.admit(source, ProbeKind::RealDelay).unwrap();
+        let queued = results.admit(source, ProbeKind::Availability).unwrap();
+        let latency = results.admit(source, ProbeKind::Latency).unwrap();
+        assert!(results.finish(queued, 100));
+        results.invalidate_backend_jobs();
+        let current = results.admit(source, ProbeKind::RealDelay).unwrap();
+        assert_ne!(obsolete.generation(), current.generation());
+        assert!(!results.accepts(obsolete));
+        assert!(results.accepts(current));
+        assert!(results.accepts(latency));
+        assert!(!results.finish(current, 22));
+        assert!(!results.finish(obsolete, 99));
+        assert!(!results.finish(latency, 35));
+        assert_eq!(results.take_ready(), vec![(current, 22), (latency, 35)]);
+    }
+
+    #[test]
+    fn probe_samples_follow_node_identity_after_refresh() {
+        let node = |id, port| {
+            SubscriptionNode::with_id(
+                Uuid::from_u128(id),
+                ProxyNode::Shadowsocks(ShadowsocksConfig {
+                    address: "example.invalid".to_string(),
+                    port,
+                    method: "aes-128-gcm".to_string(),
+                    password: String::new(),
+                    remark: None,
+                }),
+                true,
+            )
+        };
+        let mut subscription = Subscription::new_from_file("Test", "subscription.txt");
+        subscription.nodes = vec![node(1, 1001), node(2, 1002), node(3, 1003)];
+        let targets = probe_targets(&subscription.nodes);
+        subscription.nodes = vec![node(3, 1003), node(1, 2001), node(4, 1004)];
+
+        assert_eq!(
+            current_probe_targets(&subscription, &targets)
+                .map(|(index, target)| (index, target.node_id))
+                .collect::<Vec<_>>(),
+            vec![(2, Uuid::from_u128(3))],
+        );
+    }
+}

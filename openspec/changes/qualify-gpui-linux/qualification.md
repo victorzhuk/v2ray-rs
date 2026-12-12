@@ -1,10 +1,10 @@
 # Linux renderer qualification
 
-**Hold. Keep GTK and Rust 1.93.1.** The compiler, desktop and comparison requirements are cumulative. A missing result in any row blocks `extract-desktop-controller`. The builds and synthetic workload below have no effect on the shipping workspace.
+**Hold. Keep GTK and Rust 1.93.1.** The compiler, desktop and comparison requirements are cumulative. A missing result in any row blocks `add-gpui-shell` and the later migration and release stages. The [GTK-only controller extraction](../extract-desktop-controller/design.md) can proceed independently.
 
 | Requirement | Verdict | Reason |
 | --- | --- | --- |
-| Reproducible renderer qualification | Hold | The official stack needs a newer compiler. Strict workspace Clippy fails on the candidate compiler. No compatible published control set has qualified. |
+| Reproducible renderer qualification | Hold | The official stack needs a newer compiler. No compatible published control set has qualified. |
 | Real Linux desktop compatibility | Hold | No complete native Wayland and hardware X11 matrix, Orca and IME verification, or tray and renderer recovery proof. |
 | Comparable evidence | Hold | No five-run hardware comparison with the faster GTK baseline or ten matched launches per build. No speedup established. |
 
@@ -122,7 +122,7 @@ An earlier build printed the expected counts but the session ended with exit 2. 
 
 ## Isolation
 
-The [next stage](design.md#migration-plan) requires a passing decision. Check each of the three rows against the [requirements](specs/linux-renderer-compatibility/spec.md). Even with successful desktop checks, missing measurements alone would keep this decision on hold. The compiler and controls row independently blocks progression. Leave the remaining four proposals pending.
+The workspace audit and candidate Clippy failures recorded for the original baseline were addressed separately in `38edbb8` and `f09e961`. Neither fix changes the accepted compiler floor. Check each of the three rows against the [requirements](specs/linux-renderer-compatibility/spec.md) before starting the [GPUI shell](design.md#migration-plan). Missing measurements alone would keep this decision on hold.
 
 Before and after dependency resolution, `cargo metadata --locked --no-deps --format-version 1` returned the same nine workspace members. The production SHA-256 values stayed unchanged.
 

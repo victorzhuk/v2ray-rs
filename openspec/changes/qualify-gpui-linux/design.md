@@ -70,7 +70,7 @@ Match font, scale, viewport, release flags and fixture seed. Separate cold launc
 
 ## Migration Plan
 
-Apply and archive in order. OpenSpec artifact completeness alone does not unlock a later stage.
+The GTK-only controller extraction may proceed during the qualification hold. Stage 3 requires both a passing qualification and a verified controller. The shell, workflow port and release switch remain sequential.
 
 | Stage | Change | Exit condition | Stop or rollback |
 | --- | --- | --- | --- |

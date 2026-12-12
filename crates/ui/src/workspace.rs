@@ -252,6 +252,24 @@ impl Writer {
         });
         receipt
     }
+
+    fn enqueue_edit<T, F>(
+        &self,
+        run: F,
+        failure: fn(&mut Snapshot) -> &mut Option<String>,
+    ) -> PersistenceReceipt<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<T> + Send + 'static,
+    {
+        self.enqueue(move |paths, snapshot| {
+            let result = run(paths, snapshot);
+            publish(snapshot, |state| {
+                *failure(state) = result.as_ref().err().map(ToString::to_string);
+            });
+            result
+        })
+    }
 }
 
 /// Cached outcome of loading one persisted store.
@@ -287,14 +305,16 @@ struct Snapshot {
     manual_nodes: Option<Cached<Vec<ManualNode>>>,
     routing_rules: Option<Cached<RoutingRuleSet>>,
     latency: Option<Cached<LatencySnapshot>>,
+    subscriptions_write_error: Option<String>,
+    manual_nodes_write_error: Option<String>,
 }
 
 fn with_snapshot<T>(snapshot: &RwLock<Snapshot>, read: impl FnOnce(&Snapshot) -> T) -> T {
     read(&snapshot.read().unwrap_or_else(|error| error.into_inner()))
 }
 
-fn publish(snapshot: &RwLock<Snapshot>, mutate: impl FnOnce(&mut Snapshot)) {
-    mutate(&mut snapshot.write().unwrap_or_else(|error| error.into_inner()));
+fn publish<T>(snapshot: &RwLock<Snapshot>, mutate: impl FnOnce(&mut Snapshot) -> T) -> T {
+    mutate(&mut snapshot.write().unwrap_or_else(|error| error.into_inner()))
 }
 
 /// Installs a value loaded by a reader only when no writer or warm job
@@ -803,6 +823,20 @@ impl WorkspaceStore {
         F: FnOnce(&mut Vec<Subscription>) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.writer
+            .enqueue_edit(update_subscriptions_job(mutate), |state| {
+                &mut state.subscriptions_write_error
+            })
+    }
+
+    pub(crate) fn enqueue_refresh_subscriptions<F, R>(
+        &self,
+        mutate: F,
+    ) -> PersistenceReceipt<(R, Arc<Vec<Subscription>>)>
+    where
+        F: FnOnce(&mut Vec<Subscription>) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         self.writer.enqueue(update_subscriptions_job(mutate))
     }
 
@@ -822,7 +856,10 @@ impl WorkspaceStore {
         F: FnOnce(&mut Vec<ManualNode>) -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.writer.enqueue(update_manual_nodes_job(mutate))
+        self.writer
+            .enqueue_edit(update_manual_nodes_job(mutate), |state| {
+                &mut state.manual_nodes_write_error
+            })
     }
 
     pub(crate) fn enqueue_save_routing_rules(
@@ -856,22 +893,43 @@ impl WorkspaceStore {
     }
 
     pub(crate) fn enqueue_reset_subscriptions(&self) -> PersistenceReceipt<Arc<Vec<Subscription>>> {
-        self.writer.enqueue(reset_subscriptions_job())
+        self.writer
+            .enqueue_edit(reset_subscriptions_job(), |state| {
+                &mut state.subscriptions_write_error
+            })
     }
 
     pub(crate) fn enqueue_reset_manual_nodes(&self) -> PersistenceReceipt<Arc<Vec<ManualNode>>> {
-        self.writer.enqueue(reset_manual_nodes_job())
+        self.writer.enqueue_edit(reset_manual_nodes_job(), |state| {
+            &mut state.manual_nodes_write_error
+        })
     }
 
     pub(crate) fn enqueue_reset_routing_rules(&self) -> PersistenceReceipt<Arc<RoutingRuleSet>> {
         self.writer.enqueue(reset_routing_rules_job())
     }
 
-    /// Enqueues a no-op transaction that resolves after every earlier job has
-    /// completed, including failed ones.
+    /// Resolves after earlier jobs, including collection edits whose receipts
+    /// may still be waiting on the UI. Reporting consumes the failures so the
+    /// user can explicitly quit after seeing which edits were lost.
     pub(crate) fn enqueue_barrier(&self) -> PersistenceReceipt<()> {
-        self.writer
-            .enqueue(|_: &AppPaths, _: &RwLock<Snapshot>| Ok(()))
+        self.writer.enqueue(|_, snapshot| {
+            let (subscriptions, manual_nodes) = publish(snapshot, |state| {
+                (
+                    state.subscriptions_write_error.take(),
+                    state.manual_nodes_write_error.take(),
+                )
+            });
+            let message = match (subscriptions, manual_nodes) {
+                (Some(subscriptions), Some(manual_nodes)) => {
+                    format!("subscriptions ({subscriptions}), manual nodes ({manual_nodes})")
+                }
+                (Some(error), None) => format!("subscriptions ({error})"),
+                (None, Some(error)) => format!("manual nodes ({error})"),
+                (None, None) => return Ok(()),
+            };
+            Err(std::io::Error::other(message).into())
+        })
     }
 
     /// Warms every store on the writer thread. Call this after the instance
@@ -945,6 +1003,47 @@ mod tests {
 
     fn commit<T>(receipt: PersistenceReceipt<T>) -> T {
         wait_for_receipt(receipt).expect("workspace writer stopped")
+    }
+
+    #[test]
+    fn desktop_barrier_reports_only_the_unsuperseded_user_collection_failure() {
+        let (_tmp, store) = store();
+        assert!(store.subscriptions_snapshot().unwrap().is_empty());
+        assert!(store.manual_nodes_snapshot().unwrap().is_empty());
+        let subscriptions_path = store.paths().subscriptions_path();
+        let nodes_path = store.paths().custom_nodes_path();
+        std::fs::create_dir(&subscriptions_path).unwrap();
+        std::fs::create_dir(&nodes_path).unwrap();
+
+        let subscriptions = store.enqueue_update_subscriptions(Vec::clear);
+        let nodes = store.enqueue_update_manual_nodes(Vec::clear);
+        let failed_refresh = store.enqueue_refresh_subscriptions(Vec::clear);
+        assert!(wait_for_receipt(failed_refresh).is_err());
+        std::fs::remove_dir(&subscriptions_path).unwrap();
+        std::fs::remove_dir(&nodes_path).unwrap();
+
+        let refresh = store.enqueue_refresh_subscriptions(Vec::clear);
+        let reset = store.enqueue_reset_manual_nodes();
+        let barrier = store.enqueue_barrier();
+        let error = wait_for_receipt(barrier).unwrap_err().to_string();
+        assert!(error.contains("subscriptions"), "{error}");
+        assert!(!error.contains("manual nodes"), "{error}");
+        assert!(wait_for_receipt(subscriptions).is_err());
+        assert!(wait_for_receipt(nodes).is_err());
+        commit(refresh);
+        commit(reset);
+        commit(store.enqueue_barrier());
+    }
+
+    #[test]
+    fn desktop_barrier_allows_quit_after_background_refresh_alone_fails() {
+        let (_tmp, store) = store();
+        assert!(store.subscriptions_snapshot().unwrap().is_empty());
+        std::fs::create_dir(store.paths().subscriptions_path()).unwrap();
+
+        let refresh = store.enqueue_refresh_subscriptions(Vec::clear);
+        commit(store.enqueue_barrier());
+        assert!(wait_for_receipt(refresh).is_err());
     }
 
     #[test]

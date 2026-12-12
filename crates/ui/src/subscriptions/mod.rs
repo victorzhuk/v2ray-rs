@@ -3,13 +3,13 @@ use base64::Engine;
 use gtk::gdk;
 use relm4::adw;
 use relm4::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use uuid::Uuid;
 
 use v2ray_rs_core::geo_probe::{AvailabilityVerdict, ServiceCheck, builtin_service_checks};
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, EgressSample, ProxyNode, RealDelayCapability,
+    AppSettings, BackendType, ConnectionNodeRef, EgressSample, RealDelayCapability,
     RealDelaySettings, Subscription, SubscriptionSource, VerdictRecord,
 };
 use v2ray_rs_core::persistence::{AppPaths, PersistenceError};
@@ -20,6 +20,7 @@ use v2ray_rs_subscription::{
     parse_json_subscription, reconcile_nodes, same_connection, subscription_url_is_public,
 };
 
+use crate::desktop::{ProbeJob, ProbeKind, ProbeTarget, current_probe_targets, probe_targets};
 use crate::failure_streak::FailureStreak;
 use crate::i18n::tr;
 use crate::workspace::WorkspaceStore;
@@ -35,6 +36,8 @@ pub struct SubscriptionsPage {
     auto_update_generation: u64,
     auto_update_streaks: HashMap<Uuid, FailureStreak>,
     testing_latency: HashSet<Uuid>,
+    probe_mailbox: ProbeMailbox,
+    pending_latency: VecDeque<Uuid>,
     refreshing: HashSet<Uuid>,
     writes: WriteTracker,
     imports: ImportGeneration,
@@ -43,14 +46,13 @@ pub struct SubscriptionsPage {
     reset_pending: bool,
     active_nodes_reported: bool,
     testing_real_delay: HashMap<Uuid, u64>,
-    real_delay_run_token: u64,
     testing_availability: HashMap<Uuid, u64>,
-    availability_run_token: u64,
     egress_samples: HashMap<(Uuid, Uuid), EgressSample>,
     verdicts: HashMap<(Uuid, Uuid), HashMap<String, VerdictRecord>>,
     expanded_subs: HashSet<Uuid>,
     sub_expanders: HashMap<Uuid, adw::ExpanderRow>,
     node_widgets: HashMap<(Uuid, Uuid), NodeWidgets>,
+    subscription_menus: HashMap<Uuid, gtk::MenuButton>,
     active_node: Option<(Uuid, Uuid)>,
     tun_active: bool,
     backend_type: BackendType,
@@ -70,7 +72,6 @@ use rows::*;
 
 enum RenderHint {
     Full,
-    NodeState,
     NodeToggle(Uuid, usize),
     SubscriptionToggle(Uuid),
     SubscriptionRename(Uuid),
@@ -161,9 +162,7 @@ pub enum SubscriptionsCmdOutput {
         outcome: SubscriptionImportOutcome,
     },
     RefreshDone(Subscription, UpdateResult),
-    LatencyResult(Uuid, Vec<ProbeTarget>, Vec<Option<u64>>),
-    RealDelayResult(Uuid, u64, Vec<ProbeTarget>, RealDelayReport),
-    AvailabilityResult(Uuid, u64, Vec<ProbeTarget>, RealDelayReport),
+    ProbeResultsReady,
     RefreshFailed(Uuid, SubscriptionError),
     AddFailed {
         generation: u64,
@@ -198,6 +197,11 @@ pub(crate) struct SubscriptionSaveOutcome {
     revision: u64,
     runtime: bool,
     result: Result<Arc<Vec<Subscription>>, PersistenceError>,
+}
+
+enum SubscriptionWrite {
+    User,
+    AutoRefresh,
 }
 
 fn writer_stopped_message() -> String {
@@ -502,14 +506,6 @@ fn should_start_refresh(refreshing: &HashSet<Uuid>, id: Uuid) -> bool {
     !refreshing.contains(&id)
 }
 
-/// Node id plus the connection captured when its probe launched. Results
-/// measured against a different connection are dropped instead of attached.
-#[derive(Debug)]
-pub(crate) struct ProbeTarget {
-    node_id: Uuid,
-    connection: ProxyNode,
-}
-
 #[relm4::component(pub)]
 impl Component for SubscriptionsPage {
     type Init = (WorkspaceStore, AppSettings);
@@ -613,6 +609,8 @@ impl Component for SubscriptionsPage {
             auto_update_generation: 0,
             auto_update_streaks: HashMap::new(),
             testing_latency: HashSet::new(),
+            probe_mailbox: ProbeMailbox::default(),
+            pending_latency: VecDeque::new(),
             refreshing: HashSet::new(),
             writes: WriteTracker::default(),
             imports: ImportGeneration::default(),
@@ -621,14 +619,13 @@ impl Component for SubscriptionsPage {
             reset_pending: false,
             active_nodes_reported: false,
             testing_real_delay: HashMap::new(),
-            real_delay_run_token: 0,
             testing_availability: HashMap::new(),
-            availability_run_token: 0,
             egress_samples,
             verdicts,
             expanded_subs: HashSet::new(),
             sub_expanders: HashMap::new(),
             node_widgets: HashMap::new(),
+            subscription_menus: HashMap::new(),
             active_node: None,
             tun_active: false,
             backend_type: settings.backend.backend_type,
@@ -647,6 +644,7 @@ impl Component for SubscriptionsPage {
             &sender,
             &mut model.sub_expanders,
             &mut model.node_widgets,
+            &mut model.subscription_menus,
             RenderState {
                 expanded_subs: &model.expanded_subs,
                 testing_latency: &model.testing_latency,
@@ -837,19 +835,9 @@ impl Component for SubscriptionsPage {
                 return;
             }
             SubscriptionsMsg::TestLatency(id) => {
-                if self.testing_latency.contains(&id) || self.tun_active {
+                if !self.start_latency(id, &sender) {
                     return;
                 }
-                let sub = match self.subscriptions.iter().find(|s| s.id == id) {
-                    Some(s) => s.clone(),
-                    None => return,
-                };
-                self.testing_latency.insert(id);
-                let nodes = sub.nodes.clone();
-                sender.oneshot_command(async move {
-                    let (targets, results) = run_latency_probe(nodes).await;
-                    SubscriptionsCmdOutput::LatencyResult(id, targets, results)
-                });
             }
             SubscriptionsMsg::SortByLatency(id) => {
                 self.apply_edits(&sender, true, vec![SubscriptionEdit::SortByLatency(id)]);
@@ -886,11 +874,12 @@ impl Component for SubscriptionsPage {
                 let real_delay_settings = self.real_delay_settings.clone();
                 let paths = self.paths.clone();
                 let node_count = node_refs.len();
-                self.real_delay_run_token = self.real_delay_run_token.wrapping_add(1);
-                let run_token = self.real_delay_run_token;
-                self.testing_real_delay.insert(id, run_token);
+                let Some(job) = self.admit_probe(id, ProbeKind::RealDelay, &sender) else {
+                    return;
+                };
+                self.testing_real_delay.insert(id, job.generation());
                 let targets = probe_targets(&node_refs);
-                sender.oneshot_command(async move {
+                let probe = async move {
                     let per_batch = u64::from(real_delay_settings.timeout_ms) + 15_000;
                     let batches =
                         v2ray_rs_subscription::probe_batch_count(node_count).max(1) as u64;
@@ -918,8 +907,15 @@ impl Component for SubscriptionsPage {
                             diagnostic: Some("Real Delay probe timed out".to_string()),
                         },
                     };
-                    SubscriptionsCmdOutput::RealDelayResult(id, run_token, targets, report)
-                });
+                    ProbeBatch { targets, report }
+                };
+                start_probe(
+                    &sender,
+                    self.probe_mailbox.clone(),
+                    self.store.clone(),
+                    job,
+                    probe,
+                );
             }
             SubscriptionsMsg::CheckAvailability(id) => {
                 if self.tun_active {
@@ -955,11 +951,12 @@ impl Component for SubscriptionsPage {
                 let node_count = node_refs.len();
                 let services: Vec<ServiceCheck> = builtin_service_checks().to_vec();
                 let service_count = services.len();
-                self.availability_run_token = self.availability_run_token.wrapping_add(1);
-                let run_token = self.availability_run_token;
-                self.testing_availability.insert(id, run_token);
+                let Some(job) = self.admit_probe(id, ProbeKind::Availability, &sender) else {
+                    return;
+                };
+                self.testing_availability.insert(id, job.generation());
                 let targets = probe_targets(&node_refs);
-                sender.oneshot_command(async move {
+                let probe = async move {
                     // Same per-node pass as Real Delay, plus one request per
                     // service per node through its tunnel.
                     let per_batch = u64::from(real_delay_settings.timeout_ms)
@@ -992,8 +989,15 @@ impl Component for SubscriptionsPage {
                             diagnostic: Some("Availability probe timed out".to_string()),
                         },
                     };
-                    SubscriptionsCmdOutput::AvailabilityResult(id, run_token, targets, report)
-                });
+                    ProbeBatch { targets, report }
+                };
+                start_probe(
+                    &sender,
+                    self.probe_mailbox.clone(),
+                    self.store.clone(),
+                    job,
+                    probe,
+                );
             }
             SubscriptionsMsg::ShowAvailability(id) => {
                 let sub = match self.subscriptions.iter().find(|s| s.id == id) {
@@ -1055,6 +1059,9 @@ impl Component for SubscriptionsPage {
                     return;
                 }
                 self.tun_active = active;
+                if active {
+                    self.pending_latency.clear();
+                }
             }
             SubscriptionsMsg::ConnectNode(sub_id, node_id) => {
                 let _ = sender.output(SubscriptionsOutput::ConnectNode(sub_id, node_id));
@@ -1109,9 +1116,8 @@ impl Component for SubscriptionsPage {
                 self.binary_path = binary_path;
                 self.real_delay_settings = real_delay_settings;
                 if backend_changed || binary_changed || real_delay_changed {
-                    self.real_delay_run_token = self.real_delay_run_token.wrapping_add(1);
+                    self.probe_mailbox.lock().unwrap().invalidate_backend_jobs();
                     self.testing_real_delay.clear();
-                    self.availability_run_token = self.availability_run_token.wrapping_add(1);
                     self.testing_availability.clear();
                     self.real_delay_capability = backend_type.default_real_delay_capability();
                     render_hint = RenderHint::Full;
@@ -1139,14 +1145,6 @@ impl Component for SubscriptionsPage {
             }
         }
         match render_hint {
-            RenderHint::NodeState => {
-                refresh_node_widgets(
-                    &self.node_widgets,
-                    &self.subscriptions,
-                    &self.egress_samples,
-                );
-                return;
-            }
             RenderHint::NodeToggle(sub_id, idx) => {
                 if update_node_switch(&self.node_widgets, sub_id, idx, &self.subscriptions) {
                     return;
@@ -1171,6 +1169,7 @@ impl Component for SubscriptionsPage {
             &sender,
             &mut self.sub_expanders,
             &mut self.node_widgets,
+            &mut self.subscription_menus,
             RenderState {
                 expanded_subs: &self.expanded_subs,
                 testing_latency: &self.testing_latency,
@@ -1194,7 +1193,6 @@ impl Component for SubscriptionsPage {
         sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
-        let mut render_hint = RenderHint::Full;
         match msg {
             SubscriptionsCmdOutput::AddDone {
                 generation,
@@ -1270,181 +1268,21 @@ impl Component for SubscriptionsPage {
                     result.parse_failures.len()
                 );
             }
-            SubscriptionsCmdOutput::LatencyResult(id, targets, results) => {
-                self.testing_latency.remove(&id);
-                let mut latency_updates = Vec::new();
-                if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) {
-                    apply_latency_by_ids(sub, &targets, &results);
-                    for (idx, target) in targets.iter().enumerate() {
-                        let Some(value) = results.get(idx).copied().flatten() else {
-                            continue;
-                        };
-                        if node_by_probe_target(sub, &targets, idx).is_none() {
-                            continue;
-                        }
-                        latency_updates.push((target.node_id, value));
-                    }
+            SubscriptionsCmdOutput::ProbeResultsReady => {
+                let ready = self.probe_mailbox.lock().unwrap().take_ready();
+                let mut changed_sources = HashSet::new();
+                let previous_capability = self.real_delay_capability.clone();
+                for (job, batch) in ready {
+                    changed_sources.insert(job.source);
+                    self.apply_probe_batch(job, &batch, &sender);
                 }
-                let now = chrono::Utc::now();
-                persist_latency_snapshot(&sender, &self.store, move |snapshot| {
-                    for (node_id, value) in latency_updates {
-                        snapshot.upsert(
-                            ConnectionNodeRef::Subscription {
-                                subscription_id: id,
-                                node_id,
-                            },
-                            value,
-                            now,
-                        );
-                    }
-                });
-                render_hint = RenderHint::NodeState;
-            }
-            SubscriptionsCmdOutput::RealDelayResult(id, run_token, targets, report) => {
-                if self.testing_real_delay.get(&id).copied() != Some(run_token) {
-                    return;
-                }
-                self.testing_real_delay.remove(&id);
-                let now = chrono::Utc::now();
-                let mut delay_updates = Vec::new();
-                let mut egress_updates = Vec::new();
-                if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) {
-                    apply_real_delay_by_ids(sub, &targets, &report.results);
-                    for (idx, target) in targets.iter().enumerate() {
-                        if node_by_probe_target(sub, &targets, idx).is_none() {
-                            continue;
-                        }
-                        if let Some(value) = report.results.get(idx).copied().flatten() {
-                            delay_updates.push((target.node_id, value));
-                        }
-                        if let Some(sample) = report.egress.get(idx).and_then(|e| e.as_ref()) {
-                            self.egress_samples
-                                .insert((id, target.node_id), sample.clone());
-                            egress_updates.push((target.node_id, sample.clone()));
-                        }
-                    }
-                }
-                persist_latency_snapshot(&sender, &self.store, move |snapshot| {
-                    for (node_id, value) in delay_updates {
-                        snapshot.upsert_real_delay(
-                            ConnectionNodeRef::Subscription {
-                                subscription_id: id,
-                                node_id,
-                            },
-                            value,
-                            now,
-                        );
-                    }
-                    for (node_id, sample) in egress_updates {
-                        snapshot.upsert_egress(
-                            ConnectionNodeRef::Subscription {
-                                subscription_id: id,
-                                node_id,
-                            },
-                            sample.address.clone(),
-                            sample.location.clone(),
-                            sample.checked_at,
-                        );
-                    }
-                });
-                // Update capability based on results for Xray/V2ray backends
-                if matches!(self.backend_type, BackendType::Xray | BackendType::V2ray) {
-                    let has_any_result = report.results.iter().any(|r| r.is_some());
-                    self.real_delay_capability = if has_any_result {
-                        RealDelayCapability::Supported
-                    } else {
-                        // If we have a diagnostic about missing service, mark as unsupported
-                        if let Some(diag) = &report.diagnostic {
-                            if diag.contains("ObservatoryService") {
-                                RealDelayCapability::Unsupported {
-                                    reason: diag.clone(),
-                                }
-                            } else {
-                                self.real_delay_capability.clone()
-                            }
-                        } else {
-                            self.real_delay_capability.clone()
-                        }
-                    };
-                }
-
-                if let Some(diagnostic) = report.diagnostic {
-                    let _ = sender.output(SubscriptionsOutput::Notice(diagnostic));
-                }
-                render_hint = RenderHint::NodeState;
-            }
-            SubscriptionsCmdOutput::AvailabilityResult(id, run_token, targets, report) => {
-                if self.testing_availability.get(&id).copied() != Some(run_token) {
-                    return;
-                }
-                self.testing_availability.remove(&id);
-                let now = chrono::Utc::now();
-                let mut delay_updates = Vec::new();
-                let mut egress_updates = Vec::new();
-                let mut verdict_updates = Vec::new();
-                if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) {
-                    apply_real_delay_by_ids(sub, &targets, &report.results);
-                    for (idx, target) in targets.iter().enumerate() {
-                        if node_by_probe_target(sub, &targets, idx).is_none() {
-                            continue;
-                        }
-                        if let Some(value) = report.results.get(idx).copied().flatten() {
-                            delay_updates.push((target.node_id, value));
-                        }
-                        if let Some(sample) = report.egress.get(idx).and_then(|e| e.as_ref()) {
-                            self.egress_samples
-                                .insert((id, target.node_id), sample.clone());
-                            egress_updates.push((target.node_id, sample.clone()));
-                        }
-                        if let Some(verdict_map) =
-                            report.verdicts.get(idx).filter(|v| !v.is_empty())
-                        {
-                            self.verdicts
-                                .insert((id, target.node_id), verdict_map.clone());
-                            verdict_updates.push((target.node_id, verdict_map.clone()));
-                        }
-                    }
-                }
-                persist_latency_snapshot(&sender, &self.store, move |snapshot| {
-                    for (node_id, value) in delay_updates {
-                        snapshot.upsert_real_delay(
-                            ConnectionNodeRef::Subscription {
-                                subscription_id: id,
-                                node_id,
-                            },
-                            value,
-                            now,
-                        );
-                    }
-                    for (node_id, sample) in egress_updates {
-                        snapshot.upsert_egress(
-                            ConnectionNodeRef::Subscription {
-                                subscription_id: id,
-                                node_id,
-                            },
-                            sample.address.clone(),
-                            sample.location.clone(),
-                            sample.checked_at,
-                        );
-                    }
-                    for (node_id, verdicts) in verdict_updates {
-                        snapshot.upsert_verdicts(
-                            ConnectionNodeRef::Subscription {
-                                subscription_id: id,
-                                node_id,
-                            },
-                            verdicts,
-                            now,
-                        );
-                    }
-                });
-                if let Some(sub) = self.subscriptions.iter().find(|s| s.id == id) {
-                    show_availability_dialog(sub, &self.verdicts, &self.egress_samples);
-                }
-                if let Some(diagnostic) = report.diagnostic {
-                    let _ = sender.output(SubscriptionsOutput::Notice(diagnostic));
-                }
-                render_hint = RenderHint::NodeState;
+                self.start_pending_latency(&sender, &mut changed_sources);
+                self.refresh_probe_views(
+                    &sender,
+                    &changed_sources,
+                    self.real_delay_capability != previous_capability,
+                );
+                return;
             }
             SubscriptionsCmdOutput::RefreshFailed(id, error) => {
                 self.refreshing.remove(&id);
@@ -1496,7 +1334,12 @@ impl Component for SubscriptionsPage {
                     if changed {
                         let runtime_changed =
                             !subscriptions_runtime_state_eq(&previous, &self.subscriptions);
-                        self.submit_edits(&sender, runtime_changed, edits);
+                        self.submit_edits(
+                            &sender,
+                            runtime_changed,
+                            edits,
+                            SubscriptionWrite::AutoRefresh,
+                        );
                     }
                     invalidate_node_samples_batch(
                         &sender,
@@ -1617,6 +1460,7 @@ impl Component for SubscriptionsPage {
                         "Failed to save latency snapshot: {err}"
                     )));
                 }
+                return;
             }
             SubscriptionsCmdOutput::AutoUpdateTick(generation) => {
                 if self.auto_update_enabled && generation == self.auto_update_generation {
@@ -1629,30 +1473,24 @@ impl Component for SubscriptionsPage {
                 }
             }
             SubscriptionsCmdOutput::BackgroundLatencyTick => {
-                let eligible = subscriptions_eligible_for_latency_test(
+                self.pending_latency = subscriptions_eligible_for_latency_test(
                     &self.subscriptions,
                     &self.testing_latency,
                     self.tun_active,
-                );
+                )
+                .into();
                 if self.tun_active {
                     log::debug!("skipping background latency probes: TUN active");
                 }
-                for id in eligible {
-                    sender.input(SubscriptionsMsg::TestLatency(id));
-                }
+                let mut changed = HashSet::new();
+                self.start_pending_latency(&sender, &mut changed);
+                self.refresh_probe_views(&sender, &changed, false);
                 sender.oneshot_command(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                     SubscriptionsCmdOutput::BackgroundLatencyTick
                 });
+                return;
             }
-        }
-        if matches!(render_hint, RenderHint::NodeState) {
-            refresh_node_widgets(
-                &self.node_widgets,
-                &self.subscriptions,
-                &self.egress_samples,
-            );
-            return;
         }
         render_list(
             &self.subscriptions,
@@ -1660,6 +1498,7 @@ impl Component for SubscriptionsPage {
             &sender,
             &mut self.sub_expanders,
             &mut self.node_widgets,
+            &mut self.subscription_menus,
             RenderState {
                 expanded_subs: &self.expanded_subs,
                 testing_latency: &self.testing_latency,
@@ -1679,6 +1518,161 @@ impl Component for SubscriptionsPage {
 }
 
 impl SubscriptionsPage {
+    fn start_pending_latency(
+        &mut self,
+        sender: &ComponentSender<Self>,
+        changed: &mut HashSet<Uuid>,
+    ) {
+        while self.probe_mailbox.lock().unwrap().available() > 0 {
+            let Some(id) = self.pending_latency.pop_front() else {
+                break;
+            };
+            if self
+                .subscriptions
+                .iter()
+                .any(|sub| sub.id == id && sub.enabled && sub.has_enabled_nodes())
+                && self.start_latency(id, sender)
+            {
+                changed.insert(id);
+            }
+        }
+    }
+
+    fn start_latency(&mut self, id: Uuid, sender: &ComponentSender<Self>) -> bool {
+        if self.testing_latency.contains(&id) || self.tun_active {
+            return false;
+        }
+        let Some(sub) = self.subscriptions.iter().find(|sub| sub.id == id) else {
+            return false;
+        };
+        let Some(job) = self.admit_probe(id, ProbeKind::Latency, sender) else {
+            return false;
+        };
+        self.testing_latency.insert(id);
+        start_probe(
+            sender,
+            self.probe_mailbox.clone(),
+            self.store.clone(),
+            job,
+            run_latency_probe(sub.nodes.clone()),
+        );
+        true
+    }
+
+    fn refresh_probe_views(
+        &self,
+        sender: &ComponentSender<Self>,
+        changed_sources: &HashSet<Uuid>,
+        capability_changed: bool,
+    ) {
+        let state = RenderState {
+            expanded_subs: &self.expanded_subs,
+            testing_latency: &self.testing_latency,
+            testing_real_delay: &self.testing_real_delay,
+            real_delay_available: self.real_delay_settings.enabled
+                && self.backend_type.supports_real_delay(),
+            real_delay_capability: &self.real_delay_capability,
+            locked: self.load_error.is_some(),
+            active_node: self.active_node,
+            tun_active: self.tun_active,
+            egress_samples: &self.egress_samples,
+            verdicts: &self.verdicts,
+            testing_availability: &self.testing_availability,
+        };
+        for subscription in &self.subscriptions {
+            let changed = changed_sources.contains(&subscription.id);
+            if changed {
+                refresh_probe_labels(&self.node_widgets, subscription, &self.egress_samples);
+            }
+            if (changed || capability_changed)
+                && let Some(menu) = self.subscription_menus.get(&subscription.id)
+            {
+                menu.set_popover(Some(&build_subscription_popover(
+                    subscription,
+                    sender,
+                    &state,
+                )));
+            }
+        }
+    }
+
+    fn admit_probe(
+        &self,
+        id: Uuid,
+        kind: ProbeKind,
+        sender: &ComponentSender<Self>,
+    ) -> Option<ProbeJob> {
+        let job = self.probe_mailbox.lock().unwrap().admit(id, kind);
+        if job.is_none() {
+            let _ = sender.output(SubscriptionsOutput::Notice(
+                "Probe capacity reached. Try again after a running probe finishes.".to_string(),
+            ));
+        }
+        job
+    }
+
+    fn apply_probe_batch(
+        &mut self,
+        job: ProbeJob,
+        batch: &ProbeBatch,
+        sender: &ComponentSender<Self>,
+    ) {
+        let id = job.source;
+        if job.kind == ProbeKind::Latency {
+            self.testing_latency.remove(&id);
+            if let Some(sub) = self.subscriptions.iter_mut().find(|sub| sub.id == id) {
+                apply_latency_by_ids(sub, &batch.targets, &batch.report.results);
+            }
+            return;
+        }
+
+        let testing = match job.kind {
+            ProbeKind::Latency => unreachable!(),
+            ProbeKind::RealDelay => &mut self.testing_real_delay,
+            ProbeKind::Availability => &mut self.testing_availability,
+        };
+        if testing.get(&id).copied() != Some(job.generation()) {
+            return;
+        }
+        testing.remove(&id);
+        let report = &batch.report;
+        if let Some(sub) = self.subscriptions.iter_mut().find(|sub| sub.id == id) {
+            apply_real_delay_by_ids(sub, &batch.targets, &report.results);
+            for (idx, target) in current_probe_targets(sub, &batch.targets) {
+                let key = (id, target.node_id);
+                if let Some(sample) = report.egress.get(idx).and_then(Option::as_ref) {
+                    self.egress_samples.insert(key, sample.clone());
+                }
+                if job.kind == ProbeKind::Availability
+                    && let Some(map) = report.verdicts.get(idx).filter(|map| !map.is_empty())
+                {
+                    self.verdicts.insert(key, map.clone());
+                }
+            }
+            if job.kind == ProbeKind::Availability {
+                show_availability_dialog(sub, &self.verdicts, &self.egress_samples);
+            }
+        }
+        if job.kind == ProbeKind::RealDelay
+            && matches!(self.backend_type, BackendType::Xray | BackendType::V2ray)
+        {
+            if report.results.iter().any(Option::is_some) {
+                self.real_delay_capability = RealDelayCapability::Supported;
+            } else if let Some(reason) = report
+                .diagnostic
+                .as_ref()
+                .filter(|reason| reason.contains("ObservatoryService"))
+            {
+                self.real_delay_capability = RealDelayCapability::Unsupported {
+                    reason: reason.clone(),
+                };
+            }
+        }
+        if let Some(diagnostic) = &report.diagnostic {
+            let _ = sender.output(SubscriptionsOutput::Notice(diagnostic.clone()));
+        }
+    }
+
     /// Applies edits to the local list in submission order, then enqueues the
     /// same ordered transaction on the shared writer.
     fn apply_edits(
@@ -1692,7 +1686,7 @@ impl SubscriptionsPage {
             changed |= edit.apply(&mut self.subscriptions);
         }
         if changed {
-            self.submit_edits(sender, runtime, edits);
+            self.submit_edits(sender, runtime, edits, SubscriptionWrite::User);
         }
         changed
     }
@@ -1702,15 +1696,18 @@ impl SubscriptionsPage {
         sender: &ComponentSender<Self>,
         runtime: bool,
         edits: Vec<SubscriptionEdit>,
+        origin: SubscriptionWrite,
     ) {
         let revision = self.writes.submit();
-        let receipt = self
-            .store
-            .enqueue_update_subscriptions(move |subscriptions| {
-                for edit in edits {
-                    edit.apply(subscriptions);
-                }
-            });
+        let apply = move |subscriptions: &mut Vec<Subscription>| {
+            for edit in edits {
+                edit.apply(subscriptions);
+            }
+        };
+        let receipt = match origin {
+            SubscriptionWrite::User => self.store.enqueue_update_subscriptions(apply),
+            SubscriptionWrite::AutoRefresh => self.store.enqueue_refresh_subscriptions(apply),
+        };
         sender.oneshot_command(async move {
             let result = match receipt.await {
                 Ok(result) => result.map(|(_, committed)| committed),
