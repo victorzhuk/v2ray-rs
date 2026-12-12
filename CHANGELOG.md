@@ -11,7 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add or remove individual domains in Anti-DPI preferences. The filter matches names from either the inline list or the existing hostlist file.
 
 ### Fixed
+- Prevent a reopened Preferences dialog from overwriting an earlier save that was still in progress. A conflict restores the saved settings and prompts you to retry.
 - Request TCP keepalive after 30 idle seconds to help prevent dropped connections behind NATs and firewalls. Set the idle time in Network preferences or use zero to disable the override.
+- Restore the previous keepalive value after an invalid edit or failed save. Network preferences now display longer intervals set in the settings file.
+- Repair malformed inline domain lists in Preferences by confirming a replacement domain. The hostlist file and path stay unchanged.
 
 ## [0.22.1] - 2026-11-24
 

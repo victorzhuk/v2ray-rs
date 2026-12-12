@@ -311,6 +311,12 @@ authoritative store holding `Arc` snapshots of settings, subscriptions, manual
 nodes, routing rules, and latency data with a single serialized background
 writer thread.
 
+Each Preferences dialog tracks its last committed settings. The writer
+compares that snapshot to the latest settings before saving, including
+during quit and restart. Connection history always comes from the writer.
+If another dialog saved different preferences, the writer rejects the stale
+edit. The current dialog restores the saved values and offers a retry.
+
 `crates/ui/src/app/` splits `App` across `mod.rs` (state and update loop),
 `bootstrap.rs` (startup, recovery, tray wiring), `session_bridge.rs` (connect,
 failover, reconnect policy, and applying `SessionEvent::NodePins`),

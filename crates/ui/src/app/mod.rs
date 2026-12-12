@@ -61,7 +61,7 @@ use crate::subscriptions::{
     SubscriptionSourceInput, SubscriptionsMsg, SubscriptionsOutput, SubscriptionsPage,
 };
 use crate::wizard::OnboardingWizard;
-use crate::workspace::{WarmResult, WorkspaceStore};
+use crate::workspace::{SettingsBaseline, WarmResult, WorkspaceStore};
 
 mod bootstrap;
 mod config_regen;
@@ -194,6 +194,7 @@ struct PendingSettings {
     dialog_id: u64,
     revision: u64,
     settings: AppSettings,
+    baseline: SettingsBaseline,
 }
 
 /// A quit or restart whose barrier resolved while accepted settings edits were
@@ -219,7 +220,7 @@ pub enum AppMsg {
     /// Accepted preferences edit tagged with the dialog identity and its
     /// monotonic revision, so a failed write reconciles only when it is that
     /// dialog's latest accepted edit.
-    SettingsChanged(u64, u64, AppSettings),
+    SettingsChanged(u64, u64, AppSettings, SettingsBaseline),
     /// A queued settings transaction finished. Only a newer submission order
     /// may replace the applied snapshot.
     SettingsCommitted {
@@ -288,7 +289,7 @@ pub enum AppMsg {
     ApplyAndRestart,
     SwitchView(usize),
     ShowToast(String),
-    FlushSettings(u64, u64, AppSettings),
+    FlushSettings(u64, u64),
     AutoReconnect(u32),
     /// Route release finished; the flag reports whether routes and the
     /// recovery journal were cleared. A failed release keeps its journal.
@@ -765,15 +766,10 @@ impl App {
     fn begin_persistence_flush(&mut self, sender: &ComponentSender<Self>, kind: PersistenceKind) {
         let pending = self.take_pending_settings().map(|pending| {
             let seq = self.next_settings_seq();
-            let PendingSettings {
-                dialog_id,
-                revision,
-                settings,
-            } = pending;
-            let receipt = self.store.enqueue_update_settings(move |committed| {
-                *committed = keep_last_success(settings, committed);
-            });
-            (seq, dialog_id, revision, receipt)
+            let receipt = self
+                .store
+                .enqueue_preferences(pending.baseline, pending.settings);
+            (seq, pending.dialog_id, pending.revision, receipt)
         });
         // A routing draft staged behind an in-flight write would otherwise be
         // enqueued after this barrier and lost with the window. Queue it now,
@@ -808,7 +804,7 @@ impl App {
                 seq = Some(order);
                 dialog = Some((dialog_id, revision));
                 match receipt.await {
-                    Ok(Ok(((), settings))) => committed = Some(settings),
+                    Ok(Ok(settings)) => committed = Some(settings),
                     Ok(Err(err)) => error = Some(err.to_string()),
                     Err(_) => error = Some("workspace writer stopped".to_string()),
                 }
@@ -906,28 +902,37 @@ impl App {
         self.resume_persistence_flush(sender, kind);
     }
 
-    fn commit_settings(
-        &mut self,
-        dialog_id: u64,
-        revision: u64,
-        settings: AppSettings,
-        sender: &ComponentSender<Self>,
-    ) {
+    fn reconcile_rejected_edit(&self, dialog: Option<(u64, u64)>) {
+        if let Some((dialog_id, revision)) = dialog
+            && self.preferences_dialog_id == dialog_id
+            && let Some(prefs) = &self.preferences_dialog
+        {
+            // The writer may already have published a newer snapshot whose
+            // receipt is still queued in the GTK event loop.
+            let current = self.store.settings_snapshot().ok();
+            prefs.reconcile_settings_if_current(
+                current.as_deref().unwrap_or(&self.settings),
+                revision,
+            );
+        }
+    }
+
+    fn commit_settings(&mut self, pending: PendingSettings, sender: &ComponentSender<Self>) {
         let seq = self.next_settings_seq();
         self.settings_writes_in_flight.insert(seq);
-        let receipt = self.store.enqueue_update_settings(move |committed| {
-            *committed = keep_last_success(settings, committed);
-        });
+        let receipt = self
+            .store
+            .enqueue_preferences(pending.baseline, pending.settings);
         let s = sender.input_sender().clone();
         glib::spawn_future_local(async move {
             let result = match receipt.await {
-                Ok(Ok(((), settings))) => Ok(settings),
+                Ok(Ok(settings)) => Ok(settings),
                 Ok(Err(err)) => Err(err.to_string()),
                 Err(_) => Err("workspace writer stopped".to_string()),
             };
             s.emit(AppMsg::SettingsCommitted {
                 seq,
-                dialog: Some((dialog_id, revision)),
+                dialog: Some((pending.dialog_id, pending.revision)),
                 result,
             });
         });
@@ -940,12 +945,7 @@ impl App {
             return;
         }
         if let Some(pending) = self.take_pending_settings() {
-            self.commit_settings(
-                pending.dialog_id,
-                pending.revision,
-                pending.settings,
-                sender,
-            );
+            self.commit_settings(pending, sender);
         }
     }
 
@@ -1935,25 +1935,29 @@ impl SimpleComponent for App {
                     self.show_toast(&onboarding_persist_error_message(&err));
                 }
             },
-            AppMsg::SettingsChanged(dialog_id, revision, settings) => {
+            AppMsg::SettingsChanged(dialog_id, revision, settings, baseline) => {
                 if let Some(id) = self.settings_debounce.take() {
                     id.remove();
                 }
                 self.pending_settings = Some(PendingSettings {
                     dialog_id,
                     revision,
-                    settings: settings.clone(),
+                    settings,
+                    baseline,
                 });
                 let s = sender.clone();
                 self.settings_debounce = Some(glib::timeout_add_local_once(
                     std::time::Duration::from_millis(300),
-                    move || s.input(AppMsg::FlushSettings(dialog_id, revision, settings)),
+                    move || s.input(AppMsg::FlushSettings(dialog_id, revision)),
                 ));
             }
-            AppMsg::FlushSettings(dialog_id, revision, settings) => {
-                self.settings_debounce = None;
-                self.pending_settings = None;
-                self.commit_settings(dialog_id, revision, settings, &sender);
+            AppMsg::FlushSettings(dialog_id, revision) => {
+                if let Some(pending) = self.pending_settings.take_if(|pending| {
+                    (pending.dialog_id, pending.revision) == (dialog_id, revision)
+                }) {
+                    self.settings_debounce = None;
+                    self.commit_settings(pending, &sender);
+                }
             }
             AppMsg::SettingsCommitted {
                 seq,
@@ -1986,16 +1990,7 @@ impl SimpleComponent for App {
                         if !reported_by_flush {
                             self.show_toast(&format!("Failed to save settings: {err}"));
                         }
-                        // The dialog shows the last committed snapshot again
-                        // only when the rejected write is that same dialog's
-                        // latest accepted edit. A closed or reopened dialog has
-                        // a new identity, so a stale rollback never touches it.
-                        if let Some((dialog_id, revision)) = dialog
-                            && self.preferences_dialog_id == dialog_id
-                            && let Some(prefs) = &self.preferences_dialog
-                        {
-                            prefs.reconcile_settings_if_current(&self.settings, revision);
-                        }
+                        self.reconcile_rejected_edit(dialog);
                     }
                 }
                 self.resume_deferred_flush(&sender);
@@ -2062,12 +2057,7 @@ impl SimpleComponent for App {
                 }
                 if let Some(error) = error {
                     self.note_settings_failed(seq.unwrap_or(self.settings_seq), &error);
-                    if let Some((dialog_id, revision)) = dialog
-                        && self.preferences_dialog_id == dialog_id
-                        && let Some(prefs) = &self.preferences_dialog
-                    {
-                        prefs.reconcile_settings_if_current(&self.settings, revision);
-                    }
+                    self.reconcile_rejected_edit(dialog);
                     self.report_unsaved_settings(&error);
                     return;
                 }
@@ -2806,8 +2796,13 @@ impl SimpleComponent for App {
                     &window,
                     &self.store,
                     &settings,
-                    move |revision, new_settings| {
-                        s.emit(AppMsg::SettingsChanged(dialog_id, revision, new_settings));
+                    move |revision, new_settings, baseline| {
+                        s.emit(AppMsg::SettingsChanged(
+                            dialog_id,
+                            revision,
+                            new_settings,
+                            baseline,
+                        ));
                     },
                     move |rules| {
                         s1.emit(AppMsg::RoutingChanged(rules));
@@ -3063,6 +3058,7 @@ mod lifecycle_recovery;
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+    use crate::workspace::keep_last_success;
     use v2ray_rs_core::models::{
         AntiDpiConfig, AutoResolveStrategy, BackendType, DnsConfig, ProxyNode, SubscriptionNode,
         TransportSettings, TunConfig, VlessConfig,

@@ -126,6 +126,14 @@ Custom preset filenames SHALL append a fixed cross-release deterministic 64-bit 
 - **WHEN** the user edits a setting and closes Preferences or quits within the 300 ms debounce window
 - **THEN** the pending `AppSettings` state SHALL be written to `settings.toml` before close or exit completes
 
+### Requirement: Reopened Preferences preserve concurrent saves
+The settings writer SHALL compare each dialog's last committed preferences with current settings before writing, including on quit and restart. It SHALL preserve the latest connection history independently of dialog edits.
+
+#### Scenario: An earlier dialog finishes saving after Preferences reopens
+- **WHEN** a second dialog edits a stale snapshot and the first dialog's write succeeds
+- **THEN** the writer SHALL preserve the earlier commit, report a conflict, and restore the latest saved settings for the current edit
+- **AND** retrying the second edit SHALL persist both changes
+
 ### Requirement: Pasted subscription blobs write atomically with owner-only permissions
 When saving pasted subscription or configuration-bundle content under `subscription_blobs/`, the system SHALL create and write the file atomically with owner-only `0600` permissions from file creation rather than writing with default umask permissions before changing mode.
 

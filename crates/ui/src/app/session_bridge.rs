@@ -244,14 +244,6 @@ pub(super) fn consume_terminal_direct_state(
     }
 }
 
-/// A settings flush from the preferences dialog carries a copy taken when the
-/// dialog opened; a connection may have refreshed `last_success` since, so the
-/// stale copy must not overwrite the app's current record.
-pub(super) fn keep_last_success(mut incoming: AppSettings, current: &AppSettings) -> AppSettings {
-    incoming.last_success = current.last_success.clone();
-    incoming
-}
-
 /// Only a backend that became ready counts as a success; `Starting` and
 /// `Stopping` relays carry metadata for display alone.
 pub(super) fn records_last_success(

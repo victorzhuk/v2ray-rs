@@ -1023,6 +1023,120 @@ esac\nexit 0"
     );
 }
 
+fn keepalive_row(dialog: &adw::PreferencesDialog) -> adw::SpinRow {
+    let row = find_preferences_row(dialog.upcast_ref(), "TCP keepalive idle (seconds)")
+        .expect("keepalive preference row")
+        .downcast::<adw::SpinRow>()
+        .expect("keepalive spin row");
+    let page = row
+        .ancestor(adw::PreferencesPage::static_type())
+        .and_downcast::<adw::PreferencesPage>()
+        .expect("Network preferences page");
+    dialog.set_visible_page(&page);
+    row
+}
+
+#[test]
+fn rejected_keepalive_save_restores_network_row_and_allows_retry() {
+    with_app(
+        working_helper(),
+        |fixture, controller, window, _snapshot, _store| {
+            let committed = load_settings(&fixture.paths).unwrap().tcp_keepalive_secs;
+            controller.sender().emit(AppMsg::OpenPreferences(None));
+            assert!(pump_until(STEP, || preferences_dialog(window).is_some()));
+            let dialog = preferences_dialog(window).expect("preferences dialog");
+            let row = keepalive_row(&dialog);
+            assert_eq!(row.value(), f64::from(committed));
+
+            block_settings_writes(&fixture.paths);
+            row.set_text("60");
+            row.update();
+            assert_eq!(row.value(), 60.0);
+            assert!(
+                pump_until(STEP, || !failure_toasts(window).is_empty()),
+                "the failed keepalive save was not reported"
+            );
+            assert_eq!(row.value(), f64::from(committed));
+
+            std::fs::remove_dir(fixture.paths.settings_path()).unwrap();
+            row.set_text("60");
+            row.update();
+            assert!(
+                pump_until(STEP, || {
+                    load_settings(&fixture.paths)
+                        .is_ok_and(|settings| settings.tcp_keepalive_secs == 60)
+                }),
+                "retrying the same keepalive value did not persist it"
+            );
+            dialog.close();
+            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+            quit_app(window);
+        },
+    );
+}
+
+#[test]
+fn stale_reopened_preferences_preserve_the_first_save_and_allow_retry() {
+    with_app(
+        working_helper(),
+        |fixture, controller, window, _snapshot, store| {
+            struct ReleaseLatch<'a>(&'a crate::workspace::WriterLatch);
+
+            impl Drop for ReleaseLatch<'_> {
+                fn drop(&mut self) {
+                    self.0.release();
+                }
+            }
+
+            let committed = load_settings(&fixture.paths).unwrap().tcp_keepalive_secs;
+            let first = open_anti_dpi(controller, window);
+            let latch = store.test_writer_latch();
+            latch.arm();
+            let release = ReleaseLatch(latch);
+            first.set_active(false);
+            assert!(pump_until(STEP, || latch.is_parked()));
+            preferences_dialog(window).expect("first dialog").close();
+            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+
+            let reopened = open_anti_dpi(controller, window);
+            assert!(reopened.is_active());
+            let dialog = preferences_dialog(window).expect("reopened dialog");
+            let keepalive = keepalive_row(&dialog);
+            assert_eq!(keepalive.value(), f64::from(committed));
+            keepalive.set_text("60");
+            keepalive.update();
+            assert_eq!(keepalive.value(), 60.0);
+            drop(release);
+
+            assert!(
+                pump_until(STEP, || {
+                    failure_toasts(window)
+                        .iter()
+                        .any(|toast| toast.contains("Settings changed"))
+                }),
+                "reopened dialog did not report the save conflict"
+            );
+            let saved = load_settings(&fixture.paths).unwrap();
+            assert!(!saved.antidpi.enabled);
+            assert_eq!(saved.tcp_keepalive_secs, committed);
+            assert!(!reopened.is_active());
+            assert_eq!(keepalive.value(), f64::from(committed));
+
+            keepalive.set_text("60");
+            keepalive.update();
+            assert!(
+                pump_until(STEP, || load_settings(&fixture.paths).is_ok_and(
+                    |settings| !settings.antidpi.enabled && settings.tcp_keepalive_secs == 60
+                )),
+                "retry did not preserve the first edit alongside keepalive"
+            );
+            dialog.close();
+            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+            quit_app(window);
+        },
+    );
+}
+
 #[test]
 fn held_save_failure_during_quit_reports_unsaved_edits_and_keeps_the_window() {
     with_app(

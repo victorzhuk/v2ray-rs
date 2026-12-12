@@ -7,7 +7,7 @@ use v2ray_rs_core::backend::{DetectedBackend, backend_name};
 use v2ray_rs_core::models::{AppSettings, RoutingRuleSet};
 
 use crate::i18n::tr;
-use crate::workspace::WorkspaceStore;
+use crate::workspace::{SettingsBaseline, WorkspaceStore};
 
 mod antidpi;
 mod dns;
@@ -41,6 +41,7 @@ pub(crate) type RoutingObservers = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 pub struct PreferencesHandle {
     pub dialog: adw::PreferencesDialog,
     settings_state: Rc<RefCell<AppSettings>>,
+    baseline: SettingsBaseline,
     /// Strong owner of the pages' observers: the settings callback holds only
     /// a weak reference, so dropping the handle releases every page.
     settings_observers: SettingsObservers,
@@ -59,6 +60,7 @@ impl PreferencesHandle {
         if !rejected_write_reconciles(self.settings_revision.get(), rejected) {
             return false;
         }
+        self.baseline.restore(committed);
         reconcile_settings(&self.settings_state, &self.settings_observers, committed);
         true
     }
@@ -86,7 +88,7 @@ pub fn show_preferences(
     parent: &adw::ApplicationWindow,
     store: &WorkspaceStore,
     settings: &AppSettings,
-    on_settings_changed: impl Fn(u64, AppSettings) + 'static,
+    on_settings_changed: impl Fn(u64, AppSettings, SettingsBaseline) + 'static,
     on_routing_changed: impl Fn(RoutingRuleSet) + 'static,
     on_routing_reset: impl Fn(RoutingRuleSet) + 'static,
     on_toast: impl Fn(&str) + 'static,
@@ -106,7 +108,11 @@ pub fn show_preferences(
             .map(|rules| (**rules).clone())
             .unwrap_or_default(),
     ));
-    let on_settings_changed = Rc::new(on_settings_changed);
+    let baseline = SettingsBaseline::new(settings);
+    let edit_base = baseline.clone();
+    let on_settings_changed = Rc::new(move |revision, settings| {
+        on_settings_changed(revision, settings, edit_base.clone());
+    });
     let settings_cb = settings_commit_callback(
         on_settings_changed,
         settings_revision.clone(),
@@ -179,6 +185,7 @@ pub fn show_preferences(
     PreferencesHandle {
         dialog,
         settings_state,
+        baseline,
         settings_observers,
         nodes_observers,
         routing_editor,

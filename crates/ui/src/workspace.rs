@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use tokio::sync::oneshot;
 use v2ray_rs_core::models::{AppSettings, ManualNode, RoutingRuleSet, Subscription};
@@ -22,6 +22,26 @@ type ReplyFn<T> = dyn FnOnce(TransactionResult<T>) + Send;
 /// outer error only appears when the writer thread stopped without answering,
 /// for example after a panic.
 pub type PersistenceReceipt<T> = oneshot::Receiver<TransactionResult<T>>;
+
+/// One dialog's committed settings. Only a successful write or a visible
+/// reconciliation advances this baseline. Never hold the lock over disk I/O.
+#[derive(Clone, Debug)]
+pub struct SettingsBaseline(Arc<Mutex<AppSettings>>);
+
+impl SettingsBaseline {
+    pub(crate) fn new(settings: &AppSettings) -> Self {
+        Self(Arc::new(Mutex::new(settings.clone())))
+    }
+
+    pub(crate) fn restore(&self, settings: &AppSettings) {
+        *self.0.lock().unwrap() = settings.clone();
+    }
+}
+
+pub(crate) fn keep_last_success(mut incoming: AppSettings, current: &AppSettings) -> AppSettings {
+    incoming.last_success = current.last_success.clone();
+    incoming
+}
 
 fn writer_stopped() -> PersistenceError {
     PersistenceError::CorruptConfig("workspace writer stopped".into())
@@ -733,6 +753,26 @@ impl WorkspaceStore {
         self.writer.enqueue(save_settings_job(settings))
     }
 
+    pub(crate) fn enqueue_preferences(
+        &self,
+        baseline: SettingsBaseline,
+        settings: AppSettings,
+    ) -> PersistenceReceipt<Arc<AppSettings>> {
+        self.writer.enqueue(move |paths, snapshot| {
+            let current = committed_settings(snapshot, paths)?;
+            let expected = baseline.0.lock().unwrap().clone();
+            if keep_last_success(expected, &current) != *current {
+                return Err(PersistenceError::InvalidSettings(
+                    "Settings changed in another dialog. Review the saved values and retry.".into(),
+                ));
+            }
+            let committed =
+                save_settings_job(keep_last_success(settings, &current))(paths, snapshot)?;
+            baseline.restore(&committed);
+            Ok(committed)
+        })
+    }
+
     /// Mutates the latest committed settings inside the writer transaction.
     /// The closure must not call queue-submitting store methods: it already
     /// runs on the writer thread.
@@ -921,6 +961,35 @@ mod tests {
         let third = store.settings_snapshot().unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
         assert_eq!(third.http_port, 2091);
+    }
+
+    #[test]
+    fn queued_edits_from_one_dialog_preserve_intervening_connection_history() {
+        use v2ray_rs_core::models::{ConnectionNodeRef, LastSuccessMetadata};
+
+        let (_tmp, store) = store();
+        let mut settings = store.load_settings().unwrap();
+        let baseline = SettingsBaseline::new(&settings);
+        settings.tcp_keepalive_secs = 900;
+        let first = store.enqueue_preferences(baseline.clone(), settings.clone());
+        let history = LastSuccessMetadata {
+            node_ref: ConnectionNodeRef::Manual {
+                node_id: Uuid::new_v4(),
+            },
+            connected_at: chrono::Utc::now(),
+        };
+        let latest = history.clone();
+        let connected =
+            store.enqueue_update_settings(move |current| current.last_success = Some(latest));
+        settings.antidpi.domains = vec!["example.org".into()];
+        let second = store.enqueue_preferences(baseline, settings.clone());
+
+        let saved = commit(second);
+        commit(first);
+        commit(connected);
+        settings.last_success = Some(history);
+        assert_eq!(*saved, settings);
+        assert_eq!(store.load_settings().unwrap(), settings);
     }
 
     #[test]
