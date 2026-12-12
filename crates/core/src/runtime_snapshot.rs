@@ -23,6 +23,7 @@ pub struct RuntimeConfigSnapshot {
     pub antidpi: AntiDpiConfig,
     pub idle_timeout_secs: u32,
     pub ws_heartbeat_secs: u32,
+    pub tcp_keepalive_secs: u32,
     pub logging: LoggingSettings,
     pub timestamp: i64,
 }
@@ -51,6 +52,7 @@ impl RuntimeConfigSnapshot {
             || self.antidpi != settings.antidpi
             || self.idle_timeout_secs != settings.idle_timeout_secs
             || self.ws_heartbeat_secs != settings.ws_heartbeat_secs
+            || self.tcp_keepalive_secs != settings.tcp_keepalive_secs
             || self.logging != settings.logging
     }
 
@@ -68,6 +70,7 @@ impl RuntimeConfigSnapshot {
         settings.antidpi = self.antidpi.clone();
         settings.idle_timeout_secs = self.idle_timeout_secs;
         settings.ws_heartbeat_secs = self.ws_heartbeat_secs;
+        settings.tcp_keepalive_secs = self.tcp_keepalive_secs;
         settings.logging = self.logging;
     }
 
@@ -111,6 +114,7 @@ mod tests {
             antidpi: AntiDpiConfig::default(),
             idle_timeout_secs: AppSettings::default().idle_timeout_secs,
             ws_heartbeat_secs: 0,
+            tcp_keepalive_secs: AppSettings::default().tcp_keepalive_secs,
             logging: LoggingSettings::default(),
             timestamp: 1234567890,
         }
@@ -205,6 +209,7 @@ mod tests {
             antidpi: AntiDpiConfig::default(),
             idle_timeout_secs: AppSettings::default().idle_timeout_secs,
             ws_heartbeat_secs: 0,
+            tcp_keepalive_secs: AppSettings::default().tcp_keepalive_secs,
             logging: LoggingSettings::default(),
             timestamp: 1234567890,
         };
@@ -317,6 +322,7 @@ mod tests {
             antidpi: AntiDpiConfig::default(),
             idle_timeout_secs: AppSettings::default().idle_timeout_secs,
             ws_heartbeat_secs: 0,
+            tcp_keepalive_secs: AppSettings::default().tcp_keepalive_secs,
             logging: LoggingSettings::default(),
             timestamp: 1234567890,
         };
@@ -391,6 +397,7 @@ mod tests {
             antidpi: AntiDpiConfig::default(),
             idle_timeout_secs: AppSettings::default().idle_timeout_secs,
             ws_heartbeat_secs: 0,
+            tcp_keepalive_secs: AppSettings::default().tcp_keepalive_secs,
             logging: LoggingSettings::default(),
             timestamp: 1234567890,
         };
@@ -506,6 +513,28 @@ mod tests {
 
         settings.ws_heartbeat_secs = 15;
         assert!(snapshot.diverges_from(&settings, &RoutingRuleSet::new(), &[], &[]));
+    }
+
+    #[test]
+    fn test_runtime_config_snapshot_detects_and_restores_tcp_keepalive_changes() {
+        let snapshot = make_snapshot(BackendType::Xray, "/usr/bin/xray");
+        let mut settings = AppSettings {
+            backend: crate::models::BackendConfig {
+                backend_type: BackendType::Xray,
+                binary_path: Some(PathBuf::from("/usr/bin/xray")),
+                ..crate::models::BackendConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        let rules = RoutingRuleSet::new();
+        assert!(!snapshot.diverges_from(&settings, &rules, &[], &[]));
+
+        settings.tcp_keepalive_secs = 0;
+        assert!(snapshot.diverges_from(&settings, &rules, &[], &[]));
+
+        snapshot.restore_settings(&mut settings);
+        assert_eq!(settings.tcp_keepalive_secs, snapshot.tcp_keepalive_secs);
+        assert!(!snapshot.diverges_from(&settings, &rules, &[], &[]));
     }
 
     #[test]

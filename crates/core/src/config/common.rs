@@ -1,5 +1,9 @@
 use crate::models::ProxyNode;
 
+pub(super) fn tcp_keepalive_interval(secs: u32) -> Option<u32> {
+    (secs > 0).then(|| (secs / 3).clamp(5, 30).min(secs))
+}
+
 pub(crate) fn skipped_derived_warning(tag: &str, skipped: usize) -> Option<String> {
     (skipped > 0).then(|| {
         format!("DNS: no server tagged '{tag}' - skipping {skipped} auto-derived domain entries")

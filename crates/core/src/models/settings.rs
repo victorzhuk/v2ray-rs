@@ -209,6 +209,8 @@ pub struct AppSettings {
     /// so it holds middleboxes open but does not feed the far end's idle timer.
     #[serde(default)]
     pub ws_heartbeat_secs: u32,
+    #[serde(default = "default_tcp_keepalive_secs")]
+    pub tcp_keepalive_secs: u32,
     #[serde(default, deserialize_with = "deserialize_auto_resolve_strategy")]
     pub auto_resolve_strategy: AutoResolveStrategy,
     #[serde(default)]
@@ -241,6 +243,10 @@ pub fn default_listen_address() -> String {
 
 pub fn default_idle_timeout_secs() -> u32 {
     600
+}
+
+fn default_tcp_keepalive_secs() -> u32 {
+    30
 }
 
 impl AppSettings {
@@ -329,6 +335,7 @@ impl Default for AppSettings {
             listen_address: default_listen_address(),
             idle_timeout_secs: default_idle_timeout_secs(),
             ws_heartbeat_secs: 0,
+            tcp_keepalive_secs: default_tcp_keepalive_secs(),
             auto_resolve_strategy: AutoResolveStrategy::default(),
             last_success: None,
             auto_update_subscriptions: true,
@@ -399,6 +406,28 @@ mod tests {
         let toml_str = toml::to_string(&settings).unwrap();
         let deserialized: AppSettings = toml::from_str(&toml_str).unwrap();
         assert_eq!(settings, deserialized);
+    }
+
+    #[test]
+    fn test_legacy_settings_toml_missing_tcp_keepalive_defaults_to_30() {
+        let mut settings = toml::Table::try_from(AppSettings::default()).unwrap();
+        assert!(settings.remove("tcp_keepalive_secs").is_some());
+
+        let deserialized: AppSettings = toml::from_str(&settings.to_string()).unwrap();
+        assert_eq!(deserialized.tcp_keepalive_secs, 30);
+    }
+
+    #[test]
+    fn test_tcp_keepalive_settings_toml_roundtrip() {
+        for secs in [0, 45] {
+            let settings = AppSettings {
+                tcp_keepalive_secs: secs,
+                ..AppSettings::default()
+            };
+            let serialized = toml::to_string(&settings).unwrap();
+            let deserialized: AppSettings = toml::from_str(&serialized).unwrap();
+            assert_eq!(deserialized.tcp_keepalive_secs, secs);
+        }
     }
 
     #[test]

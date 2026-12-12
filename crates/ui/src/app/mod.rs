@@ -1305,6 +1305,7 @@ impl App {
             antidpi: self.settings.antidpi.clone(),
             idle_timeout_secs: self.settings.idle_timeout_secs,
             ws_heartbeat_secs: self.settings.ws_heartbeat_secs,
+            tcp_keepalive_secs: self.settings.tcp_keepalive_secs,
             logging: self.settings.logging,
             timestamp: chrono::Utc::now().timestamp(),
         });
@@ -3220,6 +3221,7 @@ mod tests {
             antidpi: AntiDpiConfig::default(),
             idle_timeout_secs: 300,
             ws_heartbeat_secs: 30,
+            tcp_keepalive_secs: 30,
             logging: Default::default(),
             timestamp: 0,
         }

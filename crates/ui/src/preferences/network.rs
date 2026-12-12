@@ -169,6 +169,8 @@ pub(super) fn build_network_page(
         .build();
     ports_group.add(&ws_heartbeat_row);
 
+    ports_group.add(&build_tcp_keepalive_row(state, cb));
+
     let listen_address_row = adw::EntryRow::builder()
         .title("Listen address")
         .text(s.listen_address.as_str())
@@ -768,6 +770,31 @@ pub(super) fn build_network_page(
     page
 }
 
+fn build_tcp_keepalive_row(
+    state: &Rc<RefCell<AppSettings>>,
+    cb: &SettingsCallback,
+) -> adw::SpinRow {
+    let row = adw::SpinRow::builder()
+        .title("TCP keepalive idle (seconds)")
+        .subtitle("0 disables custom keepalive. Helps keep idle TCP connections open across NATs and firewalls")
+        .adjustment(&gtk::Adjustment::new(
+            state.borrow().tcp_keepalive_secs as f64,
+            0.0,
+            600.0,
+            5.0,
+            0.0,
+            0.0,
+        ))
+        .build();
+    let state = state.clone();
+    let cb = cb.clone();
+    row.connect_value_notify(move |row| {
+        state.borrow_mut().tcp_keepalive_secs = row.value() as u32;
+        emit(&state, &cb);
+    });
+    row
+}
+
 fn is_loopback_listen_address(addr: &str) -> bool {
     matches!(addr, "127.0.0.1" | "::1")
 }
@@ -843,6 +870,41 @@ fn real_delay_preset_url(index: u32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_keepalive_spin_row_saves_new_value_on_each_backend() {
+        crate::gtk_test::run(|| {
+            for backend_type in [BackendType::V2ray, BackendType::Xray, BackendType::SingBox] {
+                let state = Rc::new(RefCell::new(AppSettings {
+                    backend: BackendConfig {
+                        backend_type,
+                        ..BackendConfig::default()
+                    },
+                    tcp_keepalive_secs: 45,
+                    ..AppSettings::default()
+                }));
+                let saved = Rc::new(RefCell::new(Vec::new()));
+                let saved_values = saved.clone();
+                let cb: SettingsCallback = Rc::new(move |settings| {
+                    saved_values.borrow_mut().push(settings.tcp_keepalive_secs)
+                });
+
+                let row = build_tcp_keepalive_row(&state, &cb);
+                assert!(row.is_sensitive(), "{backend_type}");
+                assert_eq!(row.title(), "TCP keepalive idle (seconds)");
+                assert!(row.subtitle().unwrap().contains("0 disables"));
+                assert_eq!(row.value(), 45.0);
+                assert_eq!(row.adjustment().lower(), 0.0);
+                assert_eq!(row.adjustment().upper(), 600.0);
+                assert_eq!(row.adjustment().step_increment(), 5.0);
+
+                row.set_value(0.0);
+                row.set_value(60.0);
+                assert_eq!(state.borrow().tcp_keepalive_secs, 60);
+                assert_eq!(*saved.borrow(), vec![0, 60]);
+            }
+        });
+    }
 
     #[test]
     fn proxy_ports_reject_zero_and_equal_ports() {

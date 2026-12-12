@@ -139,7 +139,26 @@ pub(crate) fn generate_v2ray_family_config(
         harden_tun_outbounds(&mut config, settings);
     }
 
+    apply_tcp_keepalive(&mut config, settings.tcp_keepalive_secs);
+
     config
+}
+
+fn apply_tcp_keepalive(config: &mut Value, secs: u32) {
+    let Some(interval) = super::common::tcp_keepalive_interval(secs) else {
+        return;
+    };
+    let Some(outbounds) = config["outbounds"].as_array_mut() else {
+        return;
+    };
+    for outbound in outbounds {
+        if outbound["protocol"] == "blackhole" || outbound["protocol"] == "dns" {
+            continue;
+        }
+        let sockopt = &mut outbound["streamSettings"]["sockopt"];
+        sockopt["tcpKeepAliveIdle"] = json!(secs);
+        sockopt["tcpKeepAliveInterval"] = json!(interval);
+    }
 }
 
 fn has_direct_dns_server(dns: &Value) -> bool {

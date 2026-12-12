@@ -26,3 +26,10 @@ The Network preferences page SHALL enable the apply button on the listen-address
 #### Scenario: Colliding SOCKS and HTTP ports are rejected inline
 - **WHEN** the user sets the HTTP proxy port equal to the SOCKS5 proxy port
 - **THEN** the page SHALL mark the port row invalid with an inline error and SHALL NOT persist the colliding port
+
+### Requirement: Outbound TCP keepalive preference control
+The Network preferences page SHALL expose a `TCP keepalive idle (seconds)` spin control (`0` to `600`, step `5`) active across all backends. Its subtitle SHALL explain that `0` disables keepalive and that it keeps idle outbound sockets open across NATs and firewalls.
+
+#### Scenario: Control is sensitive across all backends
+- **WHEN** the user opens the Network preferences page with `xray`, `v2ray`, or `sing-box` selected
+- **THEN** the `TCP keepalive idle (seconds)` spin row SHALL be sensitive, initialized to `tcp_keepalive_secs`, and its subtitle SHALL state that `0` disables it

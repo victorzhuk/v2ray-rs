@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Request TCP keepalive after 30 idle seconds to help prevent dropped connections behind NATs and firewalls. Set the idle time in Network preferences or use zero to disable the override.
+
 ## [0.22.1] - 2026-11-24
 
 ### Changed

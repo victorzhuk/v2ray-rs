@@ -109,6 +109,15 @@ fn generated_xray_configs_pass_xray_test() {
     let mut cases: Vec<(&str, AppSettings)> = Vec::new();
 
     cases.push(("plain", AppSettings::default()));
+    for (name, tcp_keepalive_secs) in [("keepalive-custom", 45), ("keepalive-disabled", 0)] {
+        cases.push((
+            name,
+            AppSettings {
+                tcp_keepalive_secs,
+                ..Default::default()
+            },
+        ));
+    }
 
     let mut tun_only = AppSettings::default();
     tun_only.tun.enabled = true;

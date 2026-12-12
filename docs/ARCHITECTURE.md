@@ -576,6 +576,16 @@ lookup: it is armed only when every hostname node has an override xray can
 answer with, and the `TunRuntime` is built from the same effective settings the
 config was generated from.
 
+### Outbound TCP keepalive
+
+The Network page saves `tcp_keepalive_secs` for the next connection. The
+default requests probes after 30 seconds of inactivity with a 10-second
+retry interval. The generators apply these values to proxy, detour and
+direct outbounds with or without TUN. Real Delay probes use separate configs.
+Zero omits the socket options on xray and v2ray and explicitly disables
+keepalive on sing-box. TCP probes can preserve idle NAT mappings. They
+cannot reset the remote proxy's application-level idle timer.
+
 ### Relocating the helper off a `nosuid` mount
 
 An AppImage's squashfs is mounted `nosuid` by the kernel and its mount point

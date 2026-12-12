@@ -119,3 +119,95 @@ pub fn generator_for(backend: BackendType) -> Box<dyn ConfigGenerator> {
         BackendType::SingBox => Box::new(SingboxGenerator),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::SubscriptionNode;
+    use test_fixtures::fixtures::{ss_node, vmess_node};
+
+    #[test]
+    fn v2ray_family_keepalive_applies_to_dialing_outbounds() {
+        let primary = ss_node();
+        let detours = [vmess_node()];
+        let nodes = ResolvedNodeSet::new(&primary, &detours);
+
+        for (backend, tun, idle, interval, protocols) in [
+            (BackendType::V2ray, false, 60, 20, 4),
+            (BackendType::V2ray, true, 10, 5, 4),
+            (BackendType::V2ray, false, 0, 0, 4),
+            (BackendType::Xray, false, 30, 10, 4),
+            (BackendType::Xray, true, 30, 10, 5),
+            (BackendType::Xray, false, 0, 0, 4),
+            (BackendType::Xray, true, 0, 0, 5),
+        ] {
+            let mut settings = AppSettings {
+                tcp_keepalive_secs: idle,
+                ..Default::default()
+            };
+            settings.tun.enabled = tun;
+            let config = generator_for(backend)
+                .generate(&nodes, &[], &settings)
+                .unwrap();
+            let outbounds = config["outbounds"].as_array().unwrap();
+            assert_eq!(outbounds.len(), protocols);
+            assert_eq!(outbounds[0]["protocol"], "shadowsocks");
+            assert_eq!(outbounds[1]["protocol"], "vmess");
+            assert_eq!(outbounds[2]["protocol"], "freedom");
+            assert_eq!(outbounds[3]["protocol"], "blackhole");
+            let xray_tun = backend == BackendType::Xray && tun;
+            if xray_tun {
+                assert_eq!(outbounds[4]["protocol"], "dns");
+            }
+            for (index, outbound) in outbounds.iter().enumerate() {
+                let sockopt = &outbound["streamSettings"]["sockopt"];
+                if index >= 3 {
+                    assert!(sockopt.is_null(), "{outbound}");
+                    continue;
+                }
+                if idle == 0 {
+                    assert!(sockopt.get("tcpKeepAliveIdle").is_none());
+                    assert!(sockopt.get("tcpKeepAliveInterval").is_none());
+                } else {
+                    assert_eq!(sockopt["tcpKeepAliveIdle"], idle, "{outbound}");
+                    assert_eq!(sockopt["tcpKeepAliveInterval"], interval, "{outbound}");
+                }
+                if xray_tun {
+                    assert_eq!(sockopt["mark"], XRAY_TUN_FWMARK);
+                    assert_eq!(sockopt["domainStrategy"], "UseIPv4");
+                } else {
+                    assert!(sockopt.get("mark").is_none());
+                    assert!(sockopt.get("domainStrategy").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn probe_configs_omit_outbound_keepalive() {
+        let node = SubscriptionNode::new(ss_node());
+        for backend in [BackendType::V2ray, BackendType::Xray, BackendType::SingBox] {
+            let config = probe_generator_for(backend).unwrap().generate(
+                &[&node],
+                16_000,
+                "https://example.com/",
+                1_000,
+                &[16_001],
+            );
+            let outbounds = config["outbounds"].as_array().unwrap();
+            assert!(
+                outbounds
+                    .iter()
+                    .any(|outbound| outbound["tag"] == probe_tag(0))
+            );
+            for outbound in outbounds {
+                let sockopt = &outbound["streamSettings"]["sockopt"];
+                assert!(sockopt.get("tcpKeepAliveIdle").is_none());
+                assert!(sockopt.get("tcpKeepAliveInterval").is_none());
+                assert!(outbound.get("tcp_keep_alive").is_none());
+                assert!(outbound.get("tcp_keep_alive_interval").is_none());
+                assert!(outbound.get("disable_tcp_keep_alive").is_none());
+            }
+        }
+    }
+}

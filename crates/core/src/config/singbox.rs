@@ -284,6 +284,19 @@ fn build_outbounds(nodes: &[ProxyNode], settings: &AppSettings) -> Result<Value,
         "type": "direct",
         "tag": "direct",
     }));
+    let secs = settings.tcp_keepalive_secs;
+    if let Some(interval) = super::common::tcp_keepalive_interval(secs) {
+        let idle = json!(format!("{secs}s"));
+        let interval = json!(format!("{interval}s"));
+        for outbound in &mut outbounds {
+            outbound["tcp_keep_alive"] = idle.clone();
+            outbound["tcp_keep_alive_interval"] = interval.clone();
+        }
+    } else {
+        for outbound in &mut outbounds {
+            outbound["disable_tcp_keep_alive"] = json!(true);
+        }
+    }
     outbounds.push(json!({
         "type": "block",
         "tag": "block",
@@ -1142,6 +1155,42 @@ mod tests {
     use super::*;
     use crate::config::test_fixtures::fixtures::*;
     use crate::models::*;
+
+    #[test]
+    fn singbox_keepalive_applies_to_dialing_outbounds() {
+        let nodes = [ss_node(), vmess_node()];
+        for tun in [false, true] {
+            for (idle, interval) in [(0, ""), (3, "3s"), (30, "10s"), (120, "30s")] {
+                let mut settings = AppSettings {
+                    tcp_keepalive_secs: idle,
+                    ..Default::default()
+                };
+                settings.tun.enabled = tun;
+                let config = SingboxGenerator.generate(&nodes, &[], &settings).unwrap();
+                let outbounds = config["outbounds"].as_array().unwrap();
+                assert_eq!(outbounds.len(), 4);
+                assert_eq!(outbounds[0]["type"], "shadowsocks");
+                assert_eq!(outbounds[1]["type"], "vmess");
+                assert_eq!(outbounds[2]["type"], "direct");
+                assert_eq!(outbounds[3]["type"], "block");
+                for outbound in &outbounds[..3] {
+                    if idle == 0 {
+                        assert_eq!(outbound["disable_tcp_keep_alive"], true);
+                        assert!(outbound.get("tcp_keep_alive").is_none());
+                        assert!(outbound.get("tcp_keep_alive_interval").is_none());
+                    } else {
+                        assert_eq!(outbound["tcp_keep_alive"], format!("{idle}s"));
+                        assert_eq!(outbound["tcp_keep_alive_interval"], interval);
+                        assert!(outbound.get("disable_tcp_keep_alive").is_none());
+                    }
+                }
+                let block = &outbounds[3];
+                assert!(block.get("tcp_keep_alive").is_none());
+                assert!(block.get("tcp_keep_alive_interval").is_none());
+                assert!(block.get("disable_tcp_keep_alive").is_none());
+            }
+        }
+    }
 
     mod connected_subnets_merge {
         use super::*;
