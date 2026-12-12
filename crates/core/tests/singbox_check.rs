@@ -1124,6 +1124,7 @@ fn loopback_proxy_roundtrip_succeeds_with_default_dns() {
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let config_dump = || json.clone();
+    wait_listening(target_port, deadline, config_dump);
     wait_listening(ss_port, deadline, config_dump);
     wait_listening(mixed_port, deadline, config_dump);
 
