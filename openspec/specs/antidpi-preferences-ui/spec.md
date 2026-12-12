@@ -79,3 +79,9 @@ Inline entries SHALL be bare ASCII DNS hostnames, including punycode. The system
 #### Scenario: Inline edit while connected shows the banner
 - **WHEN** the user adds or removes an inline domain while connected
 - **THEN** the edit SHALL persist and the restart-required banner SHALL appear without altering the running filter
+
+#### Scenario: Repair a malformed or oversized saved list
+- **WHEN** the saved list fails validation
+- **THEN** the page SHALL show one error with the entry count and offer to replace all entries with one validated domain
+- **AND** cancellation SHALL leave the list untouched
+- **AND** confirmation SHALL save only the normalized replacement domain while preserving the hostlist path and file

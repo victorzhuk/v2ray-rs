@@ -229,7 +229,9 @@ firewall rules. Port 80 is not queued by the current implementation.
 1. Open **Menu → Preferences → Anti-DPI** and turn on **Enable anti-DPI**.
    Keep **NFQUEUE number** at `200` unless another service uses that queue.
    If the helper lacks capabilities, use **Preferences → TUN → Grant TUN
-   privileges**. TUN mode itself can stay off.
+   privileges**. TUN mode itself can stay off. After an AppImage upgrade,
+   repeat the grant if the TUN page reports an outdated helper. This
+   updates the installed copy so it understands inline domains.
 2. Leave **Strategy chains** blank to use the built-in strategies. To start
    without a domain filter, leave **Inline domains** and **Hostlist file** empty.
 3. If connected, choose **Apply & Restart** or reconnect to apply changes.
@@ -243,6 +245,12 @@ Each label may contain 1–63 letters, digits or hyphens and must start and
 end with a letter or digit. The limit is 253 bytes after trimming whitespace,
 lowercasing and removing one final dot. The app rejects IP addresses, URLs,
 wildcards and duplicates such as `Example.COM.` after `example.com`.
+
+If a manual edit leaves the list invalid, Preferences shows the entry
+count. To keep some of the original names, close the app and correct
+`domains` in `settings.toml`. To replace the entire list, enter a valid
+name in **Replace inline domains**, choose **Replace…** and confirm.
+Cancelling preserves every entry. The hostlist path and file stay intact.
 
 **Hostlist file** takes the path to a readable UTF-8 file with one bare
 domain per line. For example, this file lists two domains.

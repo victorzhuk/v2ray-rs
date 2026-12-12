@@ -140,8 +140,7 @@ fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::Strategy(format!(
-            "hostlist {} is not a regular file",
-            path.display()
+            "hostlist {path:?} is not a regular file"
         )));
     }
     let mut limited = file.take(HOSTLIST_MAX_BYTES + 1);
@@ -149,8 +148,7 @@ fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
     limited.read_to_end(&mut data)?;
     if data.len() as u64 > HOSTLIST_MAX_BYTES {
         return Err(Error::Strategy(format!(
-            "hostlist {} exceeds the 4 MiB limit",
-            path.display()
+            "hostlist {path:?} exceeds the 4 MiB limit"
         )));
     }
     let data = String::from_utf8(data)
@@ -179,7 +177,7 @@ fn validate_inputs(
             let mut list = load_hosts(path).map_err(|error| match error {
                 Error::Io(error) => Error::Io(std::io::Error::new(
                     error.kind(),
-                    format!("read hostlist {}: {error}", path.display()),
+                    format!("read hostlist {path:?}: {error}"),
                 )),
                 other => other,
             })?;
@@ -517,10 +515,10 @@ mod tests {
             ),
             (
                 HostFilter {
-                    file: Some(dir.path().join("missing-hostlist")),
+                    file: Some(dir.path().join("missing\nhostlist")),
                     domains: vec!["example.org".into()],
                 },
-                "missing-hostlist",
+                "missing\\nhostlist",
             ),
         ];
         for (hosts, detail) in cases {
@@ -529,6 +527,7 @@ mod tests {
                 cmd_run(200, &[], &hosts, "invalid rotation", false, None).unwrap_err(),
             ] {
                 assert!(error.to_string().contains(detail), "{error}");
+                assert_eq!(error.to_string().lines().count(), 1);
             }
         }
     }

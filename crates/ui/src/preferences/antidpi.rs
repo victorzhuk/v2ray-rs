@@ -122,19 +122,23 @@ pub(super) fn build_antidpi_page(
         .build();
     domain_entry.add_suffix(&add_domain_button);
     domains_group.add(&domain_entry);
+    let invalid_domains_row = adw::ActionRow::builder()
+        .title(tr("Invalid inline domains"))
+        .use_markup(false)
+        .build();
+    domains_group.add(&invalid_domains_row);
     page.add(&domains_group);
 
-    let domains_rows = RefCell::new(Vec::new());
-    let initial_domains = state.borrow().antidpi.domains.clone();
-    render_domain_rows(&domains_group, &domains_rows, &initial_domains, state, cb);
+    let domains_revision = Rc::new(Cell::new(0_u64));
     {
         let state = state.clone();
         let cb = cb.clone();
         let toast = toast_cb.clone();
         let entry = domain_entry.downgrade();
+        let revision = domains_revision.clone();
         add_domain_button.connect_clicked(move |_| {
             if let Some(entry) = entry.upgrade() {
-                add_inline_domain(&entry, &state, &cb, &toast);
+                add_inline_domain(&entry, &state, &cb, &toast, &revision);
             }
         });
     }
@@ -142,8 +146,9 @@ pub(super) fn build_antidpi_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast = toast_cb.clone();
+        let revision = domains_revision.clone();
         domain_entry.connect_entry_activated(move |entry| {
-            add_inline_domain(entry, &state, &cb, &toast);
+            add_inline_domain(entry, &state, &cb, &toast, &revision);
         });
     }
     domain_entry.connect_changed(|entry| entry.remove_css_class("error"));
@@ -379,15 +384,36 @@ pub(super) fn build_antidpi_page(
     let observer_rows = rows.clone();
     let observer_state = state.clone();
     let observer_cb = cb.clone();
-    subscribe_settings(observers, move |settings| {
-        observer_rows.render(&settings.antidpi);
+    let domains_rows = RefCell::new(Vec::new());
+    let render_domains = move |domains: &[String]| {
+        domains_revision.set(domains_revision.get().wrapping_add(1));
+        let invalid = normalize_inline_domains(domains).is_err();
+        invalid_domains_row.set_visible(invalid);
+        if invalid {
+            invalid_domains_row.set_subtitle(
+                &tr("Enter one valid domain to replace the full list ({count} saved).")
+                    .replace("{count}", &domains.len().to_string()),
+            );
+        }
+        let (entry_title, button_label) = if invalid {
+            (tr("Replace inline domains"), tr("Replace…"))
+        } else {
+            (tr("Add a domain"), tr("Add"))
+        };
+        domain_entry.set_title(&entry_title);
+        add_domain_button.set_label(&button_label);
         render_domain_rows(
             &domains_group,
             &domains_rows,
-            &settings.antidpi.domains,
+            if invalid { &[] } else { domains },
             &observer_state,
             &observer_cb,
         );
+    };
+    render_domains(&state.borrow().antidpi.domains);
+    subscribe_settings(observers, move |settings| {
+        observer_rows.render(&settings.antidpi);
+        render_domains(&settings.antidpi.domains);
     });
 
     (page, rows)
@@ -398,7 +424,17 @@ fn add_inline_domain(
     state: &Rc<RefCell<AppSettings>>,
     cb: &SettingsCallback,
     toast_cb: &ToastCallback,
+    revision: &Rc<Cell<u64>>,
 ) {
+    let invalid = normalize_inline_domains(&state.borrow().antidpi.domains).is_err();
+    if invalid {
+        match normalize_inline_domains(&[entry.text().to_string()]) {
+            Ok(domains) => confirm_domains_replacement(entry, state, cb, revision, domains),
+            Err(message) => show_domain_error(entry, toast_cb, &message),
+        }
+        return;
+    }
+
     let result = apply_antidpi_mutation(state, cb, |settings| {
         settings.antidpi.domains.push(entry.text().to_string());
         settings.antidpi.domains = normalize_inline_domains(&settings.antidpi.domains)?;
@@ -406,11 +442,57 @@ fn add_inline_domain(
     });
     match result {
         Ok(()) => entry.set_text(""),
-        Err(message) => {
-            entry.add_css_class("error");
-            toast_cb(&gtk::glib::markup_escape_text(&message));
-        }
+        Err(message) => show_domain_error(entry, toast_cb, &message),
     }
+}
+
+fn show_domain_error(entry: &adw::EntryRow, toast_cb: &ToastCallback, message: &str) {
+    entry.add_css_class("error");
+    toast_cb(&gtk::glib::markup_escape_text(message));
+}
+
+fn confirm_domains_replacement(
+    entry: &adw::EntryRow,
+    state: &Rc<RefCell<AppSettings>>,
+    cb: &SettingsCallback,
+    revision: &Rc<Cell<u64>>,
+    domains: Vec<String>,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading(tr("Replace all inline domains?"))
+        .body(
+            tr("Replace every saved inline domain with {domain}. This keeps the hostlist file and its path.")
+                .replace("{domain}", &domains[0]),
+        )
+        .build();
+    dialog.add_response("cancel", &tr("Cancel"));
+    dialog.add_response("replace", &tr("Replace"));
+    dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let entry_weak = entry.downgrade();
+    let current_revision = revision.get();
+    let revision = revision.clone();
+    let state = state.clone();
+    let cb = cb.clone();
+    dialog.connect_response(Some("replace"), move |_, _| {
+        let Some(entry) = entry_weak.upgrade() else {
+            return;
+        };
+        if revision.get() != current_revision || entry.root().is_none() {
+            return;
+        }
+        revision.set(current_revision.wrapping_add(1));
+        let settings = {
+            let mut settings = state.borrow_mut();
+            settings.antidpi.domains = domains.clone();
+            settings.clone()
+        };
+        entry.set_text("");
+        cb(settings);
+    });
+    dialog.present(Some(entry));
 }
 
 fn render_domain_rows(
@@ -902,6 +984,75 @@ mod tests {
             // Reconciliation must not re-emit: one save error was already
             // reported for the failed write, and no second save is scheduled.
             assert_eq!(*emitted.borrow(), 2);
+        });
+    }
+
+    #[test]
+    fn invalid_inline_domain_list_renders_one_error_even_after_rollback() {
+        fn visible_rows(widget: &gtk::Widget, rows: &mut Vec<adw::PreferencesRow>) {
+            if let Some(row) = widget.downcast_ref::<adw::PreferencesRow>()
+                && row.is_visible()
+            {
+                rows.push(row.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                visible_rows(&widget, rows);
+                child = widget.next_sibling();
+            }
+        }
+
+        crate::gtk_test::run(|| {
+            let assert_repair_rows = |page: &adw::PreferencesPage, count: usize| {
+                let mut rows = Vec::new();
+                visible_rows(page.upcast_ref(), &mut rows);
+                let errors: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.title() == "Invalid inline domains")
+                    .collect();
+                assert_eq!(errors.len(), 1);
+                let error = errors[0].downcast_ref::<adw::ActionRow>().unwrap();
+                assert!(
+                    error
+                        .subtitle()
+                        .unwrap()
+                        .contains(&format!("({count} saved)"))
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.title() == "Replace inline domains")
+                );
+                assert!(rows.iter().all(|row| !row.title().ends_with(".example")));
+            };
+
+            for domains in [
+                vec!["valid.example".into(), "*.bad.example".into(), "".into()],
+                (0..129).map(|i| format!("d{i}.example")).collect(),
+            ] {
+                let mut committed = AppSettings::default();
+                committed.antidpi.domains = domains;
+                let state = Rc::new(RefCell::new(committed.clone()));
+                let observers = SettingsObservers::default();
+                let cb: SettingsCallback = Rc::new(|_| panic!("unexpected save"));
+                let toast: ToastCallback = Rc::new(|_| {});
+                let (page, _) = build_antidpi_page(&state, &cb, &observers, &toast);
+                assert_repair_rows(&page, committed.antidpi.domains.len());
+
+                let mut repaired = committed.clone();
+                repaired.antidpi.domains = vec!["repair.example".into()];
+                super::super::reconcile_settings(&state, &observers, &repaired);
+                let mut rows = Vec::new();
+                visible_rows(page.upcast_ref(), &mut rows);
+                assert!(rows.iter().any(|row| row.title() == "repair.example"));
+                assert!(
+                    rows.iter()
+                        .all(|row| row.title() != "Invalid inline domains")
+                );
+
+                super::super::reconcile_settings(&state, &observers, &committed);
+                assert_repair_rows(&page, committed.antidpi.domains.len());
+                assert_eq!(state.borrow().antidpi.domains, committed.antidpi.domains);
+            }
         });
     }
 

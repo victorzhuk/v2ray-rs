@@ -629,6 +629,72 @@ fn inline_domains_persist_and_apply_on_restart_alongside_hostlist() {
 }
 
 #[test]
+fn malformed_inline_domains_require_confirmation_to_replace() {
+    let fixture = working_helper();
+    let hostlist = fixture.helper.with_file_name("hosts.txt");
+    let hostlist_text = b"file.example\n";
+    std::fs::write(&hostlist, hostlist_text).unwrap();
+    let hostlist_path = hostlist.to_str().unwrap().to_string();
+    let mut settings = load_settings(&fixture.paths).unwrap();
+    settings.antidpi.hostlist_path = Some(hostlist_path.clone());
+    save_settings(&fixture.paths, &settings).unwrap();
+    let path = fixture.paths.settings_path();
+    let current = std::fs::read_to_string(&path).unwrap();
+    let (before, after) = current.split_once("[antidpi]\n").expect("Anti-DPI section");
+    let malformed = format!(
+        "{before}[antidpi]\ndomains = ['*.example.com', 'https://invalid.example']\n{after}"
+    );
+    std::fs::write(&path, &malformed).unwrap();
+
+    with_app(fixture, move |fixture, controller, window, _, _| {
+        let dialog = open_anti_dpi_dialog(controller, window);
+        assert!(find_preferences_row(dialog.upcast_ref(), "Invalid inline domains").is_some());
+        let entry = domain_entry(&dialog, "Replace inline domains");
+        let replace = find_button(entry.upcast_ref(), "Replace…").expect("replace button");
+        let app_window = window.downcast_ref::<adw::ApplicationWindow>().unwrap();
+        let visible_alert = || {
+            app_window
+                .visible_dialog()
+                .and_downcast::<adw::AlertDialog>()
+        };
+
+        for response in ["Cancel", "Replace"] {
+            entry.set_text(" Repaired.EXAMPLE. ");
+            replace.emit_clicked();
+            assert!(pump_until(STEP, || visible_alert().is_some()));
+            let alert = visible_alert().expect("replace confirmation");
+            assert_eq!(
+                alert.heading().as_deref(),
+                Some("Replace all inline domains?")
+            );
+            find_button(alert.upcast_ref(), response)
+                .expect(response)
+                .emit_clicked();
+            assert!(pump_until(STEP, || visible_alert().is_none()));
+            if response == "Cancel" {
+                pump_for(Duration::from_millis(350));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+                assert!(
+                    find_preferences_row(dialog.upcast_ref(), "Invalid inline domains").is_some()
+                );
+            }
+        }
+
+        assert!(pump_until(STEP, || {
+            load_settings(&fixture.paths)
+                .is_ok_and(|settings| settings.antidpi.domains == ["repaired.example"])
+        }));
+        let saved = load_settings(&fixture.paths).unwrap();
+        assert_eq!(saved.antidpi.hostlist_path, Some(hostlist_path));
+        assert_eq!(std::fs::read(hostlist).unwrap(), hostlist_text);
+        assert!(find_preferences_row(dialog.upcast_ref(), "repaired.example").is_some());
+        dialog.close();
+        assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+        quit_app(window);
+    });
+}
+
+#[test]
 fn removing_last_inline_domain_restarts_without_domain_arguments() {
     let fixture = working_helper();
     let mut settings = load_settings(&fixture.paths).unwrap();

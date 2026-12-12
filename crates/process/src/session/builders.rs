@@ -433,8 +433,10 @@ pub(super) fn build_antidpi_runtime(
     if !settings.antidpi.enabled {
         return Ok(None);
     }
-    settings.antidpi.validate().map_err(|e| e.to_string())?;
-    let domains = v2ray_rs_core::models::normalize_inline_domains(&settings.antidpi.domains)?;
+    let domains = settings
+        .antidpi
+        .validate_and_normalize_domains()
+        .map_err(|e| e.to_string())?;
     Ok(Some(AntiDpiRuntime {
         helper_path: antidpi_path.to_path_buf(),
         queue: settings.antidpi.queue,

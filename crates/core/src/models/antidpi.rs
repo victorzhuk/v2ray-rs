@@ -58,6 +58,11 @@ impl AntiDpiConfig {
     /// Validates settings. The strategy DSL belongs to the helper, which
     /// the UI consults via `check --strategy`.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_and_normalize_domains().map(|_| ())
+    }
+
+    /// Validate all fields and return the canonical domains for the helper.
+    pub fn validate_and_normalize_domains(&self) -> Result<Vec<String>, ValidationError> {
         if self.queue == 0 {
             return Err(ValidationError::InvalidAntiDpiConfig(format!(
                 "queue must be between 1 and 65535, got {}",
@@ -89,9 +94,7 @@ impl AntiDpiConfig {
                 "hostlist path must not be blank when set".to_string(),
             ));
         }
-        normalize_inline_domains(&self.domains)
-            .map(|_| ())
-            .map_err(ValidationError::InvalidAntiDpiConfig)
+        normalize_inline_domains(&self.domains).map_err(ValidationError::InvalidAntiDpiConfig)
     }
 }
 
