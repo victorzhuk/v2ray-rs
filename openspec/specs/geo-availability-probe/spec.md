@@ -1,7 +1,7 @@
 # geo-availability-probe Specification
 
 ## Purpose
-TBD - created by archiving change geo-availability-probe. Update Purpose after archive.
+The user can probe each selected node for availability of each built-in service, yielding `available`, `blocked`, or `unknown`. The probe reuses the Real Delay ephemeral probe session and per-node loopback inbounds without disturbing the active connection. Availability probes share the single-session concurrency rule with Real Delay.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ The system SHALL provide a user-triggered availability probe that, for each sele
 - **THEN** the request SHALL be queued or rejected with a user-visible toast, and SHALL NOT spawn a second ephemeral backend
 
 ### Requirement: Built-in service checks are data-defined
-The system SHALL define service checks as a data table of `{id, display name, check URL, blocked markers}`, where blocked markers match the final URL or the response body. The built-in table SHALL initially contain NotebookLM (`https://notebooklm.google.com/`, blocked on a `location=unsupported` final-URL marker or an availability-refusal body marker) and Gemini (`https://gemini.google.com/about`, blocked on an availability-refusal body marker). Adding or editing a service SHALL NOT require protocol or backend changes.
+The system SHALL store each service's ID, display name, check URL and block markers in a table. Initial entries SHALL include NotebookLM (`https://notebooklm.google.com/`) and Gemini (`https://gemini.google.com/about`). Both checks SHALL detect refusal markers in the response body. NotebookLM SHALL also check the final URL for `location=unsupported`. Adding or editing a service SHALL NOT require protocol or backend changes.
 
 #### Scenario: NotebookLM rejected exit
 - **WHEN** the NotebookLM check through a node terminates at a URL containing `location=unsupported`
