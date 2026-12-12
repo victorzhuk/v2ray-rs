@@ -28,8 +28,16 @@ The Network preferences page SHALL enable the apply button on the listen-address
 - **THEN** the page SHALL mark the port row invalid with an inline error and SHALL NOT persist the colliding port
 
 ### Requirement: Outbound TCP keepalive preference control
-The Network preferences page SHALL expose a `TCP keepalive idle (seconds)` spin control (`0` to `600`, step `5`) active across all backends. Its subtitle SHALL explain that `0` disables keepalive and that it keeps idle outbound sockets open across NATs and firewalls.
+The Network preferences page SHALL expose a `TCP keepalive idle (seconds)` spin control (normally `0` to `600`, step `5`) active across all backends. Its subtitle SHALL explain that keepalive helps preserve idle connections across NATs and firewalls. Zero retains Xray and v2ray defaults and disables keepalive on sing-box.
 
 #### Scenario: Control is sensitive across all backends
 - **WHEN** the user opens the Network preferences page with `xray`, `v2ray`, or `sing-box` selected
-- **THEN** the `TCP keepalive idle (seconds)` spin row SHALL be sensitive, initialized to `tcp_keepalive_secs`, and its subtitle SHALL state that `0` disables it
+- **THEN** the spin row SHALL be sensitive, show the persisted value, and explain zero for each backend
+
+#### Scenario: Longer intervals from settings remain visible
+- **WHEN** the saved interval is greater than 600 seconds
+- **THEN** the spin row SHALL display that exact value and indicate an error if it exceeds 32767 seconds
+
+#### Scenario: Invalid text or a failed save leaves the previous value
+- **WHEN** the user commits empty, fractional or out-of-range text or the latest write fails
+- **THEN** the control SHALL restore the previous value without emitting another save and SHALL allow a retry

@@ -589,6 +589,10 @@ The Network page saves `tcp_keepalive_secs` for the next connection. The
 default requests probes after 30 seconds of inactivity with a 10-second
 retry interval. The generators apply these values to proxy, detour and
 direct outbounds with or without TUN. Real Delay probes use separate configs.
+The spin row normally offers 0–600 seconds. A larger value in the TOML
+file extends the row to that value. Linux accepts up to 32,767 seconds
+for `TCP_KEEPIDLE`. Larger values remain visible for repair, but settings
+saves and backend config writes reject them.
 Zero omits the socket options on xray and v2ray and explicitly disables
 keepalive on sing-box. TCP probes can preserve idle NAT mappings. They
 cannot reset the remote proxy's application-level idle timer.

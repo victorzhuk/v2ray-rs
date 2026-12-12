@@ -250,6 +250,18 @@ fn default_tcp_keepalive_secs() -> u32 {
 }
 
 impl AppSettings {
+    /// Linux MAX_TCP_KEEPIDLE, in seconds.
+    pub const MAX_TCP_KEEPALIVE_SECS: u32 = 32_767;
+
+    pub fn validate_tcp_keepalive(&self) -> Result<(), ValidationError> {
+        if self.tcp_keepalive_secs > Self::MAX_TCP_KEEPALIVE_SECS {
+            return Err(ValidationError::InvalidTcpKeepalive(
+                self.tcp_keepalive_secs,
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates a listen-address string: must be a parseable IPv4 or IPv6 literal.
     /// Hostnames and empty strings are rejected.
     pub fn validate_listen_address(addr: &str) -> Result<(), ValidationError> {
@@ -419,7 +431,7 @@ mod tests {
 
     #[test]
     fn test_tcp_keepalive_settings_toml_roundtrip() {
-        for secs in [0, 45] {
+        for secs in [0, 45, 600, 601, AppSettings::MAX_TCP_KEEPALIVE_SECS] {
             let settings = AppSettings {
                 tcp_keepalive_secs: secs,
                 ..AppSettings::default()

@@ -39,6 +39,8 @@ pub enum ValidationError {
     InvalidProxyPort(u16),
     #[error("socks_port and http_port must differ (both {0})")]
     DuplicateProxyPort(u16),
+    #[error("tcp_keepalive_secs must be between 0 and {max}, got {0}", max = super::AppSettings::MAX_TCP_KEEPALIVE_SECS)]
+    InvalidTcpKeepalive(u32),
     #[error("invalid test URL: {0} (must be an http:// or https:// URL)")]
     InvalidTestUrl(String),
     #[error("invalid tun interface name: {0}")]

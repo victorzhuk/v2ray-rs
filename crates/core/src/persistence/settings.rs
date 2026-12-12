@@ -9,20 +9,18 @@ use crate::models::{AppSettings, Language};
 use super::{AppPaths, PersistenceError, RefMigration, read_file};
 
 pub fn save_settings(paths: &AppPaths, settings: &AppSettings) -> Result<(), PersistenceError> {
-    validate_antidpi(settings)?;
+    validate_for_save(settings)?;
     paths.ensure_dirs()?;
     let toml_str = toml::to_string_pretty(settings)?;
     atomic_write(&paths.settings_path(), toml_str.as_bytes()).map_err(PersistenceError::Io)
 }
 
 /// Runs before any filesystem effect (directory creation, serialization write)
-/// so a rejected save leaves the existing file byte-identical. Only the
-/// anti-DPI section is shape-checked here; the other sections are validated by
-/// their own editors before they reach persistence.
-fn validate_antidpi(settings: &AppSettings) -> Result<(), PersistenceError> {
+/// so a rejected save leaves the existing file byte-identical.
+fn validate_for_save(settings: &AppSettings) -> Result<(), PersistenceError> {
     settings
-        .antidpi
-        .validate()
+        .validate_tcp_keepalive()
+        .and_then(|()| settings.antidpi.validate())
         .map_err(|e| PersistenceError::InvalidSettings(e.to_string()))
 }
 
@@ -41,7 +39,7 @@ pub fn load_settings(paths: &AppPaths) -> Result<AppSettings, PersistenceError> 
     match raw.try_into() {
         Ok(settings) => {
             if migrated {
-                if let Err(e) = validate_antidpi(&settings) {
+                if let Err(e) = validate_for_save(&settings) {
                     log::warn!("{e}; keeping the settings file unchanged");
                 } else {
                     save_settings(paths, &settings)?;
@@ -375,6 +373,28 @@ address = "1.1.1.1"
              {}",
             subscription.id, extra_sections
         )
+    }
+
+    #[test]
+    fn unsupported_keepalive_remains_repairable_without_overwriting_settings() {
+        let (_tmp, paths) = super::super::test_paths();
+        paths.ensure_dirs().unwrap();
+        let original = toml::to_string(&AppSettings {
+            tcp_keepalive_secs: 32_768,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        fs::write(paths.settings_path(), &original).unwrap();
+        let mut settings = load_settings(&paths).unwrap();
+        assert_eq!(settings.tcp_keepalive_secs, 32_768);
+        assert!(matches!(
+            save_settings(&paths, &settings),
+            Err(PersistenceError::InvalidSettings(_))
+        ));
+        assert_eq!(fs::read_to_string(paths.settings_path()).unwrap(), original);
+        settings.tcp_keepalive_secs = 32_767;
+        save_settings(&paths, &settings).unwrap();
+        assert_eq!(load_settings(&paths).unwrap().tcp_keepalive_secs, 32_767);
     }
 
     #[test]

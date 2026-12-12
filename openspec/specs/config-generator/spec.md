@@ -485,7 +485,7 @@ Every dialing outbound (proxy, detour, and direct/freedom; excluding blackhole, 
 - **WHEN** the backend is `v2ray`, `tcp_keepalive_secs` is `60`, and the config has a primary outbound, a detour outbound, and `direct`
 - **THEN** all three dialing outbounds SHALL set `streamSettings.sockopt.tcpKeepAliveIdle` to `60` and `tcpKeepAliveInterval` to `20`, while `block` SHALL NOT
 
-#### Scenario: Keepalive disabled on v2ray and xray when set to zero
+#### Scenario: Zero retains backend keepalive defaults on v2ray and xray
 - **WHEN** the backend is `v2ray` or `xray` and `tcp_keepalive_secs` is `0`
 - **THEN** no outbound SHALL contain `tcpKeepAliveIdle` or `tcpKeepAliveInterval`
 

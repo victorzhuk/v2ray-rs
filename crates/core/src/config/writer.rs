@@ -153,6 +153,9 @@ fn validate_runtime_inputs(
     settings
         .validate_proxy_ports()
         .map_err(ConfigError::InvalidSettings)?;
+    settings
+        .validate_tcp_keepalive()
+        .map_err(ConfigError::InvalidSettings)?;
 
     settings.dns.validate_for_runtime(settings.tun.enabled)?;
 
@@ -521,6 +524,24 @@ mod tests {
                 ValidationError::TooManyExcludedRoutes(257)
             ))
         ));
+    }
+
+    #[test]
+    fn unsupported_keepalive_is_rejected_before_writing_backend_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let writer = ConfigWriter::with_dir(dir.path().to_path_buf());
+        for secs in [32_768, u32::MAX] {
+            let settings = AppSettings {
+                tcp_keepalive_secs: secs,
+                ..AppSettings::default()
+            };
+            let result = writer.write_config(&resolved(&sample_nodes()), &[], &settings, &[]);
+            assert!(matches!(
+                result,
+                Err(ConfigError::InvalidSettings(ValidationError::InvalidTcpKeepalive(value))) if value == secs
+            ));
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]

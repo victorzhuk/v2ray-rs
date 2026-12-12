@@ -169,7 +169,7 @@ pub(super) fn build_network_page(
         .build();
     ports_group.add(&ws_heartbeat_row);
 
-    ports_group.add(&build_tcp_keepalive_row(state, cb));
+    ports_group.add(&build_tcp_keepalive_row(state, cb, settings_observers));
 
     let listen_address_row = adw::EntryRow::builder()
         .title("Listen address")
@@ -773,24 +773,73 @@ pub(super) fn build_network_page(
 fn build_tcp_keepalive_row(
     state: &Rc<RefCell<AppSettings>>,
     cb: &SettingsCallback,
+    observers: &SettingsObservers,
 ) -> adw::SpinRow {
+    const DEFAULT_UPPER: u32 = 600;
+    const SUBTITLE: &str = "Helps keep idle TCP connections open across NATs and firewalls. At 0, Xray and v2ray use their defaults and sing-box disables keepalive.";
+    let initial = state.borrow().tcp_keepalive_secs;
+    let upper = initial.clamp(DEFAULT_UPPER, AppSettings::MAX_TCP_KEEPALIVE_SECS);
+    let render = move |row: &adw::SpinRow, seconds: u32| {
+        row.adjustment().set_upper(f64::from(seconds.max(upper)));
+        row.set_value(f64::from(seconds));
+        if seconds > AppSettings::MAX_TCP_KEEPALIVE_SECS {
+            row.add_css_class("error");
+            row.set_subtitle(&format!(
+                "Enter 0 to {} seconds before saving or connecting.",
+                AppSettings::MAX_TCP_KEEPALIVE_SECS
+            ));
+        } else {
+            row.remove_css_class("error");
+            row.set_subtitle(SUBTITLE);
+        }
+    };
+
     let row = adw::SpinRow::builder()
         .title("TCP keepalive idle (seconds)")
-        .subtitle("0 disables custom keepalive. Helps keep idle TCP connections open across NATs and firewalls")
+        .update_policy(gtk::SpinButtonUpdatePolicy::IfValid)
         .adjustment(&gtk::Adjustment::new(
-            state.borrow().tcp_keepalive_secs as f64,
+            f64::from(initial),
             0.0,
-            600.0,
+            f64::from(initial.max(DEFAULT_UPPER)),
             5.0,
             0.0,
             0.0,
         ))
         .build();
+    render(&row, initial);
+    row.connect_input(|row| {
+        Some(
+            row.text()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|value| *value <= AppSettings::MAX_TCP_KEEPALIVE_SECS)
+                .map(f64::from)
+                .ok_or(()),
+        )
+    });
     let state = state.clone();
     let cb = cb.clone();
-    row.connect_value_notify(move |row| {
-        state.borrow_mut().tcp_keepalive_secs = row.value() as u32;
+    let value_changed = row.connect_value_notify(move |row| {
+        let value = row.value() as u32;
+        if value == state.borrow().tcp_keepalive_secs {
+            return;
+        }
+        if value > AppSettings::MAX_TCP_KEEPALIVE_SECS {
+            row.set_value(f64::from(AppSettings::MAX_TCP_KEEPALIVE_SECS));
+            return;
+        }
+        state.borrow_mut().tcp_keepalive_secs = value;
         emit(&state, &cb);
+    });
+    let weak_row = row.downgrade();
+    subscribe_settings(observers, move |settings| {
+        let Some(row) = weak_row.upgrade() else {
+            return;
+        };
+        row.block_signal(&value_changed);
+        render(&row, settings.tcp_keepalive_secs);
+        row.unblock_signal(&value_changed);
     });
     row
 }
@@ -872,6 +921,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tcp_keepalive_displays_large_toml_values_and_allows_repair() {
+        crate::gtk_test::run(|| {
+            let state = Rc::new(RefCell::new(AppSettings {
+                tcp_keepalive_secs: 900,
+                ..AppSettings::default()
+            }));
+            let observers = SettingsObservers::default();
+            let saved = Rc::new(RefCell::new(Vec::new()));
+            let values = saved.clone();
+            let cb: SettingsCallback =
+                Rc::new(move |settings| values.borrow_mut().push(settings.tcp_keepalive_secs));
+            let row = build_tcp_keepalive_row(&state, &cb, &observers);
+            assert_eq!(row.value(), 900.0);
+            assert!(!row.has_css_class("error"));
+
+            let invalid = AppSettings {
+                tcp_keepalive_secs: u32::MAX,
+                ..AppSettings::default()
+            };
+            crate::preferences::reconcile_settings(&state, &observers, &invalid);
+            assert_eq!(row.value(), f64::from(u32::MAX));
+            assert!(row.has_css_class("error"));
+            row.set_text("32768");
+            row.update();
+            assert!(saved.borrow().is_empty());
+            row.set_text("32767");
+            row.update();
+            assert_eq!(*saved.borrow(), vec![32_767]);
+        });
+    }
+
+    #[test]
     fn tcp_keepalive_spin_row_saves_new_value_on_each_backend() {
         crate::gtk_test::run(|| {
             for backend_type in [BackendType::V2ray, BackendType::Xray, BackendType::SingBox] {
@@ -889,19 +970,45 @@ mod tests {
                     saved_values.borrow_mut().push(settings.tcp_keepalive_secs)
                 });
 
-                let row = build_tcp_keepalive_row(&state, &cb);
+                let observers = SettingsObservers::default();
+                let committed = state.borrow().clone();
+                let row = build_tcp_keepalive_row(&state, &cb, &observers);
                 assert!(row.is_sensitive(), "{backend_type}");
                 assert_eq!(row.title(), "TCP keepalive idle (seconds)");
-                assert!(row.subtitle().unwrap().contains("0 disables"));
+                assert!(
+                    row.subtitle()
+                        .unwrap()
+                        .contains("sing-box disables keepalive")
+                );
                 assert_eq!(row.value(), 45.0);
                 assert_eq!(row.adjustment().lower(), 0.0);
                 assert_eq!(row.adjustment().upper(), 600.0);
                 assert_eq!(row.adjustment().step_increment(), 5.0);
 
-                row.set_value(0.0);
-                row.set_value(60.0);
+                for input in ["", "abc", "1.8", "-1", "601"] {
+                    row.set_text(input);
+                    row.update();
+                    assert_eq!(row.value(), 45.0, "{input:?}");
+                    assert_eq!(state.borrow().tcp_keepalive_secs, 45, "{input:?}");
+                    assert!(saved.borrow().is_empty(), "{input:?}");
+                }
+
+                row.set_text("0");
+                row.update();
+                row.set_text("60");
+                row.update();
                 assert_eq!(state.borrow().tcp_keepalive_secs, 60);
                 assert_eq!(*saved.borrow(), vec![0, 60]);
+
+                crate::preferences::reconcile_settings(&state, &observers, &committed);
+                assert_eq!(row.value(), 45.0);
+                assert_eq!(state.borrow().tcp_keepalive_secs, 45);
+                assert_eq!(*saved.borrow(), vec![0, 60]);
+
+                row.set_text("60");
+                row.update();
+                assert_eq!(state.borrow().tcp_keepalive_secs, 60);
+                assert_eq!(*saved.borrow(), vec![0, 60, 60]);
             }
         });
     }

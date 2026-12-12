@@ -200,6 +200,10 @@ strategies, empty or oversized strategy strings, and a blank hostlist path.
 ### Requirement: Outbound TCP keepalive persistence
 The system SHALL persist `tcp_keepalive_secs` (`u32`, default `30`) in `settings.toml` and track it in `RuntimeConfigSnapshot`. When absent from an existing `settings.toml`, it SHALL load as `30` without error. Changing `tcp_keepalive_secs` while connected SHALL mark the active runtime configuration as requiring restart.
 
+#### Scenario: Keepalive settings respect Linux socket limits
+- **WHEN** a manually edited `tcp_keepalive_secs` exceeds 32767
+- **THEN** the app SHALL load the value for correction and reject settings and backend config writes until the value is valid
+
 #### Scenario: Legacy settings without tcp_keepalive_secs default to 30
 - **WHEN** an existing `settings.toml` omits `tcp_keepalive_secs`
 - **THEN** `AppSettings` SHALL load with `tcp_keepalive_secs = 30` without error
