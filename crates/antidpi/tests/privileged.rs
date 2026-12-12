@@ -542,6 +542,62 @@ impl Drop for KillOnDrop {
     }
 }
 
+#[test]
+fn rejected_filters_leave_rules_and_journal_untouched() {
+    if !prerequisites_met(nft_unsupported_reason()) {
+        return;
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    private_dir(dir.path());
+    let journal = dir.path().join("antidpi.v1.json");
+    let missing = dir.path().join("missing-hostlist");
+    let ns = NsGuard::new("invalid-filter");
+    let rules = || {
+        let (status, rules) = ns_output(&ns.name, "nft", &["list", "ruleset"]);
+        assert_eq!(status, 0, "{rules}");
+        rules
+    };
+    let before = rules();
+    let excessive = (0..129)
+        .flat_map(|i| ["--host".to_owned(), format!("d{i}.example")])
+        .collect::<Vec<_>>();
+    for action in ["install-rules", "run"] {
+        let reject = |args: &[&str], expected: &str| {
+            let result = Command::new("ip")
+                .args(["netns", "exec", &ns.name, "timeout", "5s", BIN, action])
+                .args(args)
+                .env("V2RAYRS_ANTIDPI_STATE", &journal)
+                .output()
+                .expect("run helper inside netns");
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && error.contains(expected),
+                "{action}: {error}"
+            );
+            assert!(!journal.try_exists().unwrap());
+            assert_eq!(rules(), before);
+        };
+        reject(&["--host", "*.example.com"], "bare ASCII hostname");
+        reject(
+            &["--host", "example.com", "--host", " Example.COM. "],
+            "duplicate",
+        );
+        reject(
+            &excessive.iter().map(String::as_str).collect::<Vec<_>>(),
+            "at most 128",
+        );
+        reject(
+            &[
+                "--host",
+                "example.org",
+                "--hosts",
+                missing.to_str().unwrap(),
+            ],
+            "missing-hostlist",
+        );
+    }
+}
+
 /// Full helper lifecycle inside a private namespace, under one stable
 /// controller identity: `ip netns exec` replaces itself with the command,
 /// so `install-rules`, the managed run, and `remove-rules` are all parented

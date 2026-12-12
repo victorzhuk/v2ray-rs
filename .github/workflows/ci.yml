@@ -116,10 +116,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler iproute2
+          sudo apt-get install -y protobuf-compiler iproute2 nftables ethtool openssl jq
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           unshare -rn true
           sudo modprobe tun
+          sudo modprobe -a nf_conntrack nfnetlink_queue nft_queue nft_ct
           test -c /dev/net/tun
           curl --fail --location --retry 3 --max-time 120 \
             -H 'Accept: application/octet-stream' \
@@ -130,6 +131,24 @@ jobs:
           sudo install -m 0755 sing-box-1.13.14-linux-amd64/sing-box /usr/bin/sing-box
       - name: Verify sing-box routing in private namespaces
         run: make test-process CARGO_FLAGS='--locked -j 2 --features privileged-tests --test singbox_routing' TEST_TIMEOUT=6m TEST_THREADS=1
+      - name: Verify Anti-DPI filters in disposable namespaces
+        run: |
+          set -euo pipefail
+          timeout 3m cargo test --locked -j 2 -p v2ray-rs-antidpi --features privileged-tests \
+            --test privileged --no-run --message-format=json > "$RUNNER_TEMP/antidpi-artifacts.jsonl"
+          test_bin=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "privileged"
+            and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/antidpi-artifacts.jsonl")
+          export V2RAY_RS_REQUIRE_NETNS=1
+          timeout 2m unshare --user --map-root-user --mount --net --pid --fork --mount-proc \
+            bash -eu -s -- "$test_bin" <<'BASH' | tee "$RUNNER_TEMP/antidpi-tests.log"
+          mount --make-rprivate /
+          mount -t tmpfs -o mode=0755 tmpfs /run
+          exec timeout 105s "$1" --test-threads=1 --exact \
+            installed_rules_queue_the_first_packets_and_leave_ipv6_alone \
+            inline_and_file_domains_filter_queued_traffic \
+            rejected_filters_leave_rules_and_journal_untouched
+          BASH
+          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/antidpi-tests.log"
       - name: Verify route helper in disposable namespaces
         run: |
           timeout 3m cargo test --locked -j 2 -p v2ray-rs-netctl --features privileged-tests --bin v2ray-rs-netctl --test privileged --no-run --message-format=json > routing-artifacts.jsonl
