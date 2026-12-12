@@ -929,40 +929,22 @@ mod tests {
     }
 
     async fn call_gdbus(args: Vec<String>) -> String {
-        tokio::task::spawn_blocking(move || gdbus_call(&args))
-            .await
-            .expect("gdbus worker panicked")
-    }
-
-    fn gdbus_call(args: &[String]) -> String {
-        let mut child = Command::new("gdbus")
+        let output = tokio::process::Command::new("gdbus")
             .arg("call")
             .arg("--session")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start gdbus");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait().expect("poll gdbus") {
-                Some(_) => {
-                    let output = child.wait_with_output().expect("read gdbus output");
-                    assert!(
-                        output.status.success(),
-                        "gdbus {} failed: {}",
-                        args.join(" "),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                    return String::from_utf8_lossy(&output.stdout).into_owned();
-                }
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("gdbus {} exceeded 5s", args.join(" "));
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
+            .args(&args)
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(5), output)
+            .await
+            .unwrap_or_else(|_| panic!("gdbus {} exceeded 5s", args.join(" ")))
+            .expect("run gdbus");
+        assert!(
+            output.status.success(),
+            "gdbus {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
     }
 }
