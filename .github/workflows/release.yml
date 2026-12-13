@@ -600,6 +600,7 @@ jobs:
           mkdir -p "$work/src" "$work/bin"
 
           # Source recipe: archive current checkout and build with --frozen.
+          git config --global --add safe.directory "$PWD"
           git archive --format=tar.gz --prefix="v2ray-rs-${version}/" HEAD \
             >"$work/src/v2ray-rs-${version}.tar.gz"
           cp pkg/archlinux/gpui/PKGBUILD "$work/src/PKGBUILD"

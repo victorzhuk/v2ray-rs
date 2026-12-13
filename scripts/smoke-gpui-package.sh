@@ -63,9 +63,9 @@ mkdir -p "$XDG_CONFIG_HOME/v2ray-rs-dev" "$XDG_DATA_HOME" "$XDG_STATE_HOME" \
     "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 
-lang_code="ru"
+lang_code="russian"
 if [[ $locale_name == en* ]]; then
-    lang_code="en"
+    lang_code="english"
 fi
 
 cat >"$XDG_CONFIG_HOME/v2ray-rs-dev/settings.toml" <<EOF
@@ -218,32 +218,57 @@ X11_SMOKE
     exit 0
 fi
 
-# Native Wayland smoke (DISPLAY explicitly unset so XWayland is impossible).
-command -v weston >/dev/null 2>&1 || {
-    echo "smoke-gpui-package: missing required Wayland compositor: weston" >&2
-    exit 1
-}
+# Native Wayland smoke: run Weston on Xvfb (pixman + kiosk shell) so it
+# provides a real wl_seat and capturable frames, while launching the GPUI
+# client with DISPLAY and XAUTHORITY unset so XWayland fallback is impossible.
+for tool in weston xvfb-run xdotool import python3; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "smoke-gpui-package: missing required Wayland smoke tool: $tool" >&2
+        exit 1
+    }
+done
 
 wl_socket="v2ray-rs-smoke-$$"
 weston_log="$work/weston.log"
 app_log="$work/wayland-app.log"
+frame1="$work/wl-frame1.png"
+frame2="$work/wl-frame2.png"
 
-env -u DISPLAY \
-    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+LC_ALL="$locale_name" LANG="$locale_name" \
     LIBGL_ALWAYS_SOFTWARE=1 \
-    weston --no-config --backend=headless --socket="$wl_socket" --width=1280 --height=800 \
-    >"$weston_log" 2>&1 &
+    xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -nolisten tcp" \
+    timeout "$((deadline + 30))s" bash -s -- \
+    "$bin" "$wl_socket" "$XDG_RUNTIME_DIR" "$weston_log" "$app_log" "$frame1" "$frame2" "$deadline" <<'WL_SMOKE'
+set -euo pipefail
+bin=$1
+wl_socket=$2
+runtime_dir=$3
+weston_log=$4
+app_log=$5
+frame1=$6
+frame2=$7
+deadline=$8
+
+weston -B x11 --renderer=pixman --shell=kiosk -S "$wl_socket" --no-config \
+    --width=1280 --height=800 >"$weston_log" 2>&1 &
 weston_pid=$!
-trap 'kill -TERM "$weston_pid" 2>/dev/null || true; rm -rf "$work"' EXIT INT TERM
+app_pid=""
+cleanup() {
+    if [[ -n $app_pid ]]; then
+        kill -KILL "$app_pid" 2>/dev/null || true
+    fi
+    kill -TERM "$weston_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 sock_ready=0
 for _ in $(seq 1 40); do
-    if [[ -S "$XDG_RUNTIME_DIR/$wl_socket" ]]; then
+    if [[ -S "$runtime_dir/$wl_socket" ]]; then
         sock_ready=1
         break
     fi
     if ! kill -0 "$weston_pid" 2>/dev/null; then
-        echo "smoke-gpui-package(wayland): headless weston exited early" >&2
+        echo "smoke-gpui-package(wayland): weston exited early" >&2
         cat "$weston_log" >&2 || true
         exit 1
     fi
@@ -255,15 +280,13 @@ if [[ $sock_ready -ne 1 ]]; then
     exit 1
 fi
 
-env -u DISPLAY \
+env -u DISPLAY -u XAUTHORITY \
     WAYLAND_DISPLAY="$wl_socket" \
-    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-    LC_ALL="$locale_name" LANG="$locale_name" \
+    XDG_RUNTIME_DIR="$runtime_dir" \
     LIBGL_ALWAYS_SOFTWARE=1 \
     "$bin" --profile development >"$app_log" 2>&1 &
 app_pid=$!
 
-# Confirm app initializes cleanly on native Wayland without crashing or falling back.
 for _ in $(seq 1 12); do
     if ! kill -0 "$app_pid" 2>/dev/null; then
         echo "smoke-gpui-package(wayland): app exited prematurely under native Wayland" >&2
@@ -280,5 +303,55 @@ if grep -qiE 'xwayland|X11 display' "$app_log"; then
     exit 1
 fi
 
-wait_sigterm_clean_exit "$app_pid" "$app_log"
+# Capture initial native Wayland frame, focus Weston, trigger Ctrl+, and assert frame delta.
+sleep 0.5
+import -window root "$frame1"
+win_id=$(xdotool search --onlyvisible --name "Weston" | head -1 || true)
+if [[ -n $win_id ]]; then
+    xdotool windowfocus --sync "$win_id" || true
+    xdotool mousemove --window "$win_id" 120 120 click 1 || true
+    sleep 0.25
+fi
+xdotool key ctrl+comma
+sleep 0.75
+import -window root "$frame2"
+
+if ! python3 - "$frame1" "$frame2" <<'PY'
+import sys
+from pathlib import Path
+
+f1, f2 = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]).read_bytes()
+if len(f1) < 512 or len(f2) < 512:
+    raise SystemExit("captured Wayland frame is unexpectedly tiny / empty")
+if f1 == f2:
+    raise SystemExit("Wayland frame did not change after opening Preferences (Ctrl+,)")
+PY
+then
+    cat "$app_log" >&2 || true
+    cat "$weston_log" >&2 || true
+    exit 1
+fi
+
+kill -TERM "$app_pid"
+attempts=$((deadline * 4))
+for _ in $(seq 1 "$attempts"); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+        set +e
+        wait "$app_pid"
+        rc=$?
+        set -e
+        app_pid=""
+        if [[ $rc -ne 0 ]]; then
+            echo "smoke-gpui-package(wayland): non-zero exit $rc after SIGTERM" >&2
+            cat "$app_log" >&2 || true
+            exit 1
+        fi
+        exit 0
+    fi
+    sleep 0.25
+done
+echo "smoke-gpui-package(wayland): did not exit cleanly within ${deadline}s" >&2
+cat "$app_log" >&2 || true
+exit 1
+WL_SMOKE
 echo "ok: gpui native wayland smoke ($bin, locale=$locale_name)"
