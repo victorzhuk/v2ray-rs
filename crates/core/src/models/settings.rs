@@ -186,6 +186,52 @@ impl BackendLogLevel {
     }
 }
 
+/// UI color-scheme preference.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [ThemePreference; 3] = [
+        ThemePreference::System,
+        ThemePreference::Light,
+        ThemePreference::Dark,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ThemePreference::System => "system",
+            ThemePreference::Light => "light",
+            ThemePreference::Dark => "dark",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// Appearance and future custom-theme selection stored in `settings.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub theme_mode: ThemePreference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_theme: Option<String>,
+}
+
 /// Backend log verbosity and per-connection access logging.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -235,6 +281,8 @@ pub struct AppSettings {
     pub logging: LoggingSettings,
     #[serde(default)]
     pub antidpi: AntiDpiConfig,
+    #[serde(default)]
+    pub appearance: AppearanceSettings,
 }
 
 pub fn default_listen_address() -> String {
@@ -364,6 +412,7 @@ impl Default for AppSettings {
             health_check: HealthCheckSettings::default(),
             logging: LoggingSettings::default(),
             antidpi: AntiDpiConfig::default(),
+            appearance: AppearanceSettings::default(),
         }
     }
 }
@@ -382,10 +431,38 @@ mod tests {
             AutoResolveStrategy::ListOrder
         );
         assert_eq!(settings.language, Language::English);
+        assert_eq!(settings.appearance.theme_mode, ThemePreference::System);
+        assert_eq!(settings.appearance.light_theme, None);
+        assert_eq!(settings.appearance.dark_theme, None);
         assert_eq!(settings.version, 1);
         assert!(settings.auto_update_subscriptions);
         assert!(settings.minimize_to_tray);
         assert!(!settings.onboarding_complete);
+    }
+
+    #[test]
+    fn test_appearance_settings_toml_roundtrip_and_default() {
+        let mut settings = AppSettings::default();
+        settings.appearance.theme_mode = ThemePreference::Dark;
+        settings.appearance.dark_theme = Some("Catppuccin Mocha".to_string());
+        let encoded = toml::to_string(&settings).expect("serialize settings");
+        let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize settings");
+        assert_eq!(decoded.appearance.theme_mode, ThemePreference::Dark);
+        assert_eq!(
+            decoded.appearance.dark_theme.as_deref(),
+            Some("Catppuccin Mocha")
+        );
+        assert_eq!(decoded.appearance.light_theme, None);
+
+        // Older settings.toml without [appearance] defaults cleanly to System.
+        let without_appearance: String = encoded
+            .split("[appearance]")
+            .next()
+            .expect("prefix before [appearance]")
+            .to_string();
+        let legacy: AppSettings =
+            toml::from_str(&without_appearance).expect("deserialize legacy settings");
+        assert_eq!(legacy.appearance, AppearanceSettings::default());
     }
 
     #[test]

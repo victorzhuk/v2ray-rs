@@ -143,6 +143,7 @@ pub fn fixture_callbacks() -> ShellCallbacks {
         on_reset_settings: Box::new(|state| {
             state.confirm_settings_repair();
         }),
+        ..ShellCallbacks::default()
     }
 }
 

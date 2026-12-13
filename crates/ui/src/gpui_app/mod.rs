@@ -1,7 +1,9 @@
 pub(crate) mod fixture;
 pub(crate) mod lifecycle;
 pub(crate) mod live;
+pub(crate) mod preferences;
 pub(crate) mod shell;
+pub(crate) mod theme;
 pub(crate) mod workflows;
 
 use gpui_kit::{AppContext as _, QuitMode, TaskExt as _, WindowOptions, px, size};
@@ -35,7 +37,8 @@ pub fn run_fixture_shell() -> Result<(), String> {
                 ..WindowOptions::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                let view = cx.new(|cx| ShellView::new(state, callbacks, cx));
+                theme::apply_theme_preference(&state.desktop.settings.appearance, Some(window), cx);
+                let view = cx.new(|cx| ShellView::new(state, callbacks, window, cx));
                 let view_for_close = view.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
                     let decision = view_for_close.update(cx, |shell, _| {
