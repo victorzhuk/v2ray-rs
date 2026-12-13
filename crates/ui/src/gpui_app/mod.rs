@@ -1,6 +1,8 @@
 pub(crate) mod fixture;
 pub(crate) mod lifecycle;
+pub(crate) mod live;
 pub(crate) mod shell;
+pub(crate) mod workflows;
 
 use gpui_kit::{AppContext as _, QuitMode, TaskExt as _, WindowOptions, px, size};
 
@@ -9,20 +11,9 @@ use crate::gpui_app::lifecycle::CloseDecision;
 use crate::gpui_app::shell::ShellView;
 use crate::platform;
 
-/// Stage 3 production entry guard when compiled with `--no-default-features --features gpui-ui`.
-/// Preserves non-graphical CLI commands (`--help`, `--version`, `--reset-instance`)
-/// without reading profiles or launching a graphical preview.
-pub fn run_production_placeholder() -> Result<(), String> {
-    let ctx = platform::init_early_context()?;
-    let _lock = platform::acquire_lock_or_exit(&ctx.paths)?;
-    if platform::handle_reset_if_requested(&ctx)? {
-        return Ok(());
-    }
-    Err(
-        "GPUI production entry is gated on workflow parity (Stage 4); run the fixture shell via \
-         `cargo run -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch --example gpui_shell`"
-            .to_string(),
-    )
+/// Production entry for `--no-default-features --features gpui-ui,geodata-fetch`.
+pub fn run_production() -> Result<(), String> {
+    live::run_production_gpui()
 }
 
 /// Launches the fixture-only GPUI shell with guarded graphical display checks

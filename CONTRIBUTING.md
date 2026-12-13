@@ -42,6 +42,9 @@ cargo build
 # Run the opt-in GPUI fixture shell preview (requires a Wayland or X11 display)
 cargo run -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch --example gpui_shell
 
+# Build the opt-in GPUI production binary (GTK remains the default build)
+cargo build --locked -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch
+
 # Run tests (bounded timeout and thread cap)
 timeout 5m cargo test --workspace -- --test-threads=4
 ```

@@ -35,7 +35,7 @@ pub use app::run;
 
 #[cfg(all(feature = "gpui-ui", not(feature = "gtk-ui")))]
 pub fn run() {
-    if let Err(err) = gpui_app::run_production_placeholder() {
+    if let Err(err) = gpui_app::run_production() {
         eprintln!("v2ray-rs startup failed: {err}");
         std::process::exit(1);
     }
