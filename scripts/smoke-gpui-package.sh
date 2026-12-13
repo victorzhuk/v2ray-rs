@@ -165,18 +165,19 @@ fi
 sleep 0.75
 import -window root "$frame1"
 
-# Trigger Preferences overlay via Ctrl+, and verify the rendered frame changes.
+# Focus the window on bare Xvfb (no WM for _NET_ACTIVE_WINDOW) and send real
+# XTest keystrokes (Ctrl+,) to open Preferences, then verify frame changed.
 win_id=$(xdotool search --name "V2Ray Manager" | head -1 || true)
 if [[ -n $win_id ]]; then
-    xdotool windowactivate --sync "$win_id" || true
-    xdotool key --window "$win_id" ctrl+comma
-else
-    xdotool key ctrl+comma
+    xdotool windowfocus --sync "$win_id" || true
+    xdotool mousemove --window "$win_id" 120 120 click 1 || true
+    sleep 0.25
 fi
+xdotool key ctrl+comma
 sleep 0.75
 import -window root "$frame2"
 
-python3 - "$frame1" "$frame2" <<'PY'
+if ! python3 - "$frame1" "$frame2" <<'PY'
 import sys
 from pathlib import Path
 
@@ -186,6 +187,10 @@ if len(f1) < 512 or len(f2) < 512:
 if f1 == f2:
     raise SystemExit("frame did not change after opening Preferences (Ctrl+,)")
 PY
+then
+    cat "$app_log" >&2 || true
+    exit 1
+fi
 
 kill -TERM "$app_pid"
 attempts=$((deadline * 4))
@@ -226,7 +231,7 @@ app_log="$work/wayland-app.log"
 env -u DISPLAY \
     XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     LIBGL_ALWAYS_SOFTWARE=1 \
-    weston --backend=headless --socket="$wl_socket" --width=1280 --height=800 \
+    weston --no-config --backend=headless --socket="$wl_socket" --width=1280 --height=800 \
     >"$weston_log" 2>&1 &
 weston_pid=$!
 trap 'kill -TERM "$weston_pid" 2>/dev/null || true; rm -rf "$work"' EXIT INT TERM

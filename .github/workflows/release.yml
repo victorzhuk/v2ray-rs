@@ -168,9 +168,9 @@ jobs:
           set -euo pipefail
           curl --fail --location --retry 3 --max-time 120 \
             -H 'Accept: application/octet-stream' \
-            https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/699514588 \
+            https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/817816807 \
             -o /usr/local/bin/linuxdeploy
-          echo 'df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5  /usr/local/bin/linuxdeploy' | sha256sum -c -
+          echo '36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1  /usr/local/bin/linuxdeploy' | sha256sum -c -
           curl --fail --location --retry 3 --max-time 120 \
             https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh \
             -o /usr/local/bin/linuxdeploy-plugin-gtk
@@ -415,9 +415,9 @@ jobs:
           set -euo pipefail
           curl --fail --location --retry 3 --max-time 120 \
             -H 'Accept: application/octet-stream' \
-            https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/699514588 \
+            https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/817816807 \
             -o /usr/local/bin/linuxdeploy
-          echo 'df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5  /usr/local/bin/linuxdeploy' | sha256sum -c -
+          echo '36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1  /usr/local/bin/linuxdeploy' | sha256sum -c -
           curl --fail --location --retry 3 --max-time 120 \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641 \
@@ -582,7 +582,7 @@ jobs:
     steps:
       - name: Install Arch build dependencies (no GTK)
         run: |
-          pacman -Syu --noconfirm base-devel pkgconf protobuf gettext \
+          pacman -Syu --noconfirm base-devel pkgconf protobuf gettext git \
             libxcb libxkbcommon libxkbcommon-x11 fontconfig dbus libcap binutils
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.1

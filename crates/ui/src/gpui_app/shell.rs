@@ -843,11 +843,13 @@ impl ShellView {
             cx.notify();
         })
         .detach();
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         Self {
             state,
             callbacks,
             inputs,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             modal_focus: cx.focus_handle(),
         }
     }
