@@ -8,10 +8,41 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, SharedString, Window, WindowAppearance};
+use gpui_kit::component::theme::{Theme, ThemeColor, ThemeMode, ThemeRegistry};
+use gpui_kit::{App, Hsla, SharedString, Window, WindowAppearance};
 use v2ray_rs_core::models::{AppearanceSettings, ThemePreference};
 use v2ray_rs_core::persistence::AppPaths;
+
+const BUILTIN_THEMES_JSON: &str = include_str!("builtin_themes.json");
+
+/// Preview swatch colors for one registered theme.
+#[derive(Debug, Clone)]
+pub struct ThemeChoice {
+    pub name: String,
+    pub background: Hsla,
+    pub secondary: Hsla,
+    pub primary: Hsla,
+}
+
+/// Registers the bundled curated light/dark themes into `ThemeRegistry`.
+pub fn load_builtin_themes(cx: &mut App) {
+    if let Err(err) = ThemeRegistry::global_mut(cx).load_themes_from_str(BUILTIN_THEMES_JSON) {
+        log::warn!("failed to load built-in GPUI themes: {err}");
+    }
+}
+
+/// Opens (creating if needed) the user's custom themes directory with `xdg-open`.
+pub fn open_user_themes_dir(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    Command::new("xdg-open")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to open {}: {e}", dir.display()))
+}
 
 /// Directory where user-installed GPUI/Zed JSON themes live.
 pub fn user_themes_dir(paths: &AppPaths) -> PathBuf {
@@ -133,19 +164,33 @@ fn parse_gtk3_prefers_dark(content: &str) -> bool {
     false
 }
 
-/// Lists all theme names registered for `mode` (built-in default + any user
-/// JSON themes loaded from `<config_dir>/themes`).
-pub fn registered_theme_names(mode: ThemeMode, cx: &App) -> Vec<String> {
+/// Lists all theme choices registered for `mode` with resolved preview swatch
+/// colors (built-in defaults + curated presets + user JSON themes).
+pub fn registered_theme_choices(mode: ThemeMode, cx: &App) -> Vec<ThemeChoice> {
     let registry = ThemeRegistry::global(cx);
-    let mut names: Vec<String> = registry
+    let base_colors = if mode.is_dark() {
+        ThemeColor::dark()
+    } else {
+        ThemeColor::light()
+    };
+    let mut choices: Vec<ThemeChoice> = registry
         .themes()
         .values()
         .filter(|cfg| cfg.mode == mode)
-        .map(|cfg| cfg.name.to_string())
+        .map(|cfg| {
+            let mut resolved = Theme::from(&*base_colors);
+            resolved.apply_config(cfg);
+            ThemeChoice {
+                name: cfg.name.to_string(),
+                background: resolved.background,
+                secondary: resolved.secondary,
+                primary: resolved.primary,
+            }
+        })
         .collect();
-    names.sort();
-    names.dedup();
-    names
+    choices.sort_by(|a, b| a.name.cmp(&b.name));
+    choices.dedup_by(|a, b| a.name == b.name);
+    choices
 }
 
 /// Applies `appearance` (mode + optional custom light/dark theme names) to the
@@ -260,5 +305,16 @@ mod tests {
         assert!(!parse_gtk3_prefers_dark(
             "[Settings]\n# gtk-application-prefer-dark-theme=1\ngtk-application-prefer-dark-theme=0\n"
         ));
+    }
+
+    #[test]
+    fn builtin_themes_json_parses_all_curated_pairs() {
+        let parsed: gpui_kit::component::theme::ThemeSet =
+            serde_json::from_str(BUILTIN_THEMES_JSON).expect("builtin_themes.json must parse");
+        assert_eq!(parsed.themes.len(), 8);
+        let light = parsed.themes.iter().filter(|t| !t.mode.is_dark()).count();
+        let dark = parsed.themes.iter().filter(|t| t.mode.is_dark()).count();
+        assert_eq!(light, 4);
+        assert_eq!(dark, 4);
     }
 }

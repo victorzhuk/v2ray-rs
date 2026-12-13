@@ -705,6 +705,7 @@ pub fn run_production_gpui() -> Result<(), String> {
         .run(move |cx| {
             gpui_kit::init(cx);
             shell::bind_global_keys(cx);
+            theme::load_builtin_themes(cx);
             theme::init_user_theme_watcher(&paths_for_theme, cx);
 
             let options = WindowOptions {

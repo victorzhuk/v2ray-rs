@@ -234,10 +234,20 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
     let settings = &view.state.desktop.settings;
     let muted = cx.theme().muted_foreground;
     let theme_mode = settings.appearance.theme_mode;
-    let light_themes = theme::registered_theme_names(ThemeMode::Light, cx);
-    let dark_themes = theme::registered_theme_names(ThemeMode::Dark, cx);
-    let active_light = settings.appearance.light_theme.clone();
-    let active_dark = settings.appearance.dark_theme.clone();
+    let light_themes = theme::registered_theme_choices(ThemeMode::Light, cx);
+    let dark_themes = theme::registered_theme_choices(ThemeMode::Dark, cx);
+    let active_light = settings
+        .appearance
+        .light_theme
+        .clone()
+        .unwrap_or_else(|| "Default Light".to_string());
+    let active_dark = settings
+        .appearance
+        .dark_theme
+        .clone()
+        .unwrap_or_else(|| "Default Dark".to_string());
+    let border = cx.theme().border;
+    let themes_dir_path = PathBuf::from(&view.state.themes_dir_display);
     let language = settings.language;
     let selected_backend = settings.backend.backend_type;
     let log_level = settings.logging.backend_level;
@@ -293,43 +303,92 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                     })),
                 cx,
             ))
-            .when(light_themes.len() > 1, |card| {
+            .when(!light_themes.is_empty(), |card| {
                 card.child(setting_row(
                     tr("Light Theme"),
-                    Some("Registered light themes from built-in and themes directory"),
-                    h_flex()
-                        .gap_1()
-                        .children(light_themes.into_iter().enumerate().map(|(idx, name)| {
-                            let selected = active_light.as_deref() == Some(name.as_str());
-                            let name_for_cb = name.clone();
+                    Some("Used in Light mode and when System reports a light desktop"),
+                    h_flex().gap_1().flex_wrap().children(
+                        light_themes.into_iter().enumerate().map(|(idx, choice)| {
+                            let selected = active_light == choice.name;
+                            let name_for_cb = choice.name.clone();
                             Button::new(("pref-light-theme", idx))
                                 .xsmall()
                                 .when(selected, |b| b.primary())
                                 .when(!selected, |b| b.ghost())
-                                .label(name)
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .bg(choice.background)
+                                                .border_1()
+                                                .border_color(border),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .bg(choice.secondary)
+                                                .border_1()
+                                                .border_color(border),
+                                        )
+                                        .child(
+                                            div().size(px(10.)).rounded_full().bg(choice.primary),
+                                        )
+                                        .child(Label::new(choice.name).text_xs()),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
                                     next.appearance.light_theme = Some(name_for_cb.clone());
                                     this.commit_settings(next, window, cx);
                                 }))
-                        })),
+                        }),
+                    ),
                     cx,
                 ))
             })
-            .when(dark_themes.len() > 1, |card| {
+            .when(!dark_themes.is_empty(), |card| {
                 card.child(setting_row(
                     tr("Dark Theme"),
-                    Some("Registered dark themes from built-in and themes directory"),
+                    Some("Used in Dark mode and when System reports a dark desktop"),
                     h_flex()
                         .gap_1()
-                        .children(dark_themes.into_iter().enumerate().map(|(idx, name)| {
-                            let selected = active_dark.as_deref() == Some(name.as_str());
-                            let name_for_cb = name.clone();
+                        .flex_wrap()
+                        .children(dark_themes.into_iter().enumerate().map(|(idx, choice)| {
+                            let selected = active_dark == choice.name;
+                            let name_for_cb = choice.name.clone();
                             Button::new(("pref-dark-theme", idx))
                                 .xsmall()
                                 .when(selected, |b| b.primary())
                                 .when(!selected, |b| b.ghost())
-                                .label(name)
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .bg(choice.background)
+                                                .border_1()
+                                                .border_color(border),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .bg(choice.secondary)
+                                                .border_1()
+                                                .border_color(border),
+                                        )
+                                        .child(
+                                            div().size(px(10.)).rounded_full().bg(choice.primary),
+                                        )
+                                        .child(Label::new(choice.name).text_xs()),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
                                     next.appearance.dark_theme = Some(name_for_cb.clone());
@@ -338,7 +397,33 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                         })),
                     cx,
                 ))
-            }),
+            })
+            .child(setting_row(
+                tr("Custom Theme Files"),
+                Some("Drop Zed/GPUI JSON theme files here for instant hot-reload"),
+                Button::new("pref-open-themes-dir")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .label(tr("Open Themes Folder"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match theme::open_user_themes_dir(&themes_dir_path) {
+                            Ok(()) => {
+                                this.state.preferences_error = None;
+                                this.state.preferences_feedback = Some(format!(
+                                    "{}: {}",
+                                    tr("Opened themes directory"),
+                                    themes_dir_path.display()
+                                ));
+                            }
+                            Err(err) => {
+                                this.state.preferences_error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    })),
+                cx,
+            )),
         )
         // Language & Backend
         .child(
