@@ -363,7 +363,7 @@ On candidate failure, crash give-up, `Stop`, or `prepare_tun_session` error, the
 `SessionHandle::stop` SHALL never block the calling thread or panic inside a Tokio runtime, `PidFile::write` SHALL use a unique temp file per write, and blocking NSS or `fsync` operations in async paths SHALL run via `spawn_blocking`.
 
 #### Scenario: Repeated stop calls never block or panic
-- **WHEN** `SessionHandle::stop` is invoked more than 4 times from a Tokio worker or GTK thread while teardown is in flight
+- **WHEN** `SessionHandle::stop` is invoked more than 4 times from a Tokio worker or any desktop UI thread while teardown is in flight
 - **THEN** every call SHALL return immediately without blocking or panicking
 
 #### Scenario: Concurrent PID writes never delete each other's temp file
