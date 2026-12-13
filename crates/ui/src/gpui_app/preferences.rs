@@ -18,8 +18,9 @@ use v2ray_rs_core::backend::install_guidance;
 use v2ray_rs_core::config::effective_dns::effective_dns;
 use v2ray_rs_core::models::{
     AppSettings, AutoResolveStrategy, BackendLogLevel, BackendType, DnsHijackMode, DnsProtocol,
-    DnsServerConfig, DnsStrategy, HostOverride, Language, RoutingRule, RoutingRuleSet, RuleAction,
-    RuleMatch, ThemePreference, TunStack, builtin_dns_presets, builtin_presets,
+    DnsRule, DnsRuleMatch, DnsServerConfig, DnsStrategy, HostOverride, Language, RoutingRule,
+    RoutingRuleSet, RuleAction, RuleMatch, ThemePreference, TunStack, builtin_dns_presets,
+    builtin_presets, validate_dns_rule_match,
 };
 
 use crate::gpui_app::shell::{ModalView, PreferencesSection, ShellView};
@@ -29,20 +30,66 @@ use crate::i18n::tr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleMatchKind {
     Domain,
+    DomainKeyword,
+    DomainFull,
     GeoSite,
     GeoIp,
     IpCidr,
+    Protocol,
+    Port,
+    Network,
 }
 
 impl RuleMatchKind {
-    pub const ALL: [Self; 4] = [Self::Domain, Self::GeoSite, Self::GeoIp, Self::IpCidr];
+    pub const ALL: [Self; 9] = [
+        Self::Domain,
+        Self::DomainKeyword,
+        Self::DomainFull,
+        Self::GeoSite,
+        Self::GeoIp,
+        Self::IpCidr,
+        Self::Protocol,
+        Self::Port,
+        Self::Network,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Domain => "Domain",
+            Self::DomainKeyword => "Keyword",
+            Self::DomainFull => "Full Domain",
             Self::GeoSite => "GeoSite",
             Self::GeoIp => "GeoIP",
             Self::IpCidr => "IP CIDR",
+            Self::Protocol => "Protocol",
+            Self::Port => "Port",
+            Self::Network => "Network",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsRuleMatchKind {
+    DomainSuffix,
+    DomainKeyword,
+    DomainFull,
+    GeoSite,
+}
+
+impl DnsRuleMatchKind {
+    pub const ALL: [Self; 4] = [
+        Self::DomainSuffix,
+        Self::DomainKeyword,
+        Self::DomainFull,
+        Self::GeoSite,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DomainSuffix => "Suffix",
+            Self::DomainKeyword => "Keyword",
+            Self::DomainFull => "Full",
+            Self::GeoSite => "GeoSite",
         }
     }
 }
@@ -525,6 +572,41 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                         Some(PathBuf::from(raw))
                                     };
                                     this.state.preferences_feedback = Some(tr("Binary path saved"));
+                                    this.commit_settings(next, window, cx);
+                                })),
+                        ),
+                    cx,
+                ))
+                .child(setting_row(
+                    tr("Config Output Directory"),
+                    Some("Optional directory where generated backend JSON files are written"),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(280.))
+                                .child(Input::new(&view.inputs.config_output_dir)),
+                        )
+                        .child(
+                            Button::new("pref-apply-config-dir")
+                                .small()
+                                .label(tr("Save"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let raw = this
+                                        .inputs
+                                        .config_output_dir
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    let mut next = this.state.desktop.settings.clone();
+                                    next.backend.config_output_dir = if raw.is_empty() {
+                                        None
+                                    } else {
+                                        Some(PathBuf::from(raw))
+                                    };
+                                    this.state.preferences_feedback =
+                                        Some(tr("Config output directory saved"));
                                     this.commit_settings(next, window, cx);
                                 })),
                         ),
@@ -1035,14 +1117,27 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                             .gap_2()
                             .items_center()
                             .child(
-                                div()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .child(action_label),
+                                Button::new(("rule-action-cycle", rule_id.as_u128() as u64))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(action_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(r) = this
+                                            .state
+                                            .routing_rules
+                                            .rules_mut()
+                                            .iter_mut()
+                                            .find(|r| r.id == rule_id)
+                                        {
+                                            r.action = match r.action {
+                                                RuleAction::Proxy => RuleAction::Direct,
+                                                RuleAction::Direct => RuleAction::Block,
+                                                RuleAction::Block => RuleAction::Proxy,
+                                            };
+                                            (this.callbacks.on_save_routing_rules)(&mut this.state);
+                                            cx.notify();
+                                        }
+                                    })),
                             )
                             .child(Label::new(match_desc).text_sm()),
                     )
@@ -1178,24 +1273,22 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
         .child(
             section_card(tr("Add Routing Rule"), None, cx)
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .children(
-                            RuleMatchKind::ALL
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, kind)| {
-                                    Button::new(("rule-match-kind", idx))
-                                        .xsmall()
-                                        .when(kind == match_kind, |b| b.primary())
-                                        .when(kind != match_kind, |b| b.ghost())
-                                        .label(kind.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.add_rule_match_kind = kind;
-                                            cx.notify();
-                                        }))
-                                }),
-                        ),
+                    h_flex().gap_1().flex_wrap().children(
+                        RuleMatchKind::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, kind)| {
+                                Button::new(("rule-match-kind", idx))
+                                    .xsmall()
+                                    .when(kind == match_kind, |b| b.primary())
+                                    .when(kind != match_kind, |b| b.ghost())
+                                    .label(kind.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.add_rule_match_kind = kind;
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
                 )
                 .child(
                     h_flex()
@@ -1242,6 +1335,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                     }
                                     let match_condition = match this.state.add_rule_match_kind {
                                         RuleMatchKind::Domain => RuleMatch::Domain { pattern: val },
+                                        RuleMatchKind::DomainKeyword => {
+                                            RuleMatch::DomainKeyword { keyword: val }
+                                        }
+                                        RuleMatchKind::DomainFull => {
+                                            RuleMatch::DomainFull { domain: val }
+                                        }
                                         RuleMatchKind::GeoSite => {
                                             RuleMatch::GeoSite { category: val }
                                         }
@@ -1257,6 +1356,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 return;
                                             }
                                         },
+                                        RuleMatchKind::Protocol => {
+                                            RuleMatch::Protocol { name: val }
+                                        }
+                                        RuleMatchKind::Port => RuleMatch::Port { spec: val },
+                                        RuleMatchKind::Network => RuleMatch::Network { spec: val },
                                     };
                                     let rule = RoutingRule {
                                         id: Uuid::new_v4(),
@@ -1306,6 +1410,11 @@ fn render_dns_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
     );
     for (idx, server) in dns.servers.iter().enumerate() {
         let tag = server.tag.clone();
+        let detour_suffix = server
+            .detour
+            .as_deref()
+            .map(|d| format!(" (detour: {d})"))
+            .unwrap_or_default();
         servers_card = servers_card.child(
             h_flex()
                 .w_full()
@@ -1318,7 +1427,7 @@ fn render_dns_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 .justify_between()
                 .child(
                     Label::new(format!(
-                        "{} · {:?} · {}",
+                        "{} · {:?} · {}{detour_suffix}",
                         server.tag, server.protocol, server.address
                     ))
                     .text_sm(),
@@ -1375,6 +1484,21 @@ fn render_dns_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     .child(Input::new(&view.inputs.dns_server_address)),
             )
             .child(
+                Button::new("dns-detour-toggle")
+                    .xsmall()
+                    .when(view.state.add_dns_detour_direct, |b| b.primary())
+                    .when(!view.state.add_dns_detour_direct, |b| b.ghost())
+                    .label(if view.state.add_dns_detour_direct {
+                        "direct"
+                    } else {
+                        "default"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.add_dns_detour_direct = !this.state.add_dns_detour_direct;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("dns-add-server")
                     .primary()
                     .small()
@@ -1407,7 +1531,10 @@ fn render_dns_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                             protocol: this.state.add_dns_protocol,
                             address,
                             port: None,
-                            detour: None,
+                            detour: this
+                                .state
+                                .add_dns_detour_direct
+                                .then(|| "direct".to_string()),
                         });
                         this.state.preferences_error = None;
                         this.inputs
@@ -1420,6 +1547,222 @@ fn render_dns_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     })),
             ),
     );
+
+    let selected_dns_rule_kind = view.state.add_dns_rule_kind;
+    let mut dns_rules_card = section_card(
+        format!("{} ({})", tr("DNS Rules"), dns.rules.len()),
+        Some(tr(
+            "Map domains or GeoSite categories to a specific DNS server tag.",
+        )),
+        cx,
+    )
+    .child(setting_row(
+        tr("Use Custom DNS Rules"),
+        Some("When off, automatic split-horizon DNS routing is used"),
+        Switch::new("pref-dns-custom-rules")
+            .checked(dns.use_custom_rules)
+            .on_click(cx.listener(|this, _, window, cx| {
+                let mut next = this.state.desktop.settings.clone();
+                next.dns.use_custom_rules = !next.dns.use_custom_rules;
+                this.commit_settings(next, window, cx);
+            })),
+        cx,
+    ));
+    for (idx, rule) in dns.rules.iter().enumerate() {
+        let desc = format_dns_rule_match(&rule.match_condition);
+        dns_rules_card = dns_rules_card.child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .child(Label::new(format!("{desc} → {}", rule.server_tag)).text_sm())
+                .child(
+                    Button::new(("dns-rule-del", idx))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let mut next = this.state.desktop.settings.clone();
+                            if idx < next.dns.rules.len() {
+                                next.dns.rules.remove(idx);
+                                this.commit_settings(next, window, cx);
+                            }
+                        })),
+                ),
+        );
+    }
+    dns_rules_card = dns_rules_card
+        .child(
+            h_flex()
+                .gap_1()
+                .children(
+                    DnsRuleMatchKind::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, kind)| {
+                            Button::new(("dns-rule-kind", idx))
+                                .xsmall()
+                                .when(kind == selected_dns_rule_kind, |b| b.primary())
+                                .when(kind != selected_dns_rule_kind, |b| b.ghost())
+                                .label(kind.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.add_dns_rule_kind = kind;
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&view.inputs.dns_rule_value)),
+                )
+                .child(
+                    div()
+                        .w(px(160.))
+                        .child(Input::new(&view.inputs.dns_rule_server)),
+                )
+                .child(
+                    Button::new("dns-add-rule")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label(tr("Add"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let val = this
+                                .inputs
+                                .dns_rule_value
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            let server_tag = this
+                                .inputs
+                                .dns_rule_server
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            if val.is_empty() || server_tag.is_empty() {
+                                this.state.preferences_error =
+                                    Some(tr("Enter both DNS match value and server tag"));
+                                cx.notify();
+                                return;
+                            }
+                            let match_condition = match this.state.add_dns_rule_kind {
+                                DnsRuleMatchKind::DomainSuffix => {
+                                    DnsRuleMatch::DomainSuffix { suffix: val }
+                                }
+                                DnsRuleMatchKind::DomainKeyword => {
+                                    DnsRuleMatch::DomainKeyword { keyword: val }
+                                }
+                                DnsRuleMatchKind::DomainFull => {
+                                    DnsRuleMatch::DomainFull { domain: val }
+                                }
+                                DnsRuleMatchKind::GeoSite => {
+                                    DnsRuleMatch::GeoSite { category: val }
+                                }
+                            };
+                            if let Err(err) = validate_dns_rule_match(&match_condition) {
+                                this.state.preferences_error = Some(err.to_string());
+                                cx.notify();
+                                return;
+                            }
+                            let mut next = this.state.desktop.settings.clone();
+                            next.dns.rules.push(DnsRule {
+                                match_condition,
+                                server_tag,
+                            });
+                            this.state.preferences_error = None;
+                            this.inputs
+                                .dns_rule_value
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.inputs
+                                .dns_rule_server
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.commit_settings(next, window, cx);
+                        })),
+                ),
+        );
+
+    let dns_advanced_card = section_card(tr("FakeIP & Client Subnet"), None, cx)
+        .child(setting_row(
+            tr("Client Subnet (ECS)"),
+            Some("Optional CIDR sent as EDNS Client Subnet"),
+            div()
+                .w(px(240.))
+                .child(Input::new(&view.inputs.dns_client_subnet)),
+            cx,
+        ))
+        .child(setting_row(
+            tr("FakeIP IPv4 / IPv6 Ranges"),
+            None,
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(150.))
+                        .child(Input::new(&view.inputs.dns_fakeip_v4)),
+                )
+                .child(
+                    div()
+                        .w(px(150.))
+                        .child(Input::new(&view.inputs.dns_fakeip_v6)),
+                ),
+            cx,
+        ))
+        .child(
+            h_flex().w_full().justify_end().child(
+                Button::new("dns-save-advanced")
+                    .primary()
+                    .small()
+                    .label(tr("Save DNS Advanced"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let ecs = this
+                            .inputs
+                            .dns_client_subnet
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        let v4 = this
+                            .inputs
+                            .dns_fakeip_v4
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        let v6 = this
+                            .inputs
+                            .dns_fakeip_v6
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        let mut next = this.state.desktop.settings.clone();
+                        next.dns.client_subnet = if ecs.is_empty() { None } else { Some(ecs) };
+                        if !v4.is_empty() {
+                            next.dns.fakeip.inet4_range = v4;
+                        }
+                        if !v6.is_empty() {
+                            next.dns.fakeip.inet6_range = v6;
+                        }
+                        this.state.preferences_error = None;
+                        this.state.preferences_feedback = Some(tr("DNS advanced settings saved"));
+                        this.commit_settings(next, window, cx);
+                    })),
+            ),
+        );
 
     let mut hosts_card = section_card(
         format!("{} ({})", tr("Static Host Overrides"), dns.hosts.len()),
@@ -1619,6 +1962,8 @@ fn render_dns_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 )),
         )
         .child(servers_card)
+        .child(dns_rules_card)
+        .child(dns_advanced_card)
         .child(hosts_card)
         .child(effective_card)
 }
@@ -1755,6 +2100,72 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         this.state.preferences_error = None;
                         this.inputs
                             .tun_exclude_domain
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.commit_settings(next, window, cx);
+                    })),
+            ),
+    );
+
+    for (idx, proc_name) in tun.exclude_processes.iter().enumerate() {
+        let p = proc_name.clone();
+        exclusions_card = exclusions_card.child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .child(Label::new(format!("Process: {proc_name}")).text_sm())
+                .child(
+                    Button::new(("tun-ex-proc-del", idx))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let mut next = this.state.desktop.settings.clone();
+                            next.tun.exclude_processes.retain(|x| x != &p);
+                            this.commit_settings(next, window, cx);
+                        })),
+                ),
+        );
+    }
+    exclusions_card = exclusions_card.child(
+        h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&view.inputs.tun_exclude_process)),
+            )
+            .child(
+                Button::new("tun-add-exclude-process")
+                    .small()
+                    .label(tr("Add Process"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let val = this
+                            .inputs
+                            .tun_exclude_process
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        if val.is_empty() {
+                            return;
+                        }
+                        let mut next = this.state.desktop.settings.clone();
+                        next.tun.exclude_processes.push(val);
+                        if let Err(err) = next.tun.validate() {
+                            this.state.preferences_error = Some(err.to_string());
+                            cx.notify();
+                            return;
+                        }
+                        this.state.preferences_error = None;
+                        this.inputs
+                            .tun_exclude_process
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.commit_settings(next, window, cx);
                     })),
@@ -2058,6 +2469,116 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
             ),
     );
 
+    let mut domains_card = section_card(
+        format!("{} ({})", tr("Anti-DPI Target Domains"), antidpi.domains.len()),
+        Some(tr(
+            "Inline domains (and optional hostlist file) to desync; empty matches all outbound TLS/HTTP.",
+        )),
+        cx,
+    )
+    .child(setting_row(
+        tr("Hostlist File Path"),
+        Some("Optional newline-separated hostlist file passed via --hosts"),
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(260.))
+                    .child(Input::new(&view.inputs.antidpi_hostlist_path)),
+            )
+            .child(
+                Button::new("antidpi-save-hostlist")
+                    .small()
+                    .label(tr("Save"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let raw = this
+                            .inputs
+                            .antidpi_hostlist_path
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        let mut next = this.state.desktop.settings.clone();
+                        next.antidpi.hostlist_path = if raw.is_empty() { None } else { Some(raw) };
+                        if let Err(err) = next.antidpi.validate() {
+                            this.state.preferences_error = Some(err.to_string());
+                            cx.notify();
+                            return;
+                        }
+                        this.state.preferences_error = None;
+                        this.state.preferences_feedback = Some(tr("Hostlist path saved"));
+                        this.commit_settings(next, window, cx);
+                    })),
+            ),
+        cx,
+    ));
+    for (idx, dom) in antidpi.domains.iter().enumerate() {
+        let d = dom.clone();
+        domains_card = domains_card.child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .items_center()
+                .justify_between()
+                .child(Label::new(dom.clone()).text_sm())
+                .child(
+                    Button::new(("antidpi-dom-del", idx))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let mut next = this.state.desktop.settings.clone();
+                            next.antidpi.domains.retain(|x| x != &d);
+                            this.commit_settings(next, window, cx);
+                        })),
+                ),
+        );
+    }
+    domains_card = domains_card.child(
+        h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&view.inputs.antidpi_domain)),
+            )
+            .child(
+                Button::new("antidpi-add-domain")
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(tr("Add Domain"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let val = this
+                            .inputs
+                            .antidpi_domain
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        if val.is_empty() {
+                            return;
+                        }
+                        let mut next = this.state.desktop.settings.clone();
+                        next.antidpi.domains.push(val);
+                        if let Err(err) = next.antidpi.validate() {
+                            this.state.preferences_error = Some(err.to_string());
+                            cx.notify();
+                            return;
+                        }
+                        this.state.preferences_error = None;
+                        this.inputs
+                            .antidpi_domain
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.commit_settings(next, window, cx);
+                    })),
+            ),
+    );
+
     v_flex()
         .w_full()
         .gap_4()
@@ -2133,6 +2654,16 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                 )),
         )
         .child(strategies_card)
+        .child(domains_card)
+}
+
+fn format_dns_rule_match(cond: &DnsRuleMatch) -> String {
+    match cond {
+        DnsRuleMatch::GeoSite { category } => format!("GeoSite: {category}"),
+        DnsRuleMatch::DomainSuffix { suffix } => format!("Suffix: {suffix}"),
+        DnsRuleMatch::DomainKeyword { keyword } => format!("Keyword: {keyword}"),
+        DnsRuleMatch::DomainFull { domain } => format!("Full: {domain}"),
+    }
 }
 
 fn format_rule_match(cond: &RuleMatch) -> String {

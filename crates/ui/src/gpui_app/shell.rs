@@ -25,7 +25,7 @@ use v2ray_rs_process::ProcessState;
 
 use crate::desktop::{ConnectOrigin, Desktop};
 use crate::gpui_app::lifecycle::{BoundedLogView, WindowLifecycle};
-use crate::gpui_app::preferences::{RuleMatchKind, render_preferences_modal};
+use crate::gpui_app::preferences::{DnsRuleMatchKind, RuleMatchKind, render_preferences_modal};
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::strip_v2raytun_import_prefix;
 use crate::i18n::tr;
@@ -141,6 +141,8 @@ pub struct ShellState {
     pub add_rule_match_kind: RuleMatchKind,
     pub add_rule_action: RuleAction,
     pub add_dns_protocol: DnsProtocol,
+    pub add_dns_rule_kind: DnsRuleMatchKind,
+    pub add_dns_detour_direct: bool,
     pub preferences_feedback: Option<String>,
     pub preferences_error: Option<String>,
     pub confirming_operator_recovery: bool,
@@ -188,6 +190,8 @@ impl ShellState {
             add_rule_match_kind: RuleMatchKind::Domain,
             add_rule_action: RuleAction::Proxy,
             add_dns_protocol: DnsProtocol::Doh,
+            add_dns_rule_kind: DnsRuleMatchKind::DomainSuffix,
+            add_dns_detour_direct: false,
             preferences_feedback: None,
             preferences_error: None,
             confirming_operator_recovery: false,
@@ -490,6 +494,7 @@ pub(crate) struct ShellInputs {
     pub log_filter: Entity<InputState>,
     pub manual_uri: Entity<InputState>,
     pub custom_binary_path: Entity<InputState>,
+    pub config_output_dir: Entity<InputState>,
     pub listen_address: Entity<InputState>,
     pub socks_port: Entity<InputState>,
     pub http_port: Entity<InputState>,
@@ -501,6 +506,11 @@ pub(crate) struct ShellInputs {
     pub rule_value: Entity<InputState>,
     pub dns_server_tag: Entity<InputState>,
     pub dns_server_address: Entity<InputState>,
+    pub dns_rule_value: Entity<InputState>,
+    pub dns_rule_server: Entity<InputState>,
+    pub dns_client_subnet: Entity<InputState>,
+    pub dns_fakeip_v4: Entity<InputState>,
+    pub dns_fakeip_v6: Entity<InputState>,
     pub dns_host_domain: Entity<InputState>,
     pub dns_host_ip: Entity<InputState>,
     pub tun_iface: Entity<InputState>,
@@ -509,8 +519,11 @@ pub(crate) struct ShellInputs {
     pub tun_v6: Entity<InputState>,
     pub tun_exclude_route: Entity<InputState>,
     pub tun_exclude_domain: Entity<InputState>,
+    pub tun_exclude_process: Entity<InputState>,
     pub bypass_command: Entity<InputState>,
     pub antidpi_queue: Entity<InputState>,
+    pub antidpi_hostlist_path: Entity<InputState>,
+    pub antidpi_domain: Entity<InputState>,
     pub antidpi_strategy: Entity<InputState>,
 }
 
@@ -562,6 +575,17 @@ impl ShellInputs {
                 window,
                 cx,
             ),
+            config_output_dir: make(
+                "Default runtime generated/ directory",
+                settings
+                    .backend
+                    .config_output_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
             listen_address: make("127.0.0.1", settings.listen_address.clone(), window, cx),
             socks_port: make("1080", settings.socks_port.to_string(), window, cx),
             http_port: make("1081", settings.http_port.to_string(), window, cx),
@@ -588,6 +612,26 @@ impl ShellInputs {
                 window,
                 cx,
             ),
+            dns_rule_value: make("geosite category or domain", String::new(), window, cx),
+            dns_rule_server: make("server tag (e.g. cloudflare)", String::new(), window, cx),
+            dns_client_subnet: make(
+                "Optional EDNS Client Subnet (e.g. 1.2.3.0/24)",
+                settings.dns.client_subnet.clone().unwrap_or_default(),
+                window,
+                cx,
+            ),
+            dns_fakeip_v4: make(
+                "198.18.0.0/15",
+                settings.dns.fakeip.inet4_range.clone(),
+                window,
+                cx,
+            ),
+            dns_fakeip_v6: make(
+                "fc00::/18",
+                settings.dns.fakeip.inet6_range.clone(),
+                window,
+                cx,
+            ),
             dns_host_domain: make("example.local", String::new(), window, cx),
             dns_host_ip: make("127.0.0.1", String::new(), window, cx),
             tun_iface: make("v2ray0", settings.tun.interface_name.clone(), window, cx),
@@ -601,8 +645,16 @@ impl ShellInputs {
             ),
             tun_exclude_route: make("192.168.0.0/16", String::new(), window, cx),
             tun_exclude_domain: make("internal.example.com", String::new(), window, cx),
+            tun_exclude_process: make("firefox or /usr/bin/app", String::new(), window, cx),
             bypass_command: make("curl https://ifconfig.me", String::new(), window, cx),
             antidpi_queue: make("200", settings.antidpi.queue.to_string(), window, cx),
+            antidpi_hostlist_path: make(
+                "Optional hostlist file path",
+                settings.antidpi.hostlist_path.clone().unwrap_or_default(),
+                window,
+                cx,
+            ),
+            antidpi_domain: make("example.com", String::new(), window, cx),
             antidpi_strategy: make(
                 "split:2,fake:ttl=5 (empty = built-in defaults)",
                 String::new(),
@@ -632,6 +684,41 @@ impl ShellInputs {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.config_output_dir,
+            settings
+                .backend
+                .config_output_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.dns_client_subnet,
+            settings.dns.client_subnet.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.dns_fakeip_v4,
+            settings.dns.fakeip.inet4_range.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.dns_fakeip_v6,
+            settings.dns.fakeip.inet6_range.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.antidpi_hostlist_path,
+            settings.antidpi.hostlist_path.clone().unwrap_or_default(),
             window,
             cx,
         );

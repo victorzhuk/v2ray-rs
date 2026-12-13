@@ -40,6 +40,7 @@ pub(crate) fn unverifiable_journal_file(paths: &AppPaths) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+#[cfg(feature = "gpui-ui")]
 pub(crate) fn format_recovery_failure(failure: &RecoveryFailure) -> String {
     let Some(session) = &failure.session else {
         return "TUN journal cannot be read. Explicit operator recovery is required".into();
