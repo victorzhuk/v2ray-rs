@@ -17,10 +17,10 @@ use uuid::Uuid;
 use v2ray_rs_core::backend::install_guidance;
 use v2ray_rs_core::config::effective_dns::effective_dns;
 use v2ray_rs_core::models::{
-    AppSettings, AutoResolveStrategy, BackendLogLevel, BackendType, DnsHijackMode, DnsProtocol,
-    DnsRule, DnsRuleMatch, DnsServerConfig, DnsStrategy, HostOverride, Language, RoutingRule,
-    RoutingRuleSet, RuleAction, RuleMatch, ThemePreference, TunStack, builtin_dns_presets,
-    builtin_presets, validate_dns_rule_match,
+    AppSettings, AutoResolveStrategy, BackendLogLevel, BackendType, ConnectionNodeRef,
+    DnsHijackMode, DnsProtocol, DnsRule, DnsRuleMatch, DnsServerConfig, DnsStrategy, HostOverride,
+    Language, RoutingRule, RoutingRuleSet, RuleAction, RuleMatch, ThemePreference, TunStack,
+    builtin_dns_presets, builtin_presets, validate_dns_rule_match,
 };
 
 use crate::gpui_app::shell::{ModalView, PreferencesSection, ShellView};
@@ -1075,6 +1075,36 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
     let action_kind = view.state.add_rule_action;
     let rules = view.state.routing_rules.rules();
     let rule_count = rules.len();
+    let detour_targets: Vec<(Option<ConnectionNodeRef>, String)> = {
+        let mut list = vec![(None, tr("via: Default"))];
+        for manual in &view.state.manual_nodes {
+            if manual.enabled {
+                let label = manual.node.remark().unwrap_or("Manual Node").to_string();
+                list.push((
+                    Some(ConnectionNodeRef::Manual { node_id: manual.id }),
+                    format!("via: {label}"),
+                ));
+            }
+        }
+        for sub in &view.state.subscriptions {
+            if !sub.enabled {
+                continue;
+            }
+            for node in &sub.nodes {
+                if node.enabled {
+                    let label = node.node.remark().unwrap_or("Node");
+                    list.push((
+                        Some(ConnectionNodeRef::Subscription {
+                            subscription_id: sub.id,
+                            node_id: node.id,
+                        }),
+                        format!("via: {} / {}", sub.name, label),
+                    ));
+                }
+            }
+        }
+        list
+    };
 
     let mut rules_card = section_card(
         format!("{} ({})", tr("Routing Rules"), rule_count),
@@ -1098,6 +1128,28 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                 RuleAction::Proxy => "Proxy",
                 RuleAction::Direct => "Direct",
                 RuleAction::Block => "Block",
+            };
+            let is_proxy_rule = rule.action == RuleAction::Proxy;
+            let via_label = detour_targets
+                .iter()
+                .find(|(target, _)| *target == rule.via_node)
+                .map(|(_, lbl)| lbl.clone())
+                .unwrap_or_else(|| {
+                    if rule.via_node.is_some() {
+                        tr("via: Missing node")
+                    } else {
+                        tr("via: Default")
+                    }
+                });
+            let next_via = {
+                let pos = detour_targets
+                    .iter()
+                    .position(|(target, _)| *target == rule.via_node);
+                let next_idx = match pos {
+                    Some(i) => (i + 1) % detour_targets.len(),
+                    None => 0,
+                };
+                detour_targets[next_idx].0
             };
             rules_card = rules_card.child(
                 h_flex()
@@ -1134,11 +1186,37 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 RuleAction::Direct => RuleAction::Block,
                                                 RuleAction::Block => RuleAction::Proxy,
                                             };
+                                            if r.action != RuleAction::Proxy {
+                                                r.via_node = None;
+                                            }
                                             (this.callbacks.on_save_routing_rules)(&mut this.state);
                                             cx.notify();
                                         }
                                     })),
                             )
+                            .when(is_proxy_rule && detour_targets.len() > 1, |row| {
+                                row.child(
+                                    Button::new(("rule-via-cycle", rule_id.as_u128() as u64))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(via_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(r) = this
+                                                .state
+                                                .routing_rules
+                                                .rules_mut()
+                                                .iter_mut()
+                                                .find(|r| r.id == rule_id)
+                                            {
+                                                r.via_node = next_via;
+                                                (this.callbacks.on_save_routing_rules)(
+                                                    &mut this.state,
+                                                );
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
                             .child(Label::new(match_desc).text_sm()),
                     )
                     .child(
@@ -1210,65 +1288,163 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
         .w_full()
         .gap_4()
         .child(
-            section_card(tr("Presets"), None, cx).child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .children(builtin_presets().into_iter().enumerate().map(
-                                |(idx, preset)| {
-                                    let name = preset.name.clone();
-                                    Button::new(("routing-preset", idx))
-                                        .small()
+            section_card(tr("Presets"), None, cx)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_between()
+                        .child(
+                            h_flex().gap_1().flex_wrap().children(
+                                builtin_presets()
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, preset)| {
+                                        let name = preset.name.clone();
+                                        Button::new(("routing-preset", idx))
+                                            .small()
+                                            .ghost()
+                                            .label(name.clone())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.routing_rules.apply_preset(&preset);
+                                                this.state.preferences_feedback = Some(format!(
+                                                    "{}: {name}",
+                                                    tr("Applied preset")
+                                                ));
+                                                (this.callbacks.on_save_routing_rules)(
+                                                    &mut this.state,
+                                                );
+                                                cx.notify();
+                                            }))
+                                    }),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("routing-update-geodata")
                                         .ghost()
-                                        .label(name.clone())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.routing_rules.apply_preset(&preset);
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .disabled(view.state.downloading_geodata)
+                                        .label(if view.state.downloading_geodata {
+                                            tr("Updating Geodata...")
+                                        } else {
+                                            tr("Update Geodata")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            (this.callbacks.on_download_geodata)(&mut this.state);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("routing-reset-rules")
+                                        .danger()
+                                        .small()
+                                        .label(tr("Clear Rules"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.routing_rules = RoutingRuleSet::new();
                                             this.state.preferences_feedback =
-                                                Some(format!("{}: {name}", tr("Applied preset")));
+                                                Some(tr("Routing rules cleared"));
                                             (this.callbacks.on_save_routing_rules)(&mut this.state);
                                             cx.notify();
-                                        }))
+                                        })),
+                                ),
+                        ),
+                )
+                .when(!view.state.custom_presets.is_empty(), |card| {
+                    card.child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .children(view.state.custom_presets.iter().cloned().enumerate().map(
+                                |(idx, preset)| {
+                                    let apply_name = preset.name.clone();
+                                    let del_name = preset.name.clone();
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(border)
+                                        .child(
+                                            Button::new(("custom-preset-apply", idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(apply_name.clone())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.routing_rules.apply_preset(&preset);
+                                                    this.state.preferences_feedback =
+                                                        Some(format!(
+                                                            "{}: {apply_name}",
+                                                            tr("Applied preset")
+                                                        ));
+                                                    (this.callbacks.on_save_routing_rules)(
+                                                        &mut this.state,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("custom-preset-delete", idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Delete)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    (this.callbacks.on_delete_custom_preset)(
+                                                        &mut this.state,
+                                                        del_name.clone(),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
                                 },
                             )),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("routing-update-geodata")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .disabled(view.state.downloading_geodata)
-                                    .label(if view.state.downloading_geodata {
-                                        tr("Updating Geodata...")
-                                    } else {
-                                        tr("Update Geodata")
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        (this.callbacks.on_download_geodata)(&mut this.state);
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&view.inputs.custom_preset_name)),
+                        )
+                        .child(
+                            Button::new("routing-save-custom-preset")
+                                .small()
+                                .ghost()
+                                .disabled(rule_count == 0)
+                                .label(tr("Save Current as Preset"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let name = this
+                                        .inputs
+                                        .custom_preset_name
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    if name.is_empty() {
+                                        this.state.preferences_error =
+                                            Some(tr("Enter a preset name"));
                                         cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("routing-reset-rules")
-                                    .danger()
-                                    .small()
-                                    .label(tr("Clear Rules"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.routing_rules = RoutingRuleSet::new();
-                                        this.state.preferences_feedback =
-                                            Some(tr("Routing rules cleared"));
-                                        (this.callbacks.on_save_routing_rules)(&mut this.state);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            ),
+                                        return;
+                                    }
+                                    (this.callbacks.on_save_custom_preset)(&mut this.state, name);
+                                    this.inputs
+                                        .custom_preset_name
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                ),
         )
         .child(
             section_card(tr("Add Routing Rule"), None, cx)

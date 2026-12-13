@@ -18,8 +18,9 @@ use uuid::Uuid;
 use v2ray_rs_core::backend::DetectedBackend;
 use v2ray_rs_core::geo_probe::AvailabilityVerdict;
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, DnsProtocol, EgressSample, ManualNode, ProxyNode,
-    RoutingRuleSet, RuleAction, Subscription, SubscriptionSource, ThemePreference, VerdictRecord,
+    AppSettings, BackendType, ConnectionNodeRef, DnsProtocol, EgressSample, ManualNode, Preset,
+    ProxyNode, RoutingRuleSet, RuleAction, Subscription, SubscriptionSource, ThemePreference,
+    VerdictRecord,
 };
 use v2ray_rs_process::ProcessState;
 
@@ -115,6 +116,7 @@ pub struct ShellState {
     pub subscriptions: Vec<Subscription>,
     pub manual_nodes: Vec<ManualNode>,
     pub routing_rules: RoutingRuleSet,
+    pub custom_presets: Vec<Preset>,
     pub expanded_subs: HashSet<Uuid>,
     pub logs: BoundedLogView,
     pub config_preview_json: String,
@@ -131,6 +133,7 @@ pub struct ShellState {
     pub adding_subscription: bool,
     pub adding_manual_node: bool,
     pub editing_subscription: Option<Uuid>,
+    pub editing_manual_node: Option<Uuid>,
     pub refreshing_subs: HashSet<Uuid>,
     pub pinging_subs: HashSet<Uuid>,
     pub real_delay_subs: HashSet<Uuid>,
@@ -164,6 +167,7 @@ impl ShellState {
             subscriptions: Vec::new(),
             manual_nodes: Vec::new(),
             routing_rules: RoutingRuleSet::new(),
+            custom_presets: Vec::new(),
             expanded_subs: HashSet::new(),
             logs: BoundedLogView::default(),
             config_preview_json: "{}".to_string(),
@@ -180,6 +184,7 @@ impl ShellState {
             adding_subscription: false,
             adding_manual_node: false,
             editing_subscription: None,
+            editing_manual_node: None,
             refreshing_subs: HashSet::new(),
             pinging_subs: HashSet::new(),
             real_delay_subs: HashSet::new(),
@@ -437,6 +442,8 @@ pub struct ShellCallbacks {
     pub on_save_subscriptions: StateCallback,
     pub on_save_manual_nodes: StateCallback,
     pub on_save_routing_rules: StateCallback,
+    pub on_save_custom_preset: StringCallback,
+    pub on_delete_custom_preset: StringCallback,
     pub on_refresh_subscription: UuidCallback,
     pub on_ping_subscription: UuidCallback,
     pub on_real_delay_subscription: UuidCallback,
@@ -466,6 +473,8 @@ impl Default for ShellCallbacks {
             on_save_subscriptions: Box::new(|_| {}),
             on_save_manual_nodes: Box::new(|_| {}),
             on_save_routing_rules: Box::new(|_| {}),
+            on_save_custom_preset: Box::new(|_, _| {}),
+            on_delete_custom_preset: Box::new(|_, _| {}),
             on_refresh_subscription: Box::new(|_, _| {}),
             on_ping_subscription: Box::new(|_, _| {}),
             on_real_delay_subscription: Box::new(|_, _| {}),
@@ -493,6 +502,8 @@ pub(crate) struct ShellInputs {
     pub node_filter: Entity<InputState>,
     pub log_filter: Entity<InputState>,
     pub manual_uri: Entity<InputState>,
+    pub edit_manual_uri: Entity<InputState>,
+    pub custom_preset_name: Entity<InputState>,
     pub custom_binary_path: Entity<InputState>,
     pub config_output_dir: Entity<InputState>,
     pub listen_address: Entity<InputState>,
@@ -564,6 +575,13 @@ impl ShellInputs {
                 window,
                 cx,
             ),
+            edit_manual_uri: make(
+                "Paste replacement vless:// | vmess:// | ss:// | trojan:// URI",
+                String::new(),
+                window,
+                cx,
+            ),
+            custom_preset_name: make("Custom preset name", String::new(), window, cx),
             custom_binary_path: make(
                 "Auto-detect (leave blank)",
                 settings
@@ -1364,6 +1382,12 @@ impl ShellView {
                 active_tab == SourceTab::Nodes && self.state.adding_manual_node,
                 |col| col.child(self.render_add_manual_node_bar(cx)),
             )
+            .when_some(
+                (active_tab == SourceTab::Nodes)
+                    .then_some(self.state.editing_manual_node)
+                    .flatten(),
+                |col, edit_id| col.child(self.render_edit_manual_node_bar(edit_id, cx)),
+            )
             .child(match active_tab {
                 SourceTab::Subscriptions => self.render_subscription_list(cx).into_any_element(),
                 SourceTab::Nodes => self.render_manual_nodes_list(cx).into_any_element(),
@@ -1617,6 +1641,90 @@ impl ShellView {
                     .label(tr("Cancel"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.adding_manual_node = false;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_edit_manual_node_bar(
+        &self,
+        node_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let bg = cx.theme().secondary;
+        let border = cx.theme().border;
+        let current_name = self
+            .state
+            .manual_nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .and_then(|n| n.node.remark())
+            .unwrap_or("Node")
+            .to_string();
+
+        h_flex()
+            .flex_none()
+            .w_full()
+            .px_4()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .child(Label::new(format!("{}: {current_name}", tr("Replace URI"))).text_xs())
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.inputs.edit_manual_uri)),
+            )
+            .child(
+                Button::new("edit-node-save")
+                    .primary()
+                    .small()
+                    .label(tr("Save"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let raw = this
+                            .inputs
+                            .edit_manual_uri
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_string();
+                        if raw.is_empty() {
+                            this.state.status_notice = Some(tr("Paste a proxy URI first"));
+                            cx.notify();
+                            return;
+                        }
+                        match v2ray_rs_subscription::parse_uri(&raw) {
+                            Ok(parsed) => {
+                                if let Some(slot) =
+                                    this.state.manual_nodes.iter_mut().find(|n| n.id == node_id)
+                                {
+                                    slot.node = parsed;
+                                    this.state.editing_manual_node = None;
+                                    this.inputs
+                                        .edit_manual_uri
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    (this.callbacks.on_save_manual_nodes)(&mut this.state);
+                                    this.state.status_notice = Some(tr("Manual node updated"));
+                                }
+                            }
+                            Err(err) => {
+                                this.state.status_notice =
+                                    Some(format!("{}: {err}", tr("Invalid proxy URI")));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("edit-node-cancel")
+                    .ghost()
+                    .small()
+                    .label(tr("Cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.editing_manual_node = None;
                         cx.notify();
                     })),
             )
@@ -2134,6 +2242,20 @@ impl ShellView {
                                     })),
                             )
                             .child(
+                                Button::new(("manual-edit", node_id.as_u128() as u64))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Settings2)
+                                    .accessibility_label(tr("Edit Node URI"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.state.editing_manual_node = Some(node_id);
+                                        this.inputs
+                                            .edit_manual_uri
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new(("manual-ping", node_id.as_u128() as u64))
                                     .ghost()
                                     .xsmall()
@@ -2583,6 +2705,7 @@ impl Render for ShellView {
                 this.state.adding_subscription = false;
                 this.state.adding_manual_node = false;
                 this.state.editing_subscription = None;
+                this.state.editing_manual_node = None;
                 this.state.confirming_operator_recovery = false;
                 cx.notify();
             }))

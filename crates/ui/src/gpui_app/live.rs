@@ -19,8 +19,8 @@ use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, RuleMatch,
-    Subscription, SubscriptionNode, VerdictRecord,
+    AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, Preset,
+    RuleMatch, Subscription, SubscriptionNode, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -717,6 +717,8 @@ pub fn run_production_gpui() -> Result<(), String> {
     if let Ok(rules) = &warm.routing_rules {
         state.routing_rules = (**rules).clone();
     }
+    state.custom_presets =
+        v2ray_rs_core::persistence::load_custom_presets(&ctx.paths).unwrap_or_default();
     if let Ok(latency) = &warm.latency {
         for sub in &mut state.subscriptions {
             for node in &mut sub.nodes {
@@ -974,6 +976,46 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         )));
                     }
                 });
+            })
+        },
+        on_save_custom_preset: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell, name| {
+                let preset =
+                    Preset::from_rules(&name, "Custom preset", shell.routing_rules.rules());
+                match v2ray_rs_core::persistence::save_preset(&live.paths, &preset) {
+                    Ok(()) => {
+                        shell.custom_presets =
+                            v2ray_rs_core::persistence::load_custom_presets(&live.paths)
+                                .unwrap_or_default();
+                        shell.preferences_error = None;
+                        shell.preferences_feedback =
+                            Some(format!("{}: {name}", tr("Saved preset")));
+                    }
+                    Err(err) => {
+                        shell.preferences_error =
+                            Some(format!("{}: {err}", tr("Failed to save preset")));
+                    }
+                }
+            })
+        },
+        on_delete_custom_preset: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell, name| {
+                match v2ray_rs_core::persistence::delete_preset(&live.paths, &name) {
+                    Ok(_) => {
+                        shell.custom_presets =
+                            v2ray_rs_core::persistence::load_custom_presets(&live.paths)
+                                .unwrap_or_default();
+                        shell.preferences_error = None;
+                        shell.preferences_feedback =
+                            Some(format!("{}: {name}", tr("Deleted preset")));
+                    }
+                    Err(err) => {
+                        shell.preferences_error =
+                            Some(format!("{}: {err}", tr("Failed to delete preset")));
+                    }
+                }
             })
         },
         on_refresh_subscription: {
