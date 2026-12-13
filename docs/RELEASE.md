@@ -233,3 +233,28 @@ induced failure, removal, and reinstall against a temporary helper tree.
 An AUR repository is created by the first push to its name, so no manual
 registration is needed. The push only fails if someone else already owns
 `v2ray-rs-bin`.
+
+## GPUI candidate staging and GTK rollback runbook
+
+While GTK remains the published default, `make dist-gpui` and the
+non-publishing `gpui-candidate` job in `.github/workflows/release.yml`
+(`workflow_dispatch` only; never wired to `release` or `aur`) stage a
+single-frontend GPUI candidate tarball built with
+`--no-default-features --features gpui-ui,geodata-fetch`.
+
+Verified ELF `NEEDED` entries for the GPUI binary (`readelf -d`):
+`libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libgcc_s.so.1`,
+`libm.so.6`, `libc.so.6`, `ld-linux-x86-64.so.2` (zero GTK4 or libadwaita
+links). `scripts/install.sh` is version-aware: releases at or before `0.22.1`
+check GTK 4.18 / libadwaita 1.7; newer GPUI releases (`> 0.22.1`) check
+`libxcb.so.1`, `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0`.
+
+### Verified GTK rollback target
+
+- **Last shipped GTK release:** `v0.22.1` (`Cargo.toml`, `pkg/archlinux/PKGBUILD`, `pkg/archlinux/bin/PKGBUILD`).
+- **Package sources:** GitHub Release `v0.22.1` (`v2ray-rs-x86_64-linux.tar.gz`, `v2ray-rs-x86_64.AppImage`, verified `.sha256` sidecars) and AUR `v2ray-rs` / `v2ray-rs-bin` commit for `0.22.1-1`.
+- **Rollback steps:**
+  1. Cleanly stop any active proxy session and verify no pending TUN or anti-DPI recovery journal remains.
+  2. Exit `v2ray-rs` so `runtime_dir/v2ray-rs.lock` is released.
+  3. Reinstall `v0.22.1` via `V2RAY_RS_VERSION=0.22.1 sh install.sh` (or `install-appimage.sh --version v0.22.1` / Arch package downgrade).
+  4. Launch `v2ray-rs` against the existing profile without resetting data; settings, subscriptions, manual nodes, and routing rules remain schema-compatible.

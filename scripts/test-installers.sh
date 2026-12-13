@@ -882,6 +882,84 @@ else
     pass "pkgbuild-stamp-sidecar-decoy"
 fi
 
+# --- version-aware runtime dependency checks -------------------------------
+
+note "version-aware runtime dependency checks"
+rt_gpui_ok="$work/rt-gpui-ok"
+rt_gpui_miss="$work/rt-gpui-miss"
+mkdir -p "$rt_gpui_ok" "$rt_gpui_miss"
+for cmd in sh uname mktemp tar gzip install rm awk grep sed tr cat id chmod find dirname sha256sum curl; do
+    real=$(command -v "$cmd" 2>/dev/null || true)
+    if [ -n "$real" ]; then
+        ln -sf "$real" "$rt_gpui_ok/$cmd"
+        ln -sf "$real" "$rt_gpui_miss/$cmd"
+    fi
+done
+
+cat >"$rt_gpui_ok/ldconfig" <<'EOF'
+#!/bin/sh
+cat <<'OUT'
+	libxcb.so.1 (libc6,x86-64) => /usr/lib/libxcb.so.1
+	libxkbcommon.so.0 (libc6,x86-64) => /usr/lib/libxkbcommon.so.0
+	libxkbcommon-x11.so.0 (libc6,x86-64) => /usr/lib/libxkbcommon-x11.so.0
+OUT
+EOF
+chmod 0755 "$rt_gpui_ok/ldconfig"
+
+cat >"$rt_gpui_miss/ldconfig" <<'EOF'
+#!/bin/sh
+echo ""
+EOF
+chmod 0755 "$rt_gpui_miss/ldconfig"
+
+# GPUI release (> 0.22.1) succeeds on a host with libxcb + libxkbcommon and zero GTK.
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gpui-ok" \
+    V2RAY_RS_VERSION=0.23.0 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_ok" \
+    sh "$tar_installer" >"$work/tar-gpui-ok.log" 2>&1; then
+    [ -x "$work/p-tar-gpui-ok/bin/v2ray-rs" ] || fail "tar-gpui-runtime-ok: binary missing"
+    pass "tar-gpui-runtime-ok"
+else
+    fail "tar-gpui-runtime-ok: installer failed: $(tail -n 3 "$work/tar-gpui-ok.log" | tr '\n' ' ')"
+fi
+
+# GPUI release (> 0.22.1) fails cleanly and leaves prefix untouched when libxcb/xkbcommon missing.
+seed_prefix "$work/p-tar-gpui-miss"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gpui-miss" \
+    V2RAY_RS_VERSION=0.23.0 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_miss" \
+    sh "$tar_installer" >"$work/tar-gpui-miss.log" 2>&1; then
+    fail "tar-gpui-runtime-missing: installer succeeded without GPUI runtime libs"
+else
+    grep -q "libxcb.so.1" "$work/tar-gpui-miss.log" ||
+        fail "tar-gpui-runtime-missing: missing libxcb.so.1 not reported"
+    grep -q "libxkbcommon-x11.so.0" "$work/tar-gpui-miss.log" ||
+        fail "tar-gpui-runtime-missing: missing libxkbcommon-x11.so.0 not reported"
+    assert_untouched "$work/p-tar-gpui-miss" "tar-gpui-runtime-missing"
+    pass "tar-gpui-runtime-missing"
+fi
+
+# Historical GTK release (<= 0.22.1) still requires GTK4 + libadwaita and leaves prefix untouched.
+seed_prefix "$work/p-tar-gtk-miss"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gtk-miss" \
+    V2RAY_RS_VERSION=0.22.1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_ok" \
+    sh "$tar_installer" >"$work/tar-gtk-miss.log" 2>&1; then
+    fail "tar-gtk-historical-missing: historical GTK release succeeded without GTK"
+else
+    grep -q "gtk4" "$work/tar-gtk-miss.log" ||
+        fail "tar-gtk-historical-missing: missing gtk4 not reported"
+    grep -q "libadwaita" "$work/tar-gtk-miss.log" ||
+        fail "tar-gtk-historical-missing: missing libadwaita not reported"
+    assert_untouched "$work/p-tar-gtk-miss" "tar-gtk-historical-missing"
+    pass "tar-gtk-historical-missing"
+fi
+
 # --- result ----------------------------------------------------------------
 
 if [ "$failures" -ne 0 ]; then

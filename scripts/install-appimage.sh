@@ -6,8 +6,8 @@
 #
 #   curl -fsSL https://github.com/victorzhuk/v2ray-rs/releases/latest/download/install-appimage.sh | sh
 #
-# Installs the AppImage under a user-local prefix. The AppImage bundles GTK and
-# its translations, so share/locale stays empty on purpose.
+# Installs the AppImage under a user-local prefix. The AppImage bundles its GUI
+# runtime and translations, so share/locale stays empty on purpose.
 #
 # Environment:
 #   V2RAY_RS_INSTALL_DIR    install prefix (default: $HOME/.local)
@@ -51,7 +51,7 @@ Downloads the current $APP_NAME AppImage release and installs it under a
 prefix, defaulting to \$HOME/.local. Installs the AppImage itself as
 bin/v2ray-rs.AppImage, a desktop entry with icons, and env scripts.
 
-The AppImage bundles GTK and its own gettext catalogs, so \$PREFIX/share/locale
+The AppImage bundles its GUI runtime and gettext catalogs, so \$PREFIX/share/locale
 stays empty on purpose. The AppImage is installed as a plain file that keeps
 its .AppImage suffix: the runtime detects itself through /proc/self/exe, so a
 renamed copy breaks it.
@@ -182,7 +182,7 @@ check_arch() {
 
 # The AppImage runtime mounts the squashfs through FUSE. Without it the app
 # still runs under APPIMAGE_EXTRACT_AND_RUN=1, so a missing FUSE is only a
-# warning, never a failure. GTK is bundled; nothing else is checked.
+# warning, never a failure. GUI runtime libraries are bundled; nothing else is checked.
 check_fuse() {
     [ -e /dev/fuse ] && return 0
     if check_cmd ldconfig && ldconfig -p 2>/dev/null | grep -q 'libfuse'; then

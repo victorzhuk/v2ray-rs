@@ -326,6 +326,72 @@ jobs:
           exit 1
           SMOKE
 
+  gpui-candidate:
+    name: GPUI candidate tarball (non-publishing)
+    needs: helpers
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install build dependencies (no GTK)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkgconf libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig1-dev gettext protobuf-compiler \
+            binutils ca-certificates curl file git
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: helpers
+          path: helpers
+      - name: Build GPUI candidate GUI
+        run: |
+          CARGO_TARGET_DIR=target-gpui cargo build --release --locked \
+            --no-default-features --features gpui-ui,geodata-fetch -p v2ray-rs-ui
+      - name: Assert zero GTK dependencies and glibc floor
+        run: |
+          set -o pipefail
+          if readelf -d target-gpui/release/v2ray-rs-ui | grep -qiE 'libgtk-4|libadwaita'; then
+            echo "::error::GPUI candidate unexpectedly links GTK or libadwaita"
+            exit 1
+          fi
+          max=$(objdump -T target-gpui/release/v2ray-rs-ui \
+            | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+          if [ -z "$max" ]; then
+            echo "::error::read no GLIBC symbols from GPUI candidate"
+            exit 1
+          fi
+          echo "GPUI candidate highest glibc symbol: $max (limit ${GLIBC_MAX})"
+          if [ "$(printf '%s\n%s\n' "$max" "$GLIBC_MAX" | sort -V | tail -1)" != "$GLIBC_MAX" ]; then
+            echo "::error::GPUI candidate requires glibc $max, above ${GLIBC_MAX}"
+            exit 1
+          fi
+      - name: Stage candidate tarball
+        run: |
+          version=$(scripts/check-pkgbuild-version.sh --print-version)
+          chmod +x helpers/v2ray-rs-netctl helpers/v2ray-rs-run helpers/v2ray-rs-antidpi
+          scripts/stage-dist.sh \
+            --version "$version" \
+            --ui target-gpui/release/v2ray-rs-ui \
+            --netctl helpers/v2ray-rs-netctl \
+            --run helpers/v2ray-rs-run \
+            --antidpi helpers/v2ray-rs-antidpi \
+            --out dist-gpui
+          tar -C dist-gpui -czf "v2ray-rs-gpui-candidate-x86_64-linux.tar.gz" \
+            "v2ray-rs-${version}-x86_64-linux"
+          sha256sum -b v2ray-rs-gpui-candidate-x86_64-linux.tar.gz \
+            >v2ray-rs-gpui-candidate-x86_64-linux.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpui-candidate-tarball
+          path: |
+            v2ray-rs-gpui-candidate-x86_64-linux.tar.gz
+            v2ray-rs-gpui-candidate-x86_64-linux.tar.gz.sha256
+          if-no-files-found: error
+
   release:
     name: Publish release
     needs: [quality, tarball, appimage, appimage-smoke]

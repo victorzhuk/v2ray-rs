@@ -34,8 +34,9 @@ INSTALL_URL="https://github.com/victorzhuk/v2ray-rs/releases/latest/download/ins
 APP_VERSION="@VERSION@"
 ARTIFACT_SHA256="@SHA256@"
 
-# The GUI links GTK dynamically; these are the versions relm4's gnome_48 feature
-# compiles against, and an older host aborts at startup rather than at link time.
+# Releases up to GTK_LAST_VERSION link GTK4/libadwaita dynamically; newer
+# releases ship the GPUI frontend (libxcb + libxkbcommon).
+GTK_LAST_VERSION="0.22.1"
 GTK_MIN="4.18"
 ADW_MIN="1.7"
 
@@ -172,10 +173,60 @@ check_arch() {
     esac
 }
 
-# GTK and libadwaita stay dynamically linked, so a host below the floor cannot
-# run the tarball at all. Fail here with an actionable message instead of
-# leaving the user with a loader error on first launch.
+# GTK releases (<= $GTK_LAST_VERSION) link GTK4/libadwaita dynamically; GPUI
+# releases (> $GTK_LAST_VERSION) link libxcb/libxkbcommon dynamically. Fail
+# here with an actionable message instead of leaving the user with a loader
+# error on first launch.
+uses_gpui_runtime() {
+    local _sel _base
+    _sel=$(selected_version)
+    _base=${_sel%%-*}
+
+    case "$_base" in
+        "" | *[!0-9.]* | *.*.*.*) return 1 ;;
+    esac
+    case "$_base" in
+        *.*.*) ;;
+        *) return 1 ;;
+    esac
+
+    ! version_at_most "$_base" "$GTK_LAST_VERSION"
+}
+
+check_gpui_runtime_deps() {
+    local _missing=""
+
+    if check_cmd ldconfig; then
+        ldconfig -p 2>/dev/null | grep -q 'libxcb\.so\.1' || _missing="$_missing libxcb.so.1"
+        ldconfig -p 2>/dev/null | grep -q 'libxkbcommon\.so\.0' || _missing="$_missing libxkbcommon.so.0"
+        ldconfig -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so\.0' || _missing="$_missing libxkbcommon-x11.so.0"
+    else
+        warn "cannot verify libxcb / libxkbcommon runtime libraries are installed (no ldconfig)"
+        return 0
+    fi
+
+    [ -z "$_missing" ] && return 0
+
+    cat >&2 <<EOF
+error: missing runtime dependencies:$_missing
+
+  Debian/Ubuntu   sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0
+  Fedora          sudo dnf install libxcb libxkbcommon libxkbcommon-x11
+  Arch            sudo pacman -S libxcb libxkbcommon libxkbcommon-x11
+
+  Alternatively, use the AppImage which bundles desktop runtime libraries:
+
+    https://github.com/$REPO/releases/latest
+EOF
+    exit 1
+}
+
 check_runtime_deps() {
+    if uses_gpui_runtime; then
+        check_gpui_runtime_deps
+        return 0
+    fi
+
     local _missing=""
 
     if check_cmd pkg-config; then
@@ -240,11 +291,9 @@ version_field() {
     printf '%s\n' "$_f"
 }
 
-# True when $1 is a stable MAJOR.MINOR.PATCH release at or before
-# $ANTIDPI_BASELINE. Newer releases, "latest", pre-release suffixes, and
-# anything unparseable return false and keep the current four-binary layout.
-is_historical_version() {
-    local _ver="$1" _f _i _v1 _v2 _v3 _l1 _l2 _l3
+# True when $1 is a valid MAJOR.MINOR.PATCH version <= $2.
+version_at_most() {
+    local _ver="$1" _limit="$2" _f _i _v1 _v2 _v3 _l1 _l2 _l3
 
     case "$_ver" in
         "" | *[!0-9.]* | *.*.*.*) return 1 ;;
@@ -262,8 +311,8 @@ is_historical_version() {
         esac
     done
 
-    _i=${ANTIDPI_BASELINE#*.}
-    _l1=${ANTIDPI_BASELINE%%.*} _l2=${_i%%.*} _l3=${_i#*.}
+    _i=${_limit#*.}
+    _l1=${_limit%%.*} _l2=${_i%%.*} _l3=${_i#*.}
 
     _v1=$(version_field "$_v1") _v2=$(version_field "$_v2") _v3=$(version_field "$_v3")
     _l1=$(version_field "$_l1") _l2=$(version_field "$_l2") _l3=$(version_field "$_l3")
@@ -273,6 +322,13 @@ is_historical_version() {
     [ "$_v2" -lt "$_l2" ] && return 0
     [ "$_v2" -gt "$_l2" ] && return 1
     [ "$_v3" -le "$_l3" ]
+}
+
+# True when $1 is a stable MAJOR.MINOR.PATCH release at or before
+# $ANTIDPI_BASELINE. Newer releases, "latest", pre-release suffixes, and
+# anything unparseable return false and keep the current four-binary layout.
+is_historical_version() {
+    version_at_most "$1" "$ANTIDPI_BASELINE"
 }
 
 # Which binaries the selected release must ship. The current release, and the
