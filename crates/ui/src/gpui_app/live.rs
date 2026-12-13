@@ -4,6 +4,7 @@
 //! `PrimaryActivationService`, `ServiceRunner`, `v2ray_rs_process::session::spawn`,
 //! and `desktop::Desktop` controller as GTK.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -14,11 +15,12 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use v2ray_rs_core::backend::detect_all;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet, generator_for, redact_json};
+use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, LastSuccessMetadata, RuleMatch, Subscription,
-    SubscriptionNode,
+    AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, RuleMatch,
+    Subscription, SubscriptionNode, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -28,7 +30,9 @@ use v2ray_rs_process::session::{
     TunLifecycle,
 };
 use v2ray_rs_process::{ProcessState, StopReason};
-use v2ray_rs_subscription::{SubscriptionService, ping_nodes};
+use v2ray_rs_subscription::{
+    SubscriptionService, check_node_availability, measure_real_delay, ping_nodes,
+};
 use v2ray_rs_tray::TraySnapshot;
 
 use crate::desktop::runner::{ServiceRunner, TrayInput};
@@ -68,6 +72,14 @@ enum UiEvent {
     SubscriptionPinged {
         sub_id: Uuid,
         latencies: Vec<(Uuid, Option<u64>)>,
+    },
+    SubscriptionProbeFinished {
+        sub_id: Uuid,
+        is_availability: bool,
+        delays: Vec<(Uuid, Option<u64>)>,
+        egress: Vec<(Uuid, Option<EgressSample>)>,
+        verdicts: Vec<(Uuid, HashMap<String, VerdictRecord>)>,
+        diagnostic: Option<String>,
     },
     ManualNodePinged {
         node_id: Uuid,
@@ -676,6 +688,30 @@ pub fn run_production_gpui() -> Result<(), String> {
     if let Ok(rules) = &warm.routing_rules {
         state.routing_rules = (**rules).clone();
     }
+    if let Ok(latency) = &warm.latency {
+        for sub in &mut state.subscriptions {
+            for node in &mut sub.nodes {
+                let key = ConnectionNodeRef::Subscription {
+                    subscription_id: sub.id,
+                    node_id: node.id,
+                };
+                if let Some(sample) = latency.get(key) {
+                    if let Some(ms) = sample.latency_ms {
+                        node.last_latency_ms = Some(ms);
+                    }
+                    if let Some(ms) = sample.real_delay_ms {
+                        node.last_real_delay_ms = Some(ms);
+                    }
+                    if let Some(egress) = &sample.egress {
+                        state.node_egress.insert(key, egress.clone());
+                    }
+                    if !sample.verdicts.is_empty() {
+                        state.node_verdicts.insert(key, sample.verdicts.clone());
+                    }
+                }
+            }
+        }
+    }
     state.detected_backends = detect_all();
     let (tun_ready, antidpi_ready) = live.probe_capabilities(&startup_settings);
     state.tun_net_admin_ready = tun_ready;
@@ -969,6 +1005,188 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         })
                         .await;
                     let _ = ui_tx.send(UiEvent::SubscriptionPinged { sub_id, latencies });
+                });
+            })
+        },
+        on_real_delay_subscription: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell, sub_id| {
+                let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+                    return;
+                };
+                let settings = shell.desktop.settings.clone();
+                let Some(binary) = live.resolve_backend_binary(&settings) else {
+                    shell.status_notice = Some(tr("Backend binary not found for Real Delay probe"));
+                    return;
+                };
+                shell.real_delay_subs.insert(sub_id);
+                let paths = live.paths.clone();
+                let store = live.store.clone();
+                let ui_tx = live.ui_tx.clone();
+                live.rt.spawn(async move {
+                    let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
+                    let report = measure_real_delay(
+                        settings.backend.backend_type,
+                        &binary,
+                        &node_refs,
+                        &settings.real_delay,
+                        &paths,
+                    )
+                    .await;
+                    let now = chrono::Utc::now();
+                    let delays: Vec<(Uuid, Option<u64>)> = sub
+                        .nodes
+                        .iter()
+                        .zip(report.results)
+                        .map(|(n, ms)| (n.id, ms))
+                        .collect();
+                    let egress: Vec<(Uuid, Option<EgressSample>)> = sub
+                        .nodes
+                        .iter()
+                        .zip(report.egress)
+                        .map(|(n, eg)| (n.id, eg))
+                        .collect();
+                    let d_store = delays.clone();
+                    let e_store = egress.clone();
+                    let _ = store
+                        .enqueue_update_latency_snapshot(move |snap| {
+                            for (node_id, ms) in d_store {
+                                if let Some(ms) = ms {
+                                    snap.upsert_real_delay(
+                                        ConnectionNodeRef::Subscription {
+                                            subscription_id: sub_id,
+                                            node_id,
+                                        },
+                                        ms,
+                                        now,
+                                    );
+                                }
+                            }
+                            for (node_id, eg) in e_store {
+                                if let Some(eg) = eg {
+                                    snap.upsert_egress(
+                                        ConnectionNodeRef::Subscription {
+                                            subscription_id: sub_id,
+                                            node_id,
+                                        },
+                                        eg.address,
+                                        eg.location,
+                                        eg.checked_at,
+                                    );
+                                }
+                            }
+                        })
+                        .await;
+                    let _ = ui_tx.send(UiEvent::SubscriptionProbeFinished {
+                        sub_id,
+                        is_availability: false,
+                        delays,
+                        egress,
+                        verdicts: Vec::new(),
+                        diagnostic: report.diagnostic,
+                    });
+                });
+            })
+        },
+        on_availability_subscription: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell, sub_id| {
+                let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+                    return;
+                };
+                let settings = shell.desktop.settings.clone();
+                let Some(binary) = live.resolve_backend_binary(&settings) else {
+                    shell.status_notice =
+                        Some(tr("Backend binary not found for availability check"));
+                    return;
+                };
+                shell.availability_subs.insert(sub_id);
+                let paths = live.paths.clone();
+                let store = live.store.clone();
+                let ui_tx = live.ui_tx.clone();
+                live.rt.spawn(async move {
+                    let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
+                    let services = builtin_service_checks();
+                    let report = check_node_availability(
+                        settings.backend.backend_type,
+                        &binary,
+                        &node_refs,
+                        &settings.real_delay,
+                        &paths,
+                        services,
+                    )
+                    .await;
+                    let now = chrono::Utc::now();
+                    let delays: Vec<(Uuid, Option<u64>)> = sub
+                        .nodes
+                        .iter()
+                        .zip(report.results)
+                        .map(|(n, ms)| (n.id, ms))
+                        .collect();
+                    let egress: Vec<(Uuid, Option<EgressSample>)> = sub
+                        .nodes
+                        .iter()
+                        .zip(report.egress)
+                        .map(|(n, eg)| (n.id, eg))
+                        .collect();
+                    let verdicts: Vec<(Uuid, HashMap<String, VerdictRecord>)> = sub
+                        .nodes
+                        .iter()
+                        .zip(report.verdicts)
+                        .map(|(n, v)| (n.id, v))
+                        .collect();
+                    let d_store = delays.clone();
+                    let e_store = egress.clone();
+                    let v_store = verdicts.clone();
+                    let _ = store
+                        .enqueue_update_latency_snapshot(move |snap| {
+                            for (node_id, ms) in d_store {
+                                if let Some(ms) = ms {
+                                    snap.upsert_real_delay(
+                                        ConnectionNodeRef::Subscription {
+                                            subscription_id: sub_id,
+                                            node_id,
+                                        },
+                                        ms,
+                                        now,
+                                    );
+                                }
+                            }
+                            for (node_id, eg) in e_store {
+                                if let Some(eg) = eg {
+                                    snap.upsert_egress(
+                                        ConnectionNodeRef::Subscription {
+                                            subscription_id: sub_id,
+                                            node_id,
+                                        },
+                                        eg.address,
+                                        eg.location,
+                                        eg.checked_at,
+                                    );
+                                }
+                            }
+                            for (node_id, map) in v_store {
+                                if !map.is_empty() {
+                                    snap.upsert_verdicts(
+                                        ConnectionNodeRef::Subscription {
+                                            subscription_id: sub_id,
+                                            node_id,
+                                        },
+                                        map,
+                                        now,
+                                    );
+                                }
+                            }
+                        })
+                        .await;
+                    let _ = ui_tx.send(UiEvent::SubscriptionProbeFinished {
+                        sub_id,
+                        is_availability: true,
+                        delays,
+                        egress,
+                        verdicts,
+                        diagnostic: report.diagnostic,
+                    });
                 });
             })
         },
@@ -1451,6 +1669,78 @@ fn handle_ui_event(
                         latencies.len(),
                         tr("nodes reachable")
                     ));
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::SubscriptionProbeFinished {
+            sub_id,
+            is_availability,
+            delays,
+            egress,
+            verdicts,
+            diagnostic,
+        } => {
+            view.update(cx, |shell, cx| {
+                if is_availability {
+                    shell.state.availability_subs.remove(&sub_id);
+                } else {
+                    shell.state.real_delay_subs.remove(&sub_id);
+                }
+                if let Some(sub) = shell
+                    .state
+                    .subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == sub_id)
+                {
+                    let mut measured = 0_usize;
+                    for (node_id, ms) in &delays {
+                        if let Some(node) = sub.nodes.iter_mut().find(|n| n.id == *node_id) {
+                            node.last_real_delay_ms = *ms;
+                            if ms.is_some() {
+                                measured += 1;
+                            }
+                        }
+                    }
+                    for (node_id, eg) in egress {
+                        if let Some(eg) = eg {
+                            shell.state.node_egress.insert(
+                                ConnectionNodeRef::Subscription {
+                                    subscription_id: sub_id,
+                                    node_id,
+                                },
+                                eg,
+                            );
+                        }
+                    }
+                    for (node_id, map) in verdicts {
+                        if !map.is_empty() {
+                            shell.state.node_verdicts.insert(
+                                ConnectionNodeRef::Subscription {
+                                    subscription_id: sub_id,
+                                    node_id,
+                                },
+                                map,
+                            );
+                        }
+                    }
+                    shell.state.status_notice = if let Some(diag) = diagnostic {
+                        Some(format!("{}: {diag}", sub.name))
+                    } else if is_availability {
+                        Some(format!(
+                            "{}: {measured}/{} {}",
+                            sub.name,
+                            delays.len(),
+                            tr("nodes checked")
+                        ))
+                    } else {
+                        Some(format!(
+                            "{}: {measured}/{} {}",
+                            sub.name,
+                            delays.len(),
+                            tr("real delays measured")
+                        ))
+                    };
                 }
                 cx.notify();
             });

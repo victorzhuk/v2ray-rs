@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 //! GPUI shell view and presentation state built on `gpui-kit`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -16,9 +16,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 use v2ray_rs_core::backend::DetectedBackend;
+use v2ray_rs_core::geo_probe::AvailabilityVerdict;
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, DnsProtocol, ManualNode, ProxyNode,
-    RoutingRuleSet, RuleAction, Subscription, SubscriptionSource, ThemePreference,
+    AppSettings, BackendType, ConnectionNodeRef, DnsProtocol, EgressSample, ManualNode, ProxyNode,
+    RoutingRuleSet, RuleAction, Subscription, SubscriptionSource, ThemePreference, VerdictRecord,
 };
 use v2ray_rs_process::ProcessState;
 
@@ -129,8 +130,13 @@ pub struct ShellState {
     pub themes_dir_display: String,
     pub adding_subscription: bool,
     pub adding_manual_node: bool,
+    pub editing_subscription: Option<Uuid>,
     pub refreshing_subs: HashSet<Uuid>,
     pub pinging_subs: HashSet<Uuid>,
+    pub real_delay_subs: HashSet<Uuid>,
+    pub availability_subs: HashSet<Uuid>,
+    pub node_egress: HashMap<ConnectionNodeRef, EgressSample>,
+    pub node_verdicts: HashMap<ConnectionNodeRef, HashMap<String, VerdictRecord>>,
     pub active_node: Option<ConnectionNodeRef>,
     pub add_rule_match_kind: RuleMatchKind,
     pub add_rule_action: RuleAction,
@@ -171,8 +177,13 @@ impl ShellState {
             themes_dir_display: "~/.config/v2ray-rs/themes".to_string(),
             adding_subscription: false,
             adding_manual_node: false,
+            editing_subscription: None,
             refreshing_subs: HashSet::new(),
             pinging_subs: HashSet::new(),
+            real_delay_subs: HashSet::new(),
+            availability_subs: HashSet::new(),
+            node_egress: HashMap::new(),
+            node_verdicts: HashMap::new(),
             active_node: None,
             add_rule_match_kind: RuleMatchKind::Domain,
             add_rule_action: RuleAction::Proxy,
@@ -371,6 +382,18 @@ impl ShellState {
         self.manual_nodes.len() != before
     }
 
+    pub fn move_manual_node(&mut self, id: Uuid, delta: isize) -> bool {
+        let Some(pos) = self.manual_nodes.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target as usize >= self.manual_nodes.len() {
+            return false;
+        }
+        self.manual_nodes.swap(pos, target as usize);
+        true
+    }
+
     pub fn recompute_active_nodes(&mut self) {
         let any_sub = self
             .subscriptions
@@ -412,6 +435,8 @@ pub struct ShellCallbacks {
     pub on_save_routing_rules: StateCallback,
     pub on_refresh_subscription: UuidCallback,
     pub on_ping_subscription: UuidCallback,
+    pub on_real_delay_subscription: UuidCallback,
+    pub on_availability_subscription: UuidCallback,
     pub on_ping_manual_node: UuidCallback,
     pub on_refresh_config_preview: StateCallback,
     pub on_grant_privileges: StateCallback,
@@ -439,6 +464,8 @@ impl Default for ShellCallbacks {
             on_save_routing_rules: Box::new(|_| {}),
             on_refresh_subscription: Box::new(|_, _| {}),
             on_ping_subscription: Box::new(|_, _| {}),
+            on_real_delay_subscription: Box::new(|_, _| {}),
+            on_availability_subscription: Box::new(|_, _| {}),
             on_ping_manual_node: Box::new(|_, _| {}),
             on_refresh_config_preview: Box::new(|_| {}),
             on_grant_privileges: Box::new(|_| {}),
@@ -457,6 +484,10 @@ impl Default for ShellCallbacks {
 pub(crate) struct ShellInputs {
     pub sub_name: Entity<InputState>,
     pub sub_url: Entity<InputState>,
+    pub edit_sub_name: Entity<InputState>,
+    pub edit_sub_url: Entity<InputState>,
+    pub node_filter: Entity<InputState>,
+    pub log_filter: Entity<InputState>,
     pub manual_uri: Entity<InputState>,
     pub custom_binary_path: Entity<InputState>,
     pub listen_address: Entity<InputState>,
@@ -505,6 +536,15 @@ impl ShellInputs {
                 window,
                 cx,
             ),
+            edit_sub_name: make("Subscription name", String::new(), window, cx),
+            edit_sub_url: make(
+                "https://example.com/sub or /path/to/sub.txt",
+                String::new(),
+                window,
+                cx,
+            ),
+            node_filter: make("Filter nodes...", String::new(), window, cx),
+            log_filter: make("Filter logs...", String::new(), window, cx),
             manual_uri: make(
                 "vless://... | vmess://... | ss://... | trojan://...",
                 String::new(),
@@ -677,6 +717,18 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Self {
         let inputs = ShellInputs::new(&state.desktop.settings, window, cx);
+        cx.subscribe(&inputs.node_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&inputs.log_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             theme::apply_theme_preference(
                 &this.state.desktop.settings.appearance,
@@ -1176,32 +1228,50 @@ impl ShellView {
                                     })),
                             ),
                     )
-                    .child(match active_tab {
-                        SourceTab::Subscriptions => Button::new("page-add-subscription")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(tr("Add Subscription"))
-                            .accessibility_label(tr("Add Subscription"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.adding_subscription = !this.state.adding_subscription;
-                                cx.notify();
-                            })),
-                        SourceTab::Nodes => Button::new("page-add-node")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label(tr("Add Node"))
-                            .accessibility_label(tr("Add Node"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.adding_manual_node = !this.state.adding_manual_node;
-                                cx.notify();
-                            })),
-                    }),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(220.))
+                                    .child(Input::new(&self.inputs.node_filter)),
+                            )
+                            .child(match active_tab {
+                                SourceTab::Subscriptions => Button::new("page-add-subscription")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(tr("Add Subscription"))
+                                    .accessibility_label(tr("Add Subscription"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.adding_subscription =
+                                            !this.state.adding_subscription;
+                                        cx.notify();
+                                    })),
+                                SourceTab::Nodes => Button::new("page-add-node")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(tr("Add Node"))
+                                    .accessibility_label(tr("Add Node"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.adding_manual_node =
+                                            !this.state.adding_manual_node;
+                                        cx.notify();
+                                    })),
+                            }),
+                    ),
             )
             .when(
                 active_tab == SourceTab::Subscriptions && self.state.adding_subscription,
                 |col| col.child(self.render_add_subscription_bar(cx)),
+            )
+            .when_some(
+                (active_tab == SourceTab::Subscriptions)
+                    .then_some(self.state.editing_subscription)
+                    .flatten(),
+                |col, edit_id| col.child(self.render_edit_subscription_bar(edit_id, cx)),
             )
             .when(
                 active_tab == SourceTab::Nodes && self.state.adding_manual_node,
@@ -1286,6 +1356,121 @@ impl ShellView {
                             .label(tr("Cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.adding_subscription = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_edit_subscription_bar(
+        &self,
+        edit_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let bg = cx.theme().secondary;
+        let border = cx.theme().border;
+        let sub = self.state.subscriptions.iter().find(|s| s.id == edit_id);
+        let has_profile = sub.is_some_and(|s| s.imported_profile.is_some());
+        let use_profile = sub.is_some_and(|s| s.use_imported_profile);
+
+        v_flex()
+            .id("edit-subscription-form")
+            .flex_none()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .child(Input::new(&self.inputs.edit_sub_name)),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.inputs.edit_sub_url)))
+                    .when(has_profile, |row| {
+                        row.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(tr("Use profile")).text_xs())
+                                .child(
+                                    Switch::new("edit-sub-use-profile")
+                                        .checked(use_profile)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(slot) = this
+                                                .state
+                                                .subscriptions
+                                                .iter_mut()
+                                                .find(|s| s.id == edit_id)
+                                            {
+                                                slot.use_imported_profile =
+                                                    !slot.use_imported_profile;
+                                                (this.callbacks.on_save_subscriptions)(
+                                                    &mut this.state,
+                                                );
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new("edit-sub-save")
+                            .primary()
+                            .small()
+                            .label(tr("Save"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let name = this
+                                    .inputs
+                                    .edit_sub_name
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let raw_url = strip_v2raytun_import_prefix(
+                                    this.inputs.edit_sub_url.read(cx).value().trim(),
+                                );
+                                if name.is_empty() || raw_url.is_empty() {
+                                    this.state.status_notice =
+                                        Some(tr("Subscription name and source are required"));
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(slot) = this
+                                    .state
+                                    .subscriptions
+                                    .iter_mut()
+                                    .find(|s| s.id == edit_id)
+                                {
+                                    slot.name = name;
+                                    slot.source = if raw_url.starts_with("http://")
+                                        || raw_url.starts_with("https://")
+                                    {
+                                        SubscriptionSource::Url { url: raw_url }
+                                    } else {
+                                        SubscriptionSource::File { path: raw_url }
+                                    };
+                                    this.state.editing_subscription = None;
+                                    (this.callbacks.on_save_subscriptions)(&mut this.state);
+                                    this.state.status_notice = Some(tr("Subscription updated"));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("edit-sub-cancel")
+                            .ghost()
+                            .small()
+                            .label(tr("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.editing_subscription = None;
                                 cx.notify();
                             })),
                     ),
@@ -1382,16 +1567,40 @@ impl ShellView {
             );
         }
 
+        let query = self
+            .inputs
+            .node_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let info_fg = cx.theme().info;
+
         for (index, sub) in self.state.subscriptions.iter().enumerate() {
             let sub_id = sub.id;
-            let expanded = self.state.expanded_subs.contains(&sub_id);
+            let expanded = self.state.expanded_subs.contains(&sub_id) || !query.is_empty();
             let is_refreshing = self.state.refreshing_subs.contains(&sub_id);
             let is_pinging = self.state.pinging_subs.contains(&sub_id);
+            let is_real_delay = self.state.real_delay_subs.contains(&sub_id);
+            let is_availability = self.state.availability_subs.contains(&sub_id);
             let enabled_count = sub.nodes.iter().filter(|n| n.enabled).count();
             let source_hint = match &sub.source {
                 SubscriptionSource::Url { url } => url.clone(),
                 SubscriptionSource::File { path } => path.clone(),
             };
+            let edit_name = sub.name.clone();
+            let edit_src = source_hint.clone();
+            let matching_nodes: Vec<_> = sub
+                .nodes
+                .iter()
+                .filter(|n| query.is_empty() || node_matches_query(&n.node, &query))
+                .collect();
+            if !query.is_empty()
+                && matching_nodes.is_empty()
+                && !sub.name.to_lowercase().contains(&query)
+            {
+                continue;
+            }
 
             let mut group = v_flex()
                 .w_full()
@@ -1478,6 +1687,57 @@ impl ShellView {
                                         })),
                                 )
                                 .child(
+                                    Button::new(("sub-real-delay", sub_id.as_u128() as u64))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if is_real_delay { "..." } else { "Delay" })
+                                        .disabled(
+                                            is_real_delay
+                                                || sub.nodes.is_empty()
+                                                || !self.state.desktop.settings.real_delay.enabled,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            (this.callbacks.on_real_delay_subscription)(
+                                                &mut this.state,
+                                                sub_id,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("sub-availability", sub_id.as_u128() as u64))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if is_availability { "..." } else { "Check" })
+                                        .disabled(is_availability || sub.nodes.is_empty())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            (this.callbacks.on_availability_subscription)(
+                                                &mut this.state,
+                                                sub_id,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("sub-edit", sub_id.as_u128() as u64))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Settings2)
+                                        .accessibility_label(tr("Edit Subscription"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.state.editing_subscription = Some(sub_id);
+                                            let n = edit_name.clone();
+                                            let s = edit_src.clone();
+                                            this.inputs
+                                                .edit_sub_name
+                                                .update(cx, |inp, cx| inp.set_value(n, window, cx));
+                                            this.inputs
+                                                .edit_sub_url
+                                                .update(cx, |inp, cx| inp.set_value(s, window, cx));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     Button::new(("sub-sort", sub_id.as_u128() as u64))
                                         .ghost()
                                         .xsmall()
@@ -1558,7 +1818,7 @@ impl ShellView {
                 );
 
             if expanded {
-                for node in &sub.nodes {
+                for node in matching_nodes {
                     let node_id = node.id;
                     let name = node.node.remark().unwrap_or("Unnamed Node").to_string();
                     let subtitle = format_node_subtitle(&node.node);
@@ -1568,6 +1828,18 @@ impl ShellView {
                         subscription_id: sub_id,
                         node_id,
                     };
+                    let egress_pill = self.state.node_egress.get(&target).map(|e| {
+                        if e.location.is_empty() {
+                            e.address.clone()
+                        } else {
+                            e.location.clone()
+                        }
+                    });
+                    let verdict_pill = self
+                        .state
+                        .node_verdicts
+                        .get(&target)
+                        .and_then(format_verdict_pill);
                     let is_active = self.state.active_node == Some(target);
 
                     group = group.child(
@@ -1593,6 +1865,32 @@ impl ShellView {
                                     .flex_none()
                                     .gap_2()
                                     .items_center()
+                                    .when_some(egress_pill, |row, pill| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(border)
+                                                .text_xs()
+                                                .text_color(info_fg)
+                                                .child(pill),
+                                        )
+                                    })
+                                    .when_some(verdict_pill, |row, pill| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(border)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(pill),
+                                        )
+                                    })
                                     .when_some(latency, |row, pill| {
                                         row.child(
                                             div()
@@ -1680,7 +1978,19 @@ impl ShellView {
             );
         }
 
-        for node in &self.state.manual_nodes {
+        let query = self
+            .inputs
+            .node_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let manual_count = self.state.manual_nodes.len();
+
+        for (index, node) in self.state.manual_nodes.iter().enumerate() {
+            if !query.is_empty() && !node_matches_query(&node.node, &query) {
+                continue;
+            }
             let node_id = node.id;
             let name = node.node.remark().unwrap_or("Unnamed Node").to_string();
             let subtitle = format_node_subtitle(&node.node);
@@ -1710,6 +2020,32 @@ impl ShellView {
                             .flex_none()
                             .gap_1()
                             .items_center()
+                            .child(
+                                Button::new(("manual-up", node_id.as_u128() as u64))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ArrowUp)
+                                    .disabled(index == 0)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.state.move_manual_node(node_id, -1) {
+                                            (this.callbacks.on_save_manual_nodes)(&mut this.state);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("manual-down", node_id.as_u128() as u64))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ArrowDown)
+                                    .disabled(index + 1 >= manual_count)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.state.move_manual_node(node_id, 1) {
+                                            (this.callbacks.on_save_manual_nodes)(&mut this.state);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
                             .child(
                                 Button::new(("manual-ping", node_id.as_u128() as u64))
                                     .ghost()
@@ -1772,16 +2108,27 @@ impl ShellView {
         let muted = cx.theme().muted_foreground;
         let bg = cx.theme().background;
         let mono_font = cx.theme().mono_font_family.clone();
-        let tail_preview: Vec<String> = self
+        let log_query = self
+            .inputs
+            .log_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let total_logs = self.state.logs.len();
+        let mut tail_preview: Vec<String> = self
             .state
             .logs
             .lines()
             .iter()
             .rev()
-            .take(300)
-            .rev()
+            .filter(|line| log_query.is_empty() || line.to_lowercase().contains(&log_query))
+            .take(500)
             .cloned()
             .collect();
+        tail_preview.reverse();
+        let shown_count = tail_preview.len();
+        let copy_logs_text = tail_preview.join("\n");
 
         v_flex()
             .id("logs-pane")
@@ -1797,26 +2144,53 @@ impl ShellView {
                     .w_full()
                     .px_4()
                     .py_1()
+                    .gap_2()
                     .items_center()
                     .justify_between()
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        Label::new(format!("{} ({})", tr("Logs"), self.state.logs.len()))
-                            .text_xs()
-                            .text_color(muted),
+                        Label::new(if log_query.is_empty() {
+                            format!("{} ({total_logs})", tr("Logs"))
+                        } else {
+                            format!("{} ({shown_count}/{total_logs})", tr("Logs"))
+                        })
+                        .text_xs()
+                        .text_color(muted),
                     )
                     .child(
-                        Button::new("logs-clear")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Delete)
-                            .label(tr("Clear Logs"))
-                            .accessibility_label(tr("Clear Logs"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.clear_logs();
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().w(px(200.)).child(Input::new(&self.inputs.log_filter)))
+                            .child(
+                                Button::new("logs-copy")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .label(tr("Copy"))
+                                    .disabled(copy_logs_text.is_empty())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_logs_text.clone(),
+                                        ));
+                                        this.state.status_notice =
+                                            Some(tr("Logs copied to clipboard"));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("logs-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Delete)
+                                    .label(tr("Clear Logs"))
+                                    .accessibility_label(tr("Clear Logs"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.clear_logs();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .when(self.state.logs.shows_stopped_indicator(), |col| {
@@ -2065,6 +2439,25 @@ fn format_latency_pill(tcp_ms: Option<u64>, real_ms: Option<u64>) -> Option<Stri
     }
 }
 
+fn format_verdict_pill(verdicts: &HashMap<String, VerdictRecord>) -> Option<String> {
+    if verdicts.is_empty() {
+        return None;
+    }
+    let ok = verdicts
+        .values()
+        .filter(|v| v.result == AvailabilityVerdict::Available)
+        .count();
+    Some(format!("{ok}/{} ok", verdicts.len()))
+}
+
+fn node_matches_query(node: &ProxyNode, query: &str) -> bool {
+    let remark_hit = node
+        .remark()
+        .is_some_and(|r| r.to_lowercase().contains(query));
+    let addr_hit = node.address().to_lowercase().contains(query);
+    remark_hit || addr_hit
+}
+
 impl Focusable for ShellView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -2102,6 +2495,7 @@ impl Render for ShellView {
             .on_action(cx.listener(|this, _: &CloseModalOrForm, _, cx| {
                 this.state.adding_subscription = false;
                 this.state.adding_manual_node = false;
+                this.state.editing_subscription = None;
                 this.state.confirming_operator_recovery = false;
                 cx.notify();
             }))
