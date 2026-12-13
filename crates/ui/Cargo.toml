@@ -9,7 +9,9 @@ v2ray-rs-core.workspace = true
 v2ray-rs-process.workspace = true
 v2ray-rs-subscription.workspace = true
 v2ray-rs-tray.workspace = true
-relm4.workspace = true
+relm4 = { workspace = true, optional = true }
+gpui-kit = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
 tokio.workspace = true
 log.workspace = true
 uuid.workspace = true
@@ -29,11 +31,18 @@ tokio = { workspace = true, features = ["test-util"] }
 v2ray-rs-process = { workspace = true, features = ["test-utils"] }
 
 [features]
-default = ["geodata-fetch"]
+default = ["gtk-ui", "geodata-fetch"]
+gtk-ui = ["dep:relm4", "dep:glib-build-tools"]
+gpui-ui = ["dep:gpui-kit", "dep:zbus"]
 geodata-fetch = ["v2ray-rs-core/geodata-fetch"]
 
 [build-dependencies]
-glib-build-tools.workspace = true
+glib-build-tools = { workspace = true, optional = true }
+
+[[example]]
+name = "gpui_shell"
+path = "examples/gpui_shell.rs"
+required-features = ["gpui-ui"]
 
 [package.metadata.deb]
 name = "v2ray-rs"

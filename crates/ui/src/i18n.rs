@@ -206,6 +206,7 @@ mod tests {
                 .env("V2RAY_RS_TEST_I18N_MESSAGES_CHILD", "1")
                 .env_remove("LC_ALL")
                 .env_remove("LC_MESSAGES")
+                .env_remove("LC_NUMERIC")
                 .env_remove("LANGUAGE")
                 .env("LANG", "C")
                 .arg("--exact")

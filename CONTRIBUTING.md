@@ -18,7 +18,7 @@ Thank you for your interest in contributing to v2ray-rs! This document provides 
 
 ### Prerequisites
 
-- Rust 1.93 or later (`rust-toolchain.toml` pins `1.93.1`)
+- Rust 1.100 or later (`rust-toolchain.toml` pins `1.100.1`)
 - Linux development environment with GTK4/libadwaita dev files and `protobuf-compiler` (`protoc`)
 - Git
 
@@ -38,6 +38,9 @@ sudo apt install libgtk-4-dev libadwaita-1-dev protobuf-compiler
 
 # Build the project
 cargo build
+
+# Run the opt-in GPUI fixture shell preview (requires a Wayland or X11 display)
+cargo run -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch --example gpui_shell
 
 # Run tests (bounded timeout and thread cap)
 timeout 5m cargo test --workspace -- --test-threads=4

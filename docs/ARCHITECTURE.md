@@ -304,8 +304,13 @@ separately from the coalescing snapshot.
 
 ### `ui` (`v2ray-rs-ui`)
 
-Depends directly on `core`, `process`, `subscription`, and `tray`. The
-GTK4/Relm4 application binary entry point is `run()`. `WorkspaceStore`
+Depends directly on `core`, `process`, `subscription`, and `tray`. Temporary
+Cargo features select the desktop adapter (`gtk-ui` is enabled by default;
+`gpui-ui` enables the opt-in GPUI shell built on `gpui-kit = "=0.13.0"` and
+`zbus` session-bus activation; disabling both still compiles the headless
+`desktop::Desktop` controller tests). The default application binary entry point
+is `run()`, and `examples/gpui_shell.rs` runs the Stage 3 fixture-only GPUI
+preview (`--no-default-features --features gpui-ui,geodata-fetch`). `WorkspaceStore`
 (`crates/ui/src/workspace.rs`) is the public
 authoritative store holding `Arc` snapshots of settings, subscriptions, manual
 nodes, routing rules, and latency data with a single serialized background

@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.22.1"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [profile.release]
 lto = "thin"
@@ -56,3 +56,5 @@ nfq = "0.2"
 env_logger = "0.11"
 
 v2ray-rs-tun-session = { path = "crates/tun-session" }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

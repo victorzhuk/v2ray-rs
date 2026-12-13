@@ -1,12 +1,12 @@
 # Linux renderer qualification
 
-**Hold. Keep GTK and Rust 1.93.1.** The compiler, desktop and comparison requirements are cumulative. A missing result in any row blocks `add-gpui-shell` and the later migration and release stages. The [GTK-only controller extraction](../extract-desktop-controller/design.md) can proceed independently.
+**Hold (overridden by project owner 2026-12-13).** Original qualification held GTK and Rust 1.93.1 pending full hardware benchmarks and compatible controls. On 2026-12-13 the project owner explicitly overrode the hold to proceed through Stages 3–5 (pre-release) with Rust `1.100.1` (`rust-version = "1.100"`) and published `gpui-kit = "=0.13.0"` (the `gpui-pre 0.3.16` family). Remaining desktop/hardware verification items stay recorded below as open pre-publication gates rather than claimed measurements.
 
 | Requirement | Verdict | Reason |
 | --- | --- | --- |
-| Reproducible renderer qualification | Hold | The official stack needs a newer compiler. No compatible published control set has qualified. |
-| Real Linux desktop compatibility | Hold | No complete native Wayland and hardware X11 matrix, Orca and IME verification, or tray and renderer recovery proof. |
-| Comparable evidence | Hold | No five-run hardware comparison with the faster GTK baseline or ten matched launches per build. No speedup established. |
+| Reproducible renderer qualification | Overridden (Hold) | Owner accepted Rust `1.100.1` floor and published `gpui-kit = "=0.13.0"` (`gpui-pre 0.3.16` family) with `component`, `assets`, `wayland`, `x11`. |
+| Real Linux desktop compatibility | Hold (open pre-release) | No complete native Wayland and hardware X11 matrix, Orca and IME verification, or tray and renderer recovery proof yet. |
+| Comparable evidence | Hold (open pre-release) | No five-run hardware comparison with the faster GTK baseline or ten matched launches per build. No speedup established. |
 
 ## Fixed inputs and method
 

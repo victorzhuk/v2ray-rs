@@ -1,0 +1,563 @@
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+use v2ray_rs_core::cli::PathOverrides;
+use v2ray_rs_core::instance::{InstanceError, InstanceLock};
+use v2ray_rs_core::models::AppSettings;
+use v2ray_rs_core::persistence::AppPaths;
+use v2ray_rs_core::profile::{AppProfile, StdEnv};
+
+use crate::cli::CliArgs;
+
+pub(crate) const APP_ICON_SCALABLE_SVG: &[u8] =
+    include_bytes!("../icons/hicolor/scalable/apps/com.github.v2ray-rs.svg");
+pub(crate) const APP_ICON_SYMBOLIC_SVG: &[u8] =
+    include_bytes!("../icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg");
+
+pub(crate) struct EarlyContext {
+    pub(crate) cli_args: CliArgs,
+    pub(crate) profile: AppProfile,
+    pub(crate) overrides: PathOverrides,
+    pub(crate) paths: AppPaths,
+    pub(crate) app_id: String,
+}
+
+/// Runs the toolkit-free prefix shared by every frontend:
+/// 1. Parse CLI arguments (printing `--help`/`--version` to stdout and exiting 0).
+/// 2. Resolve profile, directory overrides, and XDG directories.
+/// 3. Read language without migrating settings and initialize `LC_MESSAGES`
+///    before any worker, Tokio, D-Bus, or UI threads exist.
+/// 4. Initialize logging and the panic hook.
+pub(crate) fn init_early_context() -> Result<EarlyContext, String> {
+    let cli_args = CliArgs::try_parse().unwrap_or_else(|e: clap::error::Error| {
+        let _ = e.print();
+        std::process::exit(e.exit_code());
+    });
+
+    init_early_context_from_args(cli_args)
+}
+
+pub(crate) fn init_early_context_from_args(cli_args: CliArgs) -> Result<EarlyContext, String> {
+    let profile = AppProfile::resolve(cli_args.profile.as_deref(), &StdEnv)
+        .map_err(|e| format!("invalid profile: {e}"))?;
+
+    let overrides = PathOverrides::resolve(&cli_args.paths(), &StdEnv);
+
+    let paths = AppPaths::with_overrides(profile.clone(), &overrides)
+        .map_err(|err| format!("failed to determine XDG directories: {err}"))?;
+
+    paths
+        .ensure_dirs()
+        .map_err(|err| format!("failed to create directories: {err}"))?;
+
+    let language_result = v2ray_rs_core::persistence::load_settings_language(&paths);
+    let language = match &language_result {
+        Ok(language) => *language,
+        Err(_) => AppSettings::default().language,
+    };
+    crate::i18n::init_process_locale(language);
+
+    crate::logging::init_logging(&paths);
+    crate::logging::install_panic_hook();
+    log::info!(
+        "v2ray-rs {} starting, profile '{}'",
+        env!("CARGO_PKG_VERSION"),
+        profile.qualifier()
+    );
+    if let Err(err) = &language_result {
+        log::warn!("load settings language during startup: {err}");
+    }
+
+    let app_id = profile.app_id();
+    Ok(EarlyContext {
+        cli_args,
+        profile,
+        overrides,
+        paths,
+        app_id,
+    })
+}
+
+pub(crate) fn acquire_lock_or_exit(paths: &AppPaths) -> Result<InstanceLock, String> {
+    InstanceLock::acquire(paths).map_err(|e| {
+        if let InstanceError::LockHeld { pid, profile: p } = e {
+            let pid_label = pid.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            eprintln!(
+                "Another instance is already running (PID {pid_label}), profile '{p}' is locked."
+            );
+            std::process::exit(75);
+        }
+        format!("failed to acquire instance lock: {e}")
+    })
+}
+
+pub(crate) fn handle_reset_if_requested(ctx: &EarlyContext) -> Result<bool, String> {
+    if !ctx.cli_args.reset_instance {
+        return Ok(false);
+    }
+    reset_instance_preserving_lock(&ctx.paths, &ctx.profile, ctx.cli_args.i_understand)
+        .map_err(|e| format!("failed to reset instance: {e}"))?;
+    println!("Instance reset successfully.");
+    Ok(true)
+}
+
+pub(crate) fn reset_instance_preserving_lock(
+    paths: &AppPaths,
+    profile: &AppProfile,
+    confirm: bool,
+) -> Result<(), InstanceError> {
+    if *profile == AppProfile::Production && !confirm {
+        return Err(InstanceError::ResetProductionDenied);
+    }
+
+    remove_dir_contents_except(paths.config_dir(), None)?;
+    remove_dir_contents_except(paths.data_dir(), None)?;
+    remove_dir_contents_except(paths.cache_dir(), None)?;
+    remove_dir_contents_except(paths.runtime_dir(), Some(&paths.instance_lock_path()))?;
+    remove_dir_contents_except(paths.state_dir(), None)?;
+
+    paths.ensure_dirs()?;
+    v2ray_rs_core::instance::record_lock_holder(paths)?;
+    Ok(())
+}
+
+pub(crate) fn remove_dir_contents_except(
+    dir: &Path,
+    skip: Option<&Path>,
+) -> Result<(), InstanceError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if skip.is_some_and(|s| path == s) {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn tray_id(
+    profile: &AppProfile,
+    has_directory_overrides: bool,
+    runtime_dir: &Path,
+) -> String {
+    let base = match profile {
+        AppProfile::Production => "v2ray-rs".to_string(),
+        AppProfile::Development => "v2ray-rs-development".to_string(),
+        AppProfile::Test => "v2ray-rs-test".to_string(),
+        AppProfile::Custom(name) => format!("v2ray-rs-custom-{name}"),
+    };
+    if !has_directory_overrides {
+        return base;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    runtime_dir.hash(&mut hasher);
+    format!("{base}-{:016x}", hasher.finish())
+}
+
+pub(crate) fn should_install_icons(profile: &AppProfile, overrides: &PathOverrides) -> bool {
+    *profile == AppProfile::Production || overrides.install_icons.unwrap_or(false)
+}
+
+/// Matches GApplication's D-Bus object path mapping: dots become `/`, hyphens
+/// become `_` (e.g. `com.github.v2ray-rs` -> `/com/github/v2ray_rs`).
+pub(crate) fn dbus_object_path_for_app_id(app_id: &str) -> String {
+    let mut path = String::with_capacity(app_id.len() + 1);
+    path.push('/');
+    for ch in app_id.chars() {
+        match ch {
+            '.' => path.push('/'),
+            '-' => path.push('_'),
+            other => path.push(other),
+        }
+    }
+    path
+}
+
+pub(crate) fn install_embedded_icons_in(profile: &AppProfile, data_dir: &Path) -> bool {
+    let app_id = profile.app_id();
+    let installed = write_icon_if_changed(
+        data_dir,
+        "scalable/apps",
+        &format!("{app_id}.svg"),
+        APP_ICON_SCALABLE_SVG,
+    ) | write_icon_if_changed(
+        data_dir,
+        "symbolic/apps",
+        &format!("{app_id}-symbolic.svg"),
+        APP_ICON_SYMBOLIC_SVG,
+    );
+
+    if installed {
+        let theme_dir = data_dir.join("icons/hicolor");
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .arg("-f")
+            .arg("-t")
+            .arg(&theme_dir)
+            .spawn();
+    }
+    installed
+}
+
+pub(crate) fn install_embedded_icons_for_compositor(profile: &AppProfile) -> bool {
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let Some(data_dir) = data_dir else {
+        return false;
+    };
+    install_embedded_icons_in(profile, &data_dir)
+}
+
+fn write_icon_if_changed(data_dir: &Path, subdir: &str, filename: &str, bytes: &[u8]) -> bool {
+    let icon_dir = data_dir.join(format!("icons/hicolor/{subdir}"));
+    let icon_path = icon_dir.join(filename);
+    if let Ok(existing) = std::fs::read(&icon_path)
+        && existing == bytes
+    {
+        return false;
+    }
+    if let Err(err) = std::fs::create_dir_all(&icon_dir) {
+        log::debug!("create icon dir {icon_dir:?}: {err}");
+        return false;
+    }
+    if let Err(err) = std::fs::write(&icon_path, bytes) {
+        log::debug!("write icon {icon_path:?}: {err}");
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayBackend {
+    Wayland,
+    X11,
+}
+
+/// Validates that a graphical display environment is present and headless mode
+/// was not requested, matching Linux Wayland-before-X11 selection rules without
+/// silently falling back to an invisible headless launch.
+pub(crate) fn check_graphical_display_env() -> Result<DisplayBackend, String> {
+    let headless = std::env::var("GPUI_HEADLESS").ok();
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    classify_graphical_display(headless.as_deref(), wayland.as_deref(), x11.as_deref())
+}
+
+pub(crate) fn classify_graphical_display(
+    gpui_headless: Option<&str>,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+) -> Result<DisplayBackend, String> {
+    if gpui_headless.is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    }) {
+        return Err(
+            "GPUI_HEADLESS is set; refusing invisible headless launch in graphical mode"
+                .to_string(),
+        );
+    }
+    if wayland_display.is_some_and(|v| !v.trim().is_empty()) {
+        return Ok(DisplayBackend::Wayland);
+    }
+    if x11_display.is_some_and(|v| !v.trim().is_empty()) {
+        return Ok(DisplayBackend::X11);
+    }
+    Err(
+        "no graphical display found (set WAYLAND_DISPLAY or DISPLAY before launching v2ray-rs)"
+            .to_string(),
+    )
+}
+
+#[cfg(feature = "gpui-ui")]
+pub(crate) mod dbus_activation {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    use super::dbus_object_path_for_app_id;
+
+    const DBUS_TIMEOUT: Duration = Duration::from_secs(1);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ActivationEvent {
+        pub(crate) activation_token: Option<String>,
+    }
+
+    struct FreedesktopApplication {
+        tx: mpsc::UnboundedSender<ActivationEvent>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.Application")]
+    impl FreedesktopApplication {
+        fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
+            let token = platform_data
+                .get("activation-token")
+                .or_else(|| platform_data.get("desktop-startup-id"))
+                .and_then(|v| <&str>::try_from(v).ok())
+                .map(str::to_owned);
+            let _ = self.tx.send(ActivationEvent {
+                activation_token: token,
+            });
+        }
+
+        fn open(&self, _uris: Vec<String>, platform_data: HashMap<String, OwnedValue>) {
+            self.activate(platform_data);
+        }
+
+        fn activate_action(
+            &self,
+            _action_name: String,
+            _parameter: Vec<OwnedValue>,
+            platform_data: HashMap<String, OwnedValue>,
+        ) {
+            self.activate(platform_data);
+        }
+    }
+
+    /// Holds the profile's `org.freedesktop.Application` bus registration for
+    /// the lifetime of the primary instance. Dropping or calling `shutdown()`
+    /// releases the bus name cleanly.
+    pub(crate) struct PrimaryActivationService {
+        connection: zbus::Connection,
+        bus_name: String,
+    }
+
+    impl PrimaryActivationService {
+        pub(crate) async fn register(
+            app_id: &str,
+            tx: mpsc::UnboundedSender<ActivationEvent>,
+        ) -> Result<Self, String> {
+            let object_path = dbus_object_path_for_app_id(app_id);
+            let register = async {
+                let connection = zbus::Connection::session()
+                    .await
+                    .map_err(|e| format!("connect session D-Bus: {e}"))?;
+                connection
+                    .object_server()
+                    .at(object_path.as_str(), FreedesktopApplication { tx })
+                    .await
+                    .map_err(|e| format!("register activation object {object_path}: {e}"))?;
+                connection
+                    .request_name(app_id)
+                    .await
+                    .map_err(|e| format!("acquire bus name {app_id}: {e}"))?;
+                Ok::<_, String>(Self {
+                    connection,
+                    bus_name: app_id.to_string(),
+                })
+            };
+            tokio::time::timeout(DBUS_TIMEOUT, register)
+                .await
+                .map_err(|_| format!("timed out registering session D-Bus name {app_id}"))?
+        }
+
+        pub(crate) async fn shutdown(self) {
+            let _ = tokio::time::timeout(DBUS_TIMEOUT, self.connection.release_name(self.bus_name))
+                .await;
+            drop(self.connection);
+        }
+    }
+
+    /// Bounded probe for an already-running primary instance on the session bus.
+    /// Compatible with both GApplication (GTK) and `PrimaryActivationService` (GPUI).
+    pub(crate) async fn try_activate_running_instance_async(
+        app_id: &str,
+        activation_token: Option<&str>,
+    ) -> bool {
+        let probe = async {
+            let connection = zbus::Connection::session().await.ok()?;
+            let dbus = zbus::fdo::DBusProxy::new(&connection).await.ok()?;
+            let name = zbus::names::BusName::try_from(app_id).ok()?;
+            let owned = dbus.name_has_owner(name).await.ok()?;
+            if !owned {
+                return Some(false);
+            }
+
+            let object_path = dbus_object_path_for_app_id(app_id);
+            let mut platform_data: HashMap<&str, Value<'_>> = HashMap::new();
+            if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+                platform_data.insert("activation-token", Value::from(token));
+                platform_data.insert("desktop-startup-id", Value::from(token));
+            }
+            connection
+                .call_method(
+                    Some(app_id),
+                    object_path.as_str(),
+                    Some("org.freedesktop.Application"),
+                    "Activate",
+                    &(platform_data,),
+                )
+                .await
+                .ok()?;
+            Some(true)
+        };
+        matches!(
+            tokio::time::timeout(DBUS_TIMEOUT, probe).await,
+            Ok(Some(true))
+        )
+    }
+
+    pub(crate) fn try_activate_running_instance(
+        runtime: &tokio::runtime::Handle,
+        app_id: &str,
+        activation_token: Option<&str>,
+    ) -> bool {
+        runtime.block_on(try_activate_running_instance_async(
+            app_id,
+            activation_token,
+        ))
+    }
+
+    pub(crate) async fn status_notifier_host_registered_async() -> bool {
+        let query = async {
+            let connection = zbus::Connection::session().await.ok()?;
+            for bus_name in [
+                "org.kde.StatusNotifierWatcher",
+                "org.freedesktop.StatusNotifierWatcher",
+            ] {
+                let reply = connection
+                    .call_method(
+                        Some(bus_name),
+                        "/StatusNotifierWatcher",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &(
+                            "org.kde.StatusNotifierWatcher",
+                            "IsStatusNotifierHostRegistered",
+                        ),
+                    )
+                    .await;
+                if let Ok(message) = reply
+                    && let Ok(val) = message.body().deserialize::<OwnedValue>()
+                    && let Ok(registered) = bool::try_from(&val)
+                {
+                    return Some(registered);
+                }
+            }
+            Some(false)
+        };
+        matches!(
+            tokio::time::timeout(DBUS_TIMEOUT, query).await,
+            Ok(Some(true))
+        )
+    }
+
+    pub(crate) fn status_notifier_host_registered(runtime: &tokio::runtime::Handle) -> bool {
+        runtime.block_on(status_notifier_host_registered_async())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dbus_object_path_matches_gapplication_convention() {
+        assert_eq!(
+            dbus_object_path_for_app_id("com.github.v2ray-rs"),
+            "/com/github/v2ray_rs"
+        );
+        assert_eq!(
+            dbus_object_path_for_app_id("com.github.v2ray-rs.dev"),
+            "/com/github/v2ray_rs/dev"
+        );
+        assert_eq!(
+            dbus_object_path_for_app_id("com.github.v2ray-rs.custom-work"),
+            "/com/github/v2ray_rs/custom_work"
+        );
+    }
+
+    #[test]
+    fn graphical_display_rejects_headless_and_missing_displays() {
+        assert!(classify_graphical_display(Some("1"), Some("wayland-1"), Some(":0")).is_err());
+        assert!(classify_graphical_display(None, None, None).is_err());
+        assert!(classify_graphical_display(None, Some("   "), Some("")).is_err());
+        assert_eq!(
+            classify_graphical_display(Some("0"), Some("wayland-1"), Some(":0")).unwrap(),
+            DisplayBackend::Wayland
+        );
+        assert_eq!(
+            classify_graphical_display(None, None, Some(":99")).unwrap(),
+            DisplayBackend::X11
+        );
+    }
+
+    #[test]
+    fn embedded_icons_install_for_profile_and_idempotently_skip_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = AppProfile::Custom("work".to_string());
+        assert!(install_embedded_icons_in(&profile, tmp.path()));
+        let app_id = profile.app_id();
+        let scalable = tmp
+            .path()
+            .join(format!("icons/hicolor/scalable/apps/{app_id}.svg"));
+        let symbolic = tmp
+            .path()
+            .join(format!("icons/hicolor/symbolic/apps/{app_id}-symbolic.svg"));
+        assert_eq!(std::fs::read(&scalable).unwrap(), APP_ICON_SCALABLE_SVG);
+        assert_eq!(std::fs::read(&symbolic).unwrap(), APP_ICON_SYMBOLIC_SVG);
+        assert!(!install_embedded_icons_in(&profile, tmp.path()));
+    }
+
+    #[test]
+    fn icon_installation_honors_profile_opt_in_policy() {
+        let mut overrides = PathOverrides::default();
+        assert!(should_install_icons(&AppProfile::Production, &overrides));
+        assert!(!should_install_icons(&AppProfile::Development, &overrides));
+        assert!(!should_install_icons(&AppProfile::Test, &overrides));
+        overrides.install_icons = Some(true);
+        assert!(should_install_icons(&AppProfile::Development, &overrides));
+        overrides.install_icons = Some(false);
+        assert!(should_install_icons(&AppProfile::Production, &overrides));
+        assert!(!should_install_icons(&AppProfile::Development, &overrides));
+    }
+
+    #[test]
+    fn production_reset_refuses_without_confirmation_and_keeps_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Production, tmp.path());
+        paths.ensure_dirs().unwrap();
+        let sentinel = paths.config_dir().join("settings.toml");
+        std::fs::write(&sentinel, b"sentinel = true\n").unwrap();
+
+        let err = reset_instance_preserving_lock(&paths, &AppProfile::Production, false)
+            .expect_err("production reset without --i-understand must fail");
+        assert!(matches!(err, InstanceError::ResetProductionDenied));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel = true\n");
+    }
+
+    #[test]
+    fn tray_id_is_unique_across_profiles_and_runtime_overrides() {
+        let a = Path::new("/tmp/run-a");
+        let b = Path::new("/tmp/run-b");
+        assert_eq!(tray_id(&AppProfile::Production, false, a), "v2ray-rs");
+        assert_eq!(
+            tray_id(&AppProfile::Development, false, a),
+            "v2ray-rs-development"
+        );
+        assert_ne!(
+            tray_id(&AppProfile::Development, false, a),
+            tray_id(&AppProfile::Custom("dev".to_string()), false, a)
+        );
+        assert_ne!(
+            tray_id(&AppProfile::Production, true, a),
+            tray_id(&AppProfile::Production, true, b)
+        );
+    }
+}

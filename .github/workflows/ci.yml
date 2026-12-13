@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -31,9 +31,14 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Check UI frontend feature matrix
+        run: |
+          cargo check --locked -p v2ray-rs-ui --all-targets --no-default-features --features gtk-ui,geodata-fetch
+          cargo check --locked -p v2ray-rs-ui --all-targets --no-default-features --features gpui-ui,geodata-fetch
+          cargo test --locked -p v2ray-rs-ui --lib --no-default-features -- --test-threads=2
       - name: Compile gated privileged tests
         run: cargo check --workspace --all-targets --features v2ray-rs-process/privileged-tests,v2ray-rs-netctl/privileged-tests,v2ray-rs-antidpi/privileged-tests
 
@@ -83,7 +88,7 @@ jobs:
           xray version
           v2ray version
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Test release installers
         run: make test-installers
@@ -110,7 +115,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Prepare routing prerequisites
         run: |

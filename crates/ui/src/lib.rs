@@ -1,24 +1,68 @@
+#[cfg(feature = "gtk-ui")]
 pub(crate) mod app;
 mod cli;
+#[cfg(feature = "gtk-ui")]
 mod config_preview;
+#[cfg(feature = "gtk-ui")]
 mod connection;
-mod desktop;
+pub(crate) mod desktop;
 pub(crate) mod failure_streak;
+#[cfg(feature = "gtk-ui")]
 mod geodata_service;
-#[cfg(test)]
+#[cfg(feature = "gpui-ui")]
+pub mod gpui_app;
+#[cfg(all(test, feature = "gtk-ui"))]
 mod gtk_test;
 pub mod i18n;
 pub(crate) mod logging;
+#[cfg(feature = "gtk-ui")]
 mod logs;
+#[cfg(feature = "gtk-ui")]
 mod nodes;
+pub(crate) mod platform;
+#[cfg(feature = "gtk-ui")]
 mod preferences;
+#[cfg(feature = "gtk-ui")]
 mod subscriptions;
+#[cfg(feature = "gtk-ui")]
 mod wizard;
 mod workspace;
 
-pub use app::run;
 pub use workspace::WorkspaceStore;
 
+#[cfg(feature = "gtk-ui")]
+pub use app::run;
+
+#[cfg(all(feature = "gpui-ui", not(feature = "gtk-ui")))]
+pub fn run() {
+    if let Err(err) = gpui_app::run_production_placeholder() {
+        eprintln!("v2ray-rs startup failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(feature = "gtk-ui", feature = "gpui-ui")))]
+pub fn run() {
+    if let Err(err) = run_no_frontend() {
+        eprintln!("v2ray-rs startup failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(feature = "gtk-ui", feature = "gpui-ui")))]
+fn run_no_frontend() -> Result<(), String> {
+    let ctx = platform::init_early_context()?;
+    let _lock = platform::acquire_lock_or_exit(&ctx.paths)?;
+    if platform::handle_reset_if_requested(&ctx)? {
+        return Ok(());
+    }
+    Err(
+        "no UI frontend compiled (enable `gtk-ui` or `gpui-ui` Cargo feature to launch the desktop UI)"
+            .to_string(),
+    )
+}
+
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn active_window() -> Option<relm4::gtk::Window> {
     use relm4::gtk::prelude::{Cast, GtkApplicationExt};
     relm4::gtk::gio::Application::default()
