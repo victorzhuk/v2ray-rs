@@ -270,8 +270,15 @@ check GTK 4.18 / libadwaita 1.7; newer GPUI releases (`> 0.22.1`) check
 
 ### Verified GTK rollback target
 
-- **Last shipped GTK release:** `v0.22.1` (`Cargo.toml`, `pkg/archlinux/PKGBUILD`, `pkg/archlinux/bin/PKGBUILD`).
-- **Package sources:** GitHub Release `v0.22.1` (`v2ray-rs-x86_64-linux.tar.gz`, `v2ray-rs-x86_64.AppImage`, verified `.sha256` sidecars) and AUR `v2ray-rs` / `v2ray-rs-bin` commit for `0.22.1-1`.
+- **Last shipped GTK release:** `v0.22.1` (`https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1`, AUR `v2ray-rs` / `v2ray-rs-bin` `0.22.1-1`).
+- **Verified SHA-256 digests (GitHub Release `v0.22.1`):**
+  - `v2ray-rs-x86_64-linux.tar.gz`: `82a5f38f8e90e2147b4aaf394ff450d58dc3a76d17d87c65d171c1317b423e3b`
+  - `v2ray-rs-x86_64.AppImage`: `3449921c484ace4857a757008f17077f3728b1bec049580996c1813161ee42c0`
+  - `install.sh`: `6bdacc3ed27bc73c766eced044e63624fd7419fd5c02ee678fff5b3f5f65d1ba`
+  - `install-appimage.sh`: `fa44d354b7dffe57024eb1a75568e9187e175acb2e5043737e62d02743c1dee9`
+  - `PKGBUILD`: `f0203f8be8e83472c9ce51e7dfe88c2b259b0ab0821fac8a39d676091c30c414`
+  - `PKGBUILD-bin`: `71c6c16bad6d93a7d3462066cdd67f7b8a0db2bf6d1fb219751a9907b8a21348`
+  - `v2ray-rs.install`: `e95f566e9fd5434551f50a63603fc2244b03ad7ea8cf108056c3592db4d5fcce`
 - **Rollback steps:**
   1. Cleanly stop any active proxy session and verify no pending TUN or anti-DPI recovery journal remains.
   2. Exit `v2ray-rs` so `runtime_dir/v2ray-rs.lock` is released.
