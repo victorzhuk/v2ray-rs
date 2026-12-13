@@ -7,8 +7,7 @@ mod config_preview;
 mod connection;
 pub(crate) mod desktop;
 pub(crate) mod failure_streak;
-#[cfg(feature = "gtk-ui")]
-mod geodata_service;
+pub(crate) mod geodata_service;
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
 #[cfg(all(test, feature = "gtk-ui"))]

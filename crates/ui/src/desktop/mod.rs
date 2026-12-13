@@ -15,6 +15,7 @@ mod projection;
 mod recovery;
 pub(crate) mod runner;
 mod session;
+pub(crate) mod tun_recovery;
 
 pub(crate) use intents::*;
 pub(crate) use persistence::{FlushDecision, RoutingDraft, RoutingEdit};

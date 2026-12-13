@@ -29,6 +29,17 @@ use crate::gpui_app::theme;
 use crate::gpui_app::workflows::strip_v2raytun_import_prefix;
 use crate::i18n::tr;
 
+gpui_kit::actions!(v2ray_rs_ui, [CloseModalOrForm, OpenPreferences, QuitApp]);
+
+/// Registers global GPUI keybindings (`Esc`, `Ctrl+,`, `Ctrl+Q`).
+pub fn bind_global_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseModalOrForm, None),
+        KeyBinding::new("ctrl-,", OpenPreferences, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+    ]);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceTab {
     Subscriptions,
@@ -126,6 +137,9 @@ pub struct ShellState {
     pub add_dns_protocol: DnsProtocol,
     pub preferences_feedback: Option<String>,
     pub preferences_error: Option<String>,
+    pub confirming_operator_recovery: bool,
+    pub missing_geodata_notice: bool,
+    pub downloading_geodata: bool,
 }
 
 impl ShellState {
@@ -165,6 +179,9 @@ impl ShellState {
             add_dns_protocol: DnsProtocol::Doh,
             preferences_feedback: None,
             preferences_error: None,
+            confirming_operator_recovery: false,
+            missing_geodata_notice: false,
+            downloading_geodata: false,
         }
     }
 
@@ -400,6 +417,9 @@ pub struct ShellCallbacks {
     pub on_grant_privileges: StateCallback,
     pub on_run_with_bypass: StringCallback,
     pub on_complete_onboarding: BackendCallback,
+    pub on_operator_recover: StateCallback,
+    pub on_download_geodata: StateCallback,
+    pub on_quit_app: StateCallback,
 }
 
 impl Default for ShellCallbacks {
@@ -426,6 +446,9 @@ impl Default for ShellCallbacks {
             on_complete_onboarding: Box::new(|state, backend| {
                 state.complete_onboarding(backend);
             }),
+            on_operator_recover: Box::new(|_| {}),
+            on_download_geodata: Box::new(|_| {}),
+            on_quit_app: Box::new(|_| {}),
         }
     }
 }
@@ -838,21 +861,66 @@ impl ShellView {
                     self.state.desktop.cleanup_error.clone().unwrap_or_else(|| {
                         tr("Cleanup failed; session rules may remain installed")
                     });
-                let retry_allowed = !self.state.desktop.cleanup_recovery
-                    && !self.state.desktop.cleanup_retry_in_flight;
+                let needs_operator = self.state.desktop.cleanup_recovery;
+                let confirming = self.state.confirming_operator_recovery;
+                let retry_allowed = !needs_operator && !self.state.desktop.cleanup_retry_in_flight;
+                let operator_busy = self.state.desktop.tun_operator_in_flight;
                 col.child(
                     h_flex()
                         .id("cleanup-pending-banner")
                         .w_full()
                         .px_4()
                         .py_2()
+                        .gap_3()
                         .items_center()
                         .justify_between()
                         .bg(danger_bg)
                         .border_b_1()
                         .border_color(border)
-                        .child(Label::new(message))
-                        .child(
+                        .child(Label::new(message).text_sm())
+                        .child(if needs_operator && confirming {
+                            h_flex()
+                                .flex_none()
+                                .gap_2()
+                                .child(
+                                    Button::new("banner-confirm-operator-recover")
+                                        .danger()
+                                        .small()
+                                        .disabled(operator_busy)
+                                        .label(tr("Confirm Operator Recovery"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.confirming_operator_recovery = false;
+                                            (this.callbacks.on_operator_recover)(&mut this.state);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("banner-cancel-operator-recover")
+                                        .ghost()
+                                        .small()
+                                        .label(tr("Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.confirming_operator_recovery = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        } else if needs_operator {
+                            Button::new("banner-operator-recover")
+                                .danger()
+                                .small()
+                                .disabled(operator_busy)
+                                .label(if operator_busy {
+                                    tr("Recovering...")
+                                } else {
+                                    tr("Operator Recover...")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.confirming_operator_recovery = true;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else {
                             Button::new("banner-retry-cleanup")
                                 .danger()
                                 .small()
@@ -861,7 +929,58 @@ impl ShellView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     (this.callbacks.on_retry_cleanup)(&mut this.state);
                                     cx.notify();
-                                })),
+                                }))
+                                .into_any_element()
+                        }),
+                )
+            })
+            .when(self.state.missing_geodata_notice, |col| {
+                let busy = self.state.downloading_geodata;
+                col.child(
+                    h_flex()
+                        .id("missing-geodata-banner")
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(warn_bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            Label::new(tr(
+                                "GeoIP/GeoSite rules need geodata files that have not been downloaded.",
+                            ))
+                            .text_sm(),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("banner-download-geodata")
+                                        .primary()
+                                        .small()
+                                        .disabled(busy)
+                                        .label(if busy {
+                                            tr("Downloading...")
+                                        } else {
+                                            tr("Download Geodata")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            (this.callbacks.on_download_geodata)(&mut this.state);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("banner-dismiss-geodata")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.missing_geodata_notice = false;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -1961,6 +2080,15 @@ impl Render for ShellView {
             return v_flex()
                 .id("gpui-shell-root")
                 .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &CloseModalOrForm, window, cx| {
+                    this.state.close_modal();
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                    (this.callbacks.on_quit_app)(&mut this.state);
+                    cx.quit();
+                }))
                 .size_full()
                 .overflow_hidden()
                 .bg(bg)
@@ -1971,6 +2099,23 @@ impl Render for ShellView {
         v_flex()
             .id("gpui-shell-root")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseModalOrForm, _, cx| {
+                this.state.adding_subscription = false;
+                this.state.adding_manual_node = false;
+                this.state.confirming_operator_recovery = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenPreferences, window, cx| {
+                this.inputs
+                    .sync_from_settings(&this.state.desktop.settings, window, cx);
+                this.state.open_preferences(PreferencesSection::System);
+                this.modal_focus.focus(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                (this.callbacks.on_quit_app)(&mut this.state);
+                cx.quit();
+            }))
             .size_full()
             .overflow_hidden()
             .bg(bg)

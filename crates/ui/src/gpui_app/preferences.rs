@@ -1056,16 +1056,37 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                             )),
                     )
                     .child(
-                        Button::new("routing-reset-rules")
-                            .danger()
-                            .small()
-                            .label(tr("Clear Rules"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.routing_rules = RoutingRuleSet::new();
-                                this.state.preferences_feedback = Some(tr("Routing rules cleared"));
-                                (this.callbacks.on_save_routing_rules)(&mut this.state);
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("routing-update-geodata")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .disabled(view.state.downloading_geodata)
+                                    .label(if view.state.downloading_geodata {
+                                        tr("Updating Geodata...")
+                                    } else {
+                                        tr("Update Geodata")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        (this.callbacks.on_download_geodata)(&mut this.state);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("routing-reset-rules")
+                                    .danger()
+                                    .small()
+                                    .label(tr("Clear Rules"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.routing_rules = RoutingRuleSet::new();
+                                        this.state.preferences_feedback =
+                                            Some(tr("Routing rules cleared"));
+                                        (this.callbacks.on_save_routing_rules)(&mut this.state);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             ),
         )

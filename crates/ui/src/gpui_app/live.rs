@@ -7,30 +7,42 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::{AppContext as _, QuitMode, WindowOptions, px, size};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use v2ray_rs_core::backend::detect_all;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet, generator_for, redact_json};
+use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, Subscription, SubscriptionNode,
+    AppSettings, BackendType, ConnectionNodeRef, LastSuccessMetadata, RuleMatch, Subscription,
+    SubscriptionNode,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_process::session::{
-    HealthTiming, SessionEvent, SessionHandle, SessionRequest, SessionStopError, TunLifecycle,
+    Health, HealthTiming, SessionEvent, SessionHandle, SessionRequest, SessionStopError,
+    TunLifecycle,
 };
 use v2ray_rs_process::{ProcessState, StopReason};
 use v2ray_rs_subscription::{SubscriptionService, ping_nodes};
 use v2ray_rs_tray::TraySnapshot;
 
-use crate::desktop::ConnectOrigin;
 use crate::desktop::runner::{ServiceRunner, TrayInput};
+use crate::desktop::tun_recovery::{
+    finish_operator_recovery, format_recovery_failure, recover_tun_session,
+    retire_stopped_tun_journal,
+};
+use crate::desktop::{
+    AUTO_RECONNECT_DELAY, ConnectOrigin, MAX_AUTO_RECONNECTS, auto_reconnect_allowed,
+    auto_reconnect_fires,
+};
+use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::CloseDecision;
-use crate::gpui_app::shell::{PrimarySurface, ShellCallbacks, ShellState, ShellView};
+use crate::gpui_app::shell::{self, PrimarySurface, ShellCallbacks, ShellState, ShellView};
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::parse_bypass_argv;
 use crate::i18n::tr;
@@ -45,6 +57,10 @@ enum UiEvent {
     LogsPaint,
     TrayWake,
     ActivateWindow,
+    StartupRecoveryFailed(String),
+    OperatorRecoveryFinished(Result<(), String>),
+    GeodataFinished(Result<(), String>),
+    AutoReconnectFire(u32),
     SubscriptionRefreshed {
         sub_id: Uuid,
         result: Result<(Subscription, usize), String>,
@@ -74,6 +90,7 @@ struct LiveRuntime {
     snapshot_tx: watch::Sender<TraySnapshot>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     active_session: Mutex<Option<Arc<SessionHandle>>>,
+    geodata_service: Mutex<Option<GeodataRefreshService>>,
 }
 
 impl LiveRuntime {
@@ -188,6 +205,41 @@ impl LiveRuntime {
         }
 
         let enabled_rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
+        if matches!(
+            settings.backend.backend_type,
+            BackendType::Xray | BackendType::V2ray
+        ) {
+            let needs_geoip = enabled_rules
+                .iter()
+                .any(|r| matches!(r.match_condition, RuleMatch::GeoIp { .. }));
+            let needs_geosite = enabled_rules
+                .iter()
+                .any(|r| matches!(r.match_condition, RuleMatch::GeoSite { .. }));
+            let geodata = GeodataManager::new(&self.paths);
+            if (needs_geoip && !geodata.geoip_path().exists())
+                || (needs_geosite && !geodata.geosite_path().exists())
+            {
+                shell.missing_geodata_notice = true;
+                shell.status_notice = Some(tr(
+                    "GeoIP/GeoSite rules require geodata files — click Download Geodata",
+                ));
+                return;
+            }
+        }
+        shell.missing_geodata_notice = false;
+
+        if let Some(excluded) = shell.desktop.health_failover.excluded
+            && candidates.len() > 1
+        {
+            candidates.retain(|c| c.node_ref != excluded);
+        }
+        shell.desktop.health_failover.candidates = candidates.len();
+        if origin != ConnectOrigin::AutoReconnect {
+            shell.desktop.cancel_auto_reconnect();
+            shell.desktop.auto_reconnect_attempts = 0;
+        }
+        shell.desktop.reconnect_pending = false;
+
         let generation = shell.desktop.begin_session();
 
         shell.desktop.runtime_snapshot = Some(RuntimeConfigSnapshot {
@@ -288,6 +340,38 @@ impl LiveRuntime {
             let _ = shell.desktop.project(&ProcessState::Stopping);
         }
         self.publish_tray(shell);
+    }
+
+    fn sync_geodata_refresh(&self, shell: &ShellState) {
+        let cfg = GeodataRefreshConfig::from_settings(
+            &self.paths,
+            &shell.desktop.settings,
+            &shell.routing_rules,
+            &shell.subscriptions,
+        );
+        if let Some(svc) = self.geodata_service.lock().unwrap().as_ref() {
+            svc.update(cfg);
+        }
+    }
+
+    fn schedule_auto_reconnect(&self, shell: &mut ShellState) {
+        if !auto_reconnect_allowed(
+            shell.desktop.pending_exit,
+            shell.desktop.auto_reconnect_attempts,
+        ) || shell.desktop.cleanup_pending
+        {
+            shell.desktop.reconnect_pending = false;
+            return;
+        }
+        shell.desktop.auto_reconnect_attempts += 1;
+        shell.desktop.reconnect_generation = shell.desktop.reconnect_generation.wrapping_add(1);
+        let timer_gen = shell.desktop.reconnect_generation;
+        shell.desktop.reconnect_pending = true;
+        let ui_tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(AUTO_RECONNECT_DELAY).await;
+            let _ = ui_tx.send(UiEvent::AutoReconnectFire(timer_gen));
+        });
     }
 
     fn publish_tray(&self, shell: &ShellState) {
@@ -484,7 +568,103 @@ pub fn run_production_gpui() -> Result<(), String> {
         snapshot_tx,
         ui_tx: ui_tx.clone(),
         active_session: Mutex::new(None),
+        geodata_service: Mutex::new(None),
     });
+
+    // Startup TUN recovery pass: clears stale journals or parks operator recovery.
+    {
+        let paths_rec = ctx.paths.clone();
+        let ui_tx_rec = ui_tx.clone();
+        rt.spawn(async move {
+            let helper = v2ray_rs_process::helper_path();
+            if let Err(failure) = recover_tun_session(&paths_rec, &helper).await {
+                let msg = format_recovery_failure(&failure);
+                let _ = ui_tx_rec.send(UiEvent::StartupRecoveryFailed(msg));
+            }
+        });
+    }
+
+    // Background geodata auto-update service.
+    {
+        let (geo_toast_tx, mut geo_toast_rx) = mpsc::unbounded_channel();
+        let ui_tx_geo = ui_tx.clone();
+        rt.spawn(async move {
+            while let Some(msg) = geo_toast_rx.recv().await {
+                let _ = ui_tx_geo.send(UiEvent::Notice(msg));
+            }
+        });
+        let initial_rules = warm
+            .routing_rules
+            .as_ref()
+            .map(|r| (**r).clone())
+            .unwrap_or_default();
+        let initial_subs = warm
+            .subscriptions
+            .as_ref()
+            .map(|s| (**s).clone())
+            .unwrap_or_default();
+        let cfg = GeodataRefreshConfig::from_settings(
+            &ctx.paths,
+            &startup_settings,
+            &initial_rules,
+            &initial_subs,
+        );
+        let svc = GeodataRefreshService::spawn(cfg, geo_toast_tx);
+        *live.geodata_service.lock().unwrap() = Some(svc);
+    }
+
+    // Background subscription auto-update ticker (checks overdue subscriptions every 15m).
+    {
+        let store_auto = store.clone();
+        let ui_tx_auto = ui_tx.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(900));
+            loop {
+                ticker.tick().await;
+                let Ok(settings) = store_auto.load_settings() else {
+                    continue;
+                };
+                if !settings.auto_update_subscriptions {
+                    continue;
+                }
+                let Ok(subs) = store_auto.load_subscriptions() else {
+                    continue;
+                };
+                if subs.is_empty() {
+                    continue;
+                }
+                let svc = SubscriptionService::new();
+                let outcomes = svc
+                    .refresh_all_overdue(subs, settings.subscription_update_interval_secs)
+                    .await;
+                for (sub_id, res) in outcomes {
+                    match res {
+                        Ok((updated, _)) => {
+                            let count = updated.nodes.len();
+                            let updated_store = updated.clone();
+                            let _ = store_auto
+                                .enqueue_refresh_subscriptions(move |all| {
+                                    if let Some(slot) =
+                                        all.iter_mut().find(|s| s.id == updated_store.id)
+                                    {
+                                        *slot = updated_store;
+                                    }
+                                })
+                                .await;
+                            let _ = ui_tx_auto.send(UiEvent::SubscriptionRefreshed {
+                                sub_id,
+                                result: Ok((updated, count)),
+                            });
+                        }
+                        Err(err) => {
+                            log::warn!("auto-update subscription {sub_id} failed: {err}");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let mut state = ShellState::new(startup_settings.clone());
     if let Ok(subs) = &warm.subscriptions {
@@ -524,6 +704,7 @@ pub fn run_production_gpui() -> Result<(), String> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            shell::bind_global_keys(cx);
             theme::init_user_theme_watcher(&paths_for_theme, cx);
 
             let options = WindowOptions {
@@ -651,6 +832,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 shell.antidpi_caps_ready = antidpi_ready;
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
+                live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
@@ -667,6 +849,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let subs = shell.subscriptions.clone();
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
+                live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
@@ -687,6 +870,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let nodes = shell.manual_nodes.clone();
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
+                live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
@@ -707,6 +891,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let rules = shell.routing_rules.clone();
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
+                live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
@@ -908,6 +1093,56 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 });
             })
         },
+        on_operator_recover: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                shell.desktop.tun_operator_in_flight = true;
+                let paths = live.paths.clone();
+                let fallback_iface = shell.desktop.settings.tun.interface_name.clone();
+                let fallback_backend = shell.desktop.settings.backend.backend_type;
+                let ui_tx = live.ui_tx.clone();
+                live.rt.spawn(async move {
+                    let (iface, backend) =
+                        v2ray_rs_core::persistence::load_tun_session_result(&paths)
+                            .ok()
+                            .flatten()
+                            .map(|s| (s.iface, s.backend))
+                            .unwrap_or((fallback_iface, fallback_backend));
+                    let helper = v2ray_rs_process::helper_path();
+                    let run = v2ray_rs_process::operator_recover(&helper, &iface, backend).await;
+                    let res = finish_operator_recovery(&paths, &iface, run);
+                    let _ = ui_tx.send(UiEvent::OperatorRecoveryFinished(res));
+                });
+            })
+        },
+        on_download_geodata: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                if shell.downloading_geodata {
+                    return;
+                }
+                shell.downloading_geodata = true;
+                shell.status_notice = Some(tr("Downloading geodata..."));
+                let paths = live.paths.clone();
+                let backend = shell.desktop.settings.backend.backend_type;
+                let ui_tx = live.ui_tx.clone();
+                live.rt.spawn_blocking(move || {
+                    let res = geodata_service::update_geodata(&paths, backend);
+                    let _ = ui_tx.send(UiEvent::GeodataFinished(res));
+                });
+            })
+        },
+        on_quit_app: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                if matches!(
+                    shell.desktop.process_state,
+                    ProcessState::Running | ProcessState::Starting
+                ) {
+                    live.stop_connection(shell, StopReason::AppQuit);
+                }
+            })
+        },
         ..ShellCallbacks::default()
     }
 }
@@ -937,17 +1172,54 @@ fn handle_ui_event(
             view.update(cx, |shell, cx| {
                 match session_event {
                     SessionEvent::State(generation, state, connection) => {
+                        let was_running = matches!(
+                            shell.state.desktop.process_state,
+                            ProcessState::Running
+                        );
                         if let Some(meta) = &connection {
                             shell.state.active_node = Some(meta.node_ref);
+                            if matches!(state, ProcessState::Running) {
+                                let last = LastSuccessMetadata {
+                                    node_ref: meta.node_ref,
+                                    connected_at: meta.connected_since,
+                                };
+                                shell.state.desktop.settings.last_success = Some(last.clone());
+                                let store = live.store.clone();
+                                live.rt.spawn(async move {
+                                    let _ = store
+                                        .enqueue_update_settings(move |s| {
+                                            s.last_success = Some(last);
+                                        })
+                                        .await;
+                                });
+                            }
                         } else if matches!(state, ProcessState::Stopped | ProcessState::Error(_)) {
                             shell.state.active_node = None;
                             shell.state.logs.set_running(false);
+                            *live.active_session.lock().unwrap() = None;
+                            if matches!(state, ProcessState::Stopped) {
+                                let _ = retire_stopped_tun_journal(&live.paths);
+                            }
                         }
                         if matches!(state, ProcessState::Running) {
                             shell.state.logs.set_running(true);
+                            shell.state.desktop.auto_reconnect_attempts = 0;
+                            shell.state.desktop.health_failover.cancel();
                         }
-                        let _ = shell.state.desktop.session_state(generation, &state, connection);
+                        let _ = shell
+                            .state
+                            .desktop
+                            .session_state(generation, &state, connection);
                         let _ = shell.state.desktop.project(&state);
+                        if matches!(state, ProcessState::Error(_)) && was_running {
+                            live.schedule_auto_reconnect(&mut shell.state);
+                        }
+                        if matches!(state, ProcessState::Stopped)
+                            && shell.state.desktop.health_failover.reconnect_pending
+                        {
+                            shell.state.desktop.health_failover.reconnect_pending = false;
+                            live.start_connection(&mut shell.state, None, ConnectOrigin::Restart);
+                        }
                         live.publish_tray(&shell.state);
                     }
                     SessionEvent::Toast(text) => {
@@ -957,7 +1229,18 @@ fn handle_ui_event(
                     }
                     SessionEvent::Health(generation, health) => {
                         if generation == shell.state.desktop.connection_generation {
+                            let trigger_failover = matches!(health, Health::Unhealthy(_))
+                                && shell.state.desktop.settings.health_check.failover
+                                && shell.state.desktop.health_failover.candidates > 1
+                                && shell.state.desktop.health_failover.count < MAX_AUTO_RECONNECTS;
                             shell.state.desktop.health = Some(health);
+                            if trigger_failover {
+                                let failed = shell.state.active_node;
+                                shell.state.desktop.health_failover.begin(failed);
+                                shell.state.status_notice =
+                                    Some(tr("Health check failed — failing over to next node"));
+                                live.stop_connection(&mut shell.state, StopReason::HealthFailover);
+                            }
                         }
                     }
                     SessionEvent::DnsHealth(generation, failing) => {
@@ -1052,6 +1335,68 @@ fn handle_ui_event(
         UiEvent::ActivateWindow => {
             let _ = window_handle.update(cx, |_, window, _| {
                 window.activate_window();
+            });
+        }
+        UiEvent::StartupRecoveryFailed(message) => {
+            view.update(cx, |shell, cx| {
+                shell.state.desktop.park_recovery(&message);
+                live.publish_tray(&shell.state);
+                cx.notify();
+            });
+        }
+        UiEvent::OperatorRecoveryFinished(result) => {
+            view.update(cx, |shell, cx| {
+                shell.state.desktop.tun_operator_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        shell.state.desktop.cleanup_pending = false;
+                        shell.state.desktop.cleanup_recovery = false;
+                        shell.state.desktop.cleanup_error = None;
+                        shell.state.status_notice =
+                            Some(tr("TUN operator recovery completed cleanly"));
+                    }
+                    Err(err) => {
+                        shell.state.desktop.cleanup_error = Some(err.clone());
+                        shell.state.status_notice =
+                            Some(format!("{}: {err}", tr("Operator recovery failed")));
+                    }
+                }
+                live.publish_tray(&shell.state);
+                cx.notify();
+            });
+        }
+        UiEvent::GeodataFinished(result) => {
+            view.update(cx, |shell, cx| {
+                shell.state.downloading_geodata = false;
+                match result {
+                    Ok(()) => {
+                        shell.state.missing_geodata_notice = false;
+                        shell.state.preferences_error = None;
+                        shell.state.preferences_feedback = Some(tr("Geodata updated"));
+                        shell.state.status_notice = Some(tr("Geodata downloaded successfully"));
+                    }
+                    Err(err) => {
+                        shell.state.preferences_error = Some(err.clone());
+                        shell.state.status_notice =
+                            Some(format!("{}: {err}", tr("Geodata download failed")));
+                    }
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::AutoReconnectFire(timer_gen) => {
+            view.update(cx, |shell, cx| {
+                let has_handle = live.active_session.lock().unwrap().is_some();
+                if auto_reconnect_fires(
+                    timer_gen,
+                    shell.state.desktop.reconnect_generation,
+                    has_handle,
+                ) && !shell.state.desktop.pending_exit
+                    && !shell.state.desktop.cleanup_pending
+                {
+                    live.start_connection(&mut shell.state, None, ConnectOrigin::AutoReconnect);
+                    cx.notify();
+                }
             });
         }
         UiEvent::SubscriptionRefreshed { sub_id, result } => {

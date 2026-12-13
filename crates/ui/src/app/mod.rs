@@ -22,7 +22,9 @@ use v2ray_rs_core::models::{
     HostOverride, ManualNode, RoutingRule, RoutingRuleSet, RuleMatch, Subscription,
     SubscriptionSource, resolve_effective_config, uses_imported_profile,
 };
-use v2ray_rs_core::persistence::{AppPaths, TunSession};
+use v2ray_rs_core::persistence::AppPaths;
+#[cfg(test)]
+use v2ray_rs_core::persistence::TunSession;
 use v2ray_rs_core::profile::{AppProfile, StdEnv};
 use v2ray_rs_core::resolve::{ConnectionCandidate, ConnectionPlanner, LatencySnapshot};
 use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};

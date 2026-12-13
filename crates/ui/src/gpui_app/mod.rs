@@ -30,6 +30,7 @@ pub fn run_fixture_shell() -> Result<(), String> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            shell::bind_global_keys(cx);
             let options = WindowOptions {
                 window_bounds: Some(gpui_kit::WindowBounds::Windowed(
                     gpui_kit::Bounds::centered(None, size(px(1000.0), px(720.0)), cx),
