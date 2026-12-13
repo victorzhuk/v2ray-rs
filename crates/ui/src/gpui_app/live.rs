@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::{AppContext as _, QuitMode, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, QuitMode, TitlebarOptions, WindowOptions, px, size};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use v2ray_rs_core::backend::detect_all;
@@ -41,11 +41,11 @@ use crate::desktop::tun_recovery::{
     retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    AUTO_RECONNECT_DELAY, ConnectOrigin, MAX_AUTO_RECONNECTS, auto_reconnect_allowed,
-    auto_reconnect_fires,
+    AUTO_RECONNECT_DELAY, ConnectOrigin, MAX_AUTO_RECONNECTS, QuitEffect, QuitPlan,
+    auto_reconnect_allowed, auto_reconnect_fires,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
-use crate::gpui_app::lifecycle::CloseDecision;
+use crate::gpui_app::lifecycle::{CloseDecision, SignalOutcome};
 use crate::gpui_app::shell::{self, PrimarySurface, ShellCallbacks, ShellState, ShellView};
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::parse_bypass_argv;
@@ -61,6 +61,7 @@ enum UiEvent {
     LogsPaint,
     TrayWake,
     ActivateWindow,
+    QuitSignal,
     StartupRecoveryFailed(String),
     OperatorRecoveryFinished(Result<(), String>),
     GeodataFinished(Result<(), String>),
@@ -532,6 +533,34 @@ pub fn run_production_gpui() -> Result<(), String> {
         });
     }
 
+    // Route POSIX quit signals (SIGTERM/SIGINT/SIGHUP) through the GPUI loop so
+    // active proxy sessions stop cleanly and exit status stays 0.
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        for (kind, name) in [
+            (SignalKind::terminate(), "SIGTERM"),
+            (SignalKind::interrupt(), "SIGINT"),
+            (SignalKind::hangup(), "SIGHUP"),
+        ] {
+            match signal(kind) {
+                Ok(mut stream) => {
+                    let tx = ui_tx.clone();
+                    rt.spawn(async move {
+                        while stream.recv().await.is_some() {
+                            log::info!("received {name}, quitting");
+                            if tx.send(UiEvent::QuitSignal).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    log::warn!("failed to install {name} handler: {err}");
+                }
+            }
+        }
+    }
+
     let should_install = platform::should_install_icons(&ctx.profile, &ctx.overrides);
     if should_install {
         platform::install_embedded_icons_for_compositor(&ctx.profile);
@@ -732,6 +761,7 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     let callbacks = build_live_callbacks(Arc::clone(&live));
     let rt_handle = rt.handle().clone();
+    let app_id_for_window = ctx.app_id.clone();
     let paths_for_theme = ctx.paths.clone();
     let live_for_loop = Arc::clone(&live);
 
@@ -748,6 +778,12 @@ pub fn run_production_gpui() -> Result<(), String> {
                 window_bounds: Some(gpui_kit::WindowBounds::Windowed(
                     gpui_kit::Bounds::centered(None, size(px(1080.0), px(760.0)), cx),
                 )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("V2Ray Manager".into()),
+                    ..TitlebarOptions::default()
+                }),
+                app_id: Some(app_id_for_window.clone()),
+                window_min_size: Some(size(px(640.0), px(480.0))),
                 ..WindowOptions::default()
             };
 
@@ -1440,6 +1476,12 @@ fn handle_ui_event(
                             live.start_connection(&mut shell.state, None, ConnectOrigin::Restart);
                         }
                         live.publish_tray(&shell.state);
+                        if shell.state.desktop.pending_exit
+                            && matches!(state, ProcessState::Stopped | ProcessState::Error(_))
+                            && !shell.state.desktop.cleanup_pending
+                        {
+                            cx.quit();
+                        }
                     }
                     SessionEvent::Toast(text) => {
                         if source == shell.state.desktop.connection_generation {
@@ -1555,6 +1597,49 @@ fn handle_ui_event(
             let _ = window_handle.update(cx, |_, window, _| {
                 window.activate_window();
             });
+        }
+        UiEvent::QuitSignal => {
+            let mut should_quit_now = false;
+            view.update(cx, |shell, cx| {
+                let outcome = shell
+                    .state
+                    .lifecycle
+                    .on_quit_signal(&mut shell.state.desktop, true);
+                match outcome {
+                    SignalOutcome::ForceExit => {
+                        log::warn!("quit signal received again while exit is pending, exiting");
+                        should_quit_now = true;
+                    }
+                    SignalOutcome::StartQuitFlush | SignalOutcome::AwaitShutdown => {
+                        let has_handle = live.active_session.lock().unwrap().is_some();
+                        let marker_present =
+                            v2ray_rs_core::persistence::tun_session_pending(&live.paths)
+                                .unwrap_or(false);
+                        match shell.state.lifecycle.evaluate_finish_quit(
+                            &mut shell.state.desktop,
+                            has_handle,
+                            marker_present,
+                        ) {
+                            QuitEffect::Proceed(QuitPlan::Exit | QuitPlan::Release) => {
+                                should_quit_now = true;
+                            }
+                            QuitEffect::Proceed(QuitPlan::Stop) => {
+                                live.stop_connection(&mut shell.state, StopReason::AppQuit);
+                            }
+                            QuitEffect::Proceed(QuitPlan::AwaitStopped) => {}
+                            QuitEffect::PresentRecovery | QuitEffect::ReportUnsavedSettings(_) => {
+                                let _ = window_handle.update(cx, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            if should_quit_now {
+                cx.quit();
+            }
         }
         UiEvent::StartupRecoveryFailed(message) => {
             view.update(cx, |shell, cx| {

@@ -392,6 +392,252 @@ jobs:
             v2ray-rs-gpui-candidate-x86_64-linux.tar.gz.sha256
           if-no-files-found: error
 
+  gpui-candidate-appimage:
+    name: GPUI candidate AppImage (non-publishing)
+    needs: gpui-candidate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install AppImage build tools (no GTK)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkgconf libxcb1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 \
+            desktop-file-utils ca-certificates curl file binutils \
+            fuse3 libfuse2t64 dpkg-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-candidate-tarball
+      - name: Fetch pinned linuxdeploy and AppImage runtime (no GTK plugin)
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --max-time 120 \
+            -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/699514588 \
+            -o /usr/local/bin/linuxdeploy
+          echo 'df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5  /usr/local/bin/linuxdeploy' | sha256sum -c -
+          curl --fail --location --retry 3 --max-time 120 \
+            -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641 \
+            -o /usr/local/lib/appimage-runtime
+          echo '617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  /usr/local/lib/appimage-runtime' | sha256sum -c -
+          chmod +x /usr/local/bin/linuxdeploy
+      - name: Stage AppDir
+        run: |
+          set -euo pipefail
+          sha256sum -c v2ray-rs-gpui-candidate-x86_64-linux.tar.gz.sha256
+          mkdir -p AppDir/usr
+          tar xzf v2ray-rs-gpui-candidate-x86_64-linux.tar.gz --strip-components 1 -C AppDir/usr
+          rm -f AppDir/usr/bin/v2ray-rs-run
+          rm -f AppDir/usr/LICENSE AppDir/usr/README.md
+          test ! -e AppDir/usr/bin/v2ray-rs-run
+      - name: Build candidate AppImage
+        env:
+          LDAI_RUNTIME_FILE: /usr/local/lib/appimage-runtime
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          OUTPUT: v2ray-rs-gpui-candidate-x86_64.AppImage
+        run: |
+          linuxdeploy --appdir AppDir \
+            --executable AppDir/usr/bin/v2ray-rs \
+            --desktop-file AppDir/usr/share/applications/com.github.v2ray-rs.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg \
+            --output appimage
+          sha256sum -b v2ray-rs-gpui-candidate-x86_64.AppImage \
+            >v2ray-rs-gpui-candidate-x86_64.AppImage.sha256
+      - name: Assert GPUI payload contract (zero GTK, static helpers, assets)
+        run: |
+          set -euo pipefail
+          if readelf -d AppDir/usr/bin/v2ray-rs | grep -qiE 'libgtk-4|libadwaita'; then
+            echo "::error::GPUI AppImage binary links GTK or libadwaita"
+            exit 1
+          fi
+          if [ -d AppDir/usr/lib ] && find AppDir/usr/lib -iname '*libgtk*' -o -iname '*libadwaita*' | grep -q .; then
+            echo "::error::GPUI AppImage unexpectedly bundles GTK or libadwaita"
+            exit 1
+          fi
+          for helper in v2ray-rs-netctl v2ray-rs-antidpi; do
+            path="AppDir/usr/bin/$helper"
+            test -x "$path"
+            if readelf -d "$path" | grep -q 'NEEDED'; then
+              echo "::error::$helper in GPUI AppImage is not static"
+              exit 1
+            fi
+          done
+          test ! -e AppDir/usr/bin/v2ray-rs-run
+          for rel in \
+            share/applications/com.github.v2ray-rs.desktop \
+            share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg \
+            share/icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg \
+            share/icons/hicolor/256x256/apps/com.github.v2ray-rs.png \
+            share/locale/en_US/LC_MESSAGES/v2ray-rs.mo \
+            share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo; do
+            test -f "AppDir/usr/$rel"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpui-candidate-appimage
+          path: |
+            v2ray-rs-gpui-candidate-x86_64.AppImage
+            v2ray-rs-gpui-candidate-x86_64.AppImage.sha256
+          if-no-files-found: error
+
+  gpui-candidate-tarball-smoke:
+    name: GPUI candidate tarball smoke (Debian 13, X11 + Wayland)
+    needs: gpui-candidate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install GPUI runtime and display smoke tools (no GTK)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl file binutils locales dbus \
+            libxcb1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 \
+            libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri \
+            xvfb xauth x11-utils xdotool imagemagick weston python3
+          sed -i 's/^# *ru_RU.UTF-8/ru_RU.UTF-8/' /etc/locale.gen
+          sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+          locale-gen
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-candidate-tarball
+      - name: Install candidate tarball via install.sh and run X11 + Wayland smoke
+        run: |
+          set -euo pipefail
+          sha256sum -c v2ray-rs-gpui-candidate-x86_64-linux.tar.gz.sha256
+          cp v2ray-rs-gpui-candidate-x86_64-linux.tar.gz v2ray-rs-x86_64-linux.tar.gz
+          sha256sum -b v2ray-rs-x86_64-linux.tar.gz >v2ray-rs-x86_64-linux.tar.gz.sha256
+          prefix="$PWD/installed-prefix"
+          V2RAY_RS_INSTALL_DIR="$prefix" \
+            V2RAY_RS_VERSION=0.23.0 \
+            V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-x86_64-linux.tar.gz" \
+            V2RAY_RS_NO_MODIFY_PATH=1 \
+            sh scripts/install.sh
+          dbus-run-session -- bash scripts/smoke-gpui-package.sh \
+            --bin "$prefix/bin/v2ray-rs" --backend x11 --locale ru_RU.UTF-8
+          dbus-run-session -- bash scripts/smoke-gpui-package.sh \
+            --bin "$prefix/bin/v2ray-rs" --backend wayland --locale ru_RU.UTF-8
+
+  gpui-candidate-appimage-smoke:
+    name: GPUI candidate AppImage smoke (Ubuntu 24.04, X11 + Wayland)
+    needs: gpui-candidate-appimage
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install GPUI runtime and display smoke tools (no GTK)
+        timeout-minutes: 20
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sed -i -e 's|http://archive.ubuntu.com/ubuntu/|http://azure.archive.ubuntu.com/ubuntu/|g' \
+            -e 's|http://security.ubuntu.com/ubuntu/|http://azure.archive.ubuntu.com/ubuntu/|g' \
+            -e 's/^Components:.*/Components: main universe/' /etc/apt/sources.list.d/ubuntu.sources
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 update
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 install -y --no-install-recommends \
+            ca-certificates file binutils locales dbus \
+            libxcb1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 \
+            libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri \
+            libfuse2t64 fuse3 xvfb xauth x11-utils xdotool imagemagick weston python3
+          locale-gen ru_RU.UTF-8 en_US.UTF-8
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-candidate-appimage
+      - name: Verify payload and run X11 + Wayland smoke
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          set -euo pipefail
+          sha256sum -c v2ray-rs-gpui-candidate-x86_64.AppImage.sha256
+          chmod +x v2ray-rs-gpui-candidate-x86_64.AppImage
+          ./v2ray-rs-gpui-candidate-x86_64.AppImage --help >/dev/null
+          extract_dir=$(mktemp -d)
+          (cd "$extract_dir" && "$OLDPWD/v2ray-rs-gpui-candidate-x86_64.AppImage" --appimage-extract >/dev/null)
+          test -x "$extract_dir/squashfs-root/usr/bin/v2ray-rs-netctl"
+          test -x "$extract_dir/squashfs-root/usr/bin/v2ray-rs-antidpi"
+          test ! -e "$extract_dir/squashfs-root/usr/bin/v2ray-rs-run"
+          if [ -d "$extract_dir/squashfs-root/usr/lib" ] && \
+            find "$extract_dir/squashfs-root/usr/lib" -iname '*libgtk*' -o -iname '*libadwaita*' | grep -q .; then
+            echo "::error::extracted GPUI AppImage contains GTK or libadwaita"
+            exit 1
+          fi
+          dbus-run-session -- bash scripts/smoke-gpui-package.sh \
+            --bin "$extract_dir/squashfs-root/AppRun" --backend x11 --locale ru_RU.UTF-8
+          dbus-run-session -- bash scripts/smoke-gpui-package.sh \
+            --bin "$extract_dir/squashfs-root/AppRun" --backend wayland --locale ru_RU.UTF-8
+
+  gpui-candidate-arch:
+    name: GPUI candidate Arch packages (non-publishing, no GTK)
+    needs: gpui-candidate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    steps:
+      - name: Install Arch build dependencies (no GTK)
+        run: |
+          pacman -Syu --noconfirm base-devel pkgconf protobuf gettext \
+            libxcb libxkbcommon libxkbcommon-x11 fontconfig dbus libcap binutils
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-candidate-tarball
+      - name: Build and install candidate source and binary Arch recipes separately
+        run: |
+          set -euo pipefail
+          version=$(scripts/check-pkgbuild-version.sh --print-version)
+          useradd -m -s /bin/bash builder
+          work=/tmp/arch-gpui-candidate
+          rm -rf "$work"
+          mkdir -p "$work/src" "$work/bin"
+
+          # Source recipe: archive current checkout and build with --frozen.
+          git archive --format=tar.gz --prefix="v2ray-rs-${version}/" HEAD \
+            >"$work/src/v2ray-rs-${version}.tar.gz"
+          cp pkg/archlinux/gpui/PKGBUILD "$work/src/PKGBUILD"
+          cp pkg/archlinux/v2ray-rs.install "$work/src/v2ray-rs.install"
+          sed -i "s|^source=.*|source=(\"v2ray-rs-${version}.tar.gz\")|" "$work/src/PKGBUILD"
+
+          # Binary recipe: reuse verified GPUI candidate tarball.
+          cp v2ray-rs-gpui-candidate-x86_64-linux.tar.gz \
+            "$work/bin/v2ray-rs-bin-${version}.tar.gz"
+          cp pkg/archlinux/gpui/bin/PKGBUILD "$work/bin/PKGBUILD"
+          cp pkg/archlinux/v2ray-rs.install "$work/bin/v2ray-rs.install"
+          sed -i "s|^source=.*|source=(\"v2ray-rs-bin-${version}.tar.gz\")|" "$work/bin/PKGBUILD"
+
+          chown -R builder:builder "$work" /github/home
+          su builder -s /bin/bash -c "
+            set -euo pipefail
+            export PATH=\"\$CARGO_HOME/bin:\$PATH\" HOME=/github/home RUSTUP_TOOLCHAIN=1.100.1
+            cd '$work/src' && makepkg -f --nodeps --noconfirm
+            cd '$work/bin' && makepkg -f --nodeps --noconfirm
+          "
+
+          # Install and verify each package separately on a GTK-free Arch root.
+          pacman -U --noconfirm "$work/src"/v2ray-rs-*.pkg.tar.zst
+          if readelf -d /usr/bin/v2ray-rs | grep -qiE 'libgtk-4|libadwaita'; then
+            echo "::error::Arch source GPUI package unexpectedly links GTK"
+            exit 1
+          fi
+          /usr/bin/v2ray-rs --help >/dev/null
+          pacman -Rns --noconfirm v2ray-rs
+
+          pacman -U --noconfirm "$work/bin"/v2ray-rs-bin-*.pkg.tar.zst
+          if readelf -d /usr/bin/v2ray-rs | grep -qiE 'libgtk-4|libadwaita'; then
+            echo "::error::Arch binary GPUI package unexpectedly links GTK"
+            exit 1
+          fi
+          /usr/bin/v2ray-rs --help >/dev/null
+          pacman -Rns --noconfirm v2ray-rs-bin
+
   release:
     name: Publish release
     needs: [quality, tarball, appimage, appimage-smoke]

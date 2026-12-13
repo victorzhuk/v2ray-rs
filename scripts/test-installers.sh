@@ -960,6 +960,24 @@ else
     pass "tar-gtk-historical-missing"
 fi
 
+# Candidate GPUI PKGBUILD drift must also be caught when present.
+parity_gpui="$work/parity-gpui"
+mkdir -p "$parity_gpui/pkg/archlinux/bin" "$parity_gpui/pkg/archlinux/gpui/bin"
+cp "$repo/Cargo.toml" "$parity_gpui/Cargo.toml"
+cp "$repo/pkg/archlinux/PKGBUILD" "$parity_gpui/pkg/archlinux/PKGBUILD"
+cp "$repo/pkg/archlinux/bin/PKGBUILD" "$parity_gpui/pkg/archlinux/bin/PKGBUILD"
+sed 's/^pkgver=.*/pkgver=9.9.9/' "$repo/pkg/archlinux/gpui/PKGBUILD" \
+    >"$parity_gpui/pkg/archlinux/gpui/PKGBUILD"
+cp "$repo/pkg/archlinux/gpui/bin/PKGBUILD" "$parity_gpui/pkg/archlinux/gpui/bin/PKGBUILD"
+if sh "$repo/scripts/check-pkgbuild-version.sh" "$parity_gpui" \
+    >"$work/parity-gpui-drift.log" 2>&1; then
+    fail "pkgbuild-gpui-candidate-drift: mismatched candidate pkgver was accepted"
+else
+    grep -q "gpui/PKGBUILD" "$work/parity-gpui-drift.log" ||
+        fail "pkgbuild-gpui-candidate-drift: error does not name gpui/PKGBUILD"
+    pass "pkgbuild-gpui-candidate-drift"
+fi
+
 # --- result ----------------------------------------------------------------
 
 if [ "$failures" -ne 0 ]; then

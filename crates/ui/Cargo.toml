@@ -62,3 +62,8 @@ assets = [
     ["../../locale/ru_RU/LC_MESSAGES/v2ray-rs.mo", "usr/share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo", "644"],
     ["../../LICENSE", "usr/share/doc/v2ray-rs/copyright", "644"],
 ]
+
+[package.metadata.deb.variants.gpui]
+depends = "libxcb1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libdbus-1-3, libcap2, libcap2-bin"
+default-features = false
+features = ["gpui-ui", "geodata-fetch"]

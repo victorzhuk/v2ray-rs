@@ -6,7 +6,7 @@ pub(crate) mod shell;
 pub(crate) mod theme;
 pub(crate) mod workflows;
 
-use gpui_kit::{AppContext as _, QuitMode, TaskExt as _, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, QuitMode, TaskExt as _, TitlebarOptions, WindowOptions, px, size};
 
 use crate::gpui_app::fixture::{build_fixture_state, fixture_callbacks};
 use crate::gpui_app::lifecycle::CloseDecision;
@@ -36,6 +36,11 @@ pub fn run_fixture_shell() -> Result<(), String> {
                 window_bounds: Some(gpui_kit::WindowBounds::Windowed(
                     gpui_kit::Bounds::centered(None, size(px(1000.0), px(720.0)), cx),
                 )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("V2Ray Manager".into()),
+                    ..TitlebarOptions::default()
+                }),
+                window_min_size: Some(size(px(640.0), px(480.0))),
                 ..WindowOptions::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {

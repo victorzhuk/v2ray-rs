@@ -237,10 +237,29 @@ registration is needed. The push only fails if someone else already owns
 ## GPUI candidate staging and GTK rollback runbook
 
 While GTK remains the published default, `make dist-gpui` and the
-non-publishing `gpui-candidate` job in `.github/workflows/release.yml`
-(`workflow_dispatch` only; never wired to `release` or `aur`) stage a
-single-frontend GPUI candidate tarball built with
-`--no-default-features --features gpui-ui,geodata-fetch`.
+non-publishing `gpui-candidate*` jobs in `.github/workflows/release.yml`
+(`workflow_dispatch` only; never wired to `release` or `aur`) stage and verify
+single-frontend GPUI candidate artifacts built with
+`--no-default-features --features gpui-ui,geodata-fetch`:
+
+- `gpui-candidate`: builds the Debian 13 (`GLIBC_MAX=2.41`) tarball without GTK
+  packages and asserts zero GTK/libadwaita ELF `NEEDED` entries.
+- `gpui-candidate-appimage`: builds `v2ray-rs-gpui-candidate-x86_64.AppImage`
+  using pinned `linuxdeploy` and `appimage-runtime` without
+  `linuxdeploy-plugin-gtk`, verifying zero GTK libraries, static
+  `v2ray-rs-netctl`/`v2ray-rs-antidpi`, no `v2ray-rs-run`, and intact desktop,
+  icon, and `en_US`/`ru_RU` `.mo` assets.
+- `gpui-candidate-tarball-smoke` / `gpui-candidate-appimage-smoke`: run
+  `scripts/smoke-gpui-package.sh` on GTK-free `debian:trixie` (tarball) and
+  `ubuntu:24.04` (AppImage) containers across both X11 (rendered frame + `Ctrl+,`
+  translated Preferences delta + clean `SIGTERM` exit) and native Wayland
+  (`DISPLAY` unset so XWayland fallback is impossible + clean `SIGTERM` exit),
+  after verifying `--help` and fail-closed missing-display behavior.
+- `gpui-candidate-arch`: builds `pkg/archlinux/gpui/PKGBUILD` (frozen source
+  build) and `pkg/archlinux/gpui/bin/PKGBUILD` (candidate tarball) on GTK-free
+  `archlinux:base` and installs each `.pkg.tar.zst` separately.
+- Debian candidate metadata lives under `[package.metadata.deb.variants.gpui]`
+  in `crates/ui/Cargo.toml` (`cargo deb --variant gpui`).
 
 Verified ELF `NEEDED` entries for the GPUI binary (`readelf -d`):
 `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libgcc_s.so.1`,
