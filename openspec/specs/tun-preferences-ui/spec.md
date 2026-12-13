@@ -59,7 +59,7 @@ The TUN page SHALL explain the DNS hijack modes next to the selector: `hijack` r
 - **THEN** the DNS hijack row SHALL state that `native` and `disabled` currently behave the same and do not hand DNS queries to the backend's resolver
 
 ### Requirement: TUN preferences guard rollback re-entrancy and parse Run-with-bypass argv
-Programmatic widget rollbacks in TUN preferences SHALL suppress re-entrant signal handlers via a guard flag, `v2ray-rs-bypass` account lookup SHALL run off the GTK main thread, and `Run with bypass` SHALL parse command lines with `glib::shell_parse_argv` and report non-zero child exit statuses to the user.
+TUN preference rollbacks SHALL suppress new edit events. The bypass account lookup SHALL run off the UI thread. Run with bypass SHALL preserve existing argument quoting and escaping, pass an argument vector without shell evaluation, reject malformed input before launch and report non-zero child exits.
 
 #### Scenario: Quoted arguments in Run with bypass are preserved
 - **WHEN** the user runs `curl -H "Accept: application/json" https://example.com` via `Run with bypass`
@@ -68,6 +68,14 @@ Programmatic widget rollbacks in TUN preferences SHALL suppress re-entrant signa
 #### Scenario: Failed bypass command surfaces error toast
 - **WHEN** a command launched via `Run with bypass` exits immediately with a non-zero status or spawn error
 - **THEN** the UI SHALL surface an error toast naming the failure
+
+#### Scenario: An incomplete quote is rejected
+- **WHEN** a command contains an unmatched quote
+- **THEN** the input SHALL stay available for correction, an error SHALL be shown and no child process SHALL start
+
+#### Scenario: A rejected toggle rolls back
+- **WHEN** a rejected edit restores the last committed state
+- **THEN** the control SHALL update without submitting another save or grant
 
 ### Requirement: Grant confirmation verifies expected post-grant paths and respects targeting
 `grant_confirmed` SHALL compare post-grant probe paths against expected post-grant destination paths (relocated under `/usr/local/lib/v2ray-rs` when relocation applies) and SHALL only require `AntidpiVerdict::Ready` when the anti-DPI helper was targeted by the grant.
@@ -81,15 +89,19 @@ Programmatic widget rollbacks in TUN preferences SHALL suppress re-entrant signa
 - **THEN** `grant_confirmed` SHALL return `true`
 
 ### Requirement: TUN preferences avoid widget reference cycles, main-thread probes, and untranslated verdicts
-`build_tun_page` SHALL hold a `Weak` reference in its refresh closure to avoid leaking widgets, SHALL resolve helper and wrapper paths off the GTK main thread, and SHALL provide gettext catalog entries for every `tr(...)` capability verdict string.
+TUN refresh callbacks SHALL release closed views, ignore stale results and resolve helper and wrapper paths away from the UI thread. All capability verdicts SHALL have gettext catalog entries.
 
 #### Scenario: Helper path resolution runs off the GTK main thread
 - **WHEN** the user opens TUN preferences or clicks Grant
-- **THEN** `run_path()`, `helper_path()`, and `antidpi_path()` SHALL run inside `spawn_blocking` rather than synchronously on the GTK thread
+- **THEN** the existing wrapper, route and anti-DPI helper lookups SHALL run as blocking worker jobs off the UI thread
 
 #### Scenario: All anti-DPI capability verdicts translate in ru_RU
-- **WHEN** the Russian `.mo` catalog is inspected for the four anti-DPI verdict strings from `preferences/tun.rs`
+- **WHEN** the Russian `.mo` catalog is inspected for the four anti-DPI capability verdicts
 - **THEN** every `msgid` SHALL be present with a Russian translation
+
+#### Scenario: A closed page receives a late probe
+- **WHEN** preferences close and reopen against a different backend before an earlier probe returns
+- **THEN** the old request SHALL neither retain the closed view nor change the new page's verdict
 
 ### Requirement: Strategy editor rejects multi-newline blank inputs
 `strategies_from_text` SHALL treat only `""` and a single trailing `"\n"` as clearing the saved strategy list and SHALL reject multi-newline blank inputs such as `"\n\n"` as invalid blank lines.

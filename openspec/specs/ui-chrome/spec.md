@@ -1,24 +1,24 @@
 ## Purpose
 
-Standardize main window chrome with a single header bar, page actions, tab icons, restart banner, and active node indicators.
+Standardize main window chrome with a single header bar, source navigation and onboarding surface, page actions, restart banner, and active node indicators.
 ## Requirements
 ### Requirement: Single HeaderBar per window
-The application window SHALL have exactly one `adw::HeaderBar` at the top level. Sub-pages inside `adw::ViewStack` SHALL NOT render their own HeaderBars.
+The main window SHALL have exactly one top-level application header. Source views, embedded Preferences pages and the logs pane SHALL NOT repeat the application header.
 
 #### Scenario: Subscriptions page has no HeaderBar
-- **WHEN** user navigates to the Subscriptions tab
-- **THEN** the page content displays without a nested HeaderBar below the ViewSwitcher
+- **WHEN** the user selects Subscriptions
+- **THEN** the source content SHALL display below the single application header without a nested header
 
 #### Scenario: Routing page has no HeaderBar
-- **WHEN** user navigates to the Routing tab
-- **THEN** the page content displays without a nested HeaderBar below the ViewSwitcher
+- **WHEN** the user selects Routing inside Preferences
+- **THEN** the page SHALL use the enclosing dialog's navigation without a second application header
 
 #### Scenario: Logs page has no HeaderBar
-- **WHEN** user navigates to the Logs tab
-- **THEN** the page content displays without a nested HeaderBar below the ViewSwitcher
+- **WHEN** the user views the logs pane
+- **THEN** the logs SHALL appear without a nested application header
 
 ### Requirement: Page action buttons in content area
-Page-specific action buttons (Add Subscription, Add Rule, Presets, Clear Logs) SHALL be placed in the page content area, right-aligned at the top of the page, with `"flat"` CSS class.
+Page-specific action buttons (Add Subscription, Add Rule, Presets, Clear Logs) SHALL be placed in the page content area, right-aligned at the top of the page, with low-emphasis styling and an accessible name.
 
 #### Scenario: Subscriptions page action buttons
 - **WHEN** user views the Subscriptions page
@@ -32,22 +32,19 @@ Page-specific action buttons (Add Subscription, Add Rule, Presets, Clear Logs) S
 - **WHEN** user views the Logs page
 - **THEN** the "Clear Logs" button appears at the top-right of the page content
 
-### Requirement: ViewStack tabs have icons
-Each `adw::ViewStack` page SHALL display a symbolic icon alongside its title in the ViewSwitcher.
+### Requirement: Source navigation and onboarding share the main surface
+The main content SHALL present onboarding on first use and otherwise offer labeled Subscriptions and Nodes choices above the persistent logs. Routing and Settings SHALL be reachable through Preferences. Symbolic controls SHALL have accessible text.
 
-#### Scenario: All tabs display icons
-- **WHEN** the main window is visible
-- **THEN** the ViewSwitcher shows icon+label for Subscriptions, Routing, Logs, and Settings tabs
+#### Scenario: Changing sources
+- **WHEN** a user switches from Subscriptions to Nodes
+- **THEN** the upper content SHALL change, the log history and split position SHALL remain and no extra primary tabs SHALL appear
 
-### Requirement: No unnecessary widget wrappers
-The wizard display in app.rs SHALL not use a redundant `gtk::Box` wrapper around the wizard widget.
-
-#### Scenario: Wizard renders without extra wrapper
-- **WHEN** the onboarding wizard is shown
-- **THEN** the wizard widget is rendered directly without an intermediate Box container
+#### Scenario: First run
+- **WHEN** onboarding is required
+- **THEN** the wizard SHALL occupy the main content directly and normal source controls SHALL become available upon completion
 
 ### Requirement: Restart-required banner
-The main window SHALL display an `adw::Banner` when the persisted runtime configuration diverges from the active runtime snapshot while the backend is starting or running.
+The main window SHALL display a persistent restart banner when the persisted runtime configuration diverges from the active runtime snapshot while the backend is starting or running.
 
 #### Scenario: Connected DNS or routing change
 - **WHEN** the backend is connected and the user changes a runtime-relevant DNS or routing setting

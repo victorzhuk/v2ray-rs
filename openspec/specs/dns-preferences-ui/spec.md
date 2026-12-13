@@ -196,7 +196,7 @@ The DNS server list SHALL passively mark saved servers whose configured protocol
 - **THEN** the stored protocol value SHALL remain unchanged unless the user edits it
 
 ### Requirement: Programmatic widget updates do not re-enter handlers
-When the DNS preferences page updates its own widgets to reflect a settings change it made, those updates SHALL NOT re-enter the widgets' own change handlers, and no borrow of the shared settings state SHALL be held across a widget setter. GTK emits property notifications synchronously, so a borrow held across a setter re-enters the handler and aborts the process rather than raising a recoverable error.
+When DNS preferences reflect a programmatic update, handlers SHALL NOT dispatch a new user edit. No borrow of shared settings SHALL span an operation capable of invoking a change handler synchronously.
 
 #### Scenario: Applying a provider preset re-syncs the page
 - **WHEN** the user applies a DNS provider preset while the IP strategy is set to something other than the preset's

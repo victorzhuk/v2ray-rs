@@ -21,11 +21,15 @@ The Network preferences page SHALL enable the apply button on the listen-address
 
 #### Scenario: Listen address row exposes apply action
 - **WHEN** the user edits the listen address in Network preferences
-- **THEN** `adw::EntryRow` SHALL show its apply button (`show_apply_button(true)`) so pressing Enter or clicking Apply validates and saves the address
+- **THEN** the entry SHALL expose Apply and both Enter and Apply SHALL validate and save a valid address exactly once
 
 #### Scenario: Colliding SOCKS and HTTP ports are rejected inline
 - **WHEN** the user sets the HTTP proxy port equal to the SOCKS5 proxy port
 - **THEN** the page SHALL mark the port row invalid with an inline error and SHALL NOT persist the colliding port
+
+#### Scenario: Invalid address is corrected
+- **WHEN** a user submits an invalid address and later corrects it to a valid IPv6 literal
+- **THEN** the invalid value SHALL remain unsaved and the corrected value SHALL clear the error and persist on Apply
 
 ### Requirement: Outbound TCP keepalive preference control
 The Network preferences page SHALL expose a `TCP keepalive idle (seconds)` spin control (normally `0` to `600`, step `5`) active across all backends. Its subtitle SHALL explain that keepalive helps preserve idle connections across NATs and firewalls. Zero retains Xray and v2ray defaults and disables keepalive on sing-box.
