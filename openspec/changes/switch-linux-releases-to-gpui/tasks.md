@@ -18,6 +18,9 @@
 
 - [x] 3.1 With all evidence passing, set `gpui-ui,geodata-fetch` as defaults and align Makefile, package metadata, installers and release jobs. Update README, AGENTS.md, contributor and architecture docs. Verify default builds on a GTK-free host, the optional GTK build on its own host and all-features Clippy. *(Passed in bounded containers: default, GTK and headless checks; all-features Clippy; GPUI and GTK tests; isolated sing-box routing (10 runs, six passes each); installer and namespace checks; `make dist` with zero GTK linkage; GTK-free Debian 13 build and `--help`; both Arch recipes. Actionlint passed. ShellCheck reported no new findings after the assertion fix.)*
 - [ ] 3.2 Gate publication on the tagged revision's package checks and existing CI, including audit, backend, routing and installer tests. Run a non-publishing rehearsal and verify a failed check prevents release and AUR jobs.
+  - Initial manual rehearsal `49341985937` on `6bbba79` failed Clippy dependency installation and Debian tarball X11 smoke. Release and AUR jobs were skipped.
+  - Manual rehearsal `49348703298` on `9a8ffb3` passed quality, static helpers, tarball, AppImage, Debian and Ubuntu X11 + Wayland smoke, and both Arch package installs. Push CI `49348702000` passed on the same revision. Release and AUR jobs were skipped on the branch dispatch.
+  - Qualification of the tagged revision and proof that a failed tag gate blocks release and AUR jobs remain open.
 - [ ] 3.3 Record the first published GPUI version and digests through the normal release process. Verify the installed command, desktop launcher and upgrade path from the previous package. Document any regressions and the rollback decision.
 
 ## 4. Retire the temporary frontend choice
