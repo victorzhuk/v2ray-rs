@@ -156,15 +156,20 @@ seed_owner() {
     printf 'root:v2ray-rs\n' >"$work/$1/usr/bin/$2.owner"
 }
 
+# bash 5.3 internalizes stat/id: they report as builtins, bypass PATH (so the
+# stubs never run), and `enable -n` cannot remove them. Function definitions
+# take precedence over internal commands, so the sourced hook sees the stubs.
 run_hook() {
     local name=$1 function=$2
     shift 2
-    env PATH="$stub:$PATH" \
+    env PATH="$stub:$PATH" STUB="$stub" \
         IDENTITY_LEDGER="$work/$name/identities" \
         CALL_LOG="$work/$name/calls" \
         UNEXPECTED_LOG="$work/$name/unexpected" \
         CHOWN_FAIL=0 CHOWN_NOOP=0 SETCAP_FAIL=0 SETCAP_NOOP=0 GETCAP_FAIL=0 GETCAP_WARN=0 "$@" \
-        bash -c '. "$1"; "$2"' _ "$work/$name/hook.sh" "$function" \
+        bash -c 'stat() { "$STUB/stat" "$@"; }
+            id() { "$STUB/id" "$@"; }
+            . "$1"; "$2"' _ "$work/$name/hook.sh" "$function" \
         >"$work/$name/out" 2>&1
 }
 
