@@ -32,8 +32,9 @@ jobs:
     container: archlinux:base
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf \
-          libxcb libxkbcommon libxkbcommon-x11 fontconfig glibc-locales
+        run: |
+          pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf \
+            libxcb libxkbcommon libxkbcommon-x11 fontconfig glibc-locales
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
