@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
@@ -108,6 +108,34 @@ fn check_prerequisites() {
     }
     if !Path::new(SING_BOX).exists() {
         prereq(&format!("{SING_BOX} is missing"));
+    }
+}
+
+/// Why: strict rp_filter drops the synthetic peers' SYN-ACKs once sing-box
+/// captures their source prefix, so the test netns runs loose mode (2).
+/// `all` lifts the netns-wide bound, `default` covers every peer moved in or
+/// created afterwards. A full-identity uid_map is the initial user namespace,
+/// so a manually supplied child marker on the host is refused before write.
+fn loosen_rp_filter() {
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map")
+        .unwrap_or_else(|e| prereq(&format!("cannot read /proc/self/uid_map: {e}")));
+    let initial = uid_map
+        .lines()
+        .any(|line| line.split_whitespace().eq(["0", "0", "4294967295"]));
+    if initial {
+        prereq(
+            "rp_filter changes are only allowed inside the private test netns, not the initial user namespace",
+        );
+    }
+    for path in [
+        "/proc/sys/net/ipv4/conf/all/rp_filter",
+        "/proc/sys/net/ipv4/conf/default/rp_filter",
+    ] {
+        std::fs::write(path, b"2\n").unwrap_or_else(|e| {
+            prereq(&format!(
+                "cannot set {path} to loose mode (2) in the test netns: {e}"
+            ))
+        });
     }
 }
 
@@ -278,12 +306,15 @@ def udp53():
 threading.Thread(target=tcp_serve, args=("172.17.0.2", 9001), daemon=True).start()
 threading.Thread(target=tcp_serve, args=("10.0.0.5", 9002), daemon=True).start()
 threading.Thread(target=udp53, daemon=True).start()
-print("FIXTURE-READY", flush=True)
+os.write(1, b"FIXTURE-READY\n")
 time.sleep(300)
 "#;
 
 struct Fixture {
     child: Child,
+    /// Held until drop: a closed stdout read end would SIGPIPE `fixture.py`
+    /// and destroy the netns owning the `docker0`/`uplink0` peers.
+    _stdout: ChildStdout,
 }
 
 impl Fixture {
@@ -321,7 +352,7 @@ impl Fixture {
                 }
                 Ok(_) => {
                     line.push(byte[0] as char);
-                    if line.contains("FIXTURE-READY") {
+                    if line.ends_with("FIXTURE-READY\n") {
                         break;
                     }
                     if line.contains("FIXTURE-ERR") {
@@ -332,7 +363,20 @@ impl Fixture {
                 }
             }
         }
-        Self { child }
+        Self {
+            child,
+            _stdout: stdout,
+        }
+    }
+
+    /// Best-effort dump for failure panics: fixture liveness plus the
+    /// parent-side veth ends its namespace owns.
+    fn diagnostic_status(&mut self) -> String {
+        let status = self.child.try_wait().expect("poll fixture child status");
+        let ifaces = ["docker0", "uplink0"]
+            .map(|name| format!("{name}={}", iface_exists(name)))
+            .join(" ");
+        format!("fixture child status: {status:?}; parent interfaces: {ifaces}")
     }
 }
 
@@ -344,7 +388,7 @@ impl Drop for Fixture {
 }
 
 /// Parent-side topology, built after the fixture moved its veth ends over.
-fn build_topology(extra_dummies: &[(&str, &str)]) {
+fn build_topology(fixture: &mut Fixture, extra_dummies: &[(&str, &str)]) {
     ip(&["link", "set", "lo", "up"]);
     let deadline = Instant::now() + Duration::from_secs(5);
     for iface in ["docker0", "uplink0"] {
@@ -354,7 +398,8 @@ fn build_topology(extra_dummies: &[(&str, &str)]) {
             }
             assert!(
                 Instant::now() < deadline,
-                "fixture never delivered interface {iface}"
+                "fixture never delivered interface {iface}\n{}",
+                fixture.diagnostic_status()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -427,8 +472,9 @@ impl Harness {
     /// sing-box and waits for the TUN device.
     fn start(automatic: bool, extra_dummies: &[(&str, &str)]) -> Self {
         check_prerequisites();
-        let fixture = Fixture::start();
-        build_topology(extra_dummies);
+        loosen_rp_filter();
+        let mut fixture = Fixture::start();
+        build_topology(&mut fixture, extra_dummies);
 
         let paths_dir = tempfile::tempdir().expect("tempdir for AppPaths");
         let paths = AppPaths::for_profile_in(AppProfile::Test, paths_dir.path());
@@ -607,11 +653,12 @@ fn positive_control_without_automatic_exclusions() {
 #[test]
 fn non_connected_private_destination_is_captured() {
     if is_child() {
-        let h = Harness::start(true, &[]);
+        let mut h = Harness::start(true, &[]);
         assert_route("10.0.0.5", TUN_IFACE);
         if let Err(e) = tcp_echo("10.0.0.5", 9002, "tun-ping", "tcp_10_0_0_5") {
+            let diag = h._fixture.diagnostic_status();
             panic!(
-                "tunnel delivery failed: {e}\nip rule list:\n{}\nip route show table all:\n{}\n\
+                "tunnel delivery failed: {e}\n{diag}\nip rule list:\n{}\nip route show table all:\n{}\n\
                  sing-box log:\n{}",
                 Command::new("/usr/bin/ip")
                     .args(["rule", "list"])
