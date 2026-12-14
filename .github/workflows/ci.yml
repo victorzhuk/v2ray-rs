@@ -200,9 +200,11 @@ jobs:
       - name: Install cargo-audit
         env:
           CARGO_AUDIT_VERSION: v0.22.2
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           curl --fail --location --retry 3 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/RustSec/cargo-audit/releases/assets/439291614 \
             -o cargo-audit.tgz
