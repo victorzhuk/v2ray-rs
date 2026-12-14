@@ -6,7 +6,7 @@ pkgdesc="Linux desktop GUI for v2ray/xray/sing-box proxy management (prebuilt)"
 arch=('x86_64')
 url="https://github.com/victorzhuk/v2ray-rs"
 license=('Apache-2.0')
-depends=('gtk4' 'libadwaita' 'dbus' 'libcap')
+depends=('libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'dbus' 'libcap')
 provides=("$_pkgname=$pkgver")
 conflicts=("$_pkgname")
 optdepends=(

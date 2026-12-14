@@ -19,7 +19,7 @@ Thank you for your interest in contributing to v2ray-rs! This document provides 
 ### Prerequisites
 
 - Rust 1.100 or later (`rust-toolchain.toml` pins `1.100.1`)
-- Linux development environment with GTK4/libadwaita dev files and `protobuf-compiler` (`protoc`)
+- Linux with `protoc`, `pkgconf`, and development files for XCB, xkbcommon, xkbcommon-x11, and fontconfig
 - Git
 
 ### First-time Setup
@@ -34,19 +34,30 @@ git remote add upstream https://github.com/victorzhuk/v2ray-rs.git
 
 # Install development dependencies
 # Ubuntu/Debian
-sudo apt install libgtk-4-dev libadwaita-1-dev protobuf-compiler
+sudo apt install build-essential pkgconf libxcb1-dev libxkbcommon-dev \
+  libxkbcommon-x11-dev libfontconfig1-dev protobuf-compiler
 
 # Build the project
 cargo build
 
-# Run the opt-in GPUI fixture shell preview (requires a Wayland or X11 display)
-cargo run -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch --example gpui_shell
+# Run the default GPUI application (requires a Wayland or X11 display)
+cargo run -p v2ray-rs-ui
 
-# Build the opt-in GPUI production binary (GTK remains the default build)
-cargo build --locked -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch
+# Run the GPUI shell with fixture data
+cargo run -p v2ray-rs-ui --example gpui_shell
 
 # Run tests (bounded timeout and thread cap)
 timeout 5m cargo test --workspace -- --test-threads=4
+```
+
+The default features are `gpui-ui` and `geodata-fetch`. Use
+`--no-default-features` for a headless build. To run or test the optional GTK4
+frontend, install the GTK4 and libadwaita development files and use:
+
+```bash
+cargo run -p v2ray-rs-ui --no-default-features --features gtk-ui,geodata-fetch
+timeout 10m cargo test -j 2 -p v2ray-rs-ui --no-default-features \
+  --features gtk-ui,geodata-fetch -- --test-threads=2
 ```
 
 ### Development Environment
@@ -245,7 +256,7 @@ pub async fn fetch(&self, source: &str) -> Result<Subscription, Error> {
 
 ```
 ┌─────────────────────────────────────┐
-│   Presentation (Relm4 UI, CLI)       │  ← Depends on Application
+│   Presentation (desktop UI, CLI)     │  ← Depends on Application
 ├─────────────────────────────────────┤
 │   Application (Use Cases, Managers) │  ← Depends on Domain
 ├─────────────────────────────────────┤
@@ -333,16 +344,18 @@ crates/
 ├── run/               # Setuid bypass wrapper
 ├── tun-session/       # Shared TUN ownership journal
 ├── tray/              # System tray (StatusNotifierItem)
-└── ui/                # GTK4/Relm4 GUI
+└── ui/                # GPUI by default, GTK4/Relm4 with gtk-ui
     └── src/
-        ├── app/       # Main App component, bootstrap, session bridge
-        ├── subscriptions/ # Subscription list, dialogs, latency probes
-        ├── preferences/ # System, network, routing, DNS, TUN settings
+        ├── gpui_app/  # GPUI shell, lifecycle, and workflows
+        ├── desktop/   # Shared desktop controller
+        ├── app/       # GTK app, bootstrap, and session bridge
+        ├── subscriptions/ # GTK subscriptions, dialogs, and latency probes
+        ├── preferences/ # GTK settings editor
         ├── workspace.rs # Authoritative snapshot store + writer thread
-        ├── connection.rs
-        ├── nodes.rs
-        ├── logs.rs
-        ├── wizard.rs
+        ├── connection.rs # GTK session bridge
+        ├── nodes.rs   # GTK manual nodes editor
+        ├── logs.rs    # GTK log viewer
+        ├── wizard.rs  # GTK onboarding
         └── i18n.rs
 ```
 
@@ -518,13 +531,12 @@ For large features, we recommend:
 
 ### Common Issues
 
-**Build fails with "cannot find -lgtk-4"**
-```bash
-sudo apt install libgtk-4-dev libadwaita-1-dev
-```
+**Default build cannot find XCB, xkbcommon, or fontconfig**
+
+Install the development packages listed in [First-time Setup](#first-time-setup).
 
 **Tests fail on macOS**
-v2ray-rs is Linux-only (GTK4/libadwaita dependency). For development, use WSL2 or a Linux VM.
+v2ray-rs is Linux-only. Use WSL2 or a Linux VM for development.
 
 ---
 

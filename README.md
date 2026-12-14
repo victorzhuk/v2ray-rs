@@ -20,7 +20,7 @@
 - **Subscriptions**: Fetch and parse from URLs or local files (VLESS, VMess, Shadowsocks, Trojan)
 - **Routing rules**: GeoIP, GeoSite, domain patterns, IP CIDR with proxy/direct/block actions
 - **Process management**: Async lifecycle with crash recovery, graceful shutdown, log capture
-- **GTK4/libadwaita UI**: Native Linux desktop experience with system tray integration
+- **GPUI desktop UI**: Linux desktop interface with system tray integration
 - **XDG compliant**: Full XDG Base Directory layout with runtime profiles and per-directory overrides
 - **Real Delay testing**: End-to-end latency probes through each proxy node. Supports sing-box with Clash API and xray/v2ray with ObservatoryService.
 - **TUN mode**: System-wide transparent proxying for sing-box and xray via a virtual interface — no per-app setup. One-time `setcap` privilege grant, with automatic route recovery after an unclean shutdown.
@@ -29,8 +29,10 @@
 
 ## Installation
 
-Prebuilt releases target **GTK 4.18 / libadwaita 1.7 and glibc 2.41** — Debian 13+,
-Ubuntu 25.04+, Fedora 42+, Arch, openSUSE Tumbleweed. On anything older, use the AppImage.
+Prebuilt tarballs ship GPUI and require **glibc 2.41 or newer**. The host
+provides `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`,
+fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack.
+Use a native Wayland session or X11, including XWayland.
 
 ### Install script
 
@@ -51,10 +53,11 @@ The script verifies the download against a checksum baked in when the installer
 was published, falling back to the `.sha256` beside the tarball when you pin a
 different version or override the URL. If neither digest is available, or the
 download does not match it, the installer exits without unpacking anything and
-leaves an existing installation untouched. It checks that GTK and libadwaita
-are new enough before unpacking anything, and adds `bin/` to `PATH` only when
-it is missing — appending to `~/.profile`, `~/.bashrc` and `~/.zshrc`, never
-creating a `~/.bash_profile` that would shadow an existing `~/.profile`.
+leaves an existing installation untouched. It checks for the GPUI `libxcb`
+and `libxkbcommon` libraries before unpacking. Pins to `0.22.1` or older
+use the GTK dependency check instead. The script adds `bin/` to `PATH` only
+when missing. It appends to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without
+creating a `~/.bash_profile` that would shadow `~/.profile`.
 
 It never runs `sudo`. A home-directory install cannot support TUN mode, because
 the privileged helpers have to be owned by root; the script says so and points
@@ -62,15 +65,15 @@ at the system-wide install or a distribution package (see [TUN mode](#tun-mode))
 
 ```bash
 V2RAY_RS_INSTALL_DIR=/usr/local sh install.sh   # different prefix
-V2RAY_RS_VERSION=0.16.1 sh install.sh           # pin a release
+V2RAY_RS_VERSION=0.22.1 sh install.sh           # pin the last GTK release
 V2RAY_RS_NO_MODIFY_PATH=1 sh install.sh         # leave shell rc files alone
 sh install.sh --uninstall                       # remove it again
 ```
 
 ### AppImage
 
-Bundles GTK 4.18, libadwaita 1.7 and the GTK/Pango module trees — use it when
-your distribution ships something older.
+Bundles the `libxkbcommon` libraries and gettext catalogs.
+The host still provides `libxcb.so.1`, fontconfig, D-Bus, and Vulkan or EGL.
 
 ```bash
 curl -fsSLO https://github.com/victorzhuk/v2ray-rs/releases/latest/download/v2ray-rs-x86_64.AppImage
@@ -85,7 +88,7 @@ curl -fsSL https://github.com/victorzhuk/v2ray-rs/releases/latest/download/insta
 ```
 
 ```bash
-sh install-appimage.sh --version v0.20.3   # pin a release
+sh install-appimage.sh --version v0.22.1   # pin the last GTK release
 sh install-appimage.sh --uninstall         # remove it again
 sh install-appimage.sh -v                  # verbose
 sh install-appimage.sh -q                  # quiet
@@ -101,11 +104,9 @@ It installs under `$HOME/.local` by default, same as the tarball installer:
 | `share/icons/hicolor/` | app and symbolic icons |
 | `env`, `env.fish` | shell snippets adding `bin/` to `PATH` |
 
-The image is not self-contained. It relies on the host for the base font and
-rendering stack its excludelist deliberately drops — GLib, Pango, fontconfig,
-harfbuzz, fribidi, and the X11 and Wayland client libraries — plus FUSE (or set
-`APPIMAGE_EXTRACT_AND_RUN=1` as a slower fallback), a desktop session to draw
-in, and a backend binary, which the image does not bundle.
+The installer warns if `ldconfig` cannot find `libxcb.so.1`. The AppImage
+needs an X11 or Wayland session and a host proxy backend. It uses FUSE to
+mount. Set `APPIMAGE_EXTRACT_AND_RUN=1` to extract and run without FUSE.
 
 The script never runs `sudo`, and it does not create the `v2ray-rs` group or the
 `v2ray-rs-bypass` user, so TUN mode still needs **Grant TUN privileges** in the
@@ -131,17 +132,16 @@ through the install hook, so TUN mode works after a single re-login.
 
 ### From Source
 
-Requires GTK 4.18 and libadwaita 1.7 or newer.
+The default GPUI build needs `protoc`, `pkgconf`, and development files for
+XCB, xkbcommon, xkbcommon-x11, and fontconfig.
 
 ```bash
 # Dependencies (Debian/Ubuntu)
-sudo apt install libgtk-4-dev libadwaita-1-dev protobuf-compiler
-
-# Dependencies (Fedora)
-sudo dnf install gtk4-devel libadwaita-devel protobuf-compiler
+sudo apt install build-essential pkgconf libxcb1-dev libxkbcommon-dev \
+  libxkbcommon-x11-dev libfontconfig1-dev protobuf-compiler
 
 # Dependencies (Arch)
-sudo pacman -S gtk4 libadwaita protobuf
+sudo pacman -S base-devel pkgconf libxcb libxkbcommon libxkbcommon-x11 fontconfig protobuf
 
 # Build
 git clone https://github.com/victorzhuk/v2ray-rs.git
@@ -149,8 +149,12 @@ cd v2ray-rs
 cargo build --release
 ```
 
-`make dist` produces the same tarball the release workflow ships, provided the
-`x86_64-unknown-linux-musl` target is installed.
+GTK4/Relm4 remains an optional source build. With the GTK4 and libadwaita
+development files installed, build it with
+`cargo build --release --no-default-features --features gtk-ui,geodata-fetch`.
+
+`make dist` builds the GPUI tarball and rejects a UI binary that links GTK
+or libadwaita. It also needs the `x86_64-unknown-linux-musl` target for the helpers.
 
 You also need at least one proxy backend installed: `v2ray`, `xray`, or `sing-box`.
 
@@ -265,6 +269,6 @@ Or via Makefile: `make build`, `make test`, `make lint`, `make fmt`.
 <div align="center">
 
 
-[v2ray](https://github.com/v2fly/v2ray-core) / [xray](https://github.com/XTLS/Xray-core) / [sing-box](https://github.com/SagerNet/sing-box) / [Relm4](https://github.com/Relm4/Relm4) / [v2fly GeoIP/GeoSite](https://github.com/v2fly/geoip)
+[v2ray](https://github.com/v2fly/v2ray-core) / [xray](https://github.com/XTLS/Xray-core) / [sing-box](https://github.com/SagerNet/sing-box) / [GPUI Kit](https://github.com/longbridge/gpui-kit) / [Relm4](https://github.com/Relm4/Relm4) / [v2fly GeoIP/GeoSite](https://github.com/v2fly/geoip)
 
 </div>

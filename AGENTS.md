@@ -6,7 +6,8 @@ This file provides guidance to coding agents working in this repository.
 
 A Linux desktop GUI wrapper for v2ray/xray/sing-box CLI proxy tools. The app manages subscriptions, generates config files, handles process lifecycle, and provides geo-routing rules — all without implementing any protocol logic. The protocol work is delegated entirely to the system-installed CLI binaries.
 
-UI: Relm4 (GTK4) with libadwaita. Nine crates: core, subscription, process, netctl, tray, ui, run, tun-session, antidpi.
+UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend.
+Nine crates: core, subscription, process, netctl, tray, ui, run, tun-session, antidpi.
 
 ## Commands
 
@@ -76,7 +77,7 @@ Depends on `v2ray-rs-core`, `tokio`, and `nix`. Async process lifecycle manageme
 
 - **`state.rs`** — `StateManager` wraps the core state types with a tokio broadcast channel for event subscribers; the process and event types are re-exported from `v2ray-rs-core`.
 
-- **`session/`** — Headless connection supervisor moved out of the UI: candidate failover, DNS pinning and lookups, connected-network snapshots, health monitoring (plain HTTP proxy probe, no TLS client), DNS failure windows, log batching, backend warning and failure classification. It emits `SessionEvent`s and holds no GTK dependency.
+- **`session/`** - Headless connection supervisor for candidate failover, DNS pinning and lookups, connected-network snapshots, health monitoring, log batching, and backend warning and failure classification. It emits `SessionEvent`s without a GUI dependency.
 
 - **`log_buffer`** — Re-exported from `v2ray-rs-core` for existing callers.
 
@@ -117,23 +118,35 @@ System tray integration via ksni (StatusNotifierItem protocol):
 
 ### `crates/ui` (`v2ray-rs-ui`)
 
-GTK4/Relm4 GUI application:
+Default features: `gpui-ui` and `geodata-fetch`. `run()` starts GPUI.
+Use `--no-default-features --features gtk-ui,geodata-fetch` to select the optional GTK frontend.
+Without either UI feature, the build cannot open a window.
 
-- **`app/`** — Main `App` component split into `mod.rs` (state, update loop), `bootstrap.rs` (startup, recovery, tray/icon wiring), `session_bridge.rs` (connect/failover/reconnect policy), `config_regen.rs` (coalesced regeneration), and `dialogs.rs` (quit/disconnect/toast plans). `gtk::Paned` (vertical split) between subscriptions and logs pages — no ViewStack/ViewSwitcher. Routing and Settings live in an `adw::PreferencesDialog` opened from a hamburger menu. ToastOverlay wraps content. Connection state and auto-resolve strategy managed via tokio tasks. Status details displayed in a bottom `gtk::ActionBar`.
+- **`gpui_app/`** - `live` wires production services. `shell` renders the desktop UI.
+  `lifecycle` handles windows, tray, activation, and quit. `preferences` renders settings.
+  `theme` applies appearance settings. `workflows` holds workflow logic. `fixture` drives the fixture shell.
 
-- **`connection.rs`** — Thin Relm4 bridge that starts `v2ray_rs_process::session::spawn` and forwards `SessionEvent`s to `AppMsg`.
+- **`platform.rs`** - Shared early startup, including CLI, locale, and instance locking.
+  The GPUI display check prefers `WAYLAND_DISPLAY` over `DISPLAY`.
+  It rejects `GPUI_HEADLESS` when enabled and reports a missing display.
 
 - **`workspace.rs`** — Authoritative `WorkspaceStore`: in-memory `Arc` snapshots of settings, subscriptions, manual nodes, routing rules, and latency data, with serialized persistence on one background writer thread.
 
-- **`subscriptions/`** — Subscription management page split into `mod.rs` (component and mutations), `rows.rs` (expander/node rendering), `dialogs.rs` (add/rename/delete and forms), and `probes.rs` (latency and real-delay runs). Features: add/rename/delete subscriptions, toggle nodes, move up/down reordering (subscriptions and nodes), latency testing (TCP ping), sort by latency. Uses `capture_expanded()` to preserve ExpanderRow state across re-renders.
+These modules require `gtk-ui`:
 
-- **`routing.rs`** — Routing rule management with drag-and-drop reordering.
+- **`app/`** - Relm4 app, bootstrap, session policy, config regeneration, and dialogs.
+
+- **`connection.rs`** - Starts the session supervisor and forwards `SessionEvent`s to `AppMsg`.
+
+- **`subscriptions/`** — Subscription management page split into `mod.rs` (component and mutations), `rows.rs` (expander/node rendering), `dialogs.rs` (add/rename/delete and forms), and `probes.rs` (latency and real-delay runs). Features: add/rename/delete subscriptions, toggle nodes, move up/down reordering (subscriptions and nodes), latency testing (TCP ping), sort by latency. Uses `capture_expanded()` to preserve ExpanderRow state across re-renders.
 
 - **`preferences/`** — App settings editor. `dns/` is split into `mod.rs` (page state and mutations), `servers.rs`, `rules.rs`, `hosts.rs`, and `effective.rs` (Effective DNS rendering and backend notes).
 
 - **`logs.rs`** — Process log viewer.
 
 - **`wizard.rs`** — First-run onboarding wizard.
+
+- **`config_preview.rs`** and **`nodes.rs`** - Configuration preview and manual node editor.
 
 ### Data flow
 
@@ -165,7 +178,7 @@ When bumping the version, update all four places:
 
 Then run `cargo check` to regenerate `Cargo.lock`.
 
-Release artifacts, the glibc/GTK floor, and the AUR publish order: `docs/RELEASE.md`.
+Release artifacts, the glibc floor, and the AUR publish order: `docs/RELEASE.md`.
 
 ## OpenSpec
 

@@ -304,14 +304,14 @@ separately from the coalescing snapshot.
 
 ### `ui` (`v2ray-rs-ui`)
 
-Depends directly on `core`, `process`, `subscription`, and `tray`. Temporary
-Cargo features select the desktop adapter (`gtk-ui` is enabled by default;
-`gpui-ui` enables the opt-in GPUI shell built on `gpui-kit = "=0.13.0"` and
-`zbus` session-bus activation; disabling both still compiles the headless
-`desktop::Desktop` controller tests). The default application binary entry point
-is `run()`, and `examples/gpui_shell.rs` runs the Stage 3 fixture-only GPUI
-preview (`--no-default-features --features gpui-ui,geodata-fetch`). `WorkspaceStore`
-(`crates/ui/src/workspace.rs`) is the public
+Depends directly on `core`, `process`, `subscription`, and `tray`. The default
+features are `gpui-ui` and `geodata-fetch`. `run()` starts GPUI, which uses
+`gpui-kit` and `zbus` for session-bus activation. The `gpui_shell` example
+uses fixture data. GTK4/Relm4 remains an optional source build selected with
+`--no-default-features --features gtk-ui,geodata-fetch`. Builds without either
+UI feature can run the headless controller tests but cannot open a window.
+
+`WorkspaceStore` (`crates/ui/src/workspace.rs`) is the public
 authoritative store holding `Arc` snapshots of settings, subscriptions, manual
 nodes, routing rules, and latency data with a single serialized background
 writer thread.
@@ -323,8 +323,8 @@ If another dialog saved different preferences, the writer rejects the stale
 edit. The current dialog restores the saved values and offers a retry.
 
 One `desktop::Desktop` belongs to the running instance, including while its
-window is hidden. The GTK adapter in `app/mod.rs` translates window, tray,
-signal, timer, writer and session messages into ordered calls on that owner.
+window is hidden. In GPUI, `gpui_app/live.rs` connects the shell to session,
+tray, timer, and activation events. The optional GTK adapter uses `app/mod.rs`.
 The private modules in `crates/ui/src/desktop/` contain the decisions.
 
 - `intents.rs` validates direct targets before stopping a session. It tracks
@@ -340,17 +340,23 @@ The private modules in `crates/ui/src/desktop/` contain the decisions.
   session available for retry or requires explicit operator recovery.
   Ordinary exit waits for both durable edits and verified cleanup.
 
-`app/bootstrap.rs` creates the Tokio runtime before starting the tray and
-entering Relm4. `connection.rs` attaches the event consumer to that runtime
-before spawning the process supervisor. The runner retains the last 10,000
+The GPUI entry validates the display before starting the renderer. It prefers
+native Wayland over X11 and rejects an invisible headless launch. `shell.rs`
+renders the desktop and `lifecycle.rs` owns window, tray, activation, and quit
+decisions. Closing the window can leave the instance in the tray. Both frontends
+use `WorkspaceStore`, the session supervisor, and the tray service.
+
+In the optional GTK frontend, `app/bootstrap.rs` creates the Tokio runtime
+before starting the tray and entering Relm4. `connection.rs` attaches the event
+consumer to that runtime before spawning the process supervisor. The runner retains the last 10,000
 log lines behind one pending paint request. The process layer writes durable
 logs independently. Probe jobs share a bounded queue and one pending view
 wake. Results match the source, node and connection that launched the job.
 Stop and quit retain tray admission even when ordinary requests fill the
 queue. After ordinary exit the tray listener shuts down before the runtime.
 
-GTK owns dialogs, focus, selection and translated text. `app/config_regen.rs`
-coalesces requests for generated configuration. The main window uses a `gtk::Paned`
+The GTK adapter owns its dialogs, focus, selection, and translated text.
+`app/config_regen.rs` coalesces requests for generated configuration. The main window uses a `gtk::Paned`
 (subscriptions/nodes above, logs below); routing and settings live in an
 `adw::PreferencesDialog` (`crates/ui/src/preferences/` covering `system.rs`,
 `network.rs`, `routing.rs`, `tun.rs`, and `dns/{mod.rs,servers.rs,rules.rs,hosts.rs,effective.rs}`)
@@ -695,8 +701,7 @@ Constraints on the relocating elevation:
   of the given installed helper against the
   bundled copy: the destination's mtime is the time of the last grant, so a
   newer source is exactly the "needs re-granting" condition. It is pure metadata
-  because the preferences page polls it on every settings change, on the GTK
-  thread — an earlier version spawned `netctl --version` there with no timeout.
+  so the preferences UI can check it without starting a subprocess.
 - After the elevation, `grant()` confirms the newly installed helper by
   identity, ownership, mode, capability, and enrollment; a relocated copy is a
   fresh inode, so it is matched against the `helper-identity` record the
@@ -842,10 +847,9 @@ directory and appended to across runs.
   `tokio::broadcast` channels. The UI publishes the tray's latest view through
   `watch` and sends notifications from accepted state transitions.
 
-- **Blocking work off the GTK thread.** Subprocess and blocking calls that would
-  otherwise freeze the event loop — the `pkexec` privilege grant, the orphaned-
-  backend reap on Connect, geodata downloads — run via
-  `glib::MainContext::spawn_local` + `tokio::task::spawn_blocking`.
+- **Blocking work off the UI thread.** The GPUI adapter sends blocking work
+  such as privilege grants to the Tokio runtime. The GTK adapter uses
+  `glib::MainContext::spawn_local` with `tokio::task::spawn_blocking`.
 
 - **No protocol logic.** The app generates a JSON config file and hands it to
   the backend via `binary run -c config.json`. Everything else — handshakes,

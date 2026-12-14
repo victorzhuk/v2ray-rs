@@ -8,6 +8,9 @@ on:
   workflow_dispatch:
   workflow_call:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -29,40 +32,49 @@ jobs:
     container: archlinux:base
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf glibc-locales
+        run: pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf \
+          libxcb libxkbcommon libxkbcommon-x11 fontconfig glibc-locales
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Check UI frontend feature matrix
         run: |
+          # Default features now build the GPUI frontend; the matrix proves the
+          # optional GTK and headless builds stay green alongside it.
+          cargo check --locked -p v2ray-rs-ui --all-targets
           cargo check --locked -p v2ray-rs-ui --all-targets --no-default-features --features gtk-ui,geodata-fetch
-          cargo check --locked -p v2ray-rs-ui --all-targets --no-default-features --features gpui-ui,geodata-fetch
           cargo test --locked -p v2ray-rs-ui --lib --no-default-features -- --test-threads=2
       - name: Compile gated privileged tests
         run: cargo check --workspace --all-targets --features v2ray-rs-process/privileged-tests,v2ray-rs-netctl/privileged-tests,v2ray-rs-antidpi/privileged-tests
 
   test:
     name: Test
-    timeout-minutes: 20
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     container: archlinux:base
     steps:
       - name: Install dependencies
         run: |
-          pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf curl unzip xorg-server-xvfb xorg-xauth dbus
+          pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf \
+            libxcb libxkbcommon libxkbcommon-x11 fontconfig mesa vulkan-swrast \
+            curl unzip xorg-server-xvfb xorg-xauth dbus
           pacman -S --noconfirm glibc-locales
           locale -a | grep -qi '^ru_RU.utf8$' || { echo '::error::ru_RU.UTF-8 locale is unavailable'; locale -a; exit 1; }
       - name: Install pinned proxy backends
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           curl --fail --location --retry 3 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/SagerNet/sing-box/releases/assets/457461733 \
             -o sing-box.tar.gz
           echo 'f48703461a15476951ac4967cdad339d986f4b8096b4eb3ff0829a500502d697  sing-box.tar.gz' | sha256sum -c -
           tar -xzf sing-box.tar.gz -C /usr/local/bin --strip-components=1 sing-box-1.13.14-linux-amd64/sing-box
           curl --fail --location --retry 3 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/XTLS/Xray-core/releases/assets/726356726 \
             -o xray.zip
@@ -70,6 +82,7 @@ jobs:
           unzip -p xray.zip xray > /usr/local/bin/xray
           chmod 0755 /usr/local/bin/xray
           curl --fail --location --retry 3 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/v2fly/v2ray-core/releases/assets/499340613 \
             -o v2ray.zip
@@ -107,6 +120,7 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH" HOME=/github/home CARGO_TERM_COLOR=always
           cd "$GITHUB_WORKSPACE"
           V2RAY_RS_REQUIRE_BACKENDS=1 V2RAY_RS_REQUIRE_DISPLAY=1 xvfb-run -a dbus-run-session -- make test CARGO_FLAGS="--locked -j 2 --no-fail-fast" TEST_TIMEOUT=10m TEST_THREADS=2
+          V2RAY_RS_REQUIRE_DISPLAY=1 xvfb-run -a dbus-run-session -- timeout 10m cargo test --locked -j 2 -p v2ray-rs-ui --no-default-features --features gtk-ui,geodata-fetch -- --test-threads=2
           TEST
 
   routing-acceptance:
@@ -118,6 +132,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Prepare routing prerequisites
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -128,6 +144,7 @@ jobs:
           sudo modprobe -a nf_conntrack nfnetlink_queue nft_queue nft_ct
           test -c /dev/net/tun
           curl --fail --location --retry 3 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/SagerNet/sing-box/releases/assets/457461733 \
             -o sing-box.tar.gz

@@ -29,16 +29,19 @@ mod workspace;
 
 pub use workspace::WorkspaceStore;
 
-#[cfg(feature = "gtk-ui")]
-pub use app::run;
-
-#[cfg(all(feature = "gpui-ui", not(feature = "gtk-ui")))]
+#[cfg(feature = "gpui-ui")]
 pub fn run() {
     if let Err(err) = gpui_app::run_production() {
         eprintln!("v2ray-rs startup failed: {err}");
         std::process::exit(1);
     }
 }
+
+#[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]
+pub use app::run;
+
+#[cfg(all(feature = "gtk-ui", feature = "gpui-ui"))]
+pub use app::run as run_gtk;
 
 #[cfg(not(any(feature = "gtk-ui", feature = "gpui-ui")))]
 pub fn run() {

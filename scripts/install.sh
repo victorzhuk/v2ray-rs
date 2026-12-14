@@ -173,14 +173,18 @@ check_arch() {
     esac
 }
 
-# GTK releases (<= $GTK_LAST_VERSION) link GTK4/libadwaita dynamically; GPUI
-# releases (> $GTK_LAST_VERSION) link libxcb/libxkbcommon dynamically. Fail
-# here with an actionable message instead of leaving the user with a loader
-# error on first launch.
+# Post-promotion releases ship the GPUI frontend (libxcb + libxkbcommon), so
+# the default selection -- "latest", or the pin baked into a generated installer
+# -- always uses the GPUI check. Only an explicit V2RAY_RS_VERSION override can
+# select a historical GTK release (<= $GTK_LAST_VERSION, GTK4/libadwaita), and
+# that comparison stays version-aware. Fail here with an actionable message
+# instead of leaving the user with a loader error on first launch.
 uses_gpui_runtime() {
-    local _sel _base
-    _sel=$(selected_version)
-    _base=${_sel%%-*}
+    if [ -z "${V2RAY_RS_VERSION:-}" ]; then
+        return 0
+    fi
+    local _base
+    _base=${V2RAY_RS_VERSION%%-*}
 
     case "$_base" in
         "" | *[!0-9.]* | *.*.*.*) return 1 ;;
@@ -213,10 +217,6 @@ error: missing runtime dependencies:$_missing
   Debian/Ubuntu   sudo apt install libxcb1 libxkbcommon0 libxkbcommon-x11-0
   Fedora          sudo dnf install libxcb libxkbcommon libxkbcommon-x11
   Arch            sudo pacman -S libxcb libxkbcommon libxkbcommon-x11
-
-  Alternatively, use the AppImage which bundles desktop runtime libraries:
-
-    https://github.com/$REPO/releases/latest
 EOF
     exit 1
 }
@@ -250,10 +250,7 @@ error: missing runtime dependencies:$_missing
   Fedora          sudo dnf install gtk4 libadwaita
   Arch            sudo pacman -S gtk4 libadwaita
 
-  GTK $GTK_MIN and libadwaita $ADW_MIN are the minimum. On an older distribution
-  use the AppImage instead, which bundles them:
-
-    https://github.com/$REPO/releases/latest
+  GTK $GTK_MIN and libadwaita $ADW_MIN are the minimum.
 EOF
     exit 1
 }

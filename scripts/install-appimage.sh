@@ -6,8 +6,10 @@
 #
 #   curl -fsSL https://github.com/victorzhuk/v2ray-rs/releases/latest/download/install-appimage.sh | sh
 #
-# Installs the AppImage under a user-local prefix. The AppImage bundles its GUI
-# runtime and translations, so share/locale stays empty on purpose.
+# Installs the AppImage under a user-local prefix. The AppImage bundles its
+# xkbcommon X11 libraries and translations, so share/locale stays empty on
+# purpose; libxcb.so.1, fontconfig, D-Bus and a Vulkan or EGL stack come from
+# the host.
 #
 # Environment:
 #   V2RAY_RS_INSTALL_DIR    install prefix (default: $HOME/.local)
@@ -51,8 +53,10 @@ Downloads the current $APP_NAME AppImage release and installs it under a
 prefix, defaulting to \$HOME/.local. Installs the AppImage itself as
 bin/v2ray-rs.AppImage, a desktop entry with icons, and env scripts.
 
-The AppImage bundles its GUI runtime and gettext catalogs, so \$PREFIX/share/locale
-stays empty on purpose. The AppImage is installed as a plain file that keeps
+The AppImage bundles its xkbcommon X11 libraries and gettext catalogs, so
+\$PREFIX/share/locale stays empty on purpose. libxcb.so.1, fontconfig, D-Bus
+and a Vulkan or EGL stack come from the host. The AppImage is installed as a
+plain file that keeps
 its .AppImage suffix: the runtime detects itself through /proc/self/exe, so a
 renamed copy breaks it.
 
@@ -124,6 +128,7 @@ main() {
 
     check_arch
     check_fuse
+    check_libxcb
 
     local _dir _file _url
     # `ensure` cannot abort from inside $( ): err's exit only kills the subshell.
@@ -182,7 +187,8 @@ check_arch() {
 
 # The AppImage runtime mounts the squashfs through FUSE. Without it the app
 # still runs under APPIMAGE_EXTRACT_AND_RUN=1, so a missing FUSE is only a
-# warning, never a failure. GUI runtime libraries are bundled; nothing else is checked.
+# warning, never a failure. The xkbcommon X11 libraries are bundled; the host
+# libxcb.so.1 is checked separately below.
 check_fuse() {
     [ -e /dev/fuse ] && return 0
     if check_cmd ldconfig && ldconfig -p 2>/dev/null | grep -q 'libfuse'; then
@@ -191,6 +197,18 @@ check_fuse() {
     warn "no FUSE support detected (/dev/fuse absent, libfuse not found).
     The AppImage will fall back to APPIMAGE_EXTRACT_AND_RUN=1, which extracts
     itself to a temporary directory on every start and is slower."
+}
+
+# The AppImage bundles the xkbcommon stack but not libxcb.so.1 itself, so a
+# host without it fails in the AppImage loader. Warn before the download.
+check_libxcb() {
+    check_cmd ldconfig || return 0
+    ldconfig -p 2>/dev/null | grep -q 'libxcb\.so\.1' && return 0
+    warn "libxcb.so.1 not found. The app inside the AppImage needs it and
+    will fail to start without it.
+      Debian/Ubuntu   sudo apt install libxcb1
+      Fedora          sudo dnf install libxcb
+      Arch            sudo pacman -S libxcb"
 }
 
 # A substituted version starts with a digit; the placeholder does not.

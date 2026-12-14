@@ -7,8 +7,8 @@ url="https://github.com/victorzhuk/v2ray-rs"
 license=('Apache-2.0')
 # ring's pregenerated C objects fail to link under GCC LTO.
 options=('!lto')
-depends=('gtk4' 'libadwaita' 'dbus' 'libcap')
-makedepends=('rust' 'cargo' 'protobuf')
+depends=('libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'dbus' 'libcap')
+makedepends=('rust' 'cargo' 'protobuf' 'gettext')
 optdepends=(
     'v2ray: V2Ray proxy backend'
     'xray: Xray proxy backend'
@@ -21,13 +21,13 @@ sha256sums=('SKIP')
 
 prepare() {
     cd "$pkgname-$pkgver"
-    export RUSTUP_TOOLCHAIN=stable
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
     cd "$pkgname-$pkgver"
-    export RUSTUP_TOOLCHAIN=stable
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
     export CARGO_TARGET_DIR=target
     cargo build --frozen --release -p v2ray-rs-ui -p v2ray-rs-netctl -p v2ray-rs-run -p v2ray-rs-antidpi
 }
@@ -59,8 +59,11 @@ package() {
         "$pkgdir/usr/share/applications/com.github.v2ray-rs.desktop"
     local lang
     for lang in en_US ru_RU; do
-        install -Dm644 "locale/$lang/LC_MESSAGES/v2ray-rs.mo" \
-            "$pkgdir/usr/share/locale/$lang/LC_MESSAGES/v2ray-rs.mo"
+        # Compile from the tracked .po files: a stale committed .mo must never
+        # ship.
+        install -d "$pkgdir/usr/share/locale/$lang/LC_MESSAGES"
+        msgfmt "locale/$lang/LC_MESSAGES/v2ray-rs.po" \
+            -o "$pkgdir/usr/share/locale/$lang/LC_MESSAGES/v2ray-rs.mo"
     done
     install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

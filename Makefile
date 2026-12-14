@@ -235,7 +235,7 @@ fix:
 # Release Target
 # =============================================================================
 
-.PHONY: release dist dist-gpui
+.PHONY: release dist
 
 # `target-cpu=native` is deliberately absent: this profile also feeds `dist`,
 # and a native build is not portable off the machine that produced it.
@@ -244,12 +244,20 @@ release:
 	$(CARGO) build --release $(CARGO_FLAGS)
 
 # Mirrors the CI tarball. The helpers are built static against musl; the GUI
-# links GTK dynamically and inherits this host's glibc, so a tarball produced
+# ships the GPUI frontend and inherits this host's glibc, so a tarball produced
 # here is only portable to hosts at least as new.
 dist: VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 dist:
 	@printf "$(BLUE)Building dist artifacts for $(VERSION)...$(RESET)\n"
 	$(CARGO) build --release --locked -p v2ray-rs-ui
+	@if ! readelf_out=$$(readelf -d target/release/v2ray-rs-ui); then \
+		printf "$(RED)readelf -d failed for v2ray-rs-ui; the ELF is broken or unreadable$(RESET)\n" >&2; \
+		exit 1; \
+	elif printf '%s\n' "$$readelf_out" | grep -qiE 'libgtk-4|libadwaita'; then \
+		printf "$(RED)v2ray-rs-ui unexpectedly links GTK/libadwaita$(RESET)\n" >&2; \
+		printf '%s\n' "$$readelf_out" >&2; \
+		exit 1; \
+	fi
 	$(CARGO) build --release --locked --target x86_64-unknown-linux-musl \
 		-p v2ray-rs-netctl -p v2ray-rs-run -p v2ray-rs-antidpi
 	scripts/stage-dist.sh \
@@ -264,32 +272,6 @@ dist:
 	cd dist && sha256sum -b v2ray-rs-x86_64-linux.tar.gz \
 		> v2ray-rs-x86_64-linux.tar.gz.sha256
 	@printf "$(GREEN)dist/v2ray-rs-x86_64-linux.tar.gz$(RESET)\n"
-
-# Non-publishing GPUI release candidate tarball staged in a separate target and
-# output directory so ordinary GTK `make dist` builds remain isolated.
-dist-gpui: VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-dist-gpui:
-	@printf "$(BLUE)Building GPUI candidate dist artifacts for $(VERSION)...$(RESET)\n"
-	CARGO_TARGET_DIR=target-gpui $(CARGO) build --release --locked \
-		--no-default-features --features gpui-ui,geodata-fetch -p v2ray-rs-ui
-	@if readelf -d target-gpui/release/v2ray-rs-ui | grep -qiE 'libgtk-4|libadwaita'; then \
-		printf "$(RED)GPUI candidate unexpectedly links GTK/libadwaita$(RESET)\n" >&2; \
-		exit 1; \
-	fi
-	$(CARGO) build --release --locked --target x86_64-unknown-linux-musl \
-		-p v2ray-rs-netctl -p v2ray-rs-run -p v2ray-rs-antidpi
-	scripts/stage-dist.sh \
-		--version "$(VERSION)" \
-		--ui target-gpui/release/v2ray-rs-ui \
-		--netctl target/x86_64-unknown-linux-musl/release/v2ray-rs-netctl \
-		--run target/x86_64-unknown-linux-musl/release/v2ray-rs-run \
-		--antidpi target/x86_64-unknown-linux-musl/release/v2ray-rs-antidpi \
-		--out dist-gpui
-	tar -C dist-gpui -czf dist-gpui/v2ray-rs-x86_64-linux.tar.gz \
-		"v2ray-rs-$(VERSION)-x86_64-linux"
-	cd dist-gpui && sha256sum -b v2ray-rs-x86_64-linux.tar.gz \
-		> v2ray-rs-x86_64-linux.tar.gz.sha256
-	@printf "$(GREEN)dist-gpui/v2ray-rs-x86_64-linux.tar.gz$(RESET)\n"
 
 # =============================================================================
 # Help Target

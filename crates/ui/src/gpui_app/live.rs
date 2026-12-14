@@ -1,4 +1,4 @@
-//! Production GPUI application entry point (`--no-default-features --features gpui-ui,geodata-fetch`).
+//! Production GPUI application entry point.
 //!
 //! Uses the same early CLI/locale/lock/stamp/workspace sequence, `TrayService`,
 //! `PrimaryActivationService`, `ServiceRunner`, `v2ray_rs_process::session::spawn`,

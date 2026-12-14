@@ -13,7 +13,7 @@ use crate::gpui_app::lifecycle::CloseDecision;
 use crate::gpui_app::shell::ShellView;
 use crate::platform;
 
-/// Production entry for `--no-default-features --features gpui-ui,geodata-fetch`.
+/// Production GPUI entry.
 pub fn run_production() -> Result<(), String> {
     live::run_production_gpui()
 }

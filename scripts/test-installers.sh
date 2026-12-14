@@ -912,6 +912,25 @@ echo ""
 EOF
 chmod 0755 "$rt_gpui_miss/ldconfig"
 
+# A GTK-era host: ldconfig reports GTK4/libadwaita but no GPUI libraries.
+rt_gtk_ok="$work/rt-gtk-ok"
+mkdir -p "$rt_gtk_ok"
+for cmd in sh uname mktemp tar gzip install rm awk grep sed tr cat id chmod find dirname sha256sum curl; do
+    real=$(command -v "$cmd" 2>/dev/null || true)
+    if [ -n "$real" ]; then
+        ln -sf "$real" "$rt_gtk_ok/$cmd"
+    fi
+done
+
+cat >"$rt_gtk_ok/ldconfig" <<'EOF'
+#!/bin/sh
+cat <<'OUT'
+	libgtk-4.so.1 (libc6,x86-64) => /usr/lib/libgtk-4.so.1
+	libadwaita-1.so.0 (libc6,x86-64) => /usr/lib/libadwaita-1.so.0
+OUT
+EOF
+chmod 0755 "$rt_gtk_ok/ldconfig"
+
 # GPUI release (> 0.22.1) succeeds on a host with libxcb + libxkbcommon and zero GTK.
 if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gpui-ok" \
     V2RAY_RS_VERSION=0.23.0 \
@@ -960,22 +979,115 @@ else
     pass "tar-gtk-historical-missing"
 fi
 
-# Candidate GPUI PKGBUILD drift must also be caught when present.
-parity_gpui="$work/parity-gpui"
-mkdir -p "$parity_gpui/pkg/archlinux/bin" "$parity_gpui/pkg/archlinux/gpui/bin"
-cp "$repo/Cargo.toml" "$parity_gpui/Cargo.toml"
-cp "$repo/pkg/archlinux/PKGBUILD" "$parity_gpui/pkg/archlinux/PKGBUILD"
-cp "$repo/pkg/archlinux/bin/PKGBUILD" "$parity_gpui/pkg/archlinux/bin/PKGBUILD"
-sed 's/^pkgver=.*/pkgver=9.9.9/' "$repo/pkg/archlinux/gpui/PKGBUILD" \
-    >"$parity_gpui/pkg/archlinux/gpui/PKGBUILD"
-cp "$repo/pkg/archlinux/gpui/bin/PKGBUILD" "$parity_gpui/pkg/archlinux/gpui/bin/PKGBUILD"
-if sh "$repo/scripts/check-pkgbuild-version.sh" "$parity_gpui" \
-    >"$work/parity-gpui-drift.log" 2>&1; then
-    fail "pkgbuild-gpui-candidate-drift: mismatched candidate pkgver was accepted"
+# Unpinned installs (latest) select the GPUI runtime without an override: the
+# repo installer carries no version pin, so libxcb + libxkbcommon must pass.
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gpui-unpinned" \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_ok" \
+    sh "$tar_installer" >"$work/tar-gpui-unpinned.log" 2>&1; then
+    [ -x "$work/p-tar-gpui-unpinned/bin/v2ray-rs" ] ||
+        fail "tar-gpui-unpinned-ok: binary missing"
+    pass "tar-gpui-unpinned-ok"
 else
-    grep -q "gpui/PKGBUILD" "$work/parity-gpui-drift.log" ||
-        fail "pkgbuild-gpui-candidate-drift: error does not name gpui/PKGBUILD"
-    pass "pkgbuild-gpui-candidate-drift"
+    fail "tar-gpui-unpinned-ok: installer failed: $(tail -n 3 "$work/tar-gpui-unpinned.log" | tr '\n' ' ')"
+fi
+
+seed_prefix "$work/p-tar-gpui-unpinned-miss"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gpui-unpinned-miss" \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_miss" \
+    sh "$tar_installer" >"$work/tar-gpui-unpinned-miss.log" 2>&1; then
+    fail "tar-gpui-unpinned-missing: installer succeeded without GPUI runtime libs"
+else
+    grep -q "libxcb.so.1" "$work/tar-gpui-unpinned-miss.log" ||
+        fail "tar-gpui-unpinned-missing: missing libxcb.so.1 not reported"
+    assert_untouched "$work/p-tar-gpui-unpinned-miss" "tar-gpui-unpinned-missing"
+    pass "tar-gpui-unpinned-missing"
+fi
+
+# A generated rehearsal installer pins 0.22.1 but, with no override, must use
+# the GPUI check the post-promotion release actually ships.
+promotion_installer="$work/install-promotion.sh"
+bash "$repo/scripts/gen-installer.sh" 0.22.1 "$tarball" "$promotion_installer" >/dev/null ||
+    fail "gen-installer-promotion failed"
+
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-promo-unpinned" \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_ok" \
+    sh "$promotion_installer" >"$work/tar-promo-unpinned.log" 2>&1; then
+    [ -x "$work/p-tar-promo-unpinned/bin/v2ray-rs" ] ||
+        fail "tar-promotion-unpinned-gpui: binary missing"
+    pass "tar-promotion-unpinned-gpui"
+else
+    fail "tar-promotion-unpinned-gpui: installer failed: $(tail -n 3 "$work/tar-promo-unpinned.log" | tr '\n' ' ')"
+fi
+
+# The same generated installer with a V2RAY_RS_VERSION=0.22.1 override selects
+# the GTK-era release: the GTK check must apply even to a baked-pin installer,
+# and a prefix with only GPUI libraries must stay untouched.
+seed_prefix "$work/p-tar-promo-gtk"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-promo-gtk" \
+    V2RAY_RS_VERSION=0.22.1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_ok" \
+    sh "$promotion_installer" >"$work/tar-promo-gtk.log" 2>&1; then
+    fail "tar-promotion-override-gtk: 0.22.1 override skipped the GTK check"
+else
+    grep -q "gtk4" "$work/tar-promo-gtk.log" ||
+        fail "tar-promotion-override-gtk: missing gtk4 not reported"
+    assert_untouched "$work/p-tar-promo-gtk" "tar-promotion-override-gtk"
+    pass "tar-promotion-override-gtk"
+fi
+
+# And when the GTK-era libraries are present, the same override installs.
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-promo-gtk-ok" \
+    V2RAY_RS_VERSION=0.22.1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gtk_ok" \
+    sh "$promotion_installer" >"$work/tar-promo-gtk-ok.log" 2>&1; then
+    [ -x "$work/p-tar-promo-gtk-ok/bin/v2ray-rs" ] ||
+        fail "tar-promotion-override-gtk-ok: binary missing"
+    pass "tar-promotion-override-gtk-ok"
+else
+    fail "tar-promotion-override-gtk-ok: installer failed: $(tail -n 3 "$work/tar-promo-gtk-ok.log" | tr '\n' ' ')"
+fi
+
+# --- release workflow publication gating -------------------------------------
+
+note "release workflow publication gating"
+release_workflow="$repo/.github/workflows/release.yml"
+workflow_job_block() {
+    awk -v job="$1" '
+        $0 ~ "^  " job ":([[:space:]]|$)" { in_job = 1; next }
+        in_job && /^  [A-Za-z_-]+:/ { in_job = 0 }
+        in_job { print }
+    ' "$release_workflow"
+}
+if [ -f "$release_workflow" ]; then
+    release_block=$(workflow_job_block release)
+    needs_line=$(printf '%s\n' "$release_block" | sed -n 's/^ *needs: *//p')
+    case "$needs_line" in
+        "[quality, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]") ;;
+        *) fail "release-gating: release needs '$needs_line', expected all six gates" ;;
+    esac
+    grep -Fq "if: startsWith(github.ref, 'refs/tags/')" <<<"$release_block" ||
+        fail "release-gating: release job is not tag-gated"
+    aur_block=$(workflow_job_block aur)
+    grep -Fq "needs: release" <<<"$aur_block" ||
+        fail "release-gating: aur does not need release"
+    grep -Fq "if: startsWith(github.ref, 'refs/tags/')" <<<"$aur_block" ||
+        fail "release-gating: aur job is not tag-gated"
+    arch_block=$(workflow_job_block arch-packages)
+    grep -Fq "needs: tarball" <<<"$arch_block" ||
+        fail "release-gating: arch-packages does not need tarball"
+    if grep -q 'gpui-candidate' "$release_workflow"; then
+        fail "release-gating: gpui-candidate jobs remain in release.yml"
+    fi
+    pass "release-gating"
+else
+    fail "release-gating: .github/workflows/release.yml is missing"
 fi
 
 # --- result ----------------------------------------------------------------
