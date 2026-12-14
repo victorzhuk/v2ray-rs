@@ -69,10 +69,20 @@ if [[ $locale_name == en* ]]; then
 fi
 
 cat >"$XDG_CONFIG_HOME/v2ray-rs-dev/settings.toml" <<EOF
-onboarding_complete = true
+version = 1
+socks_port = 1080
+http_port = 1081
+auto_update_subscriptions = false
+subscription_update_interval_secs = 86400
+auto_update_geodata = false
+geodata_update_interval_secs = 604800
 language = "$lang_code"
 minimize_to_tray = false
 notifications_enabled = false
+onboarding_complete = true
+
+[backend]
+backend_type = "xray"
 EOF
 
 # 1. No-display CLI link check.
@@ -114,7 +124,7 @@ wait_sigterm_clean_exit() {
 }
 
 if [[ $backend == x11 ]]; then
-    for tool in xvfb-run xwininfo xdotool import python3; do
+    for tool in xvfb-run xwininfo xdotool import identify compare; do
         command -v "$tool" >/dev/null 2>&1 || {
             echo "smoke-gpui-package: missing required X11 smoke tool: $tool" >&2
             exit 1
@@ -142,52 +152,102 @@ app_pid=$!
 trap 'kill -KILL "$app_pid" 2>/dev/null || true' EXIT
 
 ready=0
-for _ in $(seq 1 60); do
+win_id=""
+for _ in $(seq 1 $((deadline * 4))); do
     if ! kill -0 "$app_pid" 2>/dev/null; then
         echo "smoke-gpui-package(x11): app exited prematurely" >&2
         cat "$app_log" >&2 || true
         exit 1
     fi
-    if xwininfo -root -tree | grep -q '"V2Ray Manager"'; then
+    # The title exists as soon as the X window is created, before it is
+    # mapped or painted. Only a viewable window can present a frame.
+    win_id=$(xdotool search --onlyvisible --name "V2Ray Manager" | head -1 || true)
+    if [[ -n $win_id ]]; then
         ready=1
         break
     fi
     sleep 0.25
 done
 if [[ $ready -ne 1 ]]; then
-    echo "smoke-gpui-package(x11): window 'V2Ray Manager' did not appear" >&2
+    echo "smoke-gpui-package(x11): window 'V2Ray Manager' did not become visible" >&2
     xwininfo -root -tree >&2 || true
     cat "$app_log" >&2 || true
     exit 1
 fi
 
-# Give the first rendered frame a moment to present.
-sleep 0.75
-import -window root "$frame1"
+# A rejected settings file falls back to defaults, which would drop the
+# requested locale and reopen onboarding. Fail instead of smoke-testing a
+# different UI than the one this run names.
+if grep -q 'corrupt config file, using defaults' "$app_log"; then
+    echo "smoke-gpui-package(x11): settings fixture was rejected by the app" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+# A blank 1280x800 root compresses to a few hundred bytes, so file size says
+# nothing about pixels. Poll until the capture holds rendered content; a blank
+# capture has a single colour.
+rendered=0
+for _ in $(seq 1 $((deadline * 4))); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+        echo "smoke-gpui-package(x11): app exited while waiting for the first frame" >&2
+        cat "$app_log" >&2 || true
+        exit 1
+    fi
+    import -window root "$frame1" || true
+    colors=$(identify -format '%k' "$frame1" 2>/dev/null || true)
+    if [[ $colors =~ ^[0-9]+$ && $colors -gt 2 ]]; then
+        rendered=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $rendered -ne 1 ]]; then
+    echo "smoke-gpui-package(x11): window never rendered a non-blank frame" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
 
 # Focus the window on bare Xvfb (no WM for _NET_ACTIVE_WINDOW) and send real
-# XTest keystrokes (Ctrl+,) to open Preferences, then verify frame changed.
-win_id=$(xdotool search --name "V2Ray Manager" | head -1 || true)
-if [[ -n $win_id ]]; then
-    xdotool windowfocus --sync "$win_id" || true
-    xdotool mousemove --window "$win_id" 120 120 click 1 || true
-    sleep 0.25
+# XTest keystrokes (Ctrl+,) to open Preferences, then require a rendered
+# pixel delta rather than a byte-count change.
+xdotool windowfocus --sync "$win_id" || true
+xdotool mousemove --window "$win_id" 120 120 click 1 || true
+sleep 0.25
+
+# Focus and click can repaint the window, so take the baseline after them and
+# refuse to compare against a frame that stopped being rendered.
+import -window root "$frame1" || true
+base_colors=$(identify -format '%k' "$frame1" 2>/dev/null || true)
+if [[ ! $base_colors =~ ^[0-9]+$ || $base_colors -lt 3 ]]; then
+    echo "smoke-gpui-package(x11): frame became blank after focusing the window" >&2
+    cat "$app_log" >&2 || true
+    exit 1
 fi
+
 xdotool key ctrl+comma
-sleep 0.75
-import -window root "$frame2"
-
-if ! python3 - "$frame1" "$frame2" <<'PY'
-import sys
-from pathlib import Path
-
-f1, f2 = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]).read_bytes()
-if len(f1) < 512 or len(f2) < 512:
-    raise SystemExit("captured frame is unexpectedly tiny / empty")
-if f1 == f2:
-    raise SystemExit("frame did not change after opening Preferences (Ctrl+,)")
-PY
-then
+delta=0
+changed=0
+for _ in $(seq 1 $((deadline * 4))); do
+    import -window root "$frame2" || true
+    set +e
+    changed=$(compare -metric AE "$frame1" "$frame2" null: 2>&1 >/dev/null)
+    compare_rc=$?
+    set -e
+    # A repaint or a cursor blink is a real but sub-threshold change; keep
+    # polling until the Preferences surface paints a qualifying delta.
+    if [[ $compare_rc -eq 1 && $changed =~ ^[0-9]+$ && $changed -ge 10000 ]]; then
+        delta=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $delta -ne 1 ]]; then
+    if [[ $changed =~ ^[0-9]+$ && $changed -gt 0 ]]; then
+        echo "smoke-gpui-package(x11): Preferences changed only ${changed} pixels after Ctrl+," >&2
+    else
+        echo "smoke-gpui-package(x11): frame did not change after opening Preferences (Ctrl+,)" >&2
+    fi
     cat "$app_log" >&2 || true
     exit 1
 fi
@@ -299,6 +359,14 @@ done
 
 if grep -qiE 'xwayland|X11 display' "$app_log"; then
     echo "smoke-gpui-package(wayland): unexpected X11/XWayland reference in native Wayland log" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+# A rejected settings file falls back to defaults and would silently change
+# the locale under test.
+if grep -q 'corrupt config file, using defaults' "$app_log"; then
+    echo "smoke-gpui-package(wayland): settings fixture was rejected by the app" >&2
     cat "$app_log" >&2 || true
     exit 1
 fi
