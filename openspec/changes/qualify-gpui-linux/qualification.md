@@ -120,6 +120,37 @@ Both locked GPUI release links succeeded on Rust 1.100.0. Formatting, strict all
 
 An earlier build printed the expected counts but the session ended with exit 2. That run does not count. The final replay requires a successful application exit after rendering and capture. The check covers synthetic actions only. No matched launch, RSS, hidden CPU or hardware latency measurements are available.
 
+### Full application on Wayland (2026-12-14)
+
+Tested GPUI revision `ad6ff37eec34a1755a481821a443c603dcd39af3` against
+the published GTK `v0.22.1` binary.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| GPUI release binary | `c6385d1b8a2476c73027fe42f859ffee2367822b03344adfc8b755e6f5378364` |
+| GTK rollback binary | `3cc77a6e76b2b29ee546d953059105df9a00f8f53fd7629828ba20c1a4d772c0` |
+| GTK rollback tarball | `82a5f38f8e90e2147b4aaf394ff450d58dc3a76d17d87c65d171c1317b423e3b` |
+
+Both binaries ran in bounded Arch containers with private D-Bus and fresh
+XDG directories. They used native Wayland on niri 26.04 (8ed0da4).
+The outputs were 3840 x 2160 at 165 Hz (scale 1.25) and 3440 x 1440 at
+99.982 Hz (scale 1.0). Only the AMD render node was exposed. The running
+desktop app and its backend retained their process identities.
+
+| Check | Status | Method and result |
+| --- | --- | --- |
+| R: GTK rollback | Pass | Published tarball matched the sidecar and documented digest. ELF linked GTK4 and libadwaita. Displayless `--help` exited 0. The Wayland window mapped in 336 ms, remained present after 10 s, and exited 0 within 16 ms of SIGTERM. |
+| Q1: GPUI hardware launch | Pass | The Wayland window mapped in 167 ms and remained present after 10 s. The app showed AMD GPU engine activity and exited 0 within 16 ms of SIGTERM. |
+| Q2: Missing display | Pass | With `DISPLAY` and `WAYLAND_DISPLAY` unset, startup exited 1 in 25 ms. |
+| Q3: Tray restore | Fail | The app entered tray-only mode and re-registered after the private watcher restarted. `Activate` did not restore a window on either attempt. |
+| Q4: Keyboard | Unverified | Host virtual keyboard events could not be bound to the test window. No keys were sent. |
+| Q5: Performance | Unverified overall | Ten launches per build: median startup 167 ms GPUI vs. 337 ms GTK (limit 1.20x). Five samples: median RSS 144,060 vs. 133,128 KiB (limit 1.25x). Over 60 s with the window open, GPUI used 0 ticks and GTK used 1 tick (limit GTK + 1 percentage point). All three measured budgets passed. Input-to-frame latency was not measured. |
+| Q6: Screen reader registration | Pass for registration | With screen reader status enabled on the private bus, AT-SPI registry children matched the GPUI PID. No end-to-end screen reader interaction was tested. |
+
+Full qualification remains open: restore from the tray, keyboard shortcuts,
+input-to-frame latency, tray-only idle CPU, and actual screen reader use.
+This run also does not cover hardware X11 or the NVIDIA GPU.
+
 ## Isolation
 
 The workspace audit and candidate Clippy failures recorded for the original baseline were addressed separately in `38edbb8` and `f09e961`. Neither fix changes the accepted compiler floor. Check each of the three rows against the [requirements](specs/linux-renderer-compatibility/spec.md) before starting the [GPUI shell](design.md#migration-plan). Missing measurements alone would keep this decision on hold.
