@@ -8439,6 +8439,7 @@ dependencies = [
  "tokio",
  "uuid",
  "v2ray-rs-core",
+ "zbus 5.19.0",
 ]
 
 [[package]]

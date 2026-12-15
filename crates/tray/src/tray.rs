@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use ksni::menu::{MenuItem, StandardItem};
-use ksni::{Handle, Tray, TrayMethods};
+use ksni::{Handle, OfflineReason, Tray, TrayMethods};
 use tokio::sync::watch;
 use v2ray_rs_core::models::ConnectionMetadata;
 use v2ray_rs_core::state::ProcessState;
@@ -37,6 +37,8 @@ pub enum TrayAction {
     Connect,
     Disconnect,
     ShowWindow,
+    HostLost,
+    HostRestored,
     Quit,
 }
 
@@ -90,6 +92,10 @@ impl Tray for AppTray {
         "V2Ray Manager".into()
     }
 
+    fn activate(&mut self, _x: i32, _y: i32) {
+        (Arc::clone(&self.on_action))(TrayAction::ShowWindow);
+    }
+
     fn icon_name(&self) -> String {
         // Some hosts ignore IconThemePath; use pixmap for consistent rendering.
         String::new()
@@ -127,6 +133,17 @@ impl Tray for AppTray {
             description,
             ..Default::default()
         }
+    }
+
+    fn watcher_online(&self) {
+        (Arc::clone(&self.on_action))(TrayAction::HostRestored);
+    }
+
+    fn watcher_offline(&self, _reason: OfflineReason) -> bool {
+        // An override cannot call the trait default without recursing, so
+        // mirror it: keep the service running for a later `watcher_online`.
+        (Arc::clone(&self.on_action))(TrayAction::HostLost);
+        true
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -365,6 +382,10 @@ mod tests {
     /// the developer's desktop bus.
     const DBUS_CHILD_ENV: &str = "V2RAY_RS_TRAY_DBUS_CHILD";
     const LIVE_TEST_NAME: &str = "tray::tests::publishes_rapid_snapshots_to_an_isolated_bus";
+    const WATCHER_LIVE_TEST_NAME: &str =
+        "tray::tests::activation_and_watcher_events_drive_tray_actions";
+    const WATCHER_BUS_NAME: &str = "org.kde.StatusNotifierWatcher";
+    const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 
     fn sample_metadata() -> ConnectionMetadata {
         ConnectionMetadata {
@@ -495,8 +516,7 @@ mod tests {
     /// the developer's desktop session. This parent starts a private
     /// `dbus-run-session` and re-runs the binary there, so the tray under test
     /// only ever sees an isolated bus.
-    #[test]
-    fn live_tray_requires_an_isolated_session_bus() {
+    fn run_live_on_isolated_bus(test_name: &'static str) {
         if std::env::var_os(DBUS_CHILD_ENV).is_some() {
             return;
         }
@@ -518,7 +538,7 @@ mod tests {
         let mut child = Command::new("dbus-run-session")
             .arg("--")
             .arg(&exe)
-            .args(["--exact", LIVE_TEST_NAME, "--nocapture", "--test-threads=1"])
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
             .env(DBUS_CHILD_ENV, "1")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -543,6 +563,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn live_tray_requires_an_isolated_session_bus() {
+        run_live_on_isolated_bus(LIVE_TEST_NAME);
+    }
+
+    #[test]
+    fn activation_and_watcher_events_run_on_an_isolated_session_bus() {
+        run_live_on_isolated_bus(WATCHER_LIVE_TEST_NAME);
+    }
+
     /// Drives the real `spawn_listener` against a real StatusNotifierItem on
     /// the isolated bus. The menu and icon must converge on the latest
     /// published snapshot even when the watch coalesces a rapid burst; a unit
@@ -553,6 +583,7 @@ mod tests {
             return;
         }
 
+        let watcher = spawn_fake_watcher().await;
         let (snapshot_tx, snapshot_rx) = watch::channel(TraySnapshot::initial());
         let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel();
         let tray = AppTray {
@@ -564,10 +595,9 @@ mod tests {
                 let _ = action_tx.send(action);
             }),
         };
-        // A bare session bus has no StatusNotifierWatcher; ksni treats the
-        // missing watcher as a soft error only when the host is assumed.
+        // The fake watcher satisfies both registration checks, so the tray
+        // follows the plain spawn path a real desktop would take.
         let handle = tray
-            .assume_sni_available(true)
             .spawn()
             .await
             .expect("spawn the tray item on the isolated session bus");
@@ -738,6 +768,121 @@ mod tests {
 
         listener.abort();
         handle.shutdown().await;
+        let _ = watcher.close().await;
+    }
+
+    /// Fake `org.kde.StatusNotifierWatcher`: accepts every registration and
+    /// always reports the host as registered, which is what the major real
+    /// watchers hardcode.
+    struct FakeStatusNotifierWatcher;
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl FakeStatusNotifierWatcher {
+        fn register_status_notifier_item(&self, _service: String) {}
+
+        fn register_status_notifier_host(&self, _service: String) {}
+
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            true
+        }
+    }
+
+    /// Publishes the fake watcher on the isolated bus. The well-known name may
+    /// still be held by a watcher connection that is closing, so retry until
+    /// the daemon releases it.
+    async fn spawn_fake_watcher() -> zbus::Connection {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let attempt = zbus::connection::Builder::session()
+                .expect("build a session bus watcher service")
+                .name(WATCHER_BUS_NAME)
+                .expect("reserve the watcher bus name")
+                .serve_at(WATCHER_PATH, FakeStatusNotifierWatcher)
+                .expect("serve the watcher interface")
+                .build()
+                .await;
+            match attempt {
+                Ok(conn) => return conn,
+                Err(err) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the fake watcher never acquired {WATCHER_BUS_NAME}: {err}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    /// Drives item activation and watcher ownership changes through the real
+    /// ksni monitor on the isolated bus: activation must surface `ShowWindow`,
+    /// watcher loss must surface `HostLost`, and the watcher's return must
+    /// surface `HostRestored`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activation_and_watcher_events_drive_tray_actions() {
+        if std::env::var_os(DBUS_CHILD_ENV).is_none() {
+            return;
+        }
+
+        let watcher = spawn_fake_watcher().await;
+        let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tray = AppTray {
+            tray_id: format!("org.v2ray-rs.tray-watch-test.{}", std::process::id()),
+            process_state: ProcessState::Stopped,
+            connection: None,
+            cleanup_pending: false,
+            on_action: Arc::new(move |action: TrayAction| {
+                let _ = action_tx.send(action);
+            }),
+        };
+        let handle = tray
+            .spawn()
+            .await
+            .expect("spawn the tray item against the fake watcher");
+
+        let item = wait_for_bus_item().await;
+
+        // A left click on the tray icon reaches the item's Activate method.
+        call_gdbus(vec![
+            "--dest".into(),
+            item,
+            "--object-path".into(),
+            "/StatusNotifierItem".into(),
+            "--method".into(),
+            "org.kde.StatusNotifierItem.Activate".into(),
+            "0".into(),
+            "0".into(),
+        ])
+        .await;
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), action_rx.recv()).await,
+                Ok(Some(TrayAction::ShowWindow))
+            ),
+            "item activation must surface ShowWindow"
+        );
+
+        watcher.close().await.expect("close the fake watcher");
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(10), action_rx.recv()).await,
+                Ok(Some(TrayAction::HostLost))
+            ),
+            "watcher loss must surface HostLost"
+        );
+
+        let watcher = spawn_fake_watcher().await;
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(10), action_rx.recv()).await,
+                Ok(Some(TrayAction::HostRestored))
+            ),
+            "watcher return must surface HostRestored"
+        );
+
+        handle.shutdown().await;
+        let _ = watcher.close().await;
     }
 
     fn running_snapshot() -> TraySnapshot {

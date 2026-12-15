@@ -528,4 +528,45 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs.first(), Some("fresh-0"));
     }
+
+    #[test]
+    fn present_after_window_removal_spawns_exactly_one_open() {
+        let desktop = Desktop::new(AppSettings::default());
+        let mut lc = WindowLifecycle::new(true, true, true);
+        assert_eq!(lc.on_close_requested(&desktop, true), CloseDecision::Hide);
+        assert_eq!(
+            lc.request_present(None),
+            OpenDecision::SpawnOpenWindow(None)
+        );
+        lc.on_window_opened();
+        assert_eq!(lc.phase, WindowPhase::Visible);
+        assert_eq!(lc.open_window_count, 2);
+    }
+
+    #[test]
+    fn two_presents_while_reopening_coalesce_into_one_open() {
+        let desktop = Desktop::new(AppSettings::default());
+        let mut lc = WindowLifecycle::new(true, true, true);
+        assert_eq!(lc.on_close_requested(&desktop, true), CloseDecision::Hide);
+        assert_eq!(
+            lc.request_present(None),
+            OpenDecision::SpawnOpenWindow(None)
+        );
+        assert_eq!(lc.request_present(None), OpenDecision::CoalesceInFlight);
+        assert_eq!(lc.open_window_count, 1);
+        lc.on_window_opened();
+        assert_eq!(lc.open_window_count, 2);
+    }
+
+    #[test]
+    fn tray_host_loss_while_hidden_presents_the_window() {
+        let desktop = Desktop::new(AppSettings::default());
+        let mut lc = WindowLifecycle::new(true, true, true);
+        assert_eq!(lc.on_close_requested(&desktop, true), CloseDecision::Hide);
+        assert_eq!(lc.on_tray_host_lost(), OpenDecision::SpawnOpenWindow(None));
+        assert!(!lc.tray_host_registered);
+        lc.on_window_opened();
+        assert_eq!(lc.on_tray_host_restored(), None);
+        assert!(lc.tray_host_registered);
+    }
 }

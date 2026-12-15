@@ -4,9 +4,11 @@
 //! `PrimaryActivationService`, `ServiceRunner`, `v2ray_rs_process::session::spawn`,
 //! and `desktop::Desktop` controller as GTK.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,7 +47,9 @@ use crate::desktop::{
     auto_reconnect_allowed, auto_reconnect_fires,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
-use crate::gpui_app::lifecycle::{CloseDecision, SignalOutcome};
+use crate::gpui_app::lifecycle::{
+    CloseDecision, OpenDecision, ReopenFailureDecision, SignalOutcome,
+};
 use crate::gpui_app::shell::{self, PrimarySurface, ShellCallbacks, ShellState, ShellView};
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::parse_bypass_argv;
@@ -94,6 +98,19 @@ enum UiEvent {
     Notice(String),
 }
 
+/// The retained main window pair: the handle dies with the window, the view
+/// entity keeps controller state alive across hide and recreate cycles.
+#[derive(Clone)]
+struct MainWindow {
+    handle: gpui_kit::AnyWindowHandle,
+    view: gpui_kit::Entity<ShellView>,
+}
+
+struct OpenWindowFailure {
+    error: String,
+    state: Box<ShellState>,
+}
+
 struct LiveRuntime {
     rt: tokio::runtime::Handle,
     paths: AppPaths,
@@ -104,6 +121,8 @@ struct LiveRuntime {
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     active_session: Mutex<Option<Arc<SessionHandle>>>,
     geodata_service: Mutex<Option<GeodataRefreshService>>,
+    main_window: Arc<Mutex<Option<MainWindow>>>,
+    app_id: String,
 }
 
 impl LiveRuntime {
@@ -610,6 +629,8 @@ pub fn run_production_gpui() -> Result<(), String> {
         ui_tx: ui_tx.clone(),
         active_session: Mutex::new(None),
         geodata_service: Mutex::new(None),
+        main_window: Arc::new(Mutex::new(None)),
+        app_id: ctx.app_id.clone(),
     });
 
     // Startup TUN recovery pass: clears stale journals or parks operator recovery.
@@ -761,9 +782,7 @@ pub fn run_production_gpui() -> Result<(), String> {
     state.lifecycle.tray_service_active = tray_handle.is_some();
     state.lifecycle.tray_host_registered = status_notifier_host_registered(rt.handle());
 
-    let callbacks = build_live_callbacks(Arc::clone(&live));
     let rt_handle = rt.handle().clone();
-    let app_id_for_window = ctx.app_id.clone();
     let paths_for_theme = ctx.paths.clone();
     let live_for_loop = Arc::clone(&live);
 
@@ -776,67 +795,18 @@ pub fn run_production_gpui() -> Result<(), String> {
             theme::load_builtin_themes(cx);
             theme::init_user_theme_watcher(&paths_for_theme, cx);
 
-            let options = WindowOptions {
-                window_bounds: Some(gpui_kit::WindowBounds::Windowed(
-                    gpui_kit::Bounds::centered(None, size(px(1080.0), px(760.0)), cx),
-                )),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("V2Ray Manager".into()),
-                    ..TitlebarOptions::default()
-                }),
-                app_id: Some(app_id_for_window.clone()),
-                window_min_size: Some(size(px(640.0), px(480.0))),
-                ..WindowOptions::default()
-            };
-
-            let live_for_window = Arc::clone(&live_for_loop);
-            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
-                theme::apply_theme_preference(&state.desktop.settings.appearance, Some(window), cx);
-                let view = cx.new(|cx| ShellView::new(state, callbacks, window, cx));
-
-                let view_for_close = view.clone();
-                let rt_for_close = rt_handle.clone();
-                let live_for_close = Arc::clone(&live_for_window);
-                window.on_window_should_close(cx, move |_window, cx| {
-                    let host_registered = status_notifier_host_registered(&rt_for_close);
-                    let decision = view_for_close.update(cx, |shell, _| {
-                        let desktop = &shell.state.desktop;
-                        shell
-                            .state
-                            .lifecycle
-                            .on_close_requested(desktop, host_registered)
-                    });
-                    match decision {
-                        CloseDecision::Hide => true,
-                        CloseDecision::StartQuit => {
-                            view_for_close.update(cx, |shell, _| {
-                                if matches!(
-                                    shell.state.desktop.process_state,
-                                    ProcessState::Running | ProcessState::Starting
-                                ) {
-                                    live_for_close
-                                        .stop_connection(&mut shell.state, StopReason::AppQuit);
-                                }
-                            });
-                            cx.quit();
-                            true
-                        }
-                        CloseDecision::KeepVisibleForAttention => false,
-                    }
-                });
-                view
-            });
-
-            let live_for_pump = Arc::clone(&live_for_loop);
+            let live_for_open = Arc::clone(&live_for_loop);
+            let rt_for_open = rt_handle.clone();
             cx.spawn(async move |cx| {
-                let Ok((window_handle, view)) = open_task.await else {
+                if let Err(failure) =
+                    open_main_window(state, &live_for_open, &rt_for_open, cx).await
+                {
+                    log::error!("{}; giving up on the first window", failure.error);
                     return;
-                };
+                }
                 while let Some(event) = ui_rx.recv().await {
-                    let live_ref = Arc::clone(&live_for_pump);
-                    cx.update(|cx| {
-                        handle_ui_event(event, &view, window_handle, &live_ref, cx);
-                    });
+                    let live_ref = Arc::clone(&live_for_loop);
+                    cx.update(|cx| handle_ui_event(event, &live_ref, cx));
                 }
             })
             .detach();
@@ -850,6 +820,192 @@ pub fn run_production_gpui() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+async fn open_main_window(
+    state: ShellState,
+    live: &Arc<LiveRuntime>,
+    rt_handle: &tokio::runtime::Handle,
+    cx: &mut gpui_kit::AsyncApp,
+) -> Result<MainWindow, OpenWindowFailure> {
+    let pending_state = Rc::new(RefCell::new(Some(state)));
+    let live_for_window = Arc::clone(live);
+    let rt_for_open = rt_handle.clone();
+    let holder_for_window = Rc::clone(&pending_state);
+
+    let open_task = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                gpui_kit::Bounds::centered(None, size(px(1080.0), px(760.0)), cx),
+            )),
+            titlebar: Some(TitlebarOptions {
+                title: Some("V2Ray Manager".into()),
+                ..TitlebarOptions::default()
+            }),
+            app_id: Some(live.app_id.clone()),
+            window_min_size: Some(size(px(640.0), px(480.0))),
+            ..WindowOptions::default()
+        };
+
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let state = holder_for_window
+                .borrow_mut()
+                .take()
+                .expect("the window build closure receives the pending state");
+            theme::apply_theme_preference(&state.desktop.settings.appearance, Some(window), cx);
+            let view = cx.new(|cx| {
+                ShellView::new(
+                    state,
+                    build_live_callbacks(Arc::clone(&live_for_window)),
+                    window,
+                    cx,
+                )
+            });
+
+            let view_for_close = view.clone();
+            let rt_for_close = rt_for_open.clone();
+            let live_for_close = Arc::clone(&live_for_window);
+            window.on_window_should_close(cx, move |_window, cx| {
+                let host_registered = status_notifier_host_registered(&rt_for_close);
+                let decision = view_for_close.update(cx, |shell, _| {
+                    let desktop = &shell.state.desktop;
+                    shell
+                        .state
+                        .lifecycle
+                        .on_close_requested(desktop, host_registered)
+                });
+                match decision {
+                    CloseDecision::Hide => true,
+                    CloseDecision::StartQuit => {
+                        view_for_close.update(cx, |shell, _| {
+                            if matches!(
+                                shell.state.desktop.process_state,
+                                ProcessState::Running | ProcessState::Starting
+                            ) {
+                                live_for_close
+                                    .stop_connection(&mut shell.state, StopReason::AppQuit);
+                            }
+                        });
+                        cx.quit();
+                        true
+                    }
+                    CloseDecision::KeepVisibleForAttention => false,
+                }
+            });
+            view
+        })
+    });
+
+    let (handle, view) = match open_task.await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let state = pending_state.borrow_mut().take().expect(
+                "a failed window open never runs the build closure, so the state stays pending",
+            );
+            return Err(OpenWindowFailure {
+                error: err.to_string(),
+                state: Box::new(state),
+            });
+        }
+    };
+
+    let main = MainWindow { handle, view };
+    *live.main_window.lock().unwrap() = Some(main.clone());
+    main.view
+        .update(cx, |shell, _| shell.state.lifecycle.on_window_opened());
+    let _ = main
+        .handle
+        .update(cx, |_, window, _| window.activate_window());
+    Ok(main)
+}
+
+/// Presents the main window: activates the live window, or consults the
+/// lifecycle on the retained view when only the window was lost.
+fn present_main_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
+    let Some(main) = live.main_window.lock().unwrap().clone() else {
+        log::warn!("present requested before any main window opened");
+        return;
+    };
+    if main
+        .handle
+        .update(cx, |_, window, _| window.activate_window())
+        .is_ok()
+    {
+        return;
+    }
+    match main
+        .view
+        .update(cx, |shell, _| shell.state.lifecycle.request_present(None))
+    {
+        OpenDecision::SpawnOpenWindow(_) => spawn_reopen_main_window(live, main.view, cx),
+        OpenDecision::CoalesceInFlight => log::debug!("main window reopen already in flight"),
+        OpenDecision::FocusExisting(_) | OpenDecision::IgnoreQuitting => {}
+    }
+}
+
+fn spawn_reopen_main_window(
+    live: &Arc<LiveRuntime>,
+    view: gpui_kit::Entity<ShellView>,
+    cx: &mut gpui_kit::App,
+) {
+    let live_for_reopen = Arc::clone(live);
+    cx.spawn(async move |cx| {
+        reopen_main_window(live_for_reopen, view, cx).await;
+    })
+    .detach();
+}
+
+/// Recreates the main window from the state parked in the retained view. The
+/// lifecycle bounds the automatic retries; renewed activation or a restored
+/// tray host restarts presentation after a retained failure.
+async fn reopen_main_window(
+    live: Arc<LiveRuntime>,
+    view: gpui_kit::Entity<ShellView>,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    loop {
+        let state = view.update(cx, |shell, _| {
+            let settings = shell.state.desktop.settings.clone();
+            std::mem::replace(&mut shell.state, ShellState::new(settings))
+        });
+        let failure = match open_main_window(state, &live, &live.rt, cx).await {
+            Ok(_) => return,
+            Err(failure) => failure,
+        };
+        let (state, decision) = {
+            let mut state = failure.state;
+            let decision = state
+                .lifecycle
+                .on_reopen_failed(&failure.error, &state.desktop);
+            (state, decision)
+        };
+        view.update(cx, |shell, _| {
+            shell.state = *state;
+        });
+        match decision {
+            ReopenFailureDecision::RetryOnce { diagnostic } => {
+                log::warn!("{diagnostic}; retrying once in 2s");
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+            ReopenFailureDecision::RetainForRenewedActivation { diagnostic } => {
+                log::warn!("{diagnostic}; keeping the app alive for renewed activation");
+                return;
+            }
+            ReopenFailureDecision::OrderlyShutdown { diagnostic } => {
+                log::warn!("{diagnostic}; requesting orderly shutdown");
+                view.update(cx, |shell, _| {
+                    if matches!(
+                        shell.state.desktop.process_state,
+                        ProcessState::Running | ProcessState::Starting
+                    ) {
+                        live.stop_connection(&mut shell.state, StopReason::AppQuit);
+                    }
+                });
+                cx.update(|cx| cx.quit());
+                return;
+            }
+        }
+    }
 }
 
 fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
@@ -1444,13 +1600,17 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
     }
 }
 
-fn handle_ui_event(
-    event: UiEvent,
-    view: &gpui_kit::Entity<ShellView>,
-    window_handle: gpui_kit::AnyWindowHandle,
-    live: &Arc<LiveRuntime>,
-    cx: &mut gpui_kit::App,
-) {
+fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
+    let Some(view) = live
+        .main_window
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|main| main.view.clone())
+    else {
+        log::warn!("dropped a UI event before any main window opened");
+        return;
+    };
     match event {
         UiEvent::LogsPaint => {
             let update = live.runner.logs().take_update();
@@ -1614,10 +1774,20 @@ fn handle_ui_event(
                             cx.notify();
                         });
                     }
-                    TrayInput::ShowWindow => {
-                        let _ = window_handle.update(cx, |_, window, _| {
-                            window.activate_window();
-                        });
+                    TrayInput::ShowWindow => present_main_window(live, cx),
+                    TrayInput::HostLost => {
+                        let decision =
+                            view.update(cx, |shell, _| shell.state.lifecycle.on_tray_host_lost());
+                        if matches!(decision, OpenDecision::SpawnOpenWindow(_)) {
+                            spawn_reopen_main_window(live, view.clone(), cx);
+                        }
+                    }
+                    TrayInput::HostRestored => {
+                        let decision = view
+                            .update(cx, |shell, _| shell.state.lifecycle.on_tray_host_restored());
+                        if matches!(decision, Some(OpenDecision::SpawnOpenWindow(_))) {
+                            spawn_reopen_main_window(live, view.clone(), cx);
+                        }
                     }
                     TrayInput::Quit => {
                         view.update(cx, |shell, _| {
@@ -1635,13 +1805,10 @@ fn handle_ui_event(
                 }
             }
         }
-        UiEvent::ActivateWindow => {
-            let _ = window_handle.update(cx, |_, window, _| {
-                window.activate_window();
-            });
-        }
+        UiEvent::ActivateWindow => present_main_window(live, cx),
         UiEvent::QuitSignal => {
             let mut should_quit_now = false;
+            let mut present_recovery = false;
             view.update(cx, |shell, cx| {
                 let outcome = shell
                     .state
@@ -1670,15 +1837,26 @@ fn handle_ui_event(
                             }
                             QuitEffect::Proceed(QuitPlan::AwaitStopped) => {}
                             QuitEffect::PresentRecovery | QuitEffect::ReportUnsavedSettings(_) => {
-                                let _ = window_handle.update(cx, |_, window, _| {
-                                    window.activate_window();
-                                });
+                                present_recovery = true;
                             }
                         }
                     }
                 }
                 cx.notify();
             });
+            if present_recovery {
+                // evaluate_finish_quit already committed the lifecycle to
+                // Opening: activate the live window or start the reopen it
+                // promised.
+                if let Some(main) = live.main_window.lock().unwrap().clone()
+                    && main
+                        .handle
+                        .update(cx, |_, window, _| window.activate_window())
+                        .is_err()
+                {
+                    spawn_reopen_main_window(live, main.view, cx);
+                }
+            }
             if should_quit_now {
                 cx.quit();
             }

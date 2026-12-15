@@ -80,6 +80,8 @@ pub(crate) enum TrayInput {
     Connect,
     Disconnect(Option<u64>),
     ShowWindow,
+    HostLost,
+    HostRestored,
     Quit,
     Saturated,
 }
@@ -126,7 +128,11 @@ impl TrayInbox {
                     .retain(|entry| !matches!(entry, TrayInput::Disconnect(_)));
                 TrayAdmission::Accepted
             }
-            TrayInput::Quit if self.queue.contains(&TrayInput::Quit) => TrayAdmission::Pending,
+            TrayInput::Quit | TrayInput::HostLost | TrayInput::HostRestored
+                if self.queue.contains(&input) =>
+            {
+                TrayAdmission::Pending
+            }
             TrayInput::Connect | TrayInput::ShowWindow if self.queue.back() == Some(&input) => {
                 TrayAdmission::Pending
             }
@@ -244,6 +250,8 @@ impl ServiceRunner {
             TrayAction::Connect => TrayInput::Connect,
             TrayAction::Disconnect => TrayInput::Disconnect(state.session.generation),
             TrayAction::ShowWindow => TrayInput::ShowWindow,
+            TrayAction::HostLost => TrayInput::HostLost,
+            TrayAction::HostRestored => TrayInput::HostRestored,
             TrayAction::Quit => TrayInput::Quit,
         };
         let first = !state.inbox.ready();
