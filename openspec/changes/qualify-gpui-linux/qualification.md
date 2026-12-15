@@ -8,6 +8,11 @@
 | Real Linux desktop compatibility | Hold (open pre-release) | No complete native Wayland and hardware X11 matrix, Orca and IME verification, or tray and renderer recovery proof yet. |
 | Comparable evidence | Hold (open pre-release) | No five-run hardware comparison with the faster GTK baseline or ten matched launches per build. No speedup established. |
 
+**Current qualification attempt (2026-12-15): Hold.** Full application gates ran
+on commit `8f77501`; G15 input-to-frame latency failed the predeclared criteria,
+G13/G14 network-loss coverage was unmeasured, and G18 CI green status was
+unmeasured. See [Full qualification attempt](#full-qualification-attempt-2026-12-15).
+
 ## Fixed inputs and method
 
 Use revision `6d669059bf8ce951f6701f5c68cb925c12bab143` on x86_64 CachyOS. GTK 4.24.2 and libadwaita 1.10.0 are installed. Use fresh temporary XDG directories and a private session bus. Keep the GTK copy offline. The standalone candidate has no application dependencies, profile paths, backends or helper commands.
@@ -161,3 +166,66 @@ Before and after dependency resolution, `cargo metadata --locked --no-deps --for
 | --- | --- |
 | Cargo.toml | `3a62fd7061ecffa8b0e1a8dcf089221f80dc0842fb414c72592485c41c32e681` |
 | Cargo.lock | `fe5bfb492d1e33d49e20f88198f6378e1a74cf5b3c434d8499ba1c16f642778e` |
+
+## Full qualification attempt (2026-12-15)
+
+Attempted on commit `8f77501` on CachyOS 7.3.8-1 x86_64, AMD Ryzen 9
+9950X with Radeon graphics, after the GTK tray, release bump and first-window
+fix commits. Candidate binary SHA-256 `58986d0e123f0eb5c56f0339a811c2cced700740adb31c1538b551f0d16faf7b`;
+GTK 0.22.1 rollback binary SHA-256 `3cc77a6e76b2b29ee546d953059105df9a00f8f53fd7629828ba20c1a4d772c0`.
+The full application harness ran in Arch containers with private session buses
+and fresh XDG directories. Host sessions used niri 26.04 native Wayland at
+scale 1.0 and 1.25, Xwayland for hardware X11, Xvfb with llvmpipe for software
+X11, and nested headless sway for the Wayland software path. Raw logs, frames
+and JSON summaries remain in disposable scratch storage.
+
+| Gate | Requirement | Result | Evidence |
+| --- | --- | --- | --- |
+| G1 | Native Wayland 1x and 1.25 | Pass | Window on both outputs; captured 1698x1376 at 1x and 2123x1720 at 1.25x, ratio within 1 px. |
+| G2 | Hardware X11 via Xwayland | Pass | GLX adapter radeonsi on Ryzen 9 9950X; Ctrl+, changed 66,968 pixels. |
+| G3 | Software X11 | Pass | Xvfb llvmpipe; Ctrl+, changed 61,788 pixels. |
+| G4 | Nested headless Wayland | Pass | sway exposed `zwp_text_input_v3` and `zwp_virtual_keyboard_v1`; Ctrl+, changed 66,887 pixels. |
+| G5 | Failure paths | Pass | Missing/dead display and bad ICD exited nonzero with diagnostics on X11 and Wayland (rc 1/101/1). |
+| G6 | English and Russian keyboard | Pass | Ctrl+, Escape, Ctrl+Q, focus order, Space/Enter toggles passed in Xvfb, Xwayland, sway and niri. |
+| G7 | Screen reader | Pass | AT-SPI tree exposed 202 nodes and window title; Orca log 660,201 bytes with 24 title speech lines and all focused control names; AT-SPI action opened preferences. |
+| G8 | IME preedit and commit | Pass | fcitx5 pinyin preedit changed 3,338 pixels, committed `你好` without premature commit. |
+| G9 | Clipboard | Pass | Paste and copy preserved `qual-source-42` and replaced the sentinel. |
+| G10 | Portal cancel fallback | Pass | Baseline 526 ms, cancel startup 746 ms within +2 s, one window, fallback light, portal dark frame delta 724,874. |
+| G11 | Light, dark and system theme | Pass | Startup 525/522 ms; light/dark/system frames differed as expected; system followed color-scheme=1. |
+| G12 | Tray restore paths | Pass | SNI registration, Activate, D-Bus activation, menu event, 10 close/restore cycles, triple Activate, watcher loss and re-register passed on niri, sway, Xvfb and Xwayland; close with no host exits. |
+| G13 | Suspend/resume and renderer loss | Unmeasured | Resume input changed 66,967 pixels, tray restore worked, SIGTERM exited 0 within 5 s, display loss exited within 5 s with diagnostic. Network-loss scenario UNMEASURED: `CAP_NET_ADMIN` unavailable (`ip link set lo down` refused). |
+| G14 | SIGTERM during writes | Unmeasured | Save loop produced writes and settings/state parsed after SIGTERM with no stranded process; same network-loss scenario UNMEASURED. |
+| G15 | Input-to-frame latency | Fail | See table below. |
+| G16 | Startup, RSS and idle budgets | Pass | Ten launches each: median 677 ms vs GTK 4,914 ms (limit 1.2x); RSS 292,992 KiB vs 1,329,212 KiB (limit 1.25x); window-open idle 0.00% vs 2.05% (+1 pp limit); tray-only idle 0.00% vs 0.00%. Binary 65,869,712 vs 21,155,160 bytes (reported, no threshold). |
+| G17 | Dependency control set and reproducible build | Fail | Locked metadata, feature tree and `cargo audit` exit 0 (915 deps, 14 allowed warnings; 882 crates, 9 workspace members). Two clean release builds produced different binary digests `f1ce120b...` and `7bb592b2...`. |
+| G18 | Compiler 1.100.0 workspace | Unmeasured (CI) | Toolchain/target install, workspace check, workspace tests and musl release builds (netctl `961237ea...`, run `32b9980d...`, antidpi `c966fc82...`) passed. The first clippy run exited 1 only because the minimal toolchain lacked clippy; after `rustup component add clippy --toolchain 1.100.0`, `cargo +1.100.0 clippy --workspace --all-features -- -D warnings` passed with no issues in 13.7 s. CI status recorded no runs for the local commit, so CI green on 1.100.1 is unverified. |
+
+### G15 latency detail
+
+One 60 s Xvfb run per build used ffmpeg x11grab at 120 fps with signalstats
+frame difference, corrected click coordinates, Escape cancel/retry and capped
+240/s backend access traffic. Shorter 12 s runs covered software sway and
+hardware Xwayland with grim capture.
+
+| Backend | Candidate p95 | GTK p95 | Lost candidate / GTK | Outcome |
+| --- | ---: | ---: | ---: | --- |
+| Xvfb software, 60 s | 9.0 ms | 8.1 ms | 0 / 0 | p95 <= 50 ms and zero lost pass; 20% faster requirement fails (candidate 11% slower). |
+| Sway software, 12 s | 810.1 ms | 592.7 ms | 0 / 184 | p95 > 50 ms and 20% faster requirement fail. |
+| Hardware Xwayland, 12 s | 586.0 ms | 977.3 ms | 3 / 13 | p95 > 50 ms and zero lost controls fail; candidate was 40% below GTK p95. |
+
+Harness fixes tried: wall-clock frame timestamps and 120 fps capture for X11,
+corrected screenshot coordinates, lowered frame-change threshold, Escape
+cancel/retry, removed synthetic typing delays, 240/s load cap, and full-screen
+grim capture for the outer sway surface under Xwayland. Re-runs still failed
+the predeclared gate: at Xvfb both renderers are below one 120 fps frame and
+candidate is not faster than GTK; software sway and hardware Xwayland exceed
+the 50 ms p95 budget, and hardware Xwayland lost controls. Five matched
+hardware runs per build were not run because the single probe already failed
+the hard p95 and lost-control criteria.
+
+**Disposition: Hold.** Predeclared latency criteria (G15), missing
+`CAP_NET_ADMIN` network-loss coverage (G13/G14), non-identical release binary
+digests (G17), and unverified CI green status for the local candidate (G18)
+keep renderer qualification open. Do not start the release/retirement steps
+before the project owner accepts a revised predeclared budget or the candidate
+demonstrates the required latency, coverage, reproducibility and CI evidence.
