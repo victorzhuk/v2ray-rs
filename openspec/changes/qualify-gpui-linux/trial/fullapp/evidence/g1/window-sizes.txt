@@ -1,0 +1,8 @@
+scale1.0 HDMI-A-2 pixels=1698x1376 layout=[
+  1698,
+  1376
+]
+scale1.25 DP-4 pixels=2123x1720 layout=[
+  1698,
+  1376
+]

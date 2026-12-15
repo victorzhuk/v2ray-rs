@@ -1,0 +1,12 @@
+10:22:31 [SETUP] backend=xwayland runs=1 dur=12s app=/work/bin/candidate/v2ray-rs gtk=/work/bin/gtk-0.22.1/v2ray-rs
+1200 completed SOCKS handshakes, 1200 access lines
+10:22:37 [SETUP] load probe rate: 240 access lines/s (target 200)
+10:22:38 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+10:22:52 [DATA] candidate run 1: p95=586.0ms lost=3
+10:22:53 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+10:23:08 [DATA] gtk run 1: p95=977.3ms lost=13
+10:23:08 [FAIL] candidate median p95 586.0ms > 50ms
+10:23:08 [FAIL] zero lost controls across candidate runs (lost=3)
+10:23:08 [PASS] candidate 586.0ms is >= 20% below GTK 977.3ms
+10:23:08 [DONE] latency: 2 failing checks
+10:23:08 [DONE] raw numbers and logs in /work/out/latency/xwayland

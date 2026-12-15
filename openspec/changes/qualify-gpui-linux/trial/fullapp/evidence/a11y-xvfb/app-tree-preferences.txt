@@ -1,0 +1,52 @@
+0 application 'v2ray-rs' []
+0.0   frame 'V2Ray Manager' [ACTIVE,ENABLED,FOCUSED,FOCUSABLE,SHOWING,VISIBLE]
+0.0.0     label 'Preferences' [ENABLED,SHOWING,VISIBLE]
+0.0.1     button 'Close' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.2     button 'System' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.3     button 'Network' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.4     button 'Routing' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.5     button 'DNS' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.6     button 'TUN' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.7     button 'Anti-DPI' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.8     label 'Appearance & Theme' [ENABLED,SHOWING,VISIBLE]
+0.0.9     label 'Custom themes directory (Zed/GPUI JSON): /work/run/a11y/candidate/home/config/v2ray-rs-dev/themes' [ENABLED,SHOWING,VISIBLE]
+0.0.10     label 'Color Scheme' [ENABLED,SHOWING,VISIBLE]
+0.0.11     label 'Follow desktop portal preference or pin Light / Dark' [ENABLED,SHOWING,VISIBLE]
+0.0.12     button 'System' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.13     button 'Light' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.14     button 'Dark' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.15     button 'Default Light' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.15.0       label 'Default Light' [ENABLED,SHOWING,VISIBLE]
+0.0.16     button 'Default Dark' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.16.0       label 'Default Dark' [ENABLED,SHOWING,VISIBLE]
+0.0.17     button 'Open Themes Folder' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.18     button 'English' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.19     button 'Русский' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.20     button 'Xray' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.21     button 'sing-box' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.22     button 'V2Ray' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.23     label 'Backend not found on PATH: Install xray:
+  Arch Linux: yay -S xray (AUR)
+  Script: bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)"
+  Manual: https://github.com/XTLS/Xray-core/releases' [ENABLED,SHOWING,VISIBLE]
+0.0.24     entry 'Auto-detect (leave blank)' [EDITABLE,ENABLED,FOCUSABLE,SHOWING,SINGLE_LINE,VISIBLE] text=''
+0.0.25     button 'Save' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.26     entry 'Default runtime generated/ directory' [EDITABLE,ENABLED,FOCUSABLE,SHOWING,SINGLE_LINE,VISIBLE] text=''
+0.0.27     button 'Save' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.28     toggle button '' [ENABLED,FOCUSABLE,PRESSED,SHOWING,VISIBLE] (click)
+0.0.29     toggle button '' [ENABLED,FOCUSABLE,PRESSED,SHOWING,VISIBLE] (click)
+0.0.30     button '1h' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.31     button '6h' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.32     button '12h' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.33     button '24h' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.34     toggle button '' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.35     button '24h' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.36     button '7d' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.37     button '30d' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.38     toggle button '' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.39     button 'error' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.40     button 'warning' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.41     button 'info' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.42     button 'debug' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.43     toggle button '' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)
+0.0.44     button 'Reset to Defaults' [ENABLED,FOCUSABLE,SHOWING,VISIBLE] (click)

@@ -1,0 +1,8 @@
+17:01:59 [NOTE] app stdout still streams to /work/out/ime-niri/app-ime.log
+17:02:01 [PASS] field cleared
+17:02:01 [PASS] clipboard seeded
+17:02:02 [PASS] paste equals source (text='qual-source-42')
+17:02:04 [PASS] copy equals field content (clip='qual-source-42' text='qual-source-42')
+17:02:04 [PASS] copy replaced the sentinel on the clipboard
+17:02:04 [DONE] clipboard: all checks passed
+17:02:04 [DONE] ime artifacts in /work/out/ime-niri, clipboard in /work/out/clipboard-niri

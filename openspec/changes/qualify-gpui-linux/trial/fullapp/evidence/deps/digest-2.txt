@@ -1,0 +1,1 @@
+94ee7a89ac0359a2c18fe214115ce5168763c0a72d8efd0df4f75a13d4eb1ca2  target/release/v2ray-rs-ui

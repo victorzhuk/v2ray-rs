@@ -1,0 +1,53 @@
+19:08:29 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:09:29 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+BASELINE_UNAVAILABLE: Ctrl+comma did not open preferences
+19:09:54 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:10:55 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:11:57 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:12:59 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:14:00 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:15:02 [DONE] Measurements and controls: /work/out/latency/sway

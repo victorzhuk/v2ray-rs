@@ -1,0 +1,8 @@
+17:02:06 [NOTE] app stdout still streams to /work/out/ime-sway/app-ime.log
+17:02:08 [PASS] field cleared
+17:02:08 [PASS] clipboard seeded
+17:02:09 [PASS] paste equals source (text='qual-source-42')
+17:02:10 [PASS] copy equals field content (clip='qual-source-42' text='qual-source-42')
+17:02:10 [PASS] copy replaced the sentinel on the clipboard
+17:02:10 [DONE] clipboard: all checks passed
+17:02:10 [DONE] ime artifacts in /work/out/ime-sway, clipboard in /work/out/clipboard-sway

@@ -1,0 +1,20 @@
+16:48:05 [SETUP] G5 no false passes: broken display envs must exit nonzero, loudly
+16:48:05 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:05 [PASS] x11-displays-unset: exit nonzero within 10 s (rc=1)
+16:48:05 [PASS] x11-displays-unset: diagnostic recorded in log
+16:48:06 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:06 [PASS] x11-dead-wayland-socket: exit nonzero within 10 s (rc=101)
+16:48:06 [PASS] x11-dead-wayland-socket: diagnostic recorded in log
+16:48:07 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:07 [PASS] x11-bad-icd: exit nonzero within 10 s (rc=1)
+16:48:07 [PASS] x11-bad-icd: diagnostic recorded in log
+16:48:07 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:07 [PASS] wl-displays-unset: exit nonzero within 10 s (rc=1)
+16:48:07 [PASS] wl-displays-unset: diagnostic recorded in log
+16:48:07 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:07 [PASS] wl-dead-wayland-socket: exit nonzero within 10 s (rc=101)
+16:48:07 [PASS] wl-dead-wayland-socket: diagnostic recorded in log
+16:48:08 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:08 [PASS] wl-bad-icd: exit nonzero within 10 s (rc=1)
+16:48:08 [PASS] wl-bad-icd: diagnostic recorded in log
+16:48:08 [DONE] g5: all checks passed

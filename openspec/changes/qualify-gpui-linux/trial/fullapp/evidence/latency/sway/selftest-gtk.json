@@ -1,0 +1,48 @@
+{
+  "backend": "sway",
+  "build": "gtk",
+  "region": [
+    0,
+    22,
+    1280,
+    698
+  ],
+  "training": {
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 16.006534,
+      "p95_ms": 16.623698
+    },
+    "load_lines_per_s": 239.96782168805203
+  },
+  "step_calibration": {
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 16.02103,
+      "p95_ms": 16.645128
+    },
+    "load_lines_per_s": 240.06285522936568
+  },
+  "mask_pixels": {
+    "prefs-open": 0,
+    "toggle": 664318,
+    "cancel": 574115,
+    "retry-open": 0,
+    "retry-close": 0
+  },
+  "steps_excluded": [
+    "prefs-open",
+    "toggle",
+    "cancel",
+    "retry-open",
+    "retry-close"
+  ],
+  "status": "baseline_unavailable",
+  "reason": "Ctrl+comma did not open preferences"
+}

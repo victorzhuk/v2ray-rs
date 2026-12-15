@@ -1,0 +1,20 @@
+17:04:03 [SETUP] backend=sway app=/work/bin/candidate/v2ray-rs
+17:04:03 [APP] start: /work/bin/candidate/v2ray-rs --profile development --install-icons
+17:04:08 [PASS] app alive after resume
+17:04:10 [PASS] resume: ui responds to input (ae=66667)
+17:04:11 [PASS] resume: hidden to tray, process alive
+17:04:12 [PASS] resume: tray restore opens exactly one window
+17:04:15 [PASS] app alive with lo down
+17:04:17 [PASS] app alive after lo up
+17:04:19 [PASS] network: ui responds to input (ae=66667)
+17:04:21 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+17:04:25 [PASS] SIGTERM: exited within 5 s
+17:04:25 [PASS] SIGTERM: exit status 0 (rc=0)
+17:04:59 [PASS] settings save loop produced writes (mtime 2026-12-15 17:04:21.169698682 +0000 -> 2026-12-15 17:04:23.591391436 +0000)
+17:04:59 [PASS] settings.toml and state JSON parse after SIGTERM
+17:04:59 [PASS] SIGTERM: no stranded v2ray-rs process
+17:05:00 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+17:05:01 [PASS] display loss: app exited within 5 s
+17:05:01 [PASS] display loss: diagnostic present in the app log
+17:05:01 [DONE] lifecycle: all checks passed
+17:05:01 [DONE] logs and frames in /work/out/lifecycle

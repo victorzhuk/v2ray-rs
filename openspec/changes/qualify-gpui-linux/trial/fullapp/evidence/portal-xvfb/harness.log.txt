@@ -1,0 +1,1 @@
+16:54:26 [SETUP] backend=xvfb scenario=theme app=/work/bin/candidate/v2ray-rs

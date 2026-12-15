@@ -1,0 +1,6 @@
+{
+  "backend": "niri",
+  "build": "candidate",
+  "status": "unmeasured",
+  "reason": "no visible window for com.github.v2ray-rs.dev or V2Ray Manager"
+}

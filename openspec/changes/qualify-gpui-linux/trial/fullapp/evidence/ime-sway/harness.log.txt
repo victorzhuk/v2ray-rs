@@ -1,0 +1,2 @@
+17:02:04 [SETUP] backend=sway scenario=clipboard app=/work/bin/candidate/v2ray-rs
+17:02:05 [APP] start: /work/bin/candidate/v2ray-rs --profile development

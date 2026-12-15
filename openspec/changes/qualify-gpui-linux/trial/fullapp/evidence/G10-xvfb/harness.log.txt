@@ -1,0 +1,74 @@
+16:52:33 [SETUP] backend=xvfb scenario=portal app=/work/bin/candidate/v2ray-rs
+fixture: wrote /work/run/portal-xvfb/portal-baseline/home/config/v2ray-rs-dev/settings.toml and /work/run/portal-xvfb/portal-baseline/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+fuse: device /dev/fuse not found. Kernel module not loaded?
+error: fuse init failed: Can't mount path /home/qual/.cache/doc
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:50): Gtk-WARNING **: 16:52:34.149: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:53): Gtk-WARNING **: 16:52:34.156: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:59): Gtk-WARNING **: 16:52:34.167: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:62): Gtk-WARNING **: 16:52:34.174: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:65): Gtk-WARNING **: 16:52:34.183: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:68): Gtk-WARNING **: 16:52:34.191: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:71): Gtk-WARNING **: 16:52:34.199: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:74): Gtk-WARNING **: 16:52:34.205: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:77): Gtk-WARNING **: 16:52:34.211: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:80): Gtk-WARNING **: 16:52:34.217: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.1' (uid=1000 pid=25 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:83): Gtk-WARNING **: 16:52:34.224: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+16:52:44 [WARN] started /usr/lib/xdg-desktop-portal but it never owned org.freedesktop.portal.Settings
+16:52:44 [WARN] real xdg-desktop-portal unavailable; baseline falls back to the fake scheme portal
+16:52:44 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.30' (uid=1000 pid=231 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+16:52:48 [PASS] baseline: exactly one window (count=1)
+16:52:48 [DONE] baseline startup 526ms (fake-portal)
+fixture: wrote /work/run/portal-xvfb/portal-cancel/home/config/v2ray-rs-dev/settings.toml and /work/run/portal-xvfb/portal-cancel/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:52:49 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:52:52 [PASS] cancel startup 523ms within baseline 526ms + 2s
+16:52:52 [PASS] cancel: exactly one window, no dialog (count=1)
+16:52:52 [PASS] cancel: app still alive after startup
+16:52:52 [PASS] cancel: theme falls back to light like the working portal (ae=0)
+fixture: wrote /work/run/portal-xvfb/portal-dark/home/config/v2ray-rs-dev/settings.toml and /work/run/portal-xvfb/portal-dark/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:52:53 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:52:57 [PASS] portal-dark: exactly one window (count=1)
+fixture: wrote /work/run/portal-xvfb/portal-cancel-dark/home/config/v2ray-rs-dev/settings.toml and /work/run/portal-xvfb/portal-cancel-dark/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:52:57 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:53:01 [PASS] portal color-scheme=1 actually renders dark (ae=724874)
+16:53:01 [PASS] cancel: ini fallback resolves the same dark theme (ae=0)
+16:53:01 [DONE] portal: all checks passed
+16:53:01 [DONE] frames and logs in /work/out/portal-xvfb and /work/out/theme-xvfb

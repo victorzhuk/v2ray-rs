@@ -1,0 +1,37 @@
+19:15:03 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:16:13 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:17:23 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:18:25 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:19:27 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:20:29 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:21:31 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:22:32 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:23:35 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:24:36 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:25:39 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:26:40 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:27:43 [DONE] Measurements and controls: /work/out/latency/xwayland

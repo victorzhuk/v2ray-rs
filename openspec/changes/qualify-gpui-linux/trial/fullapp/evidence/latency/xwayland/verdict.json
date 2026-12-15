@@ -1,0 +1,10 @@
+{
+  "backend": "xwayland",
+  "gating": true,
+  "absolute": false,
+  "zero_lost": true,
+  "relative": "pass",
+  "budget": "fail",
+  "gate": "fail",
+  "reason": null
+}

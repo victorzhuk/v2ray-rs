@@ -1,0 +1,6 @@
+16:48:01 [SETUP] G4 nested wayland (headless sway), DISPLAY unset
+16:48:01 [PASS] zwp_text_input_v3 listed by wayland-info
+16:48:01 [PASS] zwp_virtual_keyboard_v1 listed by wayland-info
+16:48:01 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:04 [PASS] Ctrl+, changes >= 10000 pixels (delta=66586)
+16:48:04 [DONE] g4: all checks passed

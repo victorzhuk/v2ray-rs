@@ -1,0 +1,28 @@
+15:41:36.638337 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+15:41:36.675328 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+15:41:41.848724 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+15:41:42.582277 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+15:41:43.333026 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+15:41:44.068520 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+15:41:46.777081 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}
+15:50:05.656007 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+15:50:05.692114 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+15:50:10.850712 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+15:50:11.602991 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+15:50:12.338275 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+15:50:13.088429 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+15:50:15.789735 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}
+16:11:15.588024 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+16:11:15.626854 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+16:11:20.726375 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+16:11:21.475352 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+16:11:22.210016 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+16:11:22.961455 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+16:11:25.658344 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}
+16:50:28.845018 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+16:50:28.884035 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+16:50:34.036439 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+16:50:34.788140 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+16:50:35.523336 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+16:50:36.273844 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+16:50:38.978684 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}

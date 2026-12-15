@@ -1,0 +1,6 @@
+{
+ "network_alive_lo_down": "yes",
+ "network_alive_lo_up": "yes",
+ "network_lo_down_rc": "0",
+ "network_responds": "pass"
+}

@@ -1,0 +1,1009 @@
+{
+ "inputs": 200,
+ "measured": 16,
+ "lost": 184,
+ "p95_ms": 592.7,
+ "median_ms": 207.0,
+ "results": [
+  {
+   "step": "prefs-open",
+   "latency_ms": 592.7,
+   "lost": false
+  },
+  {
+   "step": "toggle",
+   "latency_ms": 544.2,
+   "lost": false
+  },
+  {
+   "step": "cancel",
+   "latency_ms": 470.3,
+   "lost": false
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": 423.8,
+   "lost": false
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": 376.2,
+   "lost": false
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": 327.3,
+   "lost": false
+  },
+  {
+   "step": "toggle",
+   "latency_ms": 280.0,
+   "lost": false
+  },
+  {
+   "step": "cancel",
+   "latency_ms": 207.0,
+   "lost": false
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": 160.3,
+   "lost": false
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": 113.2,
+   "lost": false
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": 64.5,
+   "lost": false
+  },
+  {
+   "step": "toggle",
+   "latency_ms": 17.7,
+   "lost": false
+  },
+  {
+   "step": "cancel",
+   "latency_ms": 8.0,
+   "lost": false
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": 6.9,
+   "lost": false
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": 8.3,
+   "lost": false
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": 7.7,
+   "lost": false
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "prefs-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "toggle",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "cancel",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-open",
+   "latency_ms": null,
+   "lost": true
+  },
+  {
+   "step": "retry-close",
+   "latency_ms": null,
+   "lost": true
+  }
+ ]
+}

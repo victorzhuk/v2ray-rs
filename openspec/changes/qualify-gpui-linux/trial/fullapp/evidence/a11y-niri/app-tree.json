@@ -1,0 +1,2829 @@
+[
+ {
+  "path": "0",
+  "role": "application",
+  "name": "v2ray-rs",
+  "states": []
+ },
+ {
+  "path": "0.0",
+  "role": "frame",
+  "name": "V2Ray Manager",
+  "states": [
+   "ACTIVE",
+   "ENABLED",
+   "FOCUSED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ]
+ },
+ {
+  "path": "0.0.0",
+  "role": "label",
+  "name": "V2Ray Manager",
+  "states": [
+   "ENABLED",
+   "SHOWING",
+   "VISIBLE"
+  ]
+ },
+ {
+  "path": "0.0.1",
+  "role": "button",
+  "name": "Switch Theme",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.2",
+  "role": "button",
+  "name": "View Generated Config",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.3",
+  "role": "button",
+  "name": "Preferences",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.4",
+  "role": "button",
+  "name": "Subscriptions (100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.5",
+  "role": "button",
+  "name": "Nodes (0)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.6",
+  "role": "entry",
+  "name": "Filter nodes...",
+  "states": [
+   "EDITABLE",
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "SINGLE_LINE",
+   "VISIBLE"
+  ],
+  "text": ""
+ },
+ {
+  "path": "0.0.7",
+  "role": "button",
+  "name": "Add Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.8",
+  "role": "button",
+  "name": "Fixture Source 001 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.9",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.10",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.11",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.12",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.13",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.14",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.15",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "SHOWING",
+   "VISIBLE"
+  ]
+ },
+ {
+  "path": "0.0.16",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.17",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.18",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 001",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.19",
+  "role": "button",
+  "name": "Fixture Source 002 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.20",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.21",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.22",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.23",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.24",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.25",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.26",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.27",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.28",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.29",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 002",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.30",
+  "role": "button",
+  "name": "Fixture Source 003 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.31",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.32",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.33",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.34",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.35",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.36",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.37",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.38",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.39",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.40",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 003",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.41",
+  "role": "button",
+  "name": "Fixture Source 004 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.42",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.43",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.44",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.45",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.46",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.47",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.48",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.49",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.50",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.51",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 004",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.52",
+  "role": "button",
+  "name": "Fixture Source 005 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.53",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.54",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.55",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.56",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.57",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.58",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.59",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.60",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.61",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.62",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 005",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.63",
+  "role": "button",
+  "name": "Fixture Source 006 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.64",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.65",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.66",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.67",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.68",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.69",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.70",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.71",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.72",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.73",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 006",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.74",
+  "role": "button",
+  "name": "Fixture Source 007 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.75",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.76",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.77",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.78",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.79",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.80",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.81",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.82",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.83",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.84",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 007",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.85",
+  "role": "button",
+  "name": "Fixture Source 008 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.86",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.87",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.88",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.89",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.90",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.91",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.92",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.93",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.94",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.95",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 008",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.96",
+  "role": "button",
+  "name": "Fixture Source 009 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.97",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.98",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.99",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.100",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.101",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.102",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.103",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.104",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.105",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.106",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 009",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.107",
+  "role": "button",
+  "name": "Fixture Source 010 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.108",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.109",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.110",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.111",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.112",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.113",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.114",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.115",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.116",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.117",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 010",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.118",
+  "role": "button",
+  "name": "Fixture Source 011 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.119",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.120",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.121",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.122",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.123",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.124",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.125",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.126",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.127",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.128",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 011",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.129",
+  "role": "button",
+  "name": "Fixture Source 012 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.130",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.131",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.132",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.133",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.134",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.135",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.136",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.137",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.138",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.139",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 012",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.140",
+  "role": "button",
+  "name": "Fixture Source 013 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.141",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.142",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.143",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.144",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.145",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.146",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.147",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.148",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.149",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.150",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 013",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.151",
+  "role": "button",
+  "name": "Fixture Source 014 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.152",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.153",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.154",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.155",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.156",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.157",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.158",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.159",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.160",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.161",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 014",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.162",
+  "role": "button",
+  "name": "Fixture Source 015 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.163",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.164",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.165",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.166",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.167",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.168",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.169",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.170",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.171",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.172",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 015",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.173",
+  "role": "button",
+  "name": "Fixture Source 016 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.174",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.175",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.176",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.177",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.178",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.179",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.180",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.181",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.182",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.183",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 016",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.184",
+  "role": "button",
+  "name": "Fixture Source 017 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.185",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.186",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.187",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.188",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.189",
+  "role": "button",
+  "name": "Edit Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.190",
+  "role": "button",
+  "name": "Sort by Latency",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.191",
+  "role": "button",
+  "name": "Move Up",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.192",
+  "role": "button",
+  "name": "Move Down",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.193",
+  "role": "button",
+  "name": "Delete Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.194",
+  "role": "toggle button",
+  "name": "Enable Fixture Source 017",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "PRESSED",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.195",
+  "role": "button",
+  "name": "Fixture Source 018 (100/100)",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.196",
+  "role": "button",
+  "name": "Refresh Subscription",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.197",
+  "role": "button",
+  "name": "Ping",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.198",
+  "role": "button",
+  "name": "Delay",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ },
+ {
+  "path": "0.0.199",
+  "role": "button",
+  "name": "Check",
+  "states": [
+   "ENABLED",
+   "FOCUSABLE",
+   "SHOWING",
+   "VISIBLE"
+  ],
+  "actions": [
+   "click"
+  ]
+ }
+]

@@ -1,0 +1,90 @@
+18:55:08 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+18:56:28 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+18:57:49 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+18:58:52 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+18:59:57 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+19:01:00 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356192 >= 215683356192
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356199 >= 215683356199
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356202 >= 215683356202
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356219 >= 215683356219
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356242 >= 215683356242
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356848 >= 215683356848
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357203 >= 215683357203
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357282 >= 215683357282
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357284 >= 215683357284
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357553 >= 215683357553
+19:02:05 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+19:03:08 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371353 >= 215683371353
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371357 >= 215683371357
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371359 >= 215683371359
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371361 >= 215683371361
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371366 >= 215683371366
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371373 >= 215683371373
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371379 >= 215683371379
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371382 >= 215683371382
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371385 >= 215683371385
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371397 >= 215683371397
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371408 >= 215683371408
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371412 >= 215683371412
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371430 >= 215683371430
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371432 >= 215683371432
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371457 >= 215683371457
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371459 >= 215683371459
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371522 >= 215683371522
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371539 >= 215683371539
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371569 >= 215683371569
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371628 >= 215683371628
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371693 >= 215683371693
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371695 >= 215683371695
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371737 >= 215683371737
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371742 >= 215683371742
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683372272 >= 215683372272
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683372331 >= 215683372331
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683372531 >= 215683372531
+19:04:13 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+19:05:16 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+19:06:21 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+19:07:24 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399267 >= 215683399267
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399283 >= 215683399283
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399285 >= 215683399285
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399291 >= 215683399291
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399303 >= 215683399303
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399307 >= 215683399307
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399317 >= 215683399317
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399325 >= 215683399325
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399332 >= 215683399332
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399334 >= 215683399334
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399341 >= 215683399341
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399354 >= 215683399354
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399359 >= 215683399359
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399379 >= 215683399379
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399381 >= 215683399381
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399407 >= 215683399407
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399409 >= 215683399409
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399452 >= 215683399452
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399454 >= 215683399454
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399456 >= 215683399456
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399458 >= 215683399458
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399460 >= 215683399460
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399484 >= 215683399484
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399488 >= 215683399488
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399491 >= 215683399491
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399494 >= 215683399494
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399496 >= 215683399496
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399502 >= 215683399502
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399507 >= 215683399507
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399512 >= 215683399512
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399519 >= 215683399519
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399525 >= 215683399525
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399530 >= 215683399530
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399636 >= 215683399636
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399774 >= 215683399774
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399897 >= 215683399897
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400367 >= 215683400367
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400505 >= 215683400505
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400723 >= 215683400723
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400796 >= 215683400796
+19:08:28 [DONE] Measurements and controls: /work/out/latency/xvfb

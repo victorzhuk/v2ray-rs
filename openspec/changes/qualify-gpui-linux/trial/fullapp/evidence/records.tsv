@@ -1,0 +1,19 @@
+G1	native wayland hardware 1x and 1.25 (q2.2)	pass	0	display-gates.sh G1 (gpu=1 wayland=1)	G1.log
+G2	hardware X11 via xwayland-satellite (q2.2 s2.2)	pass	0	display-gates.sh G2 (gpu=1 wayland=1)	G2.log
+G3	software X11 via Xvfb (q2.2)	pass	0	display-gates.sh G3 (gpu=0 wayland=0)	G3.log
+G4	nested wayland headless sway (q2.2)	pass	0	display-gates.sh G4 (gpu=0 wayland=0)	G4.log
+G5	no false passes (q2.2)	pass	0	display-gates.sh G5 (gpu=0 wayland=0)	G5.log
+G6	keyboard EN and RU (s2.2 q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G6.log
+G7	screen reader (s2.2 q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G7.log
+G8	IME preedit and commit (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G8.log
+G9	clipboard paste and copy (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G9.log
+G10	portal cancel fallback (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G10.log
+G11	theme light dark system (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G11.log
+G12	tray restore paths (s2.2 q2.4)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G12.log
+G13	suspend resume renderer loss (q2.4)	pass	0	lifecycle.sh suspend	G13.log
+G14	SIGTERM during writes (q2.4)	pass	0	lifecycle.sh sigterm	G14.log
+G15	input latency under load (q2.5)	pass	0	latency.sh soft	G15-soft.log
+G15	input latency under load (q2.5)	fail	1	latency.sh hard	G15-hard.log
+G16	launch RSS idle size (q2.5 s2.2)	notrun	-	no record	G16.log
+G17	dependency control set (q1.4)	pass	0	host bash deps.sh, outputs /home/zhuk/.cache/omp/scratch/v2ray-rs-ship-retire/out/deps	G17.log
+G18	compiler on 1.100.0 (q1.5)	notrun	-	no record	G18.log

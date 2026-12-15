@@ -1,0 +1,120 @@
+17:02:04 [SETUP] backend=sway scenario=clipboard app=/work/bin/candidate/v2ray-rs
+fixture: wrote /work/run/ime-sway/ime/home/config/v2ray-rs-dev/settings.toml and /work/run/ime-sway/ime/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+17:02:05 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.3' (uid=1000 pid=67 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+fuse: device /dev/fuse not found. Kernel module not loaded?
+error: fuse init failed: Can't mount path /home/qual/.cache/doc
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.378: Document portal fuse mount point unknown: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name :1.6 was not provided by any .service files
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.378: Choosing gtk.portal for org.freedesktop.impl.portal.Lockdown as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:136): Gtk-WARNING **: 17:02:05.390: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.391: Choosing gtk.portal for org.freedesktop.impl.portal.Access as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:204): Gtk-WARNING **: 17:02:05.397: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.404: Failed to create RealtimeKit proxy: Could not connect: No such file or directory
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.404: Choosing gtk.portal for org.freedesktop.impl.portal.Settings as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:209): Gtk-WARNING **: 17:02:05.412: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.413: Failed to create settings proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.413: Not providing Settings portal: No working backend
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.413: Choosing gtk.portal for org.freedesktop.impl.portal.FileChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=67 comm="/work/bin/candidate/v2ray-rs --profile development")
+
+(xdg-desktop-portal-gtk:212): Gtk-WARNING **: 17:02:05.419: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.420: Failed to create file chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.420: Choosing gtk.portal for org.freedesktop.impl.portal.AppChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+
+(xdg-desktop-portal-gtk:228): Gtk-WARNING **: 17:02:05.426: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.426: Failed to create app chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.426: Choosing gtk.portal for org.freedesktop.impl.portal.Print as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:234): Gtk-WARNING **: 17:02:05.432: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.433: Failed to create print proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.433: Choosing gtk.portal for org.freedesktop.impl.portal.Notification as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:237): Gtk-WARNING **: 17:02:05.439: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.439: Failed to create notification proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.439: Choosing gtk.portal for org.freedesktop.impl.portal.Inhibit as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:240): Gtk-WARNING **: 17:02:05.444: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.445: Failed to create inhibit proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.445: The location portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.445: The camera portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.445: Choosing gtk.portal for org.freedesktop.impl.portal.Account as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:243): Gtk-WARNING **: 17:02:05.451: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.452: Failed to create account proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.452: Choosing gtk.portal for org.freedesktop.impl.portal.Email as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:246): Gtk-WARNING **: 17:02:05.458: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.459: Failed to create email proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.459: Choosing gtk.portal for org.freedesktop.impl.portal.DynamicLauncher as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=117 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:257): Gtk-WARNING **: 17:02:05.465: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:117): xdg-desktop-portal-WARNING **: 17:02:05.466: Failed to create dynamic_launcher proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Desktop'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='ca.desrt.dconf' requested by ':1.8' (uid=1000 pid=216 comm="/usr/lib/at-spi-bus-launcher")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'ca.desrt.dconf'
+dbus-daemon[296]: Activating service name='org.a11y.atspi.Registry' requested by ':1.1' (uid=1000 pid=67 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[296]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+17:02:06 [NOTE] app stdout still streams to /work/out/ime-sway/app-ime.log
+17:02:08 [PASS] field cleared
+17:02:08 [PASS] clipboard seeded
+17:02:09 [PASS] paste equals source (text='qual-source-42')
+17:02:10 [PASS] copy equals field content (clip='qual-source-42' text='qual-source-42')
+17:02:10 [PASS] copy replaced the sentinel on the clipboard
+17:02:10 [DONE] clipboard: all checks passed
+17:02:10 [DONE] ime artifacts in /work/out/ime-sway, clipboard in /work/out/clipboard-sway

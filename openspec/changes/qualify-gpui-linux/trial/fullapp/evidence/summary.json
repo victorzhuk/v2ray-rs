@@ -1,0 +1,163 @@
+{
+  "generated": "2026-12-15T19:28:14+00:00",
+  "filter": "G15",
+  "revision": "331677e3ca51e93c90fd39a506eab9f3d4be2ad8",
+  "candidate": {
+    "path": "/work/bin/candidate/v2ray-rs",
+    "sha256": "fccb1a02e34c8f2c5318ffad6f639436e233de5e758781bcd328ca5e7f3cf0c1"
+  },
+  "gates": [
+    {
+      "id": "G1",
+      "item": "native wayland hardware 1x and 1.25 (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G1 (gpu=1 wayland=1)",
+      "log": "G1.log"
+    },
+    {
+      "id": "G2",
+      "item": "hardware X11 via xwayland-satellite (q2.2 s2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G2 (gpu=1 wayland=1)",
+      "log": "G2.log"
+    },
+    {
+      "id": "G3",
+      "item": "software X11 via Xvfb (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G3 (gpu=0 wayland=0)",
+      "log": "G3.log"
+    },
+    {
+      "id": "G4",
+      "item": "nested wayland headless sway (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G4 (gpu=0 wayland=0)",
+      "log": "G4.log"
+    },
+    {
+      "id": "G5",
+      "item": "no false passes (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G5 (gpu=0 wayland=0)",
+      "log": "G5.log"
+    },
+    {
+      "id": "G6",
+      "item": "keyboard EN and RU (s2.2 q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G6.log"
+    },
+    {
+      "id": "G7",
+      "item": "screen reader (s2.2 q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G7.log"
+    },
+    {
+      "id": "G8",
+      "item": "IME preedit and commit (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G8.log"
+    },
+    {
+      "id": "G9",
+      "item": "clipboard paste and copy (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G9.log"
+    },
+    {
+      "id": "G10",
+      "item": "portal cancel fallback (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G10.log"
+    },
+    {
+      "id": "G11",
+      "item": "theme light dark system (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G11.log"
+    },
+    {
+      "id": "G12",
+      "item": "tray restore paths (s2.2 q2.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G12.log"
+    },
+    {
+      "id": "G13",
+      "item": "suspend resume renderer loss (q2.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "lifecycle.sh suspend",
+      "log": "G13.log"
+    },
+    {
+      "id": "G14",
+      "item": "SIGTERM during writes (q2.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "lifecycle.sh sigterm",
+      "log": "G14.log"
+    },
+    {
+      "id": "G15",
+      "item": "input latency under load (q2.5)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "latency.sh soft",
+      "log": "G15-soft.log"
+    },
+    {
+      "id": "G15",
+      "item": "input latency under load (q2.5)",
+      "status": "fail",
+      "rc": "1",
+      "reason": "latency.sh hard",
+      "log": "G15-hard.log"
+    },
+    {
+      "id": "G16",
+      "item": "launch RSS idle size (q2.5 s2.2)",
+      "status": "notrun",
+      "rc": "-",
+      "reason": "no record",
+      "log": "G16.log"
+    },
+    {
+      "id": "G17",
+      "item": "dependency control set (q1.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "host bash deps.sh, outputs /home/zhuk/.cache/omp/scratch/v2ray-rs-ship-retire/out/deps",
+      "log": "G17.log"
+    },
+    {
+      "id": "G18",
+      "item": "compiler on 1.100.0 (q1.5)",
+      "status": "notrun",
+      "rc": "-",
+      "reason": "no record",
+      "log": "G18.log"
+    }
+  ]
+}

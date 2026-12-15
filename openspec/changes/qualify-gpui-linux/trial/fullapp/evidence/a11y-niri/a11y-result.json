@@ -1,0 +1,51 @@
+{
+ "gate": "G7",
+ "checks": [
+  {
+   "name": "app visible in AT-SPI tree",
+   "ok": true,
+   "detail": "202 nodes"
+  },
+  {
+   "name": "window title present",
+   "ok": true,
+   "detail": "['V2Ray Manager']"
+  },
+  {
+   "name": "focus order recorded",
+   "ok": true,
+   "detail": "focused=['V2Ray Manager']"
+  },
+  {
+   "name": "orca produced a log",
+   "ok": true,
+   "detail": "660197 bytes"
+  },
+  {
+   "name": "orca speaks the window title",
+   "ok": true,
+   "detail": "title='V2Ray Manager', 28 speech lines"
+  },
+  {
+   "name": "orca speaks each focused control name",
+   "ok": true,
+   "detail": "focused=['V2Ray Manager', 'Switch Theme', 'View Generated Config', 'Preferences', 'Subscriptions (100)'] missing=[]"
+  },
+  {
+   "name": "preferences dialog opens via AT-SPI doAction",
+   "ok": true,
+   "detail": "delta=127296"
+  },
+  {
+   "name": "preferences exposes accessible content",
+   "ok": true,
+   "detail": "nodes 202 -> 49"
+  },
+  {
+   "name": "gtk tree dumped",
+   "ok": true,
+   "detail": "671 nodes"
+  }
+ ],
+ "failures": 0
+}

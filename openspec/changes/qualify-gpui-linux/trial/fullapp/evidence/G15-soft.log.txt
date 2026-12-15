@@ -1,0 +1,304 @@
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/selftest-candidate-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/selftest-candidate-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+18:55:08 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.3' (uid=1000 pid=43 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+fuse: device /dev/fuse not found. Kernel module not loaded?
+error: fuse init failed: Can't mount path /home/qual/.cache/doc
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.680: Document portal fuse mount point unknown: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name :1.6 was not provided by any .service files
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.680: Choosing gtk.portal for org.freedesktop.impl.portal.Lockdown as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:121): Gtk-WARNING **: 18:55:08.705: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.706: Choosing gtk.portal for org.freedesktop.impl.portal.Access as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:181): Gtk-WARNING **: 18:55:08.713: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.727: Failed to create RealtimeKit proxy: Could not connect: No such file or directory
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.727: Choosing gtk.portal for org.freedesktop.impl.portal.Settings as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:186): Gtk-WARNING **: 18:55:08.734: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.735: Failed to create settings proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.735: Not providing Settings portal: No working backend
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.735: Choosing gtk.portal for org.freedesktop.impl.portal.FileChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:189): Gtk-WARNING **: 18:55:08.742: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.743: Failed to create file chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.743: Choosing gtk.portal for org.freedesktop.impl.portal.AppChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:192): Gtk-WARNING **: 18:55:08.749: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.750: Failed to create app chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.750: Choosing gtk.portal for org.freedesktop.impl.portal.Print as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:195): Gtk-WARNING **: 18:55:08.756: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.756: Failed to create print proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.756: Choosing gtk.portal for org.freedesktop.impl.portal.Notification as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:198): Gtk-WARNING **: 18:55:08.762: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.763: Failed to create notification proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.763: Choosing gtk.portal for org.freedesktop.impl.portal.Inhibit as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:201): Gtk-WARNING **: 18:55:08.770: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.770: Failed to create inhibit proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.770: The location portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.770: The camera portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.770: Choosing gtk.portal for org.freedesktop.impl.portal.Account as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=43 comm="/work/bin/candidate/v2ray-rs --profile development")
+
+(xdg-desktop-portal-gtk:204): Gtk-WARNING **: 18:55:08.777: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.778: Failed to create account proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.778: Choosing gtk.portal for org.freedesktop.impl.portal.Email as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+
+(xdg-desktop-portal-gtk:211): Gtk-WARNING **: 18:55:08.784: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.785: Failed to create email proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.785: Choosing gtk.portal for org.freedesktop.impl.portal.DynamicLauncher as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=94 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:226): Gtk-WARNING **: 18:55:08.791: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:94): xdg-desktop-portal-WARNING **: 18:55:08.792: Failed to create dynamic_launcher proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Desktop'
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/selftest-gtk-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/selftest-gtk-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+18:56:28 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+dbus-daemon[701]: Activating service name='org.a11y.atspi.Registry' requested by ':1.1' (uid=1000 pid=617 comm="/work/bin/gtk-0.22.1/v2ray-rs --profile developmen")
+dbus-daemon[701]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-1-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-1-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+18:57:49 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-2-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-2-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+18:58:52 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-3-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-3-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+18:59:57 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-4-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-4-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:01:00 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356192 >= 215683356192
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356199 >= 215683356199
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356202 >= 215683356202
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356219 >= 215683356219
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356242 >= 215683356242
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683356848 >= 215683356848
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357203 >= 215683357203
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357282 >= 215683357282
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357284 >= 215683357284
+[rawvideo @ 0x55c90d362640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683357553 >= 215683357553
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-5-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-5-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:02:05 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-6-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-6-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:03:08 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371353 >= 215683371353
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371357 >= 215683371357
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371359 >= 215683371359
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371361 >= 215683371361
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371366 >= 215683371366
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371373 >= 215683371373
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371379 >= 215683371379
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371382 >= 215683371382
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371385 >= 215683371385
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371397 >= 215683371397
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371408 >= 215683371408
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371412 >= 215683371412
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371430 >= 215683371430
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371432 >= 215683371432
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371457 >= 215683371457
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371459 >= 215683371459
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371522 >= 215683371522
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371539 >= 215683371539
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371569 >= 215683371569
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371628 >= 215683371628
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371693 >= 215683371693
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371695 >= 215683371695
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371737 >= 215683371737
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683371742 >= 215683371742
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683372272 >= 215683372272
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683372331 >= 215683372331
+[rawvideo @ 0x55a17710b640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683372531 >= 215683372531
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-7-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-7-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:04:13 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-8-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-8-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:05:16 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-9-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-9-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:06:21 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/xvfb/session.FfwLcGcC/run-10-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xvfb/session.FfwLcGcC/run-10-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:07:24 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399267 >= 215683399267
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399283 >= 215683399283
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399285 >= 215683399285
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399291 >= 215683399291
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399303 >= 215683399303
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399307 >= 215683399307
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399317 >= 215683399317
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399325 >= 215683399325
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399332 >= 215683399332
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399334 >= 215683399334
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399341 >= 215683399341
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399354 >= 215683399354
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399359 >= 215683399359
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399379 >= 215683399379
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399381 >= 215683399381
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399407 >= 215683399407
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399409 >= 215683399409
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399452 >= 215683399452
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399454 >= 215683399454
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399456 >= 215683399456
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399458 >= 215683399458
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399460 >= 215683399460
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399484 >= 215683399484
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399488 >= 215683399488
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399491 >= 215683399491
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399494 >= 215683399494
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399496 >= 215683399496
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399502 >= 215683399502
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399507 >= 215683399507
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399512 >= 215683399512
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399519 >= 215683399519
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399525 >= 215683399525
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399530 >= 215683399530
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399636 >= 215683399636
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399774 >= 215683399774
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683399897 >= 215683399897
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400367 >= 215683400367
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400505 >= 215683400505
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400723 >= 215683400723
+[rawvideo @ 0x55e416817640] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 215683400796 >= 215683400796
+19:08:28 [DONE] Measurements and controls: /work/out/latency/xvfb
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/selftest-candidate-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/selftest-candidate-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:08:29 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/selftest-gtk-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/selftest-gtk-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:09:29 [APP] start: /work/bin/gtk-0.22.1/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+BASELINE_UNAVAILABLE: Ctrl+comma did not open preferences
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/run-1-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/run-1-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:09:54 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/run-2-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/run-2-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:10:55 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/run-3-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/run-3-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:11:57 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/run-4-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/run-4-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:12:59 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/sway/session.pC9DYnx8/run-5-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/sway/session.pC9DYnx8/run-5-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+19:14:00 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+[
+  {
+    "success": true
+  }
+]
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+19:15:02 [DONE] Measurements and controls: /work/out/latency/sway

@@ -1,0 +1,2 @@
+    Scanning Cargo.lock for vulnerabilities (915 crate dependencies)
+warning: 14 allowed warnings found

@@ -1,0 +1,31 @@
+16:48:58 [SETUP] backend=niri app=/work/bin/candidate/v2ray-rs
+16:48:58 [CASE] language=english
+16:48:58 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:49:02 [PASS] english: Ctrl+, opens preferences (delta=84071)
+16:49:04 [PASS] english: Escape closes preferences (delta=84071)
+16:49:04 [PASS] english: Escape returns to baseline (delta=0)
+16:49:04 [PASS] english: Ctrl+Q exits (rc=0)
+16:49:04 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:49:08 [KEY] shift+Tab (english): delta=77 crop=n/a reached=1
+16:49:08 [PASS] english: Shift+Tab reaches connect button (delta=77)
+16:49:08 [NOTE] english: wayland rung detects the toggle by frame signature only
+16:49:10 [PASS] english: Space toggles connect (delta=5854)
+16:49:14 [PASS] english: Enter toggles again (delta=8699)
+16:49:14 [PASS] english: connection returns to initial state (delta=3420)
+16:49:14 [PASS] english: app alive after keyboard sequence
+16:49:14 [CASE] language=russian
+16:49:14 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:49:18 [PASS] russian: Ctrl+, opens preferences (delta=85135)
+16:49:20 [PASS] russian: Escape closes preferences (delta=85135)
+16:49:20 [PASS] russian: Escape returns to baseline (delta=0)
+16:49:21 [PASS] russian: Ctrl+Q exits (rc=0)
+16:49:21 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:49:24 [KEY] shift+Tab (russian): delta=94 crop=n/a reached=1
+16:49:24 [PASS] russian: Shift+Tab reaches connect button (delta=94)
+16:49:24 [NOTE] russian: wayland rung detects the toggle by frame signature only
+16:49:27 [PASS] russian: Space toggles connect (delta=6340)
+16:49:30 [PASS] russian: Enter toggles again (delta=9179)
+16:49:30 [PASS] russian: connection returns to initial state (delta=3419)
+16:49:30 [PASS] russian: app alive after keyboard sequence
+16:49:31 [DONE] keyboard: all checks passed
+16:49:31 [DONE] frames and logs in /work/out/keyboard

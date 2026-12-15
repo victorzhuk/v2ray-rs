@@ -1,0 +1,23 @@
+15:50:51.695114 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+15:51:06.277139 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}
+16:10:24.653959 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+16:10:24.692639 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+16:10:29.741392 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+16:10:30.486383 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+16:10:31.235498 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+16:10:31.969846 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+16:10:34.682274 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}
+16:12:02.140785 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+16:12:02.179336 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+16:12:07.300879 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+16:12:08.043412 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+16:12:08.782447 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+16:12:09.522855 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+16:12:12.237164 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}
+16:51:15.531680 - SPEECH OUTPUT: 'Screen reader on.'{'established': 'False'}
+16:51:15.568119 - SPEECH OUTPUT: 'V2Ray Manager'{'established': 'False', 'voice-type': 'default'}
+16:51:20.680977 - SPEECH OUTPUT: 'Switch Theme button'{'established': 'False', 'voice-type': 'system'}
+16:51:21.421036 - SPEECH OUTPUT: 'View Generated Config button'{'established': 'False', 'voice-type': 'system'}
+16:51:22.163689 - SPEECH OUTPUT: 'Preferences button'{'established': 'False', 'voice-type': 'system'}
+16:51:22.904498 - SPEECH OUTPUT: 'Subscriptions (100) button'{'established': 'False', 'voice-type': 'system'}
+16:51:25.615812 - SPEECH OUTPUT: 'Screen reader off.'{'established': 'False'}

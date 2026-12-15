@@ -1,0 +1,27 @@
+17:04:23 [SETUP] backend=sway app=/work/bin/candidate/v2ray-rs
+17:04:23 [APP] start: /work/bin/candidate/v2ray-rs --profile development --install-icons
+17:04:24 [PASS] SNI item registered with the watcher
+17:04:24 [PASS] initial: one window (count=1)
+17:04:25 [PASS] before-tray: hidden, process alive
+17:04:25 [PASS] tray-activate: one window, pid stable (count=1 pid=62)
+17:04:26 [PASS] tray-activate: frame nonblank
+17:04:27 [PASS] before-dbus: hidden, process alive
+17:04:27 [PASS] dbus-activate: one window, pid stable (count=1 pid=62)
+17:04:27 [PASS] dbus-activate: frame nonblank
+17:04:28 [PASS] before-menu: hidden, process alive
+17:04:28 [PASS] menu layout carries Open Main Window
+17:04:29 [PASS] menu-event: one window, pid stable (count=1 pid=62)
+17:04:29 [PASS] menu-event: frame nonblank
+17:04:40 [PASS] 10 close and restore cycles at one window (10/10)
+17:04:41 [PASS] triple Activate opens one window (count=1)
+17:04:42 [PASS] before-hostlost: hidden, process alive
+17:04:43 [PASS] watcher gone after exit command
+17:04:43 [PASS] hostlost-present: one window, pid stable (count=1 pid=62)
+17:04:43 [PASS] hostlost-present: frame nonblank
+17:04:45 [PASS] watcher-return: one window, pid stable (count=1 pid=62)
+17:04:45 [PASS] watcher-return: frame nonblank
+17:04:45 [PASS] watcher saw the item re-register
+17:04:45 [APP] start: /work/bin/candidate/v2ray-rs --profile development --install-icons
+17:04:46 [PASS] nohost: close exits the app
+17:04:46 [DONE] tray-restore: all checks passed
+17:04:46 [DONE] frames and logs in /work/out/tray-restore

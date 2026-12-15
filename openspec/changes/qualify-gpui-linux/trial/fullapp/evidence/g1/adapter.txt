@@ -1,0 +1,1 @@
+deviceName         = AMD Ryzen 9 9950X 16-Core Processor (RADV RAPHAEL_MENDOCINO)

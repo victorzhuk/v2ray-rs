@@ -1,0 +1,33 @@
+16:48:14 [SETUP] backend=xvfb app=/work/bin/candidate/v2ray-rs
+16:48:14 [CASE] language=english
+16:48:14 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:17 [PASS] english: Ctrl+, opens preferences (delta=66751)
+16:48:18 [PASS] english: Escape closes preferences (delta=66751)
+16:48:18 [PASS] english: Escape returns to baseline (delta=0)
+16:48:18 [PASS] english: Ctrl+Q exits (rc=0)
+16:48:18 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:20 [KEY] shift+Tab (english): delta=102 crop=102 reached=1
+16:48:20 [PASS] english: Shift+Tab reaches connect button (crop delta=102)
+16:48:22 [PASS] english: Space toggles connect (delta=7758)
+16:48:22 [PASS] english: connect button label changed after Space (crop delta=2202)
+16:48:25 [PASS] english: Enter toggles again (delta=11508)
+16:48:25 [PASS] english: connection returns to initial state (delta=4513)
+16:48:25 [PASS] english: connect button label restored after Enter (crop delta=2202)
+16:48:25 [PASS] english: app alive after keyboard sequence
+16:48:25 [CASE] language=russian
+16:48:25 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:27 [PASS] russian: Ctrl+, opens preferences (delta=68025)
+16:48:29 [PASS] russian: Escape closes preferences (delta=68025)
+16:48:29 [PASS] russian: Escape returns to baseline (delta=0)
+16:48:29 [PASS] russian: Ctrl+Q exits (rc=0)
+16:48:29 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:31 [KEY] shift+Tab (russian): delta=125 crop=125 reached=1
+16:48:31 [PASS] russian: Shift+Tab reaches connect button (crop delta=125)
+16:48:33 [PASS] russian: Space toggles connect (delta=8410)
+16:48:33 [PASS] russian: connect button label changed after Space (crop delta=2787)
+16:48:35 [PASS] russian: Enter toggles again (delta=12163)
+16:48:36 [PASS] russian: connection returns to initial state (delta=4516)
+16:48:36 [PASS] russian: connect button label restored after Enter (crop delta=2787)
+16:48:36 [PASS] russian: app alive after keyboard sequence
+16:48:36 [DONE] keyboard: all checks passed
+16:48:36 [DONE] frames and logs in /work/out/keyboard

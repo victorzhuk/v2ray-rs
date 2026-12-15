@@ -1,0 +1,6 @@
+16:47:53 [SETUP] G2 hardware X11 via xwayland-satellite, app=/work/bin/candidate/v2ray-rs
+16:47:53 [PASS] GLX adapter recorded (AMD Ryzen 9 9950X 16-Core Processor (radeonsi, raphael_mendocino, ACO, DRM 3.64, 7.3.8-1-cachyos))
+16:47:53 [PASS] adapter is not llvmpipe
+16:47:53 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:47:56 [PASS] Ctrl+, changes >= 10000 pixels (delta=66586)
+16:47:56 [DONE] g2: all checks passed

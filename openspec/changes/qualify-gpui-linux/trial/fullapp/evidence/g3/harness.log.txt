@@ -1,0 +1,6 @@
+16:47:57 [SETUP] G3 software X11 (Xvfb, LIBGL_ALWAYS_SOFTWARE=1)
+16:47:57 [PASS] GLX adapter recorded (llvmpipe (LLVM 23.1.5, 256 bits))
+16:47:57 [PASS] adapter llvmpipe recorded as expected
+16:47:57 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:00 [PASS] Ctrl+, changes >= 10000 pixels (delta=66645)
+16:48:00 [DONE] g3: all checks passed

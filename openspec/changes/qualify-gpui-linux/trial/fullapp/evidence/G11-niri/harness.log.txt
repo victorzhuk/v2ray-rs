@@ -1,0 +1,19 @@
+16:55:09 [SETUP] backend=niri scenario=theme app=/work/bin/candidate/v2ray-rs
+fixture: wrote /work/run/theme-niri/theme-light/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-niri/theme-light/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=light)
+16:55:10 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=56 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+fixture: wrote /work/run/theme-niri/theme-dark/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-niri/theme-dark/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=dark)
+16:55:15 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/theme-niri/theme-system/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-niri/theme-system/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:55:19 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:24 [PASS] light and dark frames differ (ae=1613930)
+16:55:24 [PASS] light and system frames differ (ae=1613900)
+16:55:24 [PASS] dark and system frames differ (ae=154)
+16:55:24 [PASS] system follows fake color-scheme=1 into the dark theme (ae vs dark=154)
+16:55:24 [PASS] system with dark scheme is not light (ae vs light=1613900)
+fixture: wrote /work/run/theme-niri/theme-system-live/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-niri/theme-system-live/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:55:25 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:32 [OBSERVE] live color-scheme flip re-renders (ae=1613960)
+16:55:32 [DONE] theme: all checks passed
+16:55:32 [DONE] frames and logs in /work/out/portal-niri and /work/out/theme-niri

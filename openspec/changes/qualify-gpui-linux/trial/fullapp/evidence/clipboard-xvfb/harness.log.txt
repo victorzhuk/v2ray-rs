@@ -1,0 +1,8 @@
+17:01:47 [NOTE] app stdout still streams to /work/out/ime-xvfb/app-ime.log
+17:01:48 [PASS] field cleared
+17:01:48 [PASS] clipboard seeded
+17:01:49 [PASS] paste equals source (text='qual-source-42')
+17:01:51 [PASS] copy equals field content (clip='qual-source-42' text='qual-source-42')
+17:01:51 [PASS] copy replaced the sentinel on the clipboard
+17:01:51 [DONE] clipboard: all checks passed
+17:01:51 [DONE] ime artifacts in /work/out/ime-xvfb, clipboard in /work/out/clipboard-xvfb

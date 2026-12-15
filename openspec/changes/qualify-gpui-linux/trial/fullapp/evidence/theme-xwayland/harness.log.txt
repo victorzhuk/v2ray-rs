@@ -1,0 +1,12 @@
+16:54:49 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:54:54 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:54:58 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:01 [PASS] light and dark frames differ (ae=780250)
+16:55:01 [PASS] light and system frames differ (ae=780199)
+16:55:01 [PASS] dark and system frames differ (ae=205)
+16:55:01 [PASS] system follows fake color-scheme=1 into the dark theme (ae vs dark=205)
+16:55:02 [PASS] system with dark scheme is not light (ae vs light=780199)
+16:55:02 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:09 [OBSERVE] live color-scheme flip re-renders (ae=780288)
+16:55:09 [DONE] theme: all checks passed
+16:55:09 [DONE] frames and logs in /work/out/portal-xwayland and /work/out/theme-xwayland

@@ -1,0 +1,71 @@
+{
+  "backend": "sway",
+  "status": "pass",
+  "candidate": {
+    "runs": 5,
+    "median_p95_ms": 44.103852,
+    "lost": 0,
+    "late": 6,
+    "tool_p95_ms": 60.293865,
+    "capture_interval": [
+      {
+        "p50_ms": 16.041276,
+        "p95_ms": 16.775129
+      },
+      {
+        "p50_ms": 16.034049,
+        "p95_ms": 16.732046
+      },
+      {
+        "p50_ms": 16.027116,
+        "p95_ms": 16.801632
+      },
+      {
+        "p50_ms": 16.042643,
+        "p95_ms": 16.782104
+      },
+      {
+        "p50_ms": 16.043052,
+        "p95_ms": 16.755973
+      }
+    ],
+    "load_lines_per_s": [
+      240.00565928254014,
+      240.0023530918078,
+      239.9991643497593,
+      239.99068755747209,
+      239.9997215005034
+    ]
+  },
+  "gtk": {
+    "runs": 0,
+    "median_p95_ms": null,
+    "lost": 0,
+    "late": 0,
+    "tool_p95_ms": null,
+    "capture_interval": [],
+    "load_lines_per_s": []
+  },
+  "compared_steps": [],
+  "candidate_only_steps": [
+    "prefs-open",
+    "toggle",
+    "cancel",
+    "retry-open",
+    "retry-close"
+  ],
+  "steps_excluded": {
+    "candidate": [],
+    "gtk": [
+      "prefs-open",
+      "toggle",
+      "cancel",
+      "retry-open",
+      "retry-close"
+    ]
+  },
+  "selftest": {
+    "candidate": "pass",
+    "gtk": "baseline_unavailable"
+  }
+}

@@ -1,0 +1,19 @@
+16:55:33 [SETUP] backend=sway scenario=theme app=/work/bin/candidate/v2ray-rs
+fixture: wrote /work/run/theme-sway/theme-light/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-sway/theme-light/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=light)
+16:55:34 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=85 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+fixture: wrote /work/run/theme-sway/theme-dark/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-sway/theme-dark/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=dark)
+16:55:38 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/theme-sway/theme-system/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-sway/theme-system/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:55:42 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:46 [PASS] light and dark frames differ (ae=780254)
+16:55:46 [PASS] light and system frames differ (ae=780203)
+16:55:46 [PASS] dark and system frames differ (ae=205)
+16:55:46 [PASS] system follows fake color-scheme=1 into the dark theme (ae vs dark=205)
+16:55:46 [PASS] system with dark scheme is not light (ae vs light=780203)
+fixture: wrote /work/run/theme-sway/theme-system-live/home/config/v2ray-rs-dev/settings.toml and /work/run/theme-sway/theme-system-live/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:55:47 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:54 [OBSERVE] live color-scheme flip re-renders (ae=780292)
+16:55:54 [DONE] theme: all checks passed
+16:55:54 [DONE] frames and logs in /work/out/portal-sway and /work/out/theme-sway

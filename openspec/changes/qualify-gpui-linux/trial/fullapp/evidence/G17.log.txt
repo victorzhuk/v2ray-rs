@@ -1,0 +1,15 @@
+[g17] G17 dependency control set; repo=/home/zhuk/Projects/own/v2ray-rs out=/home/zhuk/.cache/omp/scratch/v2ray-rs-ship-retire/out/deps
+[g17] HEAD=331677e3ca51e93c90fd39a506eab9f3d4be2ad8, dirty=6 entries
+[g17] PASS: cargo metadata --locked --format-version 1
+[g17] PASS: cargo tree --locked -e features -i gpui-kit
+[g17] cargo audit exit=0; summary lines in cargo-audit-summary.txt
+[g17] PASS: cargo audit --file Cargo.lock run (exit=0)
+[g17] PASS: clean cargo build --release --locked (run 1)
+[g17] run 1 digest b96e76cf01014f23...
+[g17] PASS: run 1 binary starts (--help exit 0; build-1.start-rc)
+[g17] PASS: clean cargo build --release --locked (run 2)
+[g17] run 2 digest 94ee7a89ac0359a2...
+[g17] PASS: run 2 binary starts (--help exit 0; build-2.start-rc)
+[g17] PASS: crate table, renames, controls, stats written
+[g17] summary at /home/zhuk/.cache/omp/scratch/v2ray-rs-ship-retire/out/deps/summary.json and deps-summary.md
+[g17] DONE: G17 all checks passed

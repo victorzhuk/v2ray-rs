@@ -1,0 +1,10 @@
+{
+  "crates": 882,
+  "direct": 39,
+  "registry": 873,
+  "workspace_members": 9,
+  "renamed_edges": 245,
+  "duplicate_version_groups": 94,
+  "missing_license": 9,
+  "non_registry_source": 0
+}

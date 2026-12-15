@@ -1,0 +1,147 @@
+16:48:36 [SETUP] backend=xwayland app=/work/bin/candidate/v2ray-rs
+16:48:36 [CASE] language=english
+fixture: wrote /work/run/keyboard/kb-english/home/config/v2ray-rs-dev/settings.toml and /work/run/keyboard/kb-english/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+16:48:37 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.3' (uid=1000 pid=90 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+fuse: device /dev/fuse not found. Kernel module not loaded?
+error: fuse init failed: Can't mount path /home/qual/.cache/doc
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.188: Document portal fuse mount point unknown: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name :1.6 was not provided by any .service files
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.188: Choosing gtk.portal for org.freedesktop.impl.portal.Lockdown as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:160): Gtk-WARNING **: 16:48:37.195: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.195: Choosing gtk.portal for org.freedesktop.impl.portal.Access as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:163): Gtk-WARNING **: 16:48:37.201: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.204: Failed to create RealtimeKit proxy: Could not connect: No such file or directory
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.204: Choosing gtk.portal for org.freedesktop.impl.portal.Settings as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:168): Gtk-WARNING **: 16:48:37.210: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.211: Failed to create settings proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.211: Not providing Settings portal: No working backend
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.211: Choosing gtk.portal for org.freedesktop.impl.portal.FileChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:179): Gtk-WARNING **: 16:48:37.218: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.219: Failed to create file chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.219: Choosing gtk.portal for org.freedesktop.impl.portal.AppChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:183): Gtk-WARNING **: 16:48:37.224: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.225: Failed to create app chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.225: Choosing gtk.portal for org.freedesktop.impl.portal.Print as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:186): Gtk-WARNING **: 16:48:37.230: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.231: Failed to create print proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.231: Choosing gtk.portal for org.freedesktop.impl.portal.Notification as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:191): Gtk-WARNING **: 16:48:37.237: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.238: Failed to create notification proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.238: Choosing gtk.portal for org.freedesktop.impl.portal.Inhibit as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=90 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+
+(xdg-desktop-portal-gtk:194): Gtk-WARNING **: 16:48:37.243: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.243: Failed to create inhibit proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.243: The location portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.243: The camera portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.243: Choosing gtk.portal for org.freedesktop.impl.portal.Account as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:213): Gtk-WARNING **: 16:48:37.251: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.252: Failed to create account proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.252: Choosing gtk.portal for org.freedesktop.impl.portal.Email as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:216): Gtk-WARNING **: 16:48:37.258: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.259: Failed to create email proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.259: Choosing gtk.portal for org.freedesktop.impl.portal.DynamicLauncher as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=141 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:219): Gtk-WARNING **: 16:48:37.265: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:141): xdg-desktop-portal-WARNING **: 16:48:37.266: Failed to create dynamic_launcher proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Desktop'
+16:48:39 [PASS] english: Ctrl+, opens preferences (delta=66695)
+16:48:40 [PASS] english: Escape closes preferences (delta=66695)
+16:48:40 [PASS] english: Escape returns to baseline (delta=0)
+16:48:40 [PASS] english: Ctrl+Q exits (rc=0)
+16:48:40 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+16:48:42 [KEY] shift+Tab (english): delta=102 crop=53 reached=1
+16:48:42 [PASS] english: Shift+Tab reaches connect button (crop delta=53)
+16:48:44 [PASS] english: Space toggles connect (delta=7777)
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+16:48:44 [PASS] english: connect button label changed after Space (crop delta=1224)
+16:48:47 [PASS] english: Enter toggles again (delta=10735)
+16:48:47 [PASS] english: connection returns to initial state (delta=3708)
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+16:48:47 [PASS] english: connect button label restored after Enter (crop delta=1224)
+16:48:47 [PASS] english: app alive after keyboard sequence
+16:48:47 [CASE] language=russian
+fixture: wrote /work/run/keyboard/kb-russian/home/config/v2ray-rs-dev/settings.toml and /work/run/keyboard/kb-russian/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=russian, appearance=system)
+16:48:47 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:48:49 [PASS] russian: Ctrl+, opens preferences (delta=68023)
+16:48:50 [PASS] russian: Escape closes preferences (delta=68023)
+16:48:50 [PASS] russian: Escape returns to baseline (delta=0)
+16:48:50 [PASS] russian: Ctrl+Q exits (rc=0)
+16:48:50 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+16:48:52 [KEY] shift+Tab (russian): delta=125 crop=64 reached=1
+16:48:52 [PASS] russian: Shift+Tab reaches connect button (crop delta=64)
+16:48:54 [PASS] russian: Space toggles connect (delta=8440)
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+16:48:54 [PASS] russian: connect button label changed after Space (crop delta=1552)
+16:48:57 [PASS] russian: Enter toggles again (delta=11416)
+16:48:57 [PASS] russian: connection returns to initial state (delta=3726)
+WARNING: The convert command is deprecated in IMv7, use "magick" instead of "convert" or "magick convert"
+16:48:57 [PASS] russian: connect button label restored after Enter (crop delta=1552)
+16:48:57 [PASS] russian: app alive after keyboard sequence
+16:48:57 [DONE] keyboard: all checks passed
+16:48:57 [DONE] frames and logs in /work/out/keyboard

@@ -1,0 +1,2 @@
+17:01:57 [SETUP] backend=niri scenario=clipboard app=/work/bin/candidate/v2ray-rs
+17:01:58 [APP] start: /work/bin/candidate/v2ray-rs --profile development

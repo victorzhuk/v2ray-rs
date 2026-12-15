@@ -1,0 +1,18 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "access": "/work/out/latency/niri/xray-access.log"
+  },
+  "inbounds": [
+    {
+      "port": 10808,
+      "listen": "127.0.0.1",
+      "protocol": "socks"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom"
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+Orca version 51.2 (rev 41ae4a543), AT-SPI2 version: 2.62.2

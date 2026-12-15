@@ -1,0 +1,10 @@
+{
+  "backend": "xvfb",
+  "gating": false,
+  "absolute": false,
+  "zero_lost": true,
+  "relative": "pass",
+  "budget": "fail",
+  "gate": "recorded",
+  "reason": null
+}

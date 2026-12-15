@@ -1,0 +1,12 @@
+16:55:10 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:15 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:19 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:24 [PASS] light and dark frames differ (ae=1613930)
+16:55:24 [PASS] light and system frames differ (ae=1613900)
+16:55:24 [PASS] dark and system frames differ (ae=154)
+16:55:24 [PASS] system follows fake color-scheme=1 into the dark theme (ae vs dark=154)
+16:55:24 [PASS] system with dark scheme is not light (ae vs light=1613900)
+16:55:25 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:55:32 [OBSERVE] live color-scheme flip re-renders (ae=1613960)
+16:55:32 [DONE] theme: all checks passed
+16:55:32 [DONE] frames and logs in /work/out/portal-niri and /work/out/theme-niri

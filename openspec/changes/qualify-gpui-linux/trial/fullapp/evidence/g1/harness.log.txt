@@ -1,0 +1,8 @@
+16:47:48 [SETUP] G1 native wayland hardware 1x/1.25, app=/work/bin/candidate/v2ray-rs
+16:47:48 [PASS] GPU adapter recorded from vulkaninfo --summary
+16:47:48 [PASS] outputs at scale 1.0 (HDMI-A-2) and 1.25 (DP-4) present
+16:47:48 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+16:47:49 [PASS] window id resolved (405)
+16:47:52 [PASS] window moved between outputs via niri msg, window frames captured on both
+16:47:52 [PASS] pixel size ratio 1.25 within 1 px (1x=1698x1376 1.25x=2123x1720)
+16:47:52 [DONE] g1: all checks passed
