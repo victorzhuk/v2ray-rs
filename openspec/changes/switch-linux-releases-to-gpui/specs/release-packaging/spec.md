@@ -52,16 +52,4 @@ The first GPUI release SHALL retain a verified, versioned GTK rollback target. R
 - **THEN** settings, subscriptions, manual nodes and routing rules SHALL reflect the intended edits and preserve untouched entries and stable IDs
 - **AND** incompatible profile stamps, data loss or residual session ownership SHALL block promotion
 
-### Requirement: Frontend retirement follows a successful release
-
-The project SHALL retain the GTK build option until the first published GPUI release reaches the next release candidate review with passing package and rollback checks and no unresolved blocking regressions. On success it SHALL retire the GTK implementation and temporary renderer selectors while preserving versioned rollback artifacts.
-
-#### Scenario: A blocking regression remains
-
-- **WHEN** the review identifies a launch, accessibility, data integrity, session cleanup or packaging failure that blocks a supported workflow
-- **THEN** retirement SHALL stop and the documented rollback path SHALL remain available
-
-#### Scenario: Retirement completes
-
-- **WHEN** the observation period passes and the temporary options are removed
-- **THEN** the default and all-features builds SHALL pass the same release checks without GTK build tools or a frontend selection flag
+Frontend retirement after the first published GPUI release is specified in the separate `retire-gpui-frontend` change.

@@ -11,7 +11,7 @@
 ## 2. Prove compatibility and rollback
 
 - [x] 2.1 Add mandatory X11 and native Wayland package tests on Debian 13 for the tarball and Ubuntu 24.04 for the AppImage. Verify CLI output, interactive frames, translated Preferences and clean SIGTERM exit. Prove a missing renderer or display fails the job. *(Verified on `d58a061` via CI run `49156550187`: both `GPUI candidate tarball smoke` on GTK-free `debian:trixie` (58s) and `GPUI candidate AppImage smoke` on GTK-free `ubuntu:24.04` (46s) passed `--help`, fail-closed missing-display, X11 + native Wayland rendered frames with `Ctrl+,` Russian Preferences delta, and clean `SIGTERM` exit 0.)*
-- [ ] 2.2 Repeat the qualification matrix on the full application, including real hardware, tray restore, keyboard and screen reader access and performance budgets. Attach results to the tested revision and artifact hashes. *([Full application results](../qualify-gpui-linux/qualification.md#full-application-on-wayland-2026-12-14): AMD Wayland launch, missing-display rejection, AT-SPI registration, startup, RSS and window-open idle CPU passed. Tray activation did not restore a window. Keyboard, input-to-frame latency, tray-only idle CPU and end-to-end screen reader use remain unverified.)*
+- [ ] 2.2 Repeat the qualification matrix on the full application, including real hardware, tray restore, keyboard and screen reader access and performance budgets. Attach results to the tested revision and artifact hashes. *(Final attempt on revision `331677e3ca`, candidate `fccb1a02e34c`: G1-G14 and G17 passed; G15 hard FAIL, Xwayland median p95 69.953 ms > 50 ms budget; G16/G18 not run after the stop. See [full application qualification](../qualify-gpui-linux/qualification.md#final-qualification-2026-12-15).)*
 - [x] 2.3 Automate the sequential GTK to GPUI to GTK fixture rehearsal. Verify saved edits, untouched values, stable IDs, profile compatibility and released locks. Confirm a deliberately incompatible fixture blocks promotion.
 
 ## 3. Promote together
@@ -20,10 +20,5 @@
 - [ ] 3.2 Gate publication on the tagged revision's package checks and existing CI, including audit, backend, routing and installer tests. Run a non-publishing rehearsal and verify a failed check prevents release and AUR jobs.
   - Initial manual rehearsal `49341985937` on `6bbba79` failed Clippy dependency installation and Debian tarball X11 smoke. Release and AUR jobs were skipped.
   - Manual rehearsal `49348703298` on `9a8ffb3` passed quality, static helpers, tarball, AppImage, Debian and Ubuntu X11 + Wayland smoke, and both Arch package installs. Push CI `49348702000` passed on the same revision. Release and AUR jobs were skipped on the branch dispatch.
-  - Qualification of the tagged revision and proof that a failed tag gate blocks release and AUR jobs remain open.
+  - Tag run pending: the owner pushes `v0.23.0`; record run id and digests, then close 3.2 and 3.3.
 - [ ] 3.3 Record the first published GPUI version and digests through the normal release process. Verify the installed command, desktop launcher and upgrade path from the previous package. Document any regressions and the rollback decision.
-
-## 4. Retire the temporary frontend choice
-
-- [ ] 4.1 At the next release candidate review, repeat package and rollback checks and record the blocking issue count. Defer retirement on failure and exercise the rollback runbook.
-- [ ] 4.2 After a passing review, remove GTK views, Relm4, obsolete GResource build steps and both frontend flags. Refresh the lockfile and remove obsolete CI and documentation paths. Verify default and all-features builds without GTK tooling, repeat the package matrix and retest historical installer selection.

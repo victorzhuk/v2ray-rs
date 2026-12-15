@@ -9,7 +9,7 @@ Passing the GPUI workflow tests still leaves a distribution risk. The tarball in
 - Start stage 5 of 5 only after `port-gpui-workflows` passes. Build unpublished GPUI packages, repeat Linux qualification on the full application and rehearse a downgrade to the last verified GTK release.
 - **BREAKING** Replace the GTK runtime requirements with measured GPUI requirements for new releases. Retain the installed command, desktop identity, profile formats, helper boundaries and existing Linux compatibility targets.
 - Switch Cargo defaults and all release channels together after the rehearsal. Require the exact release artifacts to pass display, shutdown and installer checks before publication.
-- **BREAKING** Retire the temporary frontend features and GTK implementation after a successful release observation window. Keep versioned GTK artifacts available for rollback.
+- Retire the temporary frontend features and GTK implementation in the separate `retire-gpui-frontend` change after the first published GPUI release passes the package and rollback checks. Keep versioned GTK artifacts available for rollback.
 
 ## Capabilities
 
@@ -19,7 +19,7 @@ None.
 
 ### Modified Capabilities
 
-- `release-packaging` gains Linux runtime, artifact qualification, rollback and frontend retirement requirements.
+- `release-packaging` gains Linux runtime, artifact qualification and rollback requirements. Frontend retirement moves to `retire-gpui-frontend`.
 
 ## Impact
 

@@ -4,14 +4,15 @@
 
 | Requirement | Verdict | Reason |
 | --- | --- | --- |
-| Reproducible renderer qualification | Overridden (Hold) | Owner accepted Rust `1.100.1` floor and published `gpui-kit = "=0.13.0"` (`gpui-pre 0.3.16` family) with `component`, `assets`, `wayland`, `x11`. |
-| Real Linux desktop compatibility | Hold (open pre-release) | No complete native Wayland and hardware X11 matrix, Orca and IME verification, or tray and renderer recovery proof yet. |
-| Comparable evidence | Hold (open pre-release) | No five-run hardware comparison with the faster GTK baseline or ten matched launches per build. No speedup established. |
+| Reproducible renderer qualification | Hold (G15 fail) | Tested revision `331677e3ca`; G17 and the full application matrix ran with recorded evidence. G15 hardware Xwayland latency failed the predeclared 50 ms p95 budget. |
+| Real Linux desktop compatibility | Hold | G1-G14 and G17 passed on the tested revision. G15 failed on hardware Xwayland, niri latency was unmeasured, and G16/G18 were not run after the G15 stop. |
+| Comparable evidence | Fail | Median hardware Xwayland p95 was 69.95 ms against a 50 ms limit; the candidate was faster than GTK but missed the absolute budget. |
 
-**Current qualification attempt (2026-12-15): Hold.** Full application gates ran
-on commit `8f77501`; G15 input-to-frame latency failed the predeclared criteria,
-G13/G14 network-loss coverage was unmeasured, and G18 CI green status was
-unmeasured. See [Full qualification attempt](#full-qualification-attempt-2026-12-15).
+**Final qualification attempt (2026-12-15): FAIL.** Full application gates ran
+on revision `331677e3ca` with candidate `fccb1a02e34c`; G1-G14 and G17 passed,
+G15 failed the predeclared absolute hardware Xwayland p95 budget, and G16/G18
+were not run after the stop condition. See
+[Final qualification (2026-12-15)](#final-qualification-2026-12-15).
 
 ## Fixed inputs and method
 
@@ -156,6 +157,8 @@ Full qualification remains open: restore from the tray, keyboard shortcuts,
 input-to-frame latency, tray-only idle CPU, and actual screen reader use.
 This run also does not cover hardware X11 or the NVIDIA GPU.
 
+*Superseded by the final qualification attempt on revision `331677e3ca` below.*
+
 ## Isolation
 
 The workspace audit and candidate Clippy failures recorded for the original baseline were addressed separately in `38edbb8` and `f09e961`. Neither fix changes the accepted compiler floor. Check each of the three rows against the [requirements](specs/linux-renderer-compatibility/spec.md) before starting the [GPUI shell](design.md#migration-plan). Missing measurements alone would keep this decision on hold.
@@ -229,3 +232,130 @@ digests (G17), and unverified CI green status for the local candidate (G18)
 keep renderer qualification open. Do not start the release/retirement steps
 before the project owner accepts a revised predeclared budget or the candidate
 demonstrates the required latency, coverage, reproducibility and CI evidence.
+
+## Final qualification (2026-12-15)
+
+Tested revision `331677e3ca51e93c90fd39a506eab9f3d4be2ad8` on CachyOS
+7.3.8-1 x86_64, AMD Ryzen 9 9950X with Radeon graphics. Candidate binary
+SHA-256 `fccb1a02e34c8f2c5318ffad6f639436e233de5e758781bcd328ca5e7f3cf0c1`;
+GTK 0.22.1 rollback binary SHA-256
+`3cc77a6e76b2b29ee546d953059105df9a00f8f53fd7629828ba20c1a4d772c0`.
+Harness commit `e9a970daa2`; gate evidence is under
+[trial/fullapp/evidence](trial/fullapp/evidence/). Containers ran with private
+session buses and fresh XDG directories. Host sessions used niri 26.04 native
+Wayland at scale 1.0 and 1.25, Xwayland for hardware X11, Xvfb with llvmpipe for
+software X11, and nested headless sway for software Wayland.
+
+**Predeclared latency budget.** The frozen [design budget](design.md#trial-design-and-proposed-acceptance-budgets)
+requires the median of five per-run p95 input-to-visible-update latencies to be
+at most 50 ms on both hardware backends, at least 20% faster than the best GTK
+run set, and to lose zero control actions. G15 measured a 240 access-lines/s
+feed with no synthetic keyed probe stream, a deviation from the design's
+200 lines/s plus 100 keyed probe updates/s. This deviation does not relax the
+50 ms or zero-lost criteria.
+
+| Gate | Rungs | Verdict | Evidence |
+| --- | --- | --- | --- |
+| G1 | niri 1x, 1.25x | Pass | [G1.log.txt](trial/fullapp/evidence/G1.log.txt), [g1/](trial/fullapp/evidence/g1/) |
+| G2 | Xwayland | Pass | [G2.log.txt](trial/fullapp/evidence/G2.log.txt), [g2/](trial/fullapp/evidence/g2/) |
+| G3 | Xvfb llvmpipe | Pass | [G3.log.txt](trial/fullapp/evidence/G3.log.txt), [g3/](trial/fullapp/evidence/g3/) |
+| G4 | sway | Pass | [G4.log.txt](trial/fullapp/evidence/G4.log.txt), [g4/](trial/fullapp/evidence/g4/) |
+| G5 | failure paths | Pass | [G5.log.txt](trial/fullapp/evidence/G5.log.txt), [g5/](trial/fullapp/evidence/g5/) |
+| G6 | Xvfb, Xwayland, niri, sway | Pass | [G6.log.txt](trial/fullapp/evidence/G6.log.txt), [G6-xvfb/](trial/fullapp/evidence/G6-xvfb/), [G6-xwayland/](trial/fullapp/evidence/G6-xwayland/), [G6-niri/](trial/fullapp/evidence/G6-niri/), [G6-sway/](trial/fullapp/evidence/G6-sway/) |
+| G7 | Xvfb, Xwayland, niri, sway | Pass | [G7.log.txt](trial/fullapp/evidence/G7.log.txt), [a11y-xvfb/](trial/fullapp/evidence/a11y-xvfb/), [a11y-xwayland/](trial/fullapp/evidence/a11y-xwayland/), [a11y-niri/](trial/fullapp/evidence/a11y-niri/), [a11y-sway/](trial/fullapp/evidence/a11y-sway/) |
+| G8 | ime, Xvfb, Xwayland, niri, sway | Pass | [G8.log.txt](trial/fullapp/evidence/G8.log.txt), [G8-xvfb/](trial/fullapp/evidence/G8-xvfb/), [G8-xwayland/](trial/fullapp/evidence/G8-xwayland/), [G8-niri/](trial/fullapp/evidence/G8-niri/), [G8-sway/](trial/fullapp/evidence/G8-sway/) |
+| G9 | clipboard, Xvfb, Xwayland, niri, sway | Pass | [G9.log.txt](trial/fullapp/evidence/G9.log.txt), [G9-xvfb/](trial/fullapp/evidence/G9-xvfb/), [G9-xwayland/](trial/fullapp/evidence/G9-xwayland/), [G9-niri/](trial/fullapp/evidence/G9-niri/), [G9-sway/](trial/fullapp/evidence/G9-sway/) |
+| G10 | portal, Xvfb, Xwayland, niri, sway | Pass | [G10.log.txt](trial/fullapp/evidence/G10.log.txt), [portal-xvfb/](trial/fullapp/evidence/portal-xvfb/), [portal-xwayland/](trial/fullapp/evidence/portal-xwayland/), [portal-niri/](trial/fullapp/evidence/portal-niri/), [portal-sway/](trial/fullapp/evidence/portal-sway/) |
+| G11 | theme, Xvfb, Xwayland, niri, sway | Pass | [G11.log.txt](trial/fullapp/evidence/G11.log.txt), [theme-xvfb/](trial/fullapp/evidence/theme-xvfb/), [theme-xwayland/](trial/fullapp/evidence/theme-xwayland/), [theme-niri/](trial/fullapp/evidence/theme-niri/), [theme-sway/](trial/fullapp/evidence/theme-sway/) |
+| G12 | Xvfb, Xwayland, niri, sway | Pass | [G12.log.txt](trial/fullapp/evidence/G12.log.txt), [G12-xvfb/](trial/fullapp/evidence/G12-xvfb/), [G12-xwayland/](trial/fullapp/evidence/G12-xwayland/), [G12-niri/](trial/fullapp/evidence/G12-niri/), [G12-sway/](trial/fullapp/evidence/G12-sway/) |
+| G13 | lifecycle, network loss | Pass | [G13.log.txt](trial/fullapp/evidence/G13.log.txt), [lifecycle/](trial/fullapp/evidence/lifecycle/) |
+| G14 | lifecycle, SIGTERM writes | Pass | [G14.log.txt](trial/fullapp/evidence/G14.log.txt), [lifecycle/](trial/fullapp/evidence/lifecycle/) |
+| G15 | Xvfb, sway, Xwayland, niri | Fail | [G15-soft.log.txt](trial/fullapp/evidence/G15-soft.log.txt), [G15-hard.log.txt](trial/fullapp/evidence/G15-hard.log.txt), [latency/](trial/fullapp/evidence/latency/) |
+| G16 | launch, RSS, idle, size | Not run | Not run on `fccb1a02e34c`; the stale earlier log is not reused. |
+| G17 | dependency set, clean builds | Pass | [G17.log.txt](trial/fullapp/evidence/G17.log.txt), [deps/](trial/fullapp/evidence/deps/) |
+| G18 | compiler and CI | Not run | Not run after the G15 stop; no CI run exists for this revision. |
+
+### G15 latency detail
+
+Five 60 s runs per build per rung alternated candidate and GTK under the 240/s
+feed. The Xwayland controls passed: the 10 s input-free noise window produced
+zero detections (107/107 control stamps lost as expected), the sensitivity
+control detected all five steps for both builds, and the negative control lost
+the omitted action. Xvfb selftests also passed. Sway GTK selftest was
+`baseline_unavailable` because `Ctrl+comma` did not open preferences there; the
+sway candidate ran five times without a GTK comparison. Niri selftest was
+unmeasured because no visible window matched `com.github.v2ray-rs.dev` or
+`V2Ray Manager`.
+
+| Rung | Class | Candidate p95 | GTK p95 | Lost candidate / GTK | Late candidate / GTK | Verdict |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Xvfb | software, recorded | 70.157 ms | 260.560 ms | 0 / 263 | 299 / 578 | Recorded; absolute budget fails, relative pass. |
+| sway | software, recorded | 44.104 ms | not measured | 0 / 0 | 6 / 0 | Recorded; absolute budget passes, relative unmeasured. |
+| Xwayland | hardware, gating | 69.953 ms | 259.479 ms | 0 / 255 | 529 / 586 | **Fail**; absolute budget fails, zero lost passes, relative passes. |
+| niri | hardware, gating | not measured | not measured | 0 / 0 | 0 / 0 | Unmeasured at selftest; no window visible. |
+
+Xwayland check: `absolute=false` (69.953 ms > 50 ms), `zero_lost=true`,
+`relative=pass` (69.953 ms <= 0.8 x 259.479 ms), `gate=fail`. The G15 hard
+gate fails, so the verdict is **FAIL** and the qualification stops without a
+`crates/` edit.
+
+### G16, G17 and G18
+
+- **G16:** no run on `fccb1a02e34c`. The earlier attempt's launch, RSS, idle and
+  size numbers belong to the old candidate and are not reused.
+- **G17:** metadata, feature tree and `cargo audit --file Cargo.lock` exited 0
+  (915 crate dependencies, 14 allowed warnings). Two clean locked release
+  builds linked and exited 0 on `--help`; digests were
+  `b96e76cf01014f23f2f906bfbbbc83400c3fac6715eea0a9c1ed26a97f478dfd`
+  and `94ee7a89ac0359a2c18fe214115ce5168763c0a72d8efd0df4f75a13d4eb1ca2`
+  (recorded, byte identity not required). The control set has 882 crates, 39
+  direct, 873 registry, 9 workspace members, 245 renamed edges, 94
+  duplicate-version groups, 9 workspace crates without a license field, and no
+  non-registry source.
+- **G18:** no run and no CI run for `331677e3ca`; the local compiler check from
+  the earlier attempt is not claimed for this revision.
+
+### Control set and ownership cost
+
+Under `crates/ui/src/gpui_app/` there is 1 `impl Render for`
+(`ShellView`, `crates/ui/src/gpui_app/shell.rs:2678`) and 0
+`impl RenderOnce for`. Direct `gpui_component::` references are 0; imports use
+the published `gpui_kit::component` namespace. The workspace pins
+`gpui-kit = "=0.13.0"` with `gpui-pre`, `component`, `assets` and `x11`
+(`Cargo.toml:59`, `crates/ui/Cargo.toml:13`). Direct kit controls are
+`Button`, `Input`/`InputState`, `Label`, `Switch`, resizable panels,
+`ScrollableElement`, and `Theme`/`ThemeRegistry`/`ThemeMode`; the subscription
+list and dialogs are implemented in `shell.rs`.
+
+Renamed packages include `gpui` -> `gpui-pre`,
+`gpui_linux` -> `gpui-pre-linux`, `derive_refineable` ->
+`gpui-pre-derive-refineable`, `reqwest` -> `gpui-pre-reqwest`, and
+`http_client` -> `gpui-pre-http-client`. The [license table](trial/fullapp/evidence/deps/licenses.csv)
+has 40 rows; the largest are `MIT OR Apache-2.0` (401 crates), `MIT` (194),
+`Apache-2.0 OR MIT` (64), `Apache-2.0` (48), `MIT/Apache-2.0` (31),
+`Unicode-3.0` (22), `Zlib OR Apache-2.0 OR MIT` (20), `Unlicense OR MIT` (18),
+`BSD-3-Clause` (9), and `UNKNOWN` (9 workspace crates without a license field).
+
+### Limitations and retained artifacts
+
+- Hardware X11 evidence is Xwayland on the container's GLES sway with the AMD
+  render node; this host has no Xorg session. Xorg measurement is out of scope.
+- The GTK baseline is the published 0.22.1 full refresh; the keyed-label
+  variant never shipped. Sway GTK baseline was unavailable for the latency
+  comparison.
+- A locked screen or user input during a host-session rung invalidates that
+  rung. The desktop stayed idle during the host-session runs.
+- G13/G14 ran with ambient `cap_net_admin` inside the container; assertions
+  cover liveness and input response only.
+- G16 and G18 were not run after the G15 fail. Niri hardware latency was
+  unmeasured at its selftest.
+- Evidence files larger than 2 MiB were retained in disposable scratch only:
+  `deps/cargo-metadata.json`, `g1/frames/g1-empty-b.png`,
+  `a11y-niri/frames/prefs-before.png`, and
+  `a11y-niri/frames/prefs-after.png`.
+
+**Final disposition: FAIL (Hold).** Predeclared G15 hardware Xwayland p95
+criteria fail on revision `331677e3ca`. Do not push the release switch,
+archive the qualification, run the release rehearsal, or tag `v0.23.0`.
+Resolve the hardware Xwayland latency under the 50 ms budget or obtain an
+explicit project-owner budget decision before continuing.
