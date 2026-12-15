@@ -786,6 +786,9 @@ pub fn run_production_gpui() -> Result<(), String> {
     let paths_for_theme = ctx.paths.clone();
     let live_for_loop = Arc::clone(&live);
 
+    let startup_error = Arc::new(Mutex::new(None::<String>));
+    let startup_error_for_window = Arc::clone(&startup_error);
+
     gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
         .with_assets(gpui_kit::assets::Assets)
@@ -802,6 +805,10 @@ pub fn run_production_gpui() -> Result<(), String> {
                     open_main_window(state, &live_for_open, &rt_for_open, cx).await
                 {
                     log::error!("{}; giving up on the first window", failure.error);
+                    if let Ok(mut slot) = startup_error_for_window.lock() {
+                        *slot = Some(failure.error);
+                    }
+                    cx.update(|cx| cx.quit());
                     return;
                 }
                 while let Some(event) = ui_rx.recv().await {
@@ -817,6 +824,10 @@ pub fn run_production_gpui() -> Result<(), String> {
     }
     if let Some(service) = activation_service {
         rt.block_on(service.shutdown());
+    }
+
+    if let Some(error) = startup_error.lock().ok().and_then(|mut slot| slot.take()) {
+        return Err(error);
     }
 
     Ok(())
