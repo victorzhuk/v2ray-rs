@@ -2732,7 +2732,7 @@ impl Render for ShellView {
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
                     v_resizable("main-vertical-split")
                         .child(
-                            resizable_panel().size(px(460.)).child(
+                            resizable_panel().size(px(460.)).fixed().child(
                                 div()
                                     .size_full()
                                     .min_h_0()
