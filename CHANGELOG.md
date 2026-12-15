@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-14
+
 ### Added
+- Ship the GPUI desktop frontend, bundle its runtime libraries, and set the Rust 1.100 build floor.
 - Add or remove individual domains in Anti-DPI preferences. The filter matches names from either the inline list or the existing hostlist file.
 
 ### Fixed
+- Restore the GPUI window from the tray icon, application activation, and the tray menu after it was hidden.
 - Keep the window open when an earlier edit fails during quit or restart. Retry cleanup without reconnecting or starting a second shutdown.
 - Prevent a reopened Preferences dialog from overwriting an earlier save that was still in progress. A conflict restores the saved settings and prompts you to retry.
 - Request TCP keepalive after 30 idle seconds to help prevent dropped connections behind NATs and firewalls. Set the idle time in Network preferences or use zero to disable the override.
@@ -1031,7 +1035,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Makefile for build automation
 - GitHub Actions CI configuration
 - CLAUDE.md development guidelines
-[Unreleased]: https://github.com/victorzhuk/v2ray-rs/compare/v0.22.1...HEAD
+[Unreleased]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1
 [0.22.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.20.13...v0.21.0
