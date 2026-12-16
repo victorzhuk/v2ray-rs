@@ -17,8 +17,9 @@ use v2ray_rs_core::backend::{DetectedBackend, all_install_guidance, detect_all};
 use v2ray_rs_core::config::effective_dns::{EffectiveDns, effective_dns};
 use v2ray_rs_core::config::redact_json;
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, DnsProviderPreset, HostOverride, Language, ManualNode, ProxyNode,
-    RoutingRule, RoutingRuleSet, Subscription, builtin_presets,
+    AppSettings, BackendType, DnsConfig, DnsProtocol, DnsProviderPreset, DnsRule, DnsServerConfig,
+    HostOverride, Language, ManualNode, ProxyNode, RoutingRule, RoutingRuleSet, Subscription,
+    builtin_presets, validate_dns_rule_match, validate_domain_full,
 };
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_subscription::reconcile_nodes;
@@ -142,6 +143,262 @@ pub fn strip_v2raytun_import_prefix(input: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsDetourChoice {
+    Default,
+    Direct,
+    Proxy,
+}
+
+impl DnsDetourChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Direct => "Direct",
+            Self::Proxy => "Proxy",
+        }
+    }
+
+    pub fn as_stored(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Direct => Some("direct"),
+            Self::Proxy => Some("proxy"),
+        }
+    }
+}
+
+pub fn dns_detour_choice(stored: Option<&str>, backend: BackendType) -> DnsDetourChoice {
+    match stored {
+        Some("direct") => DnsDetourChoice::Direct,
+        Some("proxy") => DnsDetourChoice::Proxy,
+        None if matches!(backend, BackendType::SingBox) => DnsDetourChoice::Direct,
+        _ => DnsDetourChoice::Default,
+    }
+}
+
+pub fn dns_detour_note(backend: BackendType) -> Option<&'static str> {
+    match backend {
+        BackendType::SingBox => Some(
+            "Both detours work: 'proxy' sends DNS through the proxy, 'direct' dials it directly",
+        ),
+        BackendType::Xray => {
+            Some("Only 'direct' has an effect, and only while TUN is enabled; 'proxy' does nothing")
+        }
+        BackendType::V2ray => None,
+    }
+}
+
+pub fn dns_strategy_family_note(backend: BackendType) -> Option<&'static str> {
+    match backend {
+        BackendType::Xray | BackendType::V2ray => Some(
+            "Prefer IPv4 and Prefer IPv6 query only the preferred address family on this backend",
+        ),
+        BackendType::SingBox => None,
+    }
+}
+
+pub fn parse_dns_port(input: &str) -> Result<Option<u16>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(Some(port)),
+        _ => Err("port must be between 1 and 65535".to_string()),
+    }
+}
+
+pub fn dns_port_display(port: Option<u16>, protocol: DnsProtocol) -> String {
+    port.unwrap_or_else(|| protocol.default_port()).to_string()
+}
+
+pub fn dns_server_rule_reference_count(dns: &DnsConfig, tag: &str) -> usize {
+    dns.rules
+        .iter()
+        .filter(|rule| rule.server_tag == tag)
+        .count()
+}
+
+pub fn upsert_dns_server(
+    dns: &mut DnsConfig,
+    current_revision: u64,
+    original_tag: Option<&str>,
+    server: DnsServerConfig,
+    revision: u64,
+) -> Result<(), String> {
+    if revision != current_revision {
+        return Err("stale revision".to_string());
+    }
+    let mut candidate = dns.clone();
+    match original_tag {
+        Some(original) => {
+            let Some(idx) = candidate
+                .servers
+                .iter()
+                .position(|existing| existing.tag == original)
+            else {
+                return Err(format!("DNS server '{original}' no longer exists"));
+            };
+            if candidate
+                .servers
+                .iter()
+                .enumerate()
+                .any(|(i, existing)| i != idx && existing.tag == server.tag)
+            {
+                return Err(format!("DNS server tag '{}' already exists", server.tag));
+            }
+            if original != server.tag {
+                for rule in &mut candidate.rules {
+                    if rule.server_tag == original {
+                        rule.server_tag = server.tag.clone();
+                    }
+                }
+            }
+            candidate.servers[idx] = server;
+        }
+        None => {
+            if candidate
+                .servers
+                .iter()
+                .any(|existing| existing.tag == server.tag)
+            {
+                return Err(format!("DNS server tag '{}' already exists", server.tag));
+            }
+            candidate.servers.push(server);
+        }
+    }
+    candidate.validate().map_err(|err| err.to_string())?;
+    *dns = candidate;
+    Ok(())
+}
+
+pub fn remove_dns_server(dns: &mut DnsConfig, tag: &str) -> usize {
+    let server_count = dns.servers.len();
+    dns.servers.retain(|server| server.tag != tag);
+    if dns.servers.len() == server_count {
+        return 0;
+    }
+    let rule_count = dns.rules.len();
+    dns.rules.retain(|rule| rule.server_tag != tag);
+    rule_count - dns.rules.len()
+}
+
+pub fn upsert_dns_rule(
+    dns: &mut DnsConfig,
+    current_revision: u64,
+    original_index: Option<usize>,
+    rule: DnsRule,
+    revision: u64,
+) -> Result<(), String> {
+    if revision != current_revision {
+        return Err("stale revision".to_string());
+    }
+    validate_dns_rule_match(&rule.match_condition).map_err(|err| err.to_string())?;
+    if rule.server_tag.is_empty() {
+        return Err("DNS rule server tag is required".to_string());
+    }
+    if !dns.has_server_tag(&rule.server_tag) {
+        return Err(format!("DNS server '{}' does not exist", rule.server_tag));
+    }
+    match original_index {
+        Some(index) => {
+            if index >= dns.rules.len() {
+                return Err("DNS rule index out of bounds".to_string());
+            }
+            dns.rules[index] = rule;
+        }
+        None => dns.rules.push(rule),
+    }
+    Ok(())
+}
+
+pub fn remove_dns_rule(dns: &mut DnsConfig, index: usize) -> bool {
+    if index >= dns.rules.len() {
+        return false;
+    }
+    dns.rules.remove(index);
+    true
+}
+
+pub fn upsert_dns_host(
+    dns: &mut DnsConfig,
+    current_revision: u64,
+    original: Option<(&str, &str)>,
+    domain: &str,
+    ip: &str,
+    revision: u64,
+) -> Result<(), String> {
+    if revision != current_revision {
+        return Err("stale revision".to_string());
+    }
+    let domain = domain.trim();
+    let ip = ip.trim();
+    if domain.is_empty() || ip.is_empty() {
+        return Err("DNS host domain and IP are required".to_string());
+    }
+    if domain
+        .chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == ':')
+    {
+        return Err(format!("invalid host domain: {domain}"));
+    }
+    validate_domain_full(domain).map_err(|err| err.to_string())?;
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!("invalid IP address: {ip}"));
+    }
+    let host = HostOverride {
+        domain: domain.to_string(),
+        ip: ip.to_string(),
+    };
+    match original {
+        Some((original_domain, original_ip)) => {
+            let Some(idx) = dns.hosts.iter().position(|existing| {
+                existing.domain == original_domain && existing.ip == original_ip
+            }) else {
+                return Err(format!(
+                    "DNS host '{original_domain}' ({original_ip}) no longer exists"
+                ));
+            };
+            if dns.hosts.iter().enumerate().any(|(i, existing)| {
+                i != idx && existing.domain == host.domain && existing.ip == host.ip
+            }) {
+                return Err(format!(
+                    "DNS host '{}' -> '{}' already exists",
+                    host.domain, host.ip
+                ));
+            }
+            dns.hosts[idx] = host;
+        }
+        None => {
+            if dns
+                .hosts
+                .iter()
+                .any(|existing| existing.domain == host.domain && existing.ip == host.ip)
+            {
+                return Err(format!(
+                    "DNS host '{}' -> '{}' already exists",
+                    host.domain, host.ip
+                ));
+            }
+            dns.hosts.push(host);
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_dns_host_exact(dns: &mut DnsConfig, domain: &str, ip: &str) -> bool {
+    let Some(index) = dns
+        .hosts
+        .iter()
+        .position(|existing| existing.domain == domain && existing.ip == ip)
+    else {
+        return false;
+    };
+    dns.hosts.remove(index);
+    true
 }
 
 /// Token-scoped controller for `config-preview` that guarantees:
@@ -553,6 +810,12 @@ impl OnboardingWorkflow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingSaveOutcome {
+    pub rolled_back: bool,
+    pub error: Option<String>,
+}
+
 /// Preferences controller for all 6 pages with programmatic-sync suppression,
 /// inline validation, and off-UI-thread TUN probe token guards.
 #[derive(Debug, Clone)]
@@ -560,6 +823,10 @@ pub struct PreferencesWorkflow {
     pub committed: AppSettings,
     pub draft: AppSettings,
     pub routing: RoutingRuleSet,
+    pub committed_routing: RoutingRuleSet,
+    pub routing_revision: u64,
+    pub pending_routing_saves: Vec<(u64, RoutingRuleSet)>,
+    pub routing_clear_pending: Option<u64>,
     pub dialog_id: u64,
     pub draft_revision: u64,
     pub programmatic_sync: bool,
@@ -576,10 +843,15 @@ pub struct PreferencesWorkflow {
 
 impl PreferencesWorkflow {
     pub fn open(settings: AppSettings, routing: RoutingRuleSet, dialog_id: u64) -> Self {
+        let committed_routing = routing.clone();
         Self {
             committed: settings.clone(),
             draft: settings,
             routing,
+            committed_routing,
+            routing_revision: 0,
+            pending_routing_saves: Vec::new(),
+            routing_clear_pending: None,
             dialog_id,
             draft_revision: 0,
             programmatic_sync: false,
@@ -674,23 +946,6 @@ impl PreferencesWorkflow {
         self.record_user_write();
     }
 
-    pub fn delete_dns_host_exact(&mut self, domain: &str, ip: &str) -> bool {
-        if self.programmatic_sync {
-            return false;
-        }
-        let before = self.draft.dns.hosts.len();
-        self.draft
-            .dns
-            .hosts
-            .retain(|h: &HostOverride| !(h.domain == domain && h.ip == ip));
-        if self.draft.dns.hosts.len() != before {
-            self.record_user_write();
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn compute_effective_dns(&self, primary_node_address: Option<&str>) -> EffectiveDns {
         let enabled_rules: Vec<RoutingRule> = self
             .routing
@@ -710,6 +965,7 @@ impl PreferencesWorkflow {
 
     pub fn move_routing_rule(&mut self, from: usize, to: usize) -> Result<(), String> {
         if self.routing.move_rule(from, to) {
+            self.routing_changed();
             Ok(())
         } else {
             Err("routing rule index out of bounds".to_string())
@@ -722,7 +978,167 @@ impl PreferencesWorkflow {
             .find(|p| p.name == preset_name)
             .ok_or_else(|| format!("unknown preset: {preset_name}"))?;
         self.routing.apply_preset(&preset);
+        self.routing_changed();
         Ok(())
+    }
+
+    pub fn sync_routing_rules(&mut self, routing: RoutingRuleSet) {
+        if self.routing != routing {
+            self.routing = routing;
+            self.routing_changed();
+        }
+    }
+
+    pub fn routing_runs(&self) -> Vec<Vec<Uuid>> {
+        self.routing.runs()
+    }
+
+    pub fn routing_run_of(&self, id: &Uuid) -> Option<Vec<Uuid>> {
+        self.routing.run_of(id)
+    }
+
+    pub fn routing_group_rule_count(&self, group: &str) -> usize {
+        self.routing.group_rule_count(group)
+    }
+
+    pub fn move_routing_row(
+        &mut self,
+        row: Uuid,
+        run: &[Uuid],
+        target: Uuid,
+        before: bool,
+        expected_revision: u64,
+    ) -> Result<(), String> {
+        if expected_revision != self.routing_revision {
+            return Err("stale routing list: rules changed during move".to_string());
+        }
+        if self.routing.move_row_within_run(&row, run, &target, before) {
+            self.routing_changed();
+            Ok(())
+        } else {
+            Err("invalid routing rule move".to_string())
+        }
+    }
+
+    pub fn move_routing_run(
+        &mut self,
+        source: &[Uuid],
+        target: &[Uuid],
+        before: bool,
+        expected_revision: u64,
+    ) -> Result<(), String> {
+        if expected_revision != self.routing_revision {
+            return Err("stale routing list: rules changed during move".to_string());
+        }
+        if self.routing.move_run(source, target, before) {
+            self.routing_changed();
+            Ok(())
+        } else {
+            Err("invalid routing run move".to_string())
+        }
+    }
+
+    pub fn remove_routing_group(&mut self, group: &str) -> usize {
+        let removed = self.routing.remove_group(group);
+        if removed > 0 {
+            self.routing_changed();
+        }
+        removed
+    }
+
+    pub fn begin_clear_routing_rules(&mut self) -> Option<u64> {
+        if self.routing.rules().is_empty() {
+            self.routing_clear_pending = None;
+            return None;
+        }
+        let revision = self.routing_revision;
+        self.routing_clear_pending = Some(revision);
+        Some(revision)
+    }
+
+    pub fn cancel_clear_routing_rules(&mut self) {
+        self.routing_clear_pending = None;
+    }
+
+    pub fn invalidate_routing_confirmation(&mut self) {
+        self.routing_clear_pending = None;
+    }
+
+    pub fn confirm_clear_routing_rules(&mut self, expected_revision: u64) -> Result<(), String> {
+        if self.routing_clear_pending != Some(expected_revision)
+            || expected_revision != self.routing_revision
+        {
+            return Err("clear all confirmation expired".to_string());
+        }
+        if self.routing.rules().is_empty() {
+            self.routing_clear_pending = None;
+            return Err("no routing rules to clear".to_string());
+        }
+        self.routing = RoutingRuleSet::new();
+        self.routing_clear_pending = None;
+        self.routing_revision = self.routing_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn begin_routing_save(&mut self, submitted: RoutingRuleSet) -> (u64, RoutingRuleSet) {
+        if self.routing != submitted {
+            self.routing = submitted;
+            self.routing_changed();
+        }
+        let revision = self.routing_revision;
+        let snapshot = self.routing.clone();
+        self.pending_routing_saves
+            .push((revision, snapshot.clone()));
+        (revision, snapshot)
+    }
+
+    pub fn on_routing_saved(
+        &mut self,
+        revision: u64,
+        result: Result<(), String>,
+    ) -> RoutingSaveOutcome {
+        let Some(index) = self
+            .pending_routing_saves
+            .iter()
+            .position(|(pending, _)| *pending == revision)
+        else {
+            return RoutingSaveOutcome {
+                rolled_back: false,
+                error: result.err(),
+            };
+        };
+        let (_, snapshot) = self.pending_routing_saves.remove(index);
+        let latest = index == self.pending_routing_saves.len();
+        match result {
+            Ok(()) => {
+                self.committed_routing = snapshot;
+                RoutingSaveOutcome {
+                    rolled_back: false,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                if latest {
+                    self.routing = self.committed_routing.clone();
+                    self.routing_clear_pending = None;
+                    self.routing_revision = self.routing_revision.wrapping_add(1);
+                    RoutingSaveOutcome {
+                        rolled_back: true,
+                        error: Some(err),
+                    }
+                } else {
+                    RoutingSaveOutcome {
+                        rolled_back: false,
+                        error: Some(err),
+                    }
+                }
+            }
+        }
+    }
+
+    fn routing_changed(&mut self) {
+        self.routing_revision = self.routing_revision.wrapping_add(1);
+        self.routing_clear_pending = None;
     }
 
     pub fn set_antidpi_inline_domains(
@@ -891,8 +1307,8 @@ pub async fn confirm_discard_runtime_changes(
 mod tests {
     use super::*;
     use v2ray_rs_core::models::{
-        RuleAction, RuleMatch, ShadowsocksConfig, SubscriptionNode, TrojanConfig, VlessConfig,
-        VmessConfig, builtin_dns_presets,
+        DnsRuleMatch, RuleAction, RuleMatch, ShadowsocksConfig, SubscriptionNode, TrojanConfig,
+        VlessConfig, VmessConfig, builtin_dns_presets,
     };
     use v2ray_rs_core::persistence::AppPaths;
     use v2ray_rs_core::profile::AppProfile;
@@ -1089,21 +1505,6 @@ mod tests {
         let eff = pref.compute_effective_dns(Some("example.com"));
         assert!(!eff.entries().is_empty());
 
-        // Exact host pair deletion leaves sibling pair intact.
-        pref.draft.dns.hosts = vec![
-            HostOverride {
-                domain: "a.example".into(),
-                ip: "1.1.1.1".into(),
-            },
-            HostOverride {
-                domain: "a.example".into(),
-                ip: "2.2.2.2".into(),
-            },
-        ];
-        assert!(pref.delete_dns_host_exact("a.example", "1.1.1.1"));
-        assert_eq!(pref.draft.dns.hosts.len(), 1);
-        assert_eq!(pref.draft.dns.hosts[0].ip, "2.2.2.2");
-
         // Anti-DPI malformed inline domain replacement requires confirmation.
         pref.draft.antidpi.domains = vec!["bad domain!".into()];
         assert!(
@@ -1130,6 +1531,195 @@ mod tests {
         assert!(!pref.rollback_rejected_edit(999, cur_rev));
         assert!(pref.rollback_rejected_edit(1, cur_rev));
         assert_eq!(pref.emitted_writes, writes_pre_rb);
+    }
+
+    #[test]
+    fn dns_detour_choice_defaults_and_stored_tags() {
+        assert_eq!(
+            dns_detour_choice(None, BackendType::SingBox),
+            DnsDetourChoice::Direct
+        );
+        assert_eq!(
+            dns_detour_choice(None, BackendType::Xray),
+            DnsDetourChoice::Default
+        );
+        assert_eq!(
+            dns_detour_choice(Some("proxy"), BackendType::Xray),
+            DnsDetourChoice::Proxy
+        );
+        assert_eq!(
+            dns_detour_choice(Some("unknown"), BackendType::SingBox),
+            DnsDetourChoice::Default
+        );
+    }
+
+    #[test]
+    fn parse_dns_port_accepts_optional_valid_port() {
+        assert_eq!(parse_dns_port("  "), Ok(None));
+        assert_eq!(parse_dns_port("853"), Ok(Some(853)));
+        assert!(parse_dns_port("0").is_err());
+        assert!(parse_dns_port("70000").is_err());
+        assert!(parse_dns_port("abc").is_err());
+    }
+
+    #[test]
+    fn dns_port_display_uses_protocol_default_when_unset() {
+        assert_eq!(dns_port_display(None, DnsProtocol::Doh), "443");
+        assert_eq!(dns_port_display(None, DnsProtocol::Udp), "53");
+        assert_eq!(dns_port_display(Some(5353), DnsProtocol::Doh), "5353");
+    }
+
+    #[test]
+    fn dns_mutation_helpers_preserve_references_and_reject_invalid_edits() {
+        fn server(tag: &str, address: &str) -> DnsServerConfig {
+            DnsServerConfig {
+                tag: tag.to_string(),
+                protocol: DnsProtocol::Udp,
+                address: address.to_string(),
+                port: None,
+                detour: None,
+            }
+        }
+        fn rule(suffix: &str, server_tag: &str) -> DnsRule {
+            DnsRule {
+                match_condition: DnsRuleMatch::DomainSuffix {
+                    suffix: suffix.to_string(),
+                },
+                server_tag: server_tag.to_string(),
+            }
+        }
+
+        let mut dns = AppSettings::default().dns;
+        assert_eq!(dns_server_rule_reference_count(&dns, "remote"), 0);
+
+        let rev = 0;
+        upsert_dns_rule(&mut dns, rev, None, rule("example.com", "remote"), rev).unwrap();
+        upsert_dns_rule(&mut dns, rev, None, rule("example.org", "remote"), rev).unwrap();
+        assert_eq!(dns_server_rule_reference_count(&dns, "remote"), 2);
+
+        // Renaming a server updates every rule reference exactly once.
+        upsert_dns_server(
+            &mut dns,
+            rev,
+            Some("remote"),
+            server("renamed", "1.1.1.1"),
+            rev,
+        )
+        .unwrap();
+        assert!(!dns.has_server_tag("remote"));
+        assert!(dns.has_server_tag("renamed"));
+        assert_eq!(dns_server_rule_reference_count(&dns, "renamed"), 2);
+        assert_eq!(dns_server_rule_reference_count(&dns, "remote"), 0);
+        assert!(dns.rules.iter().all(|r| r.server_tag == "renamed"));
+
+        // Duplicate tag is rejected without touching servers or rules.
+        let snapshot = dns.clone();
+        assert!(
+            upsert_dns_server(
+                &mut dns,
+                rev,
+                Some("renamed"),
+                server("domestic", "1.1.1.1"),
+                rev,
+            )
+            .is_err()
+        );
+        assert!(
+            upsert_dns_server(&mut dns, rev, None, server("domestic", "8.8.8.8"), rev).is_err()
+        );
+        assert_eq!(dns, snapshot);
+
+        // Removing a referenced server also removes its dependent rules.
+        assert_eq!(remove_dns_server(&mut dns, "renamed"), 2);
+        assert!(!dns.has_server_tag("renamed"));
+        assert!(dns.rules.is_empty());
+        assert_eq!(remove_dns_server(&mut dns, "missing"), 0);
+
+        // Stale revisions are rejected for server, rule and host upserts.
+        let snapshot = dns.clone();
+        assert!(
+            upsert_dns_server(&mut dns, rev, None, server("fresh", "9.9.9.9"), rev + 1).is_err()
+        );
+        assert!(
+            upsert_dns_rule(
+                &mut dns,
+                rev,
+                None,
+                rule("stale.example", "domestic"),
+                rev + 1,
+            )
+            .is_err()
+        );
+        assert!(upsert_dns_host(&mut dns, rev, None, "stale.example", "1.2.3.4", rev + 1).is_err());
+        assert_eq!(dns, snapshot);
+
+        // Rule with an unknown server tag or invalid matcher is rejected.
+        assert!(
+            upsert_dns_rule(&mut dns, rev, None, rule("example.net", "missing"), rev,).is_err()
+        );
+        assert!(upsert_dns_rule(&mut dns, rev, None, rule("", "domestic"), rev).is_err());
+        assert_eq!(dns, snapshot);
+
+        // Exact pair host editing preserves a sibling entry with the same domain.
+        upsert_dns_host(&mut dns, rev, None, "a.example", "1.1.1.1", rev).unwrap();
+        upsert_dns_host(&mut dns, rev, None, "a.example", "2.2.2.2", rev).unwrap();
+        upsert_dns_host(
+            &mut dns,
+            rev,
+            Some(("a.example", "1.1.1.1")),
+            "a.example",
+            "3.3.3.3",
+            rev,
+        )
+        .unwrap();
+        assert_eq!(dns.hosts.len(), 2);
+        assert!(
+            dns.hosts
+                .iter()
+                .any(|h| h.domain == "a.example" && h.ip == "3.3.3.3")
+        );
+        assert!(
+            dns.hosts
+                .iter()
+                .any(|h| h.domain == "a.example" && h.ip == "2.2.2.2")
+        );
+
+        // Duplicate pair and invalid host fields are rejected.
+        let snapshot = dns.clone();
+        assert!(upsert_dns_host(&mut dns, rev, None, "a.example", "2.2.2.2", rev).is_err());
+        assert!(
+            upsert_dns_host(
+                &mut dns,
+                rev,
+                Some(("a.example", "3.3.3.3")),
+                "a.example",
+                "2.2.2.2",
+                rev,
+            )
+            .is_err()
+        );
+        assert!(upsert_dns_host(&mut dns, rev, None, "", "1.2.3.4", rev).is_err());
+        assert!(upsert_dns_host(&mut dns, rev, None, "b.example", "not-an-ip", rev).is_err());
+        for bad_domain in [
+            "bad domain",
+            "https://bad.example",
+            "bad:example",
+            "*.bad.example",
+        ] {
+            assert!(
+                upsert_dns_host(&mut dns, rev, None, bad_domain, "1.2.3.4", rev).is_err(),
+                "domain should be rejected: {bad_domain}"
+            );
+        }
+        assert_eq!(dns, snapshot);
+
+        // Rule removal reports bounds and removes the rule on success.
+        upsert_dns_rule(&mut dns, rev, None, rule("remove.example", "domestic"), rev).unwrap();
+        let snapshot = dns.clone();
+        assert!(!remove_dns_rule(&mut dns, 5));
+        assert_eq!(dns, snapshot);
+        assert!(remove_dns_rule(&mut dns, 0));
+        assert!(dns.rules.is_empty());
     }
 
     #[tokio::test]
@@ -1265,5 +1855,332 @@ mod tests {
         assert_eq!(reopened.load_settings().unwrap(), after);
         assert_eq!(reopened.load_manual_nodes().unwrap(), manual_nodes);
         assert_eq!(reopened.load_routing_rules().unwrap(), routing);
+    }
+
+    #[test]
+    fn remove_dns_host_exact_removes_only_matching_pair() {
+        let mut dns = AppSettings::default().dns;
+        let rev = 0;
+        upsert_dns_host(&mut dns, rev, None, "a.example", "1.1.1.1", rev).unwrap();
+        upsert_dns_host(&mut dns, rev, None, "a.example", "2.2.2.2", rev).unwrap();
+
+        let before_absent = dns.clone();
+        assert!(!remove_dns_host_exact(&mut dns, "a.example", "3.3.3.3"));
+        assert_eq!(dns, before_absent);
+
+        assert!(remove_dns_host_exact(&mut dns, "a.example", "1.1.1.1"));
+        assert_eq!(dns.hosts.len(), 1);
+        assert_eq!(dns.hosts[0].domain, "a.example");
+        assert_eq!(dns.hosts[0].ip, "2.2.2.2");
+
+        assert!(!remove_dns_host_exact(
+            &mut dns,
+            "missing.example",
+            "2.2.2.2"
+        ));
+        assert_eq!(dns.hosts.len(), 1);
+        assert_eq!(dns.hosts[0].ip, "2.2.2.2");
+    }
+
+    fn routing_rule(id: u128, group: Option<&str>) -> RoutingRule {
+        RoutingRule {
+            id: Uuid::from_u128(id),
+            match_condition: RuleMatch::Domain {
+                pattern: format!("rule-{id}.example"),
+            },
+            action: RuleAction::Proxy,
+            enabled: true,
+            group: group.map(str::to_string),
+            via_node: None,
+        }
+    }
+
+    fn routing_pref(rules: Vec<RoutingRule>) -> PreferencesWorkflow {
+        let mut set = RoutingRuleSet::new();
+        for rule in rules {
+            set.add(rule);
+        }
+        PreferencesWorkflow::open(AppSettings::default(), set, 1)
+    }
+
+    #[test]
+    fn preferences_remove_routing_group_across_runs_preserves_other_rules() {
+        let mut pref = routing_pref(vec![
+            routing_rule(1, Some("A")),
+            routing_rule(2, Some("B")),
+            routing_rule(3, Some("A")),
+            routing_rule(4, None),
+        ]);
+        assert_eq!(pref.routing_group_rule_count("A"), 2);
+        let revision = pref.routing_revision;
+        assert_eq!(pref.remove_routing_group("A"), 2);
+        assert_eq!(pref.remove_routing_group("A"), 0);
+        assert_eq!(
+            pref.routing
+                .rules()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![Uuid::from_u128(2), Uuid::from_u128(4)]
+        );
+        assert_eq!(pref.routing_revision, revision.wrapping_add(1));
+    }
+
+    #[test]
+    fn preferences_move_routing_run_and_reject_stale_or_self_moves() {
+        let mut pref = routing_pref(vec![
+            routing_rule(1, Some("A")),
+            routing_rule(2, Some("A")),
+            routing_rule(3, Some("B")),
+            routing_rule(4, Some("A")),
+        ]);
+        let runs = pref.routing_runs();
+        assert_eq!(
+            runs,
+            vec![
+                vec![Uuid::from_u128(1), Uuid::from_u128(2)],
+                vec![Uuid::from_u128(3)],
+                vec![Uuid::from_u128(4)],
+            ]
+        );
+        let revision = pref.routing_revision;
+        let source = runs[0].clone();
+        let target = runs[1].clone();
+        let before = pref.routing.rules().to_vec();
+        assert!(
+            pref.move_routing_run(&source, &target, false, revision.wrapping_sub(1))
+                .is_err()
+        );
+        assert_eq!(pref.routing.rules(), before.as_slice());
+        assert_eq!(pref.routing_revision, revision);
+
+        assert!(
+            pref.move_routing_run(&source, &source, false, revision)
+                .is_err()
+        );
+        assert_eq!(pref.routing_revision, revision);
+
+        pref.move_routing_run(&source, &target, false, revision)
+            .unwrap();
+        assert_eq!(
+            pref.routing
+                .rules()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![
+                Uuid::from_u128(3),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2),
+                Uuid::from_u128(4),
+            ]
+        );
+        assert_eq!(
+            pref.routing_runs(),
+            vec![
+                vec![Uuid::from_u128(3)],
+                vec![Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(4)],
+            ]
+        );
+        assert_eq!(pref.routing_revision, revision.wrapping_add(1));
+    }
+
+    #[test]
+    fn preferences_move_routing_row_within_run_only() {
+        let mut pref = routing_pref(vec![
+            routing_rule(1, Some("A")),
+            routing_rule(2, Some("A")),
+            routing_rule(3, Some("B")),
+        ]);
+        let revision = pref.routing_revision;
+        let run = pref.routing_run_of(&Uuid::from_u128(1)).unwrap();
+        let before = pref.routing.rules().to_vec();
+
+        // Cross-run and stale revisions must not mutate or advance.
+        assert!(
+            pref.move_routing_row(
+                Uuid::from_u128(1),
+                &run,
+                Uuid::from_u128(3),
+                false,
+                revision,
+            )
+            .is_err()
+        );
+        assert_eq!(pref.routing.rules(), before.as_slice());
+        assert_eq!(pref.routing_revision, revision);
+
+        assert!(
+            pref.move_routing_row(
+                Uuid::from_u128(1),
+                &run,
+                Uuid::from_u128(2),
+                false,
+                revision.wrapping_add(1),
+            )
+            .is_err()
+        );
+        assert_eq!(pref.routing_revision, revision);
+
+        pref.move_routing_row(Uuid::from_u128(2), &run, Uuid::from_u128(1), true, revision)
+            .unwrap();
+        assert_eq!(
+            pref.routing
+                .rules()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![Uuid::from_u128(2), Uuid::from_u128(1), Uuid::from_u128(3),]
+        );
+        assert_eq!(pref.routing_revision, revision.wrapping_add(1));
+    }
+
+    #[test]
+    fn preferences_clear_confirmation_binds_to_revision_and_invalidates() {
+        let mut pref = routing_pref(vec![routing_rule(1, Some("A")), routing_rule(2, None)]);
+        assert!(pref.begin_clear_routing_rules().is_some());
+        let revision = pref.routing_revision;
+        assert_eq!(pref.routing_clear_pending, Some(revision));
+
+        // Stale or wrong revision confirmation rejected without mutation.
+        assert!(
+            pref.confirm_clear_routing_rules(revision.wrapping_add(1))
+                .is_err()
+        );
+        assert_eq!(pref.routing.rules().len(), 2);
+        assert_eq!(pref.routing_clear_pending, Some(revision));
+
+        // Cancel clears the pending confirmation only.
+        pref.cancel_clear_routing_rules();
+        assert!(pref.confirm_clear_routing_rules(revision).is_err());
+        assert_eq!(pref.routing.rules().len(), 2);
+
+        // Edit invalidates pending confirmation via revision change.
+        assert!(pref.begin_clear_routing_rules().is_some());
+        pref.remove_routing_group("A");
+        assert!(pref.routing_clear_pending.is_none());
+        assert!(pref.confirm_clear_routing_rules(revision).is_err());
+        assert_eq!(pref.routing.rules().len(), 1);
+
+        // Explicit invalidation (tab switch or close) drops confirmation.
+        let revision = pref.routing_revision;
+        assert!(pref.begin_clear_routing_rules().is_some());
+        pref.invalidate_routing_confirmation();
+        assert!(pref.confirm_clear_routing_rules(revision).is_err());
+        assert_eq!(pref.routing.rules().len(), 1);
+
+        // Confirm clears and persists an empty list.
+        assert!(pref.begin_clear_routing_rules().is_some());
+        pref.confirm_clear_routing_rules(revision).unwrap();
+        assert!(pref.routing.rules().is_empty());
+        assert!(pref.routing_clear_pending.is_none());
+        assert_eq!(pref.routing_revision, revision.wrapping_add(1));
+        assert!(pref.begin_clear_routing_rules().is_none());
+    }
+
+    fn routing_ids(set: &RoutingRuleSet) -> Vec<Uuid> {
+        set.rules().iter().map(|rule| rule.id).collect()
+    }
+
+    fn moved_routing_pref() -> PreferencesWorkflow {
+        routing_pref(vec![
+            routing_rule(1, None),
+            routing_rule(2, None),
+            routing_rule(3, None),
+            routing_rule(4, None),
+        ])
+    }
+
+    #[test]
+    fn preferences_routing_older_save_failure_preserves_newer_pending_move() {
+        let mut pref = moved_routing_pref();
+        let initial = routing_ids(&pref.routing);
+        let run = pref.routing_run_of(&Uuid::from_u128(1)).unwrap();
+        let revision = pref.routing_revision;
+        pref.move_routing_row(Uuid::from_u128(4), &run, Uuid::from_u128(1), true, revision)
+            .unwrap();
+        let first_snapshot = pref.routing.clone();
+        let (first_revision, _) = pref.begin_routing_save(first_snapshot);
+        assert_eq!(
+            routing_ids(&pref.routing),
+            vec![
+                Uuid::from_u128(4),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2),
+                Uuid::from_u128(3),
+            ]
+        );
+
+        let run = pref.routing_run_of(&Uuid::from_u128(1)).unwrap();
+        let revision = pref.routing_revision;
+        pref.move_routing_row(Uuid::from_u128(3), &run, Uuid::from_u128(1), true, revision)
+            .unwrap();
+        let second_snapshot = pref.routing.clone();
+        let (second_revision, _) = pref.begin_routing_save(second_snapshot);
+        assert_ne!(first_revision, second_revision);
+        let newer = routing_ids(&pref.routing);
+        assert_eq!(
+            newer,
+            vec![
+                Uuid::from_u128(4),
+                Uuid::from_u128(3),
+                Uuid::from_u128(1),
+                Uuid::from_u128(2),
+            ]
+        );
+
+        let outcome = pref.on_routing_saved(first_revision, Err("disk full".into()));
+        assert!(!outcome.rolled_back);
+        assert_eq!(outcome.error.as_deref(), Some("disk full"));
+        assert_eq!(routing_ids(&pref.routing), newer);
+        assert_eq!(routing_ids(&pref.committed_routing), initial);
+        assert_eq!(pref.pending_routing_saves.len(), 1);
+
+        let outcome = pref.on_routing_saved(second_revision, Ok(()));
+        assert!(!outcome.rolled_back);
+        assert!(outcome.error.is_none());
+        assert_eq!(routing_ids(&pref.committed_routing), newer);
+        assert!(pref.pending_routing_saves.is_empty());
+    }
+
+    #[test]
+    fn preferences_routing_latest_save_failure_restores_committed_order() {
+        let mut pref = moved_routing_pref();
+        let initial = routing_ids(&pref.routing);
+        let run = pref.routing_run_of(&Uuid::from_u128(1)).unwrap();
+        let revision = pref.routing_revision;
+        pref.move_routing_row(Uuid::from_u128(4), &run, Uuid::from_u128(1), true, revision)
+            .unwrap();
+        let snapshot = pref.routing.clone();
+        let (save_revision, _) = pref.begin_routing_save(snapshot);
+
+        let outcome = pref.on_routing_saved(save_revision, Err("workspace writer stopped".into()));
+        assert!(outcome.rolled_back);
+        assert_eq!(outcome.error.as_deref(), Some("workspace writer stopped"));
+        assert_eq!(routing_ids(&pref.routing), initial);
+        assert_eq!(pref.committed_routing, pref.routing);
+        assert!(pref.pending_routing_saves.is_empty());
+        assert_ne!(pref.routing_revision, save_revision);
+    }
+
+    #[test]
+    fn preferences_routing_success_advances_committed_order() {
+        let mut pref = moved_routing_pref();
+        let initial = routing_ids(&pref.routing);
+        let run = pref.routing_run_of(&Uuid::from_u128(1)).unwrap();
+        let revision = pref.routing_revision;
+        pref.move_routing_row(Uuid::from_u128(4), &run, Uuid::from_u128(1), true, revision)
+            .unwrap();
+        let snapshot = pref.routing.clone();
+        let (save_revision, _) = pref.begin_routing_save(snapshot);
+        let moved = routing_ids(&pref.routing);
+        assert_ne!(moved, initial);
+
+        let outcome = pref.on_routing_saved(save_revision, Ok(()));
+        assert!(!outcome.rolled_back);
+        assert!(outcome.error.is_none());
+        assert_eq!(routing_ids(&pref.committed_routing), moved);
+        assert_eq!(routing_ids(&pref.routing), moved);
+        assert!(pref.pending_routing_saves.is_empty());
     }
 }

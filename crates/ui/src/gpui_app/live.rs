@@ -22,7 +22,7 @@ use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, Preset,
-    RuleMatch, Subscription, SubscriptionNode, VerdictRecord,
+    ProxyNode, RuleMatch, Subscription, SubscriptionNode, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -50,7 +50,9 @@ use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
     CloseDecision, OpenDecision, ReopenFailureDecision, SignalOutcome,
 };
-use crate::gpui_app::shell::{self, PrimarySurface, ShellCallbacks, ShellState, ShellView};
+use crate::gpui_app::shell::{
+    self, PrimarySurface, ShellCallbacks, ShellState, ShellView, clear_tcp_signal,
+};
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::parse_bypass_argv;
 use crate::i18n::tr;
@@ -76,7 +78,7 @@ enum UiEvent {
     },
     SubscriptionPinged {
         sub_id: Uuid,
-        latencies: Vec<(Uuid, Option<u64>)>,
+        latencies: Vec<(Uuid, ProxyNode, Option<u64>)>,
     },
     SubscriptionProbeFinished {
         sub_id: Uuid,
@@ -86,8 +88,21 @@ enum UiEvent {
         verdicts: Vec<(Uuid, HashMap<String, VerdictRecord>)>,
         diagnostic: Option<String>,
     },
+    SubscriptionsSaved {
+        revision: u64,
+        result: Result<(), String>,
+    },
+    ManualNodesSaved {
+        revision: u64,
+        result: Result<(), String>,
+    },
+    RoutingRulesSaved {
+        revision: u64,
+        result: Result<(), String>,
+    },
     ManualNodePinged {
         node_id: Uuid,
+        probed: ProxyNode,
         latency_ms: Option<u64>,
     },
     PrivilegesFinished {
@@ -741,29 +756,9 @@ pub fn run_production_gpui() -> Result<(), String> {
     state.custom_presets =
         v2ray_rs_core::persistence::load_custom_presets(&ctx.paths).unwrap_or_default();
     if let Ok(latency) = &warm.latency {
-        for sub in &mut state.subscriptions {
-            for node in &mut sub.nodes {
-                let key = ConnectionNodeRef::Subscription {
-                    subscription_id: sub.id,
-                    node_id: node.id,
-                };
-                if let Some(sample) = latency.get(key) {
-                    if let Some(ms) = sample.latency_ms {
-                        node.last_latency_ms = Some(ms);
-                    }
-                    if let Some(ms) = sample.real_delay_ms {
-                        node.last_real_delay_ms = Some(ms);
-                    }
-                    if let Some(egress) = &sample.egress {
-                        state.node_egress.insert(key, egress.clone());
-                    }
-                    if !sample.verdicts.is_empty() {
-                        state.node_verdicts.insert(key, sample.verdicts.clone());
-                    }
-                }
-            }
-        }
+        state.hydrate_latency(latency);
     }
+    state.sync_save_baselines();
     state.detected_backends = detect_all();
     let (tun_ready, antidpi_ready) = live.probe_capabilities(&startup_settings);
     state.tun_net_admin_ready = tun_ready;
@@ -1087,60 +1082,116 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_save_subscriptions: {
             let live = Arc::clone(&live);
+            let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
-                let subs = shell.subscriptions.clone();
+                let (revision, subs) = shell.begin_subscriptions_save();
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
+                let applied = Arc::clone(&applied_revision);
                 live.rt.spawn(async move {
-                    if let Ok(Err(err)) = store
-                        .enqueue_update_subscriptions(move |target| *target = subs)
-                        .await
-                    {
-                        let _ = ui_tx.send(UiEvent::Notice(format!(
-                            "Failed to save subscriptions: {err}"
-                        )));
-                    }
+                    let result =
+                        match store
+                            .enqueue_update_subscriptions(move |target| {
+                                let mut applied = applied.lock().unwrap();
+                                if revision > *applied {
+                                    *applied = revision;
+                                    *target = subs;
+                                }
+                            })
+                            .await
+                        {
+                            Ok(Ok(_)) => Ok(()),
+                            Ok(Err(err)) => Err(format!("Failed to save subscriptions: {err}")),
+                            Err(_) => Err("Failed to save subscriptions: workspace writer stopped"
+                                .to_string()),
+                        };
+                    let _ = ui_tx.send(UiEvent::SubscriptionsSaved { revision, result });
                 });
             })
         },
         on_save_manual_nodes: {
             let live = Arc::clone(&live);
+            let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
-                let nodes = shell.manual_nodes.clone();
+                let (revision, nodes) = shell.begin_manual_nodes_save();
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
+                let applied = Arc::clone(&applied_revision);
                 live.rt.spawn(async move {
-                    if let Ok(Err(err)) = store
-                        .enqueue_update_manual_nodes(move |target| *target = nodes)
+                    let result = match store
+                        .enqueue_update_manual_nodes(move |target| {
+                            let mut applied = applied.lock().unwrap();
+                            if revision > *applied {
+                                *applied = revision;
+                                *target = nodes;
+                            }
+                        })
                         .await
                     {
-                        let _ = ui_tx.send(UiEvent::Notice(format!(
-                            "Failed to save manual nodes: {err}"
-                        )));
-                    }
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(err)) => Err(format!("Failed to save manual nodes: {err}")),
+                        Err(_) => {
+                            Err("Failed to save manual nodes: workspace writer stopped".to_string())
+                        }
+                    };
+                    let _ = ui_tx.send(UiEvent::ManualNodesSaved { revision, result });
                 });
             })
         },
         on_save_routing_rules: {
             let live = Arc::clone(&live);
+            let queue = Arc::new(Mutex::new((
+                std::collections::VecDeque::<(u64, v2ray_rs_core::models::RoutingRuleSet)>::new(),
+                false,
+            )));
             Box::new(move |shell| {
-                let rules = shell.routing_rules.clone();
+                let (revision, rules) = crate::gpui_app::preferences::take_routing_save_request()
+                    .unwrap_or_else(|| (0, shell.routing_rules.clone()));
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
+                let should_drain = {
+                    let mut state = queue.lock().unwrap();
+                    state.0.push_back((revision, rules));
+                    if state.1 {
+                        false
+                    } else {
+                        state.1 = true;
+                        true
+                    }
+                };
+                if !should_drain {
+                    return;
+                }
+                let queue = Arc::clone(&queue);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
-                    if let Ok(Err(err)) = store.enqueue_save_routing_rules(rules).await {
-                        let _ = ui_tx.send(UiEvent::Notice(format!(
-                            "Failed to save routing rules: {err}"
-                        )));
+                    loop {
+                        let next = {
+                            let mut state = queue.lock().unwrap();
+                            match state.0.pop_front() {
+                                Some(next) => next,
+                                None => {
+                                    state.1 = false;
+                                    break;
+                                }
+                            }
+                        };
+                        let (revision, rules) = next;
+                        let result = match store.enqueue_save_routing_rules(rules).await {
+                            Ok(Ok(_)) => Ok(()),
+                            Ok(Err(err)) => Err(format!("Failed to save routing rules: {err}")),
+                            Err(_) => Err("Failed to save routing rules: workspace writer stopped"
+                                .to_string()),
+                        };
+                        let _ = ui_tx.send(UiEvent::RoutingRulesSaved { revision, result });
                     }
                 });
             })
@@ -1225,30 +1276,14 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 };
                 shell.pinging_subs.insert(sub_id);
                 let ui_tx = live.ui_tx.clone();
-                let store = live.store.clone();
                 live.rt.spawn(async move {
                     let results = ping_nodes(&sub.nodes).await;
-                    let latencies: Vec<(Uuid, Option<u64>)> = sub
+                    let latencies: Vec<(Uuid, ProxyNode, Option<u64>)> = sub
                         .nodes
-                        .iter()
+                        .into_iter()
                         .zip(results)
-                        .map(|(n, ms)| (n.id, ms))
+                        .map(|(n, ms)| (n.id, n.node, ms))
                         .collect();
-                    let lat_for_store = latencies.clone();
-                    let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| {
-                            let now = chrono::Utc::now();
-                            for (node_id, ms) in lat_for_store {
-                                if let Some(ms) = ms {
-                                    let key = ConnectionNodeRef::Subscription {
-                                        subscription_id: sub_id,
-                                        node_id,
-                                    };
-                                    snap.upsert(key, ms, now);
-                                }
-                            }
-                        })
-                        .await;
                     let _ = ui_tx.send(UiEvent::SubscriptionPinged { sub_id, latencies });
                 });
             })
@@ -1443,7 +1478,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 };
                 let ui_tx = live.ui_tx.clone();
-                let store = live.store.clone();
+                let probed = manual.node.clone();
                 live.rt.spawn(async move {
                     let synthetic = [SubscriptionNode {
                         id: manual.id,
@@ -1453,21 +1488,23 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         last_real_delay_ms: None,
                     }];
                     let latency_ms = ping_nodes(&synthetic).await.into_iter().next().flatten();
-                    let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| {
-                            if let Some(ms) = latency_ms {
-                                snap.upsert(
-                                    ConnectionNodeRef::Manual { node_id },
-                                    ms,
-                                    chrono::Utc::now(),
-                                );
-                            }
-                        })
-                        .await;
                     let _ = ui_tx.send(UiEvent::ManualNodePinged {
                         node_id,
+                        probed,
                         latency_ms,
                     });
+                });
+            })
+        },
+        on_clear_manual_node_samples: {
+            let live = Arc::clone(&live);
+            Box::new(move |_, node_id| {
+                let store = live.store.clone();
+                live.rt.spawn(async move {
+                    let key = ConnectionNodeRef::Manual { node_id };
+                    let _ = store
+                        .enqueue_update_latency_snapshot(move |snap| snap.remove(key))
+                        .await;
                 });
             })
         },
@@ -1949,6 +1986,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                             *slot = updated;
                         }
                         shell.state.recompute_active_nodes();
+                        shell.state.bump_collection_revision();
                         live.refresh_config_preview(&mut shell.state);
                         shell.state.status_notice =
                             Some(format!("{name}: {count} {}", tr("nodes updated")));
@@ -1961,31 +1999,104 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 cx.notify();
             });
         }
+        UiEvent::SubscriptionsSaved { revision, result } => {
+            view.update(cx, |shell, cx| {
+                let error = result.as_ref().err().cloned();
+                let rolled_back = shell.state.on_subscriptions_saved(revision, result);
+                if let Some(err) = error {
+                    shell.state.status_notice = Some(err);
+                }
+                if rolled_back {
+                    live.refresh_config_preview(&mut shell.state);
+                    live.update_restart_banner(&mut shell.state);
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::ManualNodesSaved { revision, result } => {
+            view.update(cx, |shell, cx| {
+                let error = result.as_ref().err().cloned();
+                let rolled_back = shell.state.on_manual_nodes_saved(revision, result);
+                if let Some(err) = error {
+                    shell.state.status_notice = Some(err);
+                }
+                if rolled_back {
+                    live.refresh_config_preview(&mut shell.state);
+                    live.update_restart_banner(&mut shell.state);
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::RoutingRulesSaved { revision, result } => {
+            view.update(cx, |shell, cx| {
+                let completion =
+                    crate::gpui_app::preferences::complete_routing_save(cx, revision, result);
+                if let Some(err) = completion.error {
+                    shell.state.status_notice = Some(err);
+                }
+                if let Some(routing) = completion.restored_routing {
+                    shell.state.routing_rules = routing;
+                    live.refresh_config_preview(&mut shell.state);
+                    live.update_restart_banner(&mut shell.state);
+                }
+                cx.notify();
+            });
+        }
         UiEvent::SubscriptionPinged { sub_id, latencies } => {
             view.update(cx, |shell, cx| {
                 shell.state.pinging_subs.remove(&sub_id);
-                if let Some(sub) = shell
+                let Some(sub_name) = shell
                     .state
                     .subscriptions
-                    .iter_mut()
+                    .iter()
                     .find(|s| s.id == sub_id)
-                {
-                    let mut reachable = 0_usize;
-                    for (node_id, ms) in &latencies {
-                        if let Some(node) = sub.nodes.iter_mut().find(|n| n.id == *node_id) {
-                            node.last_latency_ms = *ms;
-                            if ms.is_some() {
-                                reachable += 1;
-                            }
-                        }
+                    .map(|s| s.name.clone())
+                else {
+                    cx.notify();
+                    return;
+                };
+                let total = latencies.len();
+                let mut valid = Vec::new();
+                let mut reachable = 0_usize;
+                for (node_id, probed, ms) in latencies {
+                    let known = shell
+                        .state
+                        .subscriptions
+                        .iter()
+                        .find(|s| s.id == sub_id)
+                        .and_then(|s| s.nodes.iter().find(|n| n.id == node_id))
+                        .is_some_and(|n| n.node == probed);
+                    if !known {
+                        continue;
                     }
-                    shell.state.status_notice = Some(format!(
-                        "{}: {reachable}/{} {}",
-                        sub.name,
-                        latencies.len(),
-                        tr("nodes reachable")
-                    ));
+                    let key = ConnectionNodeRef::Subscription {
+                        subscription_id: sub_id,
+                        node_id,
+                    };
+                    shell.state.apply_tcp_probe(key, ms);
+                    if ms.is_some() {
+                        reachable += 1;
+                    }
+                    valid.push((key, ms));
                 }
+                let store = live.store.clone();
+                live.rt.spawn(async move {
+                    let _ = store
+                        .enqueue_update_latency_snapshot(move |snap| {
+                            let now = chrono::Utc::now();
+                            for (key, ms) in valid {
+                                match ms {
+                                    Some(ms) => snap.upsert(key, ms, now),
+                                    None => clear_tcp_signal(snap, key),
+                                }
+                            }
+                        })
+                        .await;
+                });
+                shell.state.status_notice = Some(format!(
+                    "{sub_name}: {reachable}/{total} {}",
+                    tr("nodes reachable")
+                ));
                 cx.notify();
             });
         }
@@ -2063,17 +2174,36 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::ManualNodePinged {
             node_id,
+            probed,
             latency_ms,
         } => {
             view.update(cx, |shell, cx| {
-                let name = shell
+                let Some(manual) = shell
                     .state
                     .manual_nodes
                     .iter()
                     .find(|n| n.id == node_id)
-                    .and_then(|n| n.node.remark())
-                    .unwrap_or("Node")
-                    .to_string();
+                    .cloned()
+                else {
+                    cx.notify();
+                    return;
+                };
+                if manual.node != probed {
+                    cx.notify();
+                    return;
+                }
+                let key = ConnectionNodeRef::Manual { node_id };
+                shell.state.apply_tcp_probe(key, latency_ms);
+                let store = live.store.clone();
+                live.rt.spawn(async move {
+                    let _ = store
+                        .enqueue_update_latency_snapshot(move |snap| match latency_ms {
+                            Some(ms) => snap.upsert(key, ms, chrono::Utc::now()),
+                            None => clear_tcp_signal(snap, key),
+                        })
+                        .await;
+                });
+                let name = manual.node.remark().unwrap_or("Node").to_string();
                 shell.state.status_notice = Some(match latency_ms {
                     Some(ms) => format!("{name}: {ms}ms"),
                     None => format!("{name}: {}", tr("unreachable")),

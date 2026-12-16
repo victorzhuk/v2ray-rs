@@ -2,6 +2,8 @@ pub(crate) mod fixture;
 pub(crate) mod lifecycle;
 pub(crate) mod live;
 pub(crate) mod preferences;
+#[cfg(test)]
+mod preferences_bounds;
 pub(crate) mod shell;
 pub(crate) mod theme;
 pub(crate) mod workflows;

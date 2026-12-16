@@ -73,6 +73,141 @@ impl RoutingRuleSet {
         true
     }
 
+    pub fn runs(&self) -> Vec<Vec<Uuid>> {
+        let mut runs: Vec<Vec<Uuid>> = Vec::new();
+        let mut current_group: Option<&Option<String>> = None;
+        for rule in &self.rules {
+            if current_group == Some(&rule.group) {
+                if let Some(run) = runs.last_mut() {
+                    run.push(rule.id);
+                }
+            } else {
+                current_group = Some(&rule.group);
+                runs.push(vec![rule.id]);
+            }
+        }
+        runs
+    }
+
+    pub fn run_of(&self, id: &Uuid) -> Option<Vec<Uuid>> {
+        self.runs().into_iter().find(|run| run.contains(id))
+    }
+
+    pub fn move_row_within_run(
+        &mut self,
+        row: &Uuid,
+        run: &[Uuid],
+        target: &Uuid,
+        before: bool,
+    ) -> bool {
+        if row == target || !run.contains(row) || !run.contains(target) {
+            return false;
+        }
+        let Some(current_run) = self.run_of(row) else {
+            return false;
+        };
+        if current_run != run {
+            return false;
+        }
+        let Some(from_global) = self.rules.iter().position(|r| r.id == *row) else {
+            return false;
+        };
+        let rule = self.rules.remove(from_global);
+        let Some(target_global) = self.rules.iter().position(|r| r.id == *target) else {
+            self.rules.insert(from_global, rule);
+            return false;
+        };
+        let insert_at = if before {
+            target_global
+        } else {
+            target_global + 1
+        };
+        self.rules.insert(insert_at, rule);
+        true
+    }
+
+    pub fn move_run(&mut self, source: &[Uuid], target: &[Uuid], before: bool) -> bool {
+        if source.is_empty() || target.is_empty() || source == target {
+            return false;
+        }
+        if source.iter().any(|id| target.contains(id)) {
+            return false;
+        }
+        let runs = self.runs();
+        let Some(source_run) = runs.iter().position(|run| run.as_slice() == source) else {
+            return false;
+        };
+        let Some(target_run) = runs.iter().position(|run| run.as_slice() == target) else {
+            return false;
+        };
+        if source_run == target_run {
+            return false;
+        }
+        let mut source_indices: Vec<usize> = source
+            .iter()
+            .filter_map(|id| self.rules.iter().position(|r| r.id == *id))
+            .collect();
+        if source_indices.len() != source.len() {
+            return false;
+        }
+        source_indices.sort_unstable();
+        let Some(source_start) = source_indices.first().copied() else {
+            return false;
+        };
+        if source_indices
+            .iter()
+            .enumerate()
+            .any(|(offset, idx)| *idx != source_start + offset)
+        {
+            return false;
+        }
+        let source_len = source_indices.len();
+        let target_start = self
+            .rules
+            .iter()
+            .position(|r| r.id == target[0])
+            .unwrap_or(usize::MAX);
+        if target_start == usize::MAX
+            || (target_start >= source_start && target_start < source_start + source_len)
+        {
+            return false;
+        }
+        let removed: Vec<RoutingRule> = self
+            .rules
+            .drain(source_start..source_start + source_len)
+            .collect();
+        let target_after_removal = if source_start < target_start {
+            target_start - source_len
+        } else {
+            target_start
+        };
+        let mut target_end = target_after_removal;
+        while target_end < self.rules.len() && target.contains(&self.rules[target_end].id) {
+            target_end += 1;
+        }
+        let insert_at = if before {
+            target_after_removal
+        } else {
+            target_end
+        };
+        self.rules.splice(insert_at..insert_at, removed);
+        true
+    }
+
+    pub fn remove_group(&mut self, group: &str) -> usize {
+        let before = self.rules.len();
+        self.rules
+            .retain(|rule| rule.group.as_deref() != Some(group));
+        before - self.rules.len()
+    }
+
+    pub fn group_rule_count(&self, group: &str) -> usize {
+        self.rules
+            .iter()
+            .filter(|rule| rule.group.as_deref() == Some(group))
+            .count()
+    }
+
     pub fn rules(&self) -> &[RoutingRule] {
         &self.rules
     }
@@ -570,5 +705,157 @@ mod tests {
             keyword: "sina".to_string(),
         };
         assert!(set.add_validated(plain).is_ok());
+    }
+
+    fn grouped_rule(country: &str, group: Option<&str>) -> RoutingRule {
+        let mut rule = make_rule(country, RuleAction::Proxy);
+        rule.group = group.map(str::to_string);
+        rule
+    }
+
+    #[test]
+    fn test_runs_keep_interleaved_groups_distinct() {
+        let mut set = RoutingRuleSet::new();
+        let a1 = grouped_rule("RU", Some("A"));
+        let b1 = grouped_rule("US", Some("B"));
+        let a2 = grouped_rule("DE", Some("A"));
+        let custom = grouped_rule("CN", None);
+        set.add(a1.clone());
+        set.add(b1.clone());
+        set.add(a2.clone());
+        set.add(custom.clone());
+
+        assert_eq!(
+            set.runs(),
+            vec![vec![a1.id], vec![b1.id], vec![a2.id], vec![custom.id]]
+        );
+        assert_eq!(set.run_of(&a1.id), Some(vec![a1.id]));
+        assert_eq!(set.run_of(&Uuid::new_v4()), None);
+    }
+
+    #[test]
+    fn test_move_run_down_merges_adjacent_groups() {
+        let mut set = RoutingRuleSet::new();
+        let a1 = grouped_rule("RU", Some("A"));
+        let b1 = grouped_rule("US", Some("B"));
+        let a2 = grouped_rule("DE", Some("A"));
+        set.add(a1.clone());
+        set.add(b1.clone());
+        set.add(a2.clone());
+
+        assert!(set.move_run(&[a1.id], &[b1.id], false));
+        assert_eq!(
+            set.rules().iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![b1.id, a1.id, a2.id]
+        );
+        assert_eq!(set.runs(), vec![vec![b1.id], vec![a1.id, a2.id]]);
+        assert_eq!(set.run_of(&a2.id), Some(vec![a1.id, a2.id]));
+    }
+
+    #[test]
+    fn test_move_run_rejects_stale_self_and_missing_runs() {
+        let mut set = RoutingRuleSet::new();
+        let a1 = grouped_rule("RU", Some("A"));
+        let a2 = grouped_rule("DE", Some("A"));
+        let b1 = grouped_rule("US", Some("B"));
+        set.add(a1.clone());
+        set.add(a2.clone());
+        set.add(b1.clone());
+        let before = set.rules().to_vec();
+
+        assert!(!set.move_run(&[a1.id], &[b1.id], true));
+        assert!(!set.move_run(&[a1.id, a2.id], &[a1.id, a2.id], true));
+        assert!(!set.move_run(&[a1.id, a2.id], &[Uuid::new_v4()], true));
+        assert_eq!(set.rules(), before.as_slice());
+
+        let stale_run = vec![a1.id];
+        assert!(!set.move_run(&stale_run, &[b1.id], true));
+        assert_eq!(set.rules(), before.as_slice());
+    }
+
+    #[test]
+    fn test_move_row_within_run_up_down_and_rejections() {
+        let mut set = RoutingRuleSet::new();
+        let a1 = grouped_rule("RU", Some("A"));
+        let a2 = grouped_rule("DE", Some("A"));
+        let a3 = grouped_rule("FR", Some("A"));
+        let b1 = grouped_rule("US", Some("B"));
+        set.add(a1.clone());
+        set.add(a2.clone());
+        set.add(a3.clone());
+        set.add(b1.clone());
+        let run = vec![a1.id, a2.id, a3.id];
+
+        assert!(set.move_row_within_run(&a3.id, &run, &a1.id, true));
+        assert_eq!(
+            set.rules().iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![a3.id, a1.id, a2.id, b1.id]
+        );
+        let run = set.run_of(&a1.id).unwrap();
+        assert!(set.move_row_within_run(&a3.id, &run, &a2.id, false));
+        assert_eq!(
+            set.rules().iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![a1.id, a2.id, a3.id, b1.id]
+        );
+
+        let run = set.run_of(&a1.id).unwrap();
+        assert!(!set.move_row_within_run(&a1.id, &run, &a1.id, true));
+        assert!(!set.move_row_within_run(&a2.id, &run, &b1.id, true));
+        assert!(!set.move_row_within_run(&b1.id, &run, &a1.id, true));
+        assert!(!set.move_row_within_run(&a1.id, &[a1.id], &a2.id, true));
+        assert_eq!(
+            set.rules().iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![a1.id, a2.id, a3.id, b1.id]
+        );
+    }
+
+    #[test]
+    fn test_move_row_rejects_cross_run_and_same_label_different_run() {
+        let mut set = RoutingRuleSet::new();
+        let a1 = grouped_rule("RU", Some("A"));
+        let b1 = grouped_rule("US", Some("B"));
+        let a2 = grouped_rule("DE", Some("A"));
+        set.add(a1.clone());
+        set.add(b1.clone());
+        set.add(a2.clone());
+        let before = set.rules().to_vec();
+
+        assert!(!set.move_row_within_run(&a1.id, &[a1.id], &a2.id, true));
+        assert!(!set.move_row_within_run(&a1.id, &[a1.id], &b1.id, false));
+        assert_eq!(set.rules(), before.as_slice());
+    }
+
+    #[test]
+    fn test_remove_group_across_runs_preserves_other_metadata() {
+        let mut set = RoutingRuleSet::new();
+        let mut a1 = grouped_rule("RU", Some("A"));
+        a1.enabled = false;
+        a1.via_node = Some(ConnectionNodeRef::Manual {
+            node_id: Uuid::new_v4(),
+        });
+        let mut b1 = grouped_rule("US", Some("B"));
+        b1.enabled = false;
+        b1.via_node = Some(ConnectionNodeRef::Manual {
+            node_id: Uuid::new_v4(),
+        });
+        let a2 = grouped_rule("DE", Some("A"));
+        let mut custom = grouped_rule("CN", None);
+        custom.action = RuleAction::Direct;
+        set.add(a1.clone());
+        set.add(b1.clone());
+        set.add(a2.clone());
+        set.add(custom.clone());
+
+        assert_eq!(set.group_rule_count("A"), 2);
+        assert_eq!(set.group_rule_count("B"), 1);
+        assert_eq!(set.remove_group("A"), 2);
+        assert_eq!(set.remove_group("A"), 0);
+        assert_eq!(set.group_rule_count("A"), 0);
+        assert_eq!(set.rules(), &[b1.clone(), custom.clone()]);
+        assert!(!set.rules()[0].enabled);
+        assert_eq!(set.rules()[0].via_node, b1.via_node);
+        assert_eq!(set.rules()[0].group, b1.group);
+        assert_eq!(set.rules()[1].group, None);
+        assert_eq!(set.rules()[1].action, RuleAction::Direct);
     }
 }

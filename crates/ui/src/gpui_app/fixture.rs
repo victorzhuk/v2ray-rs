@@ -157,6 +157,52 @@ mod tests {
     };
 
     #[test]
+    fn compact_backend_version_extracts_leading_semver_token() {
+        use crate::gpui_app::preferences::compact_backend_version;
+        assert_eq!(
+            compact_backend_version(
+                "Xray 26.11.9 (Xray, Penetrates Everything.) cc94037-dirty (go1.27.5-X:nodwarf5 linux/amd64)"
+            ),
+            "26.11.9"
+        );
+        assert_eq!(compact_backend_version("sing-box 1.14.9"), "1.14.9");
+        assert_eq!(compact_backend_version("V2Ray 5.53.0"), "5.53.0");
+        assert_eq!(compact_backend_version("v1.2.3"), "1.2.3");
+        assert_eq!(compact_backend_version("1.2"), "1.2");
+        assert_eq!(compact_backend_version("no version here"), "");
+    }
+
+    #[test]
+    fn connection_log_state_notes_singbox_info_debug_requirement() {
+        use crate::gpui_app::preferences::connection_log_state;
+        use v2ray_rs_core::models::BackendType;
+        assert_eq!(
+            connection_log_state(BackendType::SingBox, true),
+            (
+                true,
+                "sing-box writes connection lines at the info and debug levels"
+            )
+        );
+        assert!(!connection_log_state(BackendType::SingBox, false).0);
+        assert!(connection_log_state(BackendType::Xray, true).0);
+        assert!(connection_log_state(BackendType::V2ray, true).0);
+    }
+
+    #[test]
+    fn format_dns_scopes_spaces_and_handles_empty_and_single() {
+        use crate::gpui_app::preferences::format_dns_scopes;
+        let many = (0..20)
+            .map(|i| format!("geosite:example{i}.com"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rendered = format_dns_scopes(&many);
+        assert_eq!(rendered.matches(", ").count(), 19);
+        assert!(!rendered.contains(",,"));
+        assert_eq!(format_dns_scopes("geosite:cn"), "geosite:cn");
+        assert_eq!(format_dns_scopes(""), "");
+    }
+
+    #[test]
     fn shell_navigates_sources_all_six_preferences_pages_wizard_and_repair() {
         let mut state = build_fixture_state();
         assert_eq!(state.active_tab, SourceTab::Subscriptions);
