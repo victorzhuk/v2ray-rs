@@ -143,52 +143,32 @@ impl RoutingRuleSet {
         if source_run == target_run {
             return false;
         }
-        let mut source_indices: Vec<usize> = source
-            .iter()
-            .filter_map(|id| self.rules.iter().position(|r| r.id == *id))
-            .collect();
-        if source_indices.len() != source.len() {
-            return false;
-        }
-        source_indices.sort_unstable();
-        let Some(source_start) = source_indices.first().copied() else {
-            return false;
+        let run_start = |run_index: usize| runs[..run_index].iter().map(Vec::len).sum::<usize>();
+        let source_start = run_start(source_run);
+        let source_end = source_start + source.len();
+        let target_start = run_start(target_run);
+        let target_end = target_start + target.len();
+        let duplicated_outside = |ids: &[Uuid], start: usize, end: usize| {
+            self.rules
+                .iter()
+                .enumerate()
+                .any(|(idx, rule)| (idx < start || idx >= end) && ids.contains(&rule.id))
         };
-        if source_indices
-            .iter()
-            .enumerate()
-            .any(|(offset, idx)| *idx != source_start + offset)
+        if duplicated_outside(source, source_start, source_end)
+            || duplicated_outside(target, target_start, target_end)
         {
             return false;
         }
-        let source_len = source_indices.len();
-        let target_start = self
-            .rules
-            .iter()
-            .position(|r| r.id == target[0])
-            .unwrap_or(usize::MAX);
-        if target_start == usize::MAX
-            || (target_start >= source_start && target_start < source_start + source_len)
-        {
-            return false;
-        }
-        let removed: Vec<RoutingRule> = self
-            .rules
-            .drain(source_start..source_start + source_len)
-            .collect();
-        let target_after_removal = if source_start < target_start {
-            target_start - source_len
+        let removed: Vec<RoutingRule> = self.rules.drain(source_start..source_end).collect();
+        let target_after_removal = if source_end <= target_start {
+            target_start - source.len()
         } else {
             target_start
         };
-        let mut target_end = target_after_removal;
-        while target_end < self.rules.len() && target.contains(&self.rules[target_end].id) {
-            target_end += 1;
-        }
         let insert_at = if before {
             target_after_removal
         } else {
-            target_end
+            target_after_removal + target.len()
         };
         self.rules.splice(insert_at..insert_at, removed);
         true
@@ -770,6 +750,24 @@ mod tests {
 
         let stale_run = vec![a1.id];
         assert!(!set.move_run(&stale_run, &[b1.id], true));
+        assert_eq!(set.rules(), before.as_slice());
+    }
+
+    #[test]
+    fn test_move_run_rejects_duplicate_ids() {
+        let mut set = RoutingRuleSet::new();
+        let x = grouped_rule("RU", Some("A"));
+        let y = grouped_rule("DE", Some("A"));
+        let b1 = grouped_rule("US", Some("B"));
+        let mut duplicate = grouped_rule("FR", Some("A"));
+        duplicate.id = x.id;
+        set.add(x.clone());
+        set.add(y.clone());
+        set.add(b1.clone());
+        set.add(duplicate);
+        let before = set.rules().to_vec();
+
+        assert!(!set.move_run(&[x.id], &[b1.id], true));
         assert_eq!(set.rules(), before.as_slice());
     }
 
