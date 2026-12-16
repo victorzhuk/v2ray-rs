@@ -1,5 +1,7 @@
 # Tasks
 
+Checked items record prior work on the cited inputs. A new release candidate requires fresh evidence under section 4.
+
 ## 1. Freeze the comparison
 
 - [x] 1.1 Record the baseline commit, display hosts, fixture seed, scripts, budgets and measurement method in a qualification report. Check stock GTK startup offline, then replay identical synthetic inputs twice through a release-mode GTK test driver and compare counts. Verify no real profile writes or backend launches.
@@ -18,4 +20,11 @@
 
 ## 3. Decide
 
-- [x] 3.1 Record pass, hold or reject against every requirement with reproducible commands, dependency pins, limitations and the chosen controls. Verify any missing result blocks GPUI adoption from `add-gpui-shell` onward. Remove temporary build output and verify the production tree is unchanged by the trial.
+- [x] 3.1 Record pass, hold or reject against every requirement with reproducible commands, dependency pins, limitations and the chosen controls. Record the release hold for missing evidence. Keep the original trial isolated from production.
+
+## 4. Requalify the full application
+
+- [ ] 4.1 Isolate records by revision and candidate digest. Replay a partial run against old passing rows and verify it cannot certify a different binary.
+- [ ] 4.2 Restore the design workload of 200 log lines and 100 keyed updates per second. Verify matched fixtures, controls and the faster GTK baseline. Resolve niri window detection.
+- [ ] 4.3 Repeat G1 through G18 on one candidate. Require five measured runs per build on each hardware backend, median p95 <=50 ms, >=20% improvement and zero lost actions. Retain raw results and record missing gates on failure.
+- [ ] 4.4 Link the verdict and digests to release task 2.2. Keep publication blocked on any failed or missing result.

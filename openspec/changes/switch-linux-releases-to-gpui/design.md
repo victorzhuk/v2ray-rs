@@ -12,9 +12,9 @@ Ship one desktop executable per channel with a tested path back to GTK. Preserve
 
 ### Separate release promotion from source builds
 
-| Phase | Standard build and release | Additional verification |
+| Phase | Source default | Additional verification |
 | --- | --- | --- |
-| Unpublished candidate | `gtk-ui,geodata-fetch` | `cargo build --locked --release -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch` in a separate target directory |
+| Unpublished candidate | `gpui-ui,geodata-fetch` | Keep published GTK `v0.22.1` available. Verify the explicit GTK build separately. |
 | First GPUI release | `gpui-ui,geodata-fetch` | Test `--no-default-features --features gtk-ui,geodata-fetch` and compile both features together |
 | After observation | `gpui-ui,geodata-fetch` | Continue GTK-only builds and tests on a GTK host and verify GTK-free GPUI packages |
 
@@ -22,9 +22,16 @@ Use the existing `v2ray-rs-ui` target and install it as `v2ray-rs`. A second pub
 
 ### Test each artifact on a clean host
 
-Run the candidate packaging jobs without publication while release defaults still select GTK. Keep the trixie builder and `GLIBC_MAX=2.41` check. Inspect ELF dependencies and test dynamically loaded libraries, fonts, graphics drivers and desktop services on runtime-only hosts. Derive build and runtime package lists from these results. Leave host graphics drivers out of the AppImage. Replace the GTK plugin, theme staging and GTK library assertions in the GPUI path with a verified dependency list and executable helper checks. Keep pinned packaging tools and the verified runtime.
+Run the candidate packaging jobs without publication while the last published version remains GTK. Keep the trixie builder and `GLIBC_MAX=2.41` check. Inspect ELF dependencies and test dynamically loaded libraries, fonts, graphics drivers and desktop services on runtime-only hosts. Derive build and runtime package lists from these results. Leave host graphics drivers out of the AppImage. Replace the GTK plugin, theme staging and GTK library assertions in the GPUI path with a verified dependency list and executable helper checks. Keep pinned packaging tools and the verified runtime.
 
 Use the existing desktop entry, installed icon names and compiled gettext catalogs. Test both languages outside the source tree. Preserve the three static tarball helpers and exactly the two existing AppImage helpers. Keep `v2ray-rs-run` out of the image. Exercise each installer with current and previous versions so a downgrade checks the correct host dependencies.
+
+### Bind publication to qualification
+
+The release workflow currently depends on quality and packaging jobs. A tag alone does not establish hardware qualification.
+Require the complete passing report for the tagged revision and verify the tested candidate digest against the staged executable.
+Record each package digest separately. Reject stale, partial or mismatched evidence before publication.
+Exercise this rejection without publishing. A branch dispatch skips publication by design and cannot alone prove the check.
 
 ### Require evidence of interaction
 
@@ -39,6 +46,6 @@ Keep the no-display CLI check separate. Run the installed tarball on Debian 13 a
 ## Migration Plan
 
 1. Retain the last shipped GTK version, artifact URLs and digests. Install both versions in separate prefixes. Use a disposable XDG tree, no live subscriptions and one process at a time. Create the fixture with GTK, save edits in GPUI, then reopen and verify it with the original GTK artifact. Never reset the profile to make the test pass.
-2. Record the candidate revision, package digests, matrix results and downgrade evidence. If any gate fails, keep GTK as default. After success switch the defaults, release jobs, packaging metadata, installers and docs together. Repeat the checks against the actual release revision before publication. Keep the existing GitHub Release then AUR order.
+2. Record the candidate revision, package digests, matrix results and downgrade evidence. If any gate fails, leave the published version unchanged. Verify the existing source default, release jobs, metadata, installers and docs together. Repeat the checks against the actual release revision before publication. Keep the existing GitHub Release then AUR order.
 3. Observe the first public GPUI version through the next release candidate review. For a blocking regression, pause rollout, cleanly stop the active session and restore the verified GTK package and its matching helpers using the documented package channel. Preserve the profile and recovery journals. If cleanup is pending, resolve it before switching. Rehearse again after fixes.
 4. Keep both Cargo features and the GTK implementation as specified in `retain-gtk-linux-source-build`. Preserve rollback instructions and historical installer checks.

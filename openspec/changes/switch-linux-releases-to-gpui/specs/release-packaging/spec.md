@@ -2,12 +2,16 @@
 
 ### Requirement: Linux frontend promotion requires package evidence
 
-GTK SHALL remain the default until unpublished GPUI packages pass the full application workflow, graphics, performance, installation and rollback checks. After promotion, standard builds and release packages SHALL select only GPUI with geodata fetching enabled. GTK SHALL remain selectable for source builds. Publication SHALL require passing quality and packaging checks for the tagged revision.
+The source tree MAY default to GPUI during qualification. The published GTK release SHALL remain current until unpublished GPUI packages pass the full application workflow, graphics, performance, installation and rollback checks. After promotion, standard builds and release packages SHALL select only GPUI with geodata fetching enabled. GTK SHALL remain selectable for source builds. Publication SHALL require passing quality and packaging checks for the tagged revision.
 
 #### Scenario: An acceptance result is missing
 
 - **WHEN** a required check fails, skips, times out or applies only to the prototype
-- **THEN** the candidate SHALL remain unpublished and SHALL NOT replace the current default
+- **THEN** the candidate SHALL remain unpublished and SHALL NOT replace the published release
+
+#### Scenario: Passing packages with stale qualification
+- **WHEN** package checks pass but the qualification report is incomplete or identifies a different revision or candidate digest
+- **THEN** the release workflow SHALL block both publication and the downstream AUR job
 
 #### Scenario: The qualified default ships
 

@@ -2,13 +2,14 @@
 
 ## Why
 
-Passing the GPUI workflow tests still leaves a distribution risk. The tarball installer checks GTK versions, the AppImage bundles GTK, and the current smoke test can pass with a blank window.
+The source tree already selects GPUI. Package smoke tests passed on earlier revisions, but full application qualification failed.
+Publishing a tag without checking that verdict could promote an unqualified build.
 
 ## What Changes
 
-- Start stage 5 of 5 only after `port-gpui-workflows` passes. Build unpublished GPUI packages, repeat Linux qualification on the full application and rehearse a downgrade to the last verified GTK release.
+- The workflow port is archived. Build unpublished GPUI packages, repeat Linux qualification on the full application and rehearse a downgrade to the last verified GTK release.
 - **BREAKING** Replace the GTK runtime requirements with measured GPUI requirements for new releases. Retain the installed command, desktop identity, profile formats, helper boundaries and existing Linux compatibility targets.
-- Switch Cargo defaults and all release channels together after the rehearsal. Require the exact release artifacts to pass display, shutdown and installer checks before publication.
+- Keep candidate builds unpublished until qualification and rehearsal pass. Require the exact release artifacts to pass display, shutdown and installer checks before publication.
 - Keep GTK available through Cargo features across releases. Preserve versioned GTK artifacts for rollback.
 
 ## Capabilities

@@ -1,6 +1,17 @@
 # GPUI migration decision and rollout
 
-## Context
+## Current decision
+
+**Hold publication.** The [full application attempt](qualification.md#final-qualification-2026-12-15) failed G15 on Xwayland.
+Native niri latency remains unmeasured. G16 and G18 did not run. Cargo already selects GPUI in the source tree.
+The shell and workflow changes are archived. Their completion does not establish qualification.
+
+Use fresh output for each revision and candidate digest. Never merge earlier gate rows into a new candidate summary.
+A partial run can diagnose a failure. Acceptance requires the complete matrix, including both G15 legs, on one candidate.
+Restore the specified keyed probe workload and compare against the faster GTK baseline. Retain the original budgets.
+The recorded 240 lines/s run omitted keyed probes and cannot establish a pass.
+
+## Original trial context
 
 **Recommendation as of 2026-12-12 — run the Linux trial. Hold the production port.** The shipping app works with GTK. A faster scrolling list alone would be a weak reason to give up mature desktop controls. Test a targeted GTK improvement against a representative GPUI slice before funding the port.
 
@@ -51,7 +62,7 @@ Check package **names, sources and versions** in `cargo metadata --locked` inclu
 
 Run a stock GTK release against a disposable, offline profile for a startup and layout sanity check. For the load comparison, use release-mode test drivers in disposable copies. Replay the same timestamped snapshot, probe and log inputs at each renderer's service boundary. Disable live effects in both drivers. Measure event submission to visible frame with the same external input and capture method. Check final state and counts against the trace. Keep the GTK render path unchanged for the first run, then optimize only the measured row refresh or log batching bottleneck. Use the faster of the two GTK medians.
 
-Match font, scale, viewport, release flags and fixture seed. Separate cold launches, warm interaction and hidden idle. Freeze these **proposed** budgets before measuring. The table defines trial criteria. No performance numbers have been measured yet.
+Match font, scale, viewport, release flags and fixture seed. Separate cold launches, warm interaction and hidden idle. The following budgets govern subsequent attempts.
 
 | Exercise | Evidence needed to pass |
 | --- | --- |
@@ -70,7 +81,7 @@ Match font, scale, viewport, release flags and fixture seed. Separate cold launc
 
 ## Migration Plan
 
-The GTK-only controller extraction may proceed during the qualification hold. Stage 3 requires both a passing qualification and a verified controller. The shell, workflow port and release switch remain sequential.
+This table records the original sequence. The current decision above governs release eligibility.
 
 | Stage | Change | Exit condition | Stop or rollback |
 | --- | --- | --- | --- |
