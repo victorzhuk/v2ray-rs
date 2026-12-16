@@ -33,7 +33,7 @@ use v2ray_rs_process::session::{
 };
 use v2ray_rs_process::{ProcessState, StopReason};
 use v2ray_rs_subscription::{
-    SubscriptionService, check_node_availability, measure_real_delay, ping_nodes,
+    SubscriptionService, check_node_availability, measure_real_delay, ping_nodes, same_connection,
 };
 use v2ray_rs_tray::TraySnapshot;
 
@@ -75,6 +75,8 @@ enum UiEvent {
     SubscriptionRefreshed {
         sub_id: Uuid,
         result: Result<(Subscription, usize), String>,
+        committed: Option<Vec<Subscription>>,
+        save_revision: u64,
     },
     SubscriptionPinged {
         sub_id: Uuid,
@@ -126,6 +128,29 @@ struct OpenWindowFailure {
     state: Box<ShellState>,
 }
 
+#[derive(Default)]
+struct LatencyWriteState {
+    revision: u64,
+    applied: HashMap<ConnectionNodeRef, u64>,
+}
+
+impl LatencyWriteState {
+    fn next_revision(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+
+    fn accept(&mut self, key: ConnectionNodeRef, revision: u64) -> bool {
+        let applied = self.applied.entry(key).or_insert(0);
+        if revision > *applied {
+            *applied = revision;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct LiveRuntime {
     rt: tokio::runtime::Handle,
     paths: AppPaths,
@@ -137,10 +162,15 @@ struct LiveRuntime {
     active_session: Mutex<Option<Arc<SessionHandle>>>,
     geodata_service: Mutex<Option<GeodataRefreshService>>,
     main_window: Arc<Mutex<Option<MainWindow>>>,
+    latency_writes: Arc<Mutex<LatencyWriteState>>,
     app_id: String,
 }
 
 impl LiveRuntime {
+    fn next_latency_revision(&self) -> u64 {
+        self.latency_writes.lock().unwrap().next_revision()
+    }
+
     fn resolve_backend_binary(&self, settings: &AppSettings) -> Option<PathBuf> {
         if let Some(custom) = &settings.backend.binary_path
             && custom.exists()
@@ -645,6 +675,7 @@ pub fn run_production_gpui() -> Result<(), String> {
         active_session: Mutex::new(None),
         geodata_service: Mutex::new(None),
         main_window: Arc::new(Mutex::new(None)),
+        latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
         app_id: ctx.app_id.clone(),
     });
 
@@ -720,7 +751,7 @@ pub fn run_production_gpui() -> Result<(), String> {
                         Ok((updated, _)) => {
                             let count = updated.nodes.len();
                             let updated_store = updated.clone();
-                            let _ = store_auto
+                            let committed = match store_auto
                                 .enqueue_refresh_subscriptions(move |all| {
                                     if let Some(slot) =
                                         all.iter_mut().find(|s| s.id == updated_store.id)
@@ -728,10 +759,16 @@ pub fn run_production_gpui() -> Result<(), String> {
                                         *slot = updated_store;
                                     }
                                 })
-                                .await;
+                                .await
+                            {
+                                Ok(Ok((_, committed))) => Some((*committed).clone()),
+                                _ => None,
+                            };
                             let _ = ui_tx_auto.send(UiEvent::SubscriptionRefreshed {
                                 sub_id,
                                 result: Ok((updated, count)),
+                                committed,
+                                save_revision: 0,
                             });
                         }
                         Err(err) => {
@@ -1242,16 +1279,17 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
                     return;
                 };
+                let save_revision = shell.subscriptions_save_revision;
                 shell.refreshing_subs.insert(sub_id);
                 let ui_tx = live.ui_tx.clone();
                 let store = live.store.clone();
                 live.rt.spawn(async move {
                     let svc = SubscriptionService::new();
-                    let result = match svc.refresh(sub).await {
+                    let (result, committed) = match svc.refresh(sub).await {
                         Ok((updated, _report)) => {
                             let count = updated.nodes.len();
                             let updated_for_store = updated.clone();
-                            let _ = store
+                            let committed = match store
                                 .enqueue_refresh_subscriptions(move |subs| {
                                     if let Some(slot) =
                                         subs.iter_mut().find(|s| s.id == updated_for_store.id)
@@ -1259,12 +1297,21 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                                         *slot = updated_for_store;
                                     }
                                 })
-                                .await;
-                            Ok((updated, count))
+                                .await
+                            {
+                                Ok(Ok((_, committed))) => Some((*committed).clone()),
+                                _ => None,
+                            };
+                            (Ok((updated, count)), committed)
                         }
-                        Err(err) => Err(err.to_string()),
+                        Err(err) => (Err(err.to_string()), None),
                     };
-                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed { sub_id, result });
+                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed {
+                        sub_id,
+                        result,
+                        committed,
+                        save_revision,
+                    });
                 });
             })
         },
@@ -1499,11 +1546,17 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         on_clear_manual_node_samples: {
             let live = Arc::clone(&live);
             Box::new(move |_, node_id| {
+                let revision = live.next_latency_revision();
+                let latency_writes = Arc::clone(&live.latency_writes);
                 let store = live.store.clone();
                 live.rt.spawn(async move {
                     let key = ConnectionNodeRef::Manual { node_id };
                     let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| snap.remove(key))
+                        .enqueue_update_latency_snapshot(move |snap| {
+                            if latency_writes.lock().unwrap().accept(key, revision) {
+                                snap.remove(key);
+                            }
+                        })
                         .await;
                 });
             })
@@ -1971,22 +2024,53 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
             });
         }
-        UiEvent::SubscriptionRefreshed { sub_id, result } => {
+        UiEvent::SubscriptionRefreshed {
+            sub_id,
+            result,
+            committed,
+            save_revision,
+        } => {
             view.update(cx, |shell, cx| {
                 shell.state.refreshing_subs.remove(&sub_id);
                 match result {
                     Ok((updated, count)) => {
                         let name = updated.name.clone();
+                        let mut invalidated = Vec::new();
                         if let Some(slot) = shell
                             .state
                             .subscriptions
                             .iter_mut()
                             .find(|s| s.id == sub_id)
                         {
+                            for old in &slot.nodes {
+                                if !updated.nodes.iter().any(|node| {
+                                    node.id == old.id && same_connection(&old.node, &node.node)
+                                }) {
+                                    invalidated.push(old.id);
+                                }
+                            }
                             *slot = updated;
+                        }
+                        for node_id in invalidated {
+                            let key = ConnectionNodeRef::Subscription {
+                                subscription_id: sub_id,
+                                node_id,
+                            };
+                            shell.state.node_real_delay.remove(&key);
+                            shell.state.node_tcp_latency.remove(&key);
                         }
                         shell.state.recompute_active_nodes();
                         shell.state.bump_collection_revision();
+                        if let Some(committed) = committed
+                            && !shell
+                                .state
+                                .pending_subscriptions_save
+                                .is_some_and(|pending| pending > save_revision)
+                        {
+                            shell.state.committed_subscriptions = committed;
+                            shell.state.sources.committed_subscriptions =
+                                shell.state.committed_subscriptions.clone();
+                        }
                         live.refresh_config_preview(&mut shell.state);
                         shell.state.status_notice =
                             Some(format!("{name}: {count} {}", tr("nodes updated")));
@@ -2032,6 +2116,8 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 let completion =
                     crate::gpui_app::preferences::complete_routing_save(cx, revision, result);
                 if let Some(err) = completion.error {
+                    shell.state.preferences_error = Some(err.clone());
+                    shell.state.preferences_feedback = None;
                     shell.state.status_notice = Some(err);
                 }
                 if let Some(routing) = completion.restored_routing {
@@ -2079,12 +2165,18 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     }
                     valid.push((key, ms));
                 }
+                let revision = live.next_latency_revision();
+                let latency_writes = Arc::clone(&live.latency_writes);
                 let store = live.store.clone();
                 live.rt.spawn(async move {
                     let _ = store
                         .enqueue_update_latency_snapshot(move |snap| {
                             let now = chrono::Utc::now();
+                            let mut writes = latency_writes.lock().unwrap();
                             for (key, ms) in valid {
+                                if !writes.accept(key, revision) {
+                                    continue;
+                                }
                                 match ms {
                                     Some(ms) => snap.upsert(key, ms, now),
                                     None => clear_tcp_signal(snap, key),
@@ -2122,6 +2214,15 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 {
                     let mut measured = 0_usize;
                     for (node_id, ms) in &delays {
+                        if ms.is_none() {
+                            shell
+                                .state
+                                .node_real_delay
+                                .remove(&ConnectionNodeRef::Subscription {
+                                    subscription_id: sub_id,
+                                    node_id: *node_id,
+                                });
+                        }
                         if let Some(node) = sub.nodes.iter_mut().find(|n| n.id == *node_id) {
                             node.last_real_delay_ms = *ms;
                             if ms.is_some() {
@@ -2194,12 +2295,19 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
                 let key = ConnectionNodeRef::Manual { node_id };
                 shell.state.apply_tcp_probe(key, latency_ms);
+                let revision = live.next_latency_revision();
+                let latency_writes = Arc::clone(&live.latency_writes);
                 let store = live.store.clone();
                 live.rt.spawn(async move {
                     let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| match latency_ms {
-                            Some(ms) => snap.upsert(key, ms, chrono::Utc::now()),
-                            None => clear_tcp_signal(snap, key),
+                        .enqueue_update_latency_snapshot(move |snap| {
+                            if !latency_writes.lock().unwrap().accept(key, revision) {
+                                return;
+                            }
+                            match latency_ms {
+                                Some(ms) => snap.upsert(key, ms, chrono::Utc::now()),
+                                None => clear_tcp_signal(snap, key),
+                            }
                         })
                         .await;
                 });

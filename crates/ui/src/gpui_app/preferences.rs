@@ -2,14 +2,14 @@
 //! System, Network, Routing, DNS, TUN, and Anti-DPI.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputEvent};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
@@ -22,10 +22,10 @@ use v2ray_rs_core::backend::install_guidance;
 use v2ray_rs_core::config::effective_dns::effective_dns;
 use v2ray_rs_core::models::{
     AUTO_SPLIT_DOMESTIC_TAG, AUTO_SPLIT_REMOTE_TAG, AppSettings, AutoResolveStrategy,
-    BackendLogLevel, BackendType, ConnectionNodeRef, DnsHijackMode, DnsProtocol, DnsRule,
-    DnsRuleMatch, DnsServerConfig, DnsStrategy, DnsValidationError, Language, RoutingRule,
-    RoutingRuleSet, RuleAction, RuleMatch, ThemePreference, TunStack, builtin_dns_presets,
-    builtin_presets, validate_dns_rule_match,
+    BackendLogLevel, BackendType, ConnectionNodeRef, DnsConfig, DnsHijackMode, DnsProtocol,
+    DnsRule, DnsRuleMatch, DnsServerConfig, DnsStrategy, DnsValidationError, Language, ManualNode,
+    RoutingRule, RoutingRuleSet, RuleAction, RuleMatch, Subscription, ThemePreference, TunStack,
+    builtin_dns_presets, builtin_presets, validate_dns_rule_match,
 };
 
 use crate::gpui_app::shell::{
@@ -42,19 +42,125 @@ use crate::i18n::tr;
 
 const PRIVATE_DNS_WARNING: &str = "Queries to this private address go through the proxy and reach the proxy server's network, not yours. Set Detour to 'direct' if this resolver is on your network.";
 
-fn dns_change_is_valid(saved: &AppSettings, next: &AppSettings) -> Result<(), String> {
-    let Err(err) = next.dns.validate() else {
-        return Ok(());
-    };
-    if saved.dns.validate().is_err() {
-        return Ok(());
-    }
+fn dns_validation_message(err: DnsValidationError) -> String {
     let prefix = match &err {
         DnsValidationError::InvalidClientSubnet(_) => "DNS: Client Subnet: ",
         DnsValidationError::InvalidFakeIpCidr { .. } => "DNS: FakeIP range: ",
         _ => "DNS: ",
     };
-    Err(format!("{prefix}{err}"))
+    format!("{prefix}{err}")
+}
+
+fn validate_changed_servers(next: &DnsConfig) -> Result<(), DnsValidationError> {
+    DnsConfig {
+        enabled: next.enabled,
+        servers: next.servers.clone(),
+        ..DnsConfig::default()
+    }
+    .validate()
+}
+
+fn validate_changed_hosts(next: &DnsConfig) -> Result<(), DnsValidationError> {
+    DnsConfig {
+        hosts: next.hosts.clone(),
+        ..DnsConfig::default()
+    }
+    .validate()
+}
+
+fn validate_changed_fakeip(next: &DnsConfig) -> Result<(), DnsValidationError> {
+    if !next.fakeip.enabled {
+        return Ok(());
+    }
+    DnsConfig {
+        fakeip: next.fakeip.clone(),
+        ..DnsConfig::default()
+    }
+    .validate()
+}
+
+fn dns_change_is_valid(saved: &AppSettings, next: &AppSettings) -> Result<(), String> {
+    if saved.dns == next.dns {
+        return Ok(());
+    }
+    let saved = &saved.dns;
+    let next = &next.dns;
+    let servers_changed = next.servers != saved.servers;
+    let rules_changed = next.rules != saved.rules;
+    let enabled_changed = next.enabled != saved.enabled;
+
+    if (servers_changed || enabled_changed) && next.enabled && next.servers.is_empty() {
+        return Err(dns_validation_message(DnsValidationError::NoServers));
+    }
+    if servers_changed {
+        validate_changed_servers(next).map_err(dns_validation_message)?;
+    }
+    if servers_changed || rules_changed {
+        for rule in &next.rules {
+            if !next
+                .servers
+                .iter()
+                .any(|server| server.tag == rule.server_tag)
+            {
+                return Err(dns_validation_message(
+                    DnsValidationError::InvalidRuleServerTag(rule.server_tag.clone()),
+                ));
+            }
+        }
+    }
+    if rules_changed {
+        for rule in &next.rules {
+            validate_dns_rule_match(&rule.match_condition).map_err(|err| {
+                dns_validation_message(DnsValidationError::InvalidRuleMatch(err.to_string()))
+            })?;
+        }
+    }
+    if next.client_subnet != saved.client_subnet
+        && let Some(subnet) = &next.client_subnet
+        && subnet.parse::<std::net::IpAddr>().is_err()
+    {
+        return Err(dns_validation_message(
+            DnsValidationError::InvalidClientSubnet(subnet.clone()),
+        ));
+    }
+    if next.hosts != saved.hosts {
+        validate_changed_hosts(next).map_err(dns_validation_message)?;
+    }
+    if next.fakeip != saved.fakeip {
+        validate_changed_fakeip(next).map_err(dns_validation_message)?;
+    }
+    Ok(())
+}
+
+fn collect_enabled_node_addresses(
+    subscriptions: &[Subscription],
+    manual_nodes: &[ManualNode],
+) -> Vec<String> {
+    let mut addresses = Vec::new();
+    for subscription in subscriptions.iter().filter(|sub| sub.enabled) {
+        for node in subscription.nodes.iter().filter(|node| node.enabled) {
+            addresses.push(node.node.address().to_string());
+        }
+    }
+    for manual in manual_nodes.iter().filter(|node| node.enabled) {
+        addresses.push(manual.node.address().to_string());
+    }
+    addresses
+}
+
+fn dns_profile_subscription_names(subscriptions: &[Subscription]) -> Vec<String> {
+    subscriptions
+        .iter()
+        .filter(|sub| {
+            sub.enabled
+                && sub.use_imported_profile
+                && sub
+                    .imported_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.dns.is_some())
+        })
+        .map(|sub| sub.name.clone())
+        .collect()
 }
 
 pub(crate) fn format_dns_protocol(protocol: DnsProtocol) -> &'static str {
@@ -263,6 +369,106 @@ struct RoutingPrefsState {
 }
 
 impl Global for RoutingPrefsState {}
+
+#[derive(Default)]
+struct DnsRuleEditorUi {
+    server_menu_open: bool,
+}
+
+impl Global for DnsRuleEditorUi {}
+
+struct DnsRuleDraftWatch;
+
+impl Global for DnsRuleDraftWatch {}
+
+const DNS_RULES_LIST_FOCUS_KEY: &str = "dns-rules-list";
+
+fn dns_rule_match_from_kind(kind: DnsRuleMatchKind, value: String) -> DnsRuleMatch {
+    match kind {
+        DnsRuleMatchKind::DomainSuffix => DnsRuleMatch::DomainSuffix { suffix: value },
+        DnsRuleMatchKind::DomainKeyword => DnsRuleMatch::DomainKeyword { keyword: value },
+        DnsRuleMatchKind::DomainFull => DnsRuleMatch::DomainFull { domain: value },
+        DnsRuleMatchKind::GeoSite => DnsRuleMatch::GeoSite { category: value },
+    }
+}
+
+fn dns_rule_focus_key(rule: &DnsRule) -> String {
+    format!(
+        "dns-rule-focus:{}:{}",
+        rule.server_tag,
+        format_dns_rule_match(&rule.match_condition)
+    )
+}
+
+fn focus_dns_rule_return(
+    view: &mut ShellView,
+    return_focus: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<ShellView>,
+) {
+    let Some(key) = return_focus else {
+        view.focus_dns_return(Some(DNS_RULES_LIST_FOCUS_KEY), window, cx);
+        return;
+    };
+    if key.starts_with("dns-rule-focus:") {
+        let exists = view
+            .state
+            .desktop
+            .settings
+            .dns
+            .rules
+            .iter()
+            .any(|rule| dns_rule_focus_key(rule) == key);
+        let target = if exists {
+            key
+        } else {
+            DNS_RULES_LIST_FOCUS_KEY
+        };
+        view.focus_dns_return(Some(target), window, cx);
+        return;
+    }
+    view.focus_dns_return(Some(key), window, cx);
+}
+
+fn routing_focus_id(key: &str) -> Option<(bool, u128)> {
+    if let Some(rest) = key.strip_prefix("routing:rule:") {
+        let id = rest.split(':').next()?;
+        return id.parse::<u128>().ok().map(|id| (true, id));
+    }
+    if let Some(rest) = key.strip_prefix("routing:rule-") {
+        let (_, id_part) = rest.split_once(':')?;
+        let id = id_part.split(':').next()?;
+        return id.parse::<u128>().ok().map(|id| (true, id));
+    }
+    for prefix in [
+        "routing:run:",
+        "routing:run-up:",
+        "routing:run-down:",
+        "routing:group-remove:",
+    ] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            let id = rest.split(':').next()?;
+            return id.parse::<u128>().ok().map(|id| (false, id));
+        }
+    }
+    None
+}
+
+fn prune_routing_focus(
+    cx: &mut Context<ShellView>,
+    rule_ids: &HashSet<Uuid>,
+    run_ids: &HashSet<Uuid>,
+) {
+    let state = cx.global::<PrefFocusState>();
+    let is_valid = |key: &str| match routing_focus_id(key) {
+        Some((true, id)) => rule_ids.contains(&Uuid::from_u128(id)),
+        Some((false, id)) => run_ids.contains(&Uuid::from_u128(id)),
+        None => true,
+    };
+    state.handles.borrow_mut().retain(|key, _| is_valid(key));
+    let mut registry = state.registry.borrow_mut();
+    registry.retain(|key, _| is_valid(key) && !key.starts_with("routing:"));
+}
 
 thread_local! {
     static ACTIVE_ROUTING_SAVE_REQUEST: Cell<Option<(u64, RoutingRuleSet)>> =
@@ -735,40 +941,21 @@ fn stacked_setting_row(
 }
 
 pub(crate) fn compact_backend_version(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if !bytes[index].is_ascii_digit() {
-            index += 1;
+    for token in raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
+        if token.is_empty() {
             continue;
         }
-        let start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        if index >= bytes.len() || bytes[index] != b'.' {
+        let candidate = token.strip_prefix('v').unwrap_or(token);
+        let segments: Vec<&str> = candidate.split('.').collect();
+        if !(2..=3).contains(&segments.len()) {
             continue;
         }
-        let mut cursor = index + 1;
-        let minor_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
+        if segments
+            .iter()
+            .all(|segment| !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+        {
+            return candidate.to_string();
         }
-        if cursor == minor_start {
-            continue;
-        }
-        let mut token_end = cursor;
-        if token_end < bytes.len() && bytes[token_end] == b'.' {
-            let patch_start = token_end + 1;
-            let mut patch_end = patch_start;
-            while patch_end < bytes.len() && bytes[patch_end].is_ascii_digit() {
-                patch_end += 1;
-            }
-            if patch_end > patch_start {
-                token_end = patch_end;
-            }
-        }
-        return raw[start..token_end].to_string();
     }
     String::new()
 }
@@ -1623,6 +1810,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
     let runs = view.state.routing_rules.runs();
     let rule_by_id: HashMap<Uuid, &RoutingRule> =
         rules.iter().map(|rule| (rule.id, rule)).collect();
+    {
+        let valid_rule_ids: HashSet<Uuid> = rule_by_id.keys().copied().collect();
+        let valid_run_ids: HashSet<Uuid> =
+            runs.iter().filter_map(|run| run.first().copied()).collect();
+        prune_routing_focus(cx, &valid_rule_ids, &valid_run_ids);
+    }
     let (routing_revision, clear_pending) = {
         let state = cx.global::<RoutingPrefsState>();
         (
@@ -1866,6 +2059,16 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                             let target = run_idx.checked_sub(1).map(|idx| runs[idx].clone());
                             let focus_key = format!("routing:run-up:{}", first_id.as_u128());
                             let button_focus_key = format!("{focus_key}:button");
+                            let moved_first_id = source.first().copied();
+                            let source_group = rule_by_id
+                                .get(&first_id)
+                                .and_then(|rule| rule.group.clone());
+                            let target_group = target
+                                .as_ref()
+                                .and_then(|target| target.first())
+                                .and_then(|id| rule_by_id.get(id))
+                                .and_then(|rule| rule.group.clone());
+                            let merges = target.is_some() && source_group == target_group;
                             tracked_focus_region(
                                 focus_key.clone(),
                                 Button::new(("routing-run-up", first_id.as_u128() as u64))
@@ -1895,8 +2098,16 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 .clone();
                                             this.state.routing_rules = routing;
                                             save_routing_rules(this, cx);
-                                            pref_focus_handle(&button_focus_key, cx)
+                                            if merges && let Some(id) = moved_first_id {
+                                                pref_focus_handle(
+                                                    &format!("routing:rule:{}", id.as_u128()),
+                                                    cx,
+                                                )
                                                 .focus(window, cx);
+                                            } else {
+                                                pref_focus_handle(&button_focus_key, cx)
+                                                    .focus(window, cx);
+                                            }
                                             cx.notify();
                                         }
                                     })),
@@ -1908,6 +2119,16 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                             let target = runs.get(run_idx + 1).cloned();
                             let focus_key = format!("routing:run-down:{}", first_id.as_u128());
                             let button_focus_key = format!("{focus_key}:button");
+                            let moved_first_id = source.first().copied();
+                            let source_group = rule_by_id
+                                .get(&first_id)
+                                .and_then(|rule| rule.group.clone());
+                            let target_group = target
+                                .as_ref()
+                                .and_then(|target| target.first())
+                                .and_then(|id| rule_by_id.get(id))
+                                .and_then(|rule| rule.group.clone());
+                            let merges = target.is_some() && source_group == target_group;
                             tracked_focus_region(
                                 focus_key.clone(),
                                 Button::new(("routing-run-down", first_id.as_u128() as u64))
@@ -1937,8 +2158,16 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 .clone();
                                             this.state.routing_rules = routing;
                                             save_routing_rules(this, cx);
-                                            pref_focus_handle(&button_focus_key, cx)
+                                            if merges && let Some(id) = moved_first_id {
+                                                pref_focus_handle(
+                                                    &format!("routing:rule:{}", id.as_u128()),
+                                                    cx,
+                                                )
                                                 .focus(window, cx);
+                                            } else {
+                                                pref_focus_handle(&button_focus_key, cx)
+                                                    .focus(window, cx);
+                                            }
                                             cx.notify();
                                         }
                                     })),
@@ -2579,6 +2808,18 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
 }
 
 fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl IntoElement {
+    if !cx.has_global::<DnsRuleEditorUi>() {
+        cx.set_global(DnsRuleEditorUi::default());
+    }
+    if !cx.has_global::<DnsRuleDraftWatch>() {
+        cx.set_global(DnsRuleDraftWatch);
+        cx.subscribe(&view.inputs.dns_rule_value, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+    }
     let server_count = view.state.desktop.settings.dns.servers.len();
     let rule_count = view.state.desktop.settings.dns.rules.len();
     let host_count = view.state.desktop.settings.dns.hosts.len();
@@ -2586,15 +2827,25 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
     for idx in 0..server_count {
         server_focus.push(view.dns_row_focus_handle(&format!("dns-server-edit-{idx}"), cx));
     }
+    let rule_focus_keys: Vec<String> = view
+        .state
+        .desktop
+        .settings
+        .dns
+        .rules
+        .iter()
+        .map(dns_rule_focus_key)
+        .collect();
     let mut rule_focus = Vec::with_capacity(rule_count);
-    for idx in 0..rule_count {
-        rule_focus.push(view.dns_row_focus_handle(&format!("dns-rule-edit-{idx}"), cx));
+    for key in &rule_focus_keys {
+        rule_focus.push(view.dns_row_focus_handle(key, cx));
     }
     let mut host_focus = Vec::with_capacity(host_count);
     for idx in 0..host_count {
         host_focus.push(view.dns_row_focus_handle(&format!("dns-host-edit-{idx}"), cx));
     }
     let add_server_focus = view.dns_row_focus_handle("dns-add-server-open", cx);
+    let rules_list_focus = view.dns_row_focus_handle(DNS_RULES_LIST_FOCUS_KEY, cx);
 
     let settings = &view.state.desktop.settings;
     let dns = &settings.dns;
@@ -2651,7 +2902,11 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
 
     let enabled_rules: Vec<RoutingRule> =
         view.state.routing_rules.enabled_rules().cloned().collect();
-    let effective = effective_dns(backend, settings, &enabled_rules, &[]);
+    let node_addresses =
+        collect_enabled_node_addresses(&view.state.subscriptions, &view.state.manual_nodes);
+    let node_refs: Vec<&str> = node_addresses.iter().map(String::as_str).collect();
+    let effective = effective_dns(backend, settings, &enabled_rules, &node_refs);
+    let profile_subscriptions = dns_profile_subscription_names(&view.state.subscriptions);
 
     let dns_presets = builtin_dns_presets();
     let providers_button = tracked_focus_region(
@@ -2659,6 +2914,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
         Button::new("pref-dns-providers")
             .ghost()
             .small()
+            .disabled(!dns.enabled)
             .label(tr("Providers"))
             .on_click(cx.listener(|this, _, _, cx| {
                 let open = !this.state.dns_provider_picker_open;
@@ -3400,7 +3656,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                 Err(text) => (text, danger),
             };
             let edit_rule_server = rule.server_tag.clone();
-            let rule_focus_key = format!("dns-rule-edit-{idx}");
+            let rule_focus_key = rule_focus_keys[idx].clone();
             let edit_focus = &rule_focus[idx];
             dns_rules_card = dns_rules_card.child(
                 h_flex()
@@ -3493,6 +3749,28 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                     ),
             );
         }
+        let draft_kind = view.state.add_dns_rule_kind;
+        let draft_value = view
+            .inputs
+            .dns_rule_value
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let draft_match_error = if draft_value.is_empty() {
+            None
+        } else {
+            validate_dns_rule_match(&dns_rule_match_from_kind(draft_kind, draft_value.clone()))
+                .err()
+                .map(|err| err.to_string())
+        };
+        let selected_rule_server = view.state.add_dns_rule_server.clone();
+        let draft_valid = !draft_value.is_empty()
+            && draft_match_error.is_none()
+            && selected_rule_server
+                .as_deref()
+                .is_some_and(|tag| dns.servers.iter().any(|server| server.tag == tag));
+        let server_menu_open = cx.global::<DnsRuleEditorUi>().server_menu_open;
         dns_rules_card = dns_rules_card.child(
             v_flex()
                 .w_full()
@@ -3529,40 +3807,88 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                     .w_full()
                     .min_w_0(),
                 )
+                .when_some(draft_match_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(danger)
+                            .child(SharedString::from(err)),
+                    )
+                })
                 .child(
                     v_flex()
                         .w_full()
                         .min_w_0()
                         .gap_1()
                         .child(Label::new(tr("Target Server")).text_xs().text_color(muted))
-                        .child(h_flex().w_full().min_w_0().flex_wrap().gap_1().children(
-                            dns.servers.iter().enumerate().map(|(idx, server)| {
-                                let tag = server.tag.clone();
-                                let selected =
-                                    view.state.add_dns_rule_server.as_deref() == Some(tag.as_str());
-                                tracked_focus_region(
-                                    format!("dns:rule-server:{idx}"),
-                                    Button::new(("dns-rule-server", idx))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("dns-rule-server-dropdown")
                                         .xsmall()
-                                        .when(selected, |b| b.primary())
-                                        .when(!selected, |b| b.ghost())
-                                        .label(tag.clone())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.add_dns_rule_server = Some(tag.clone());
+                                        .ghost()
+                                        .label(
+                                            selected_rule_server
+                                                .clone()
+                                                .unwrap_or_else(|| tr("Select server")),
+                                        )
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            let open =
+                                                cx.global::<DnsRuleEditorUi>().server_menu_open;
+                                            cx.global_mut::<DnsRuleEditorUi>().server_menu_open =
+                                                !open;
                                             cx.notify();
                                         })),
-                                    cx,
                                 )
-                            }),
-                        ))
-                        .when(dns.servers.is_empty(), |col| {
+                                .when(dns.servers.is_empty(), |row| {
+                                    row.child(
+                                        div().text_xs().text_color(muted).child(
+                                            SharedString::from(tr("Add a DNS server first")),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .when(server_menu_open && !dns.servers.is_empty(), |col| {
                             col.child(
-                                div()
+                                v_flex()
                                     .w_full()
                                     .min_w_0()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(SharedString::from(tr("Add a DNS server first"))),
+                                    .gap_1()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(border)
+                                    .children(dns.servers.iter().enumerate().map(
+                                        |(idx, server)| {
+                                            let tag = server.tag.clone();
+                                            let selected = selected_rule_server.as_deref()
+                                                == Some(tag.as_str());
+                                            tracked_focus_region(
+                                                format!("dns:rule-server:{idx}"),
+                                                Button::new(("dns-rule-server", idx))
+                                                    .xsmall()
+                                                    .when(selected, |b| b.primary())
+                                                    .when(!selected, |b| b.ghost())
+                                                    .label(tag.clone())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.state.add_dns_rule_server =
+                                                                Some(tag.clone());
+                                                            cx.global_mut::<DnsRuleEditorUi>()
+                                                                .server_menu_open = false;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                cx,
+                                            )
+                                        },
+                                    )),
                             )
                         }),
                 )
@@ -3574,27 +3900,34 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .when(editing_rule, |row| {
-                            row.child(tracked_focus_region(
-                                "dns:rule-cancel".to_string(),
-                                Button::new("dns-cancel-rule")
-                                    .ghost()
-                                    .small()
-                                    .label(tr("Cancel"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let return_focus = this.state.dns_return_focus.clone();
-                                        this.discard_dns_draft(window, cx);
-                                        this.focus_dns_return(return_focus.as_deref(), window, cx);
-                                        cx.notify();
-                                    })),
-                                cx,
-                            ))
-                        })
+                        .child(tracked_focus_region(
+                            "dns:rule-cancel".to_string(),
+                            Button::new("dns-cancel-rule")
+                                .ghost()
+                                .small()
+                                .label(tr("Cancel"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let return_focus = this.state.dns_return_focus.clone();
+                                    this.discard_dns_draft(window, cx);
+                                    if cx.has_global::<DnsRuleEditorUi>() {
+                                        cx.global_mut::<DnsRuleEditorUi>().server_menu_open = false;
+                                    }
+                                    focus_dns_rule_return(
+                                        this,
+                                        return_focus.as_deref(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                            cx,
+                        ))
                         .child(tracked_focus_region(
                             "dns:rule-submit".to_string(),
                             Button::new("dns-add-rule")
                                 .primary()
                                 .small()
+                                .disabled(!draft_valid)
                                 .when(!editing_rule, |b| b.icon(IconName::Plus))
                                 .label(tr(if editing_rule { "Save" } else { "Add" }))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3613,20 +3946,13 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                         cx.notify();
                                         return;
                                     }
-                                    let match_condition = match this.state.add_dns_rule_kind {
-                                        DnsRuleMatchKind::DomainSuffix => {
-                                            DnsRuleMatch::DomainSuffix { suffix: val }
-                                        }
-                                        DnsRuleMatchKind::DomainKeyword => {
-                                            DnsRuleMatch::DomainKeyword { keyword: val }
-                                        }
-                                        DnsRuleMatchKind::DomainFull => {
-                                            DnsRuleMatch::DomainFull { domain: val }
-                                        }
-                                        DnsRuleMatchKind::GeoSite => {
-                                            DnsRuleMatch::GeoSite { category: val }
-                                        }
-                                    };
+                                    let match_condition =
+                                        dns_rule_match_from_kind(this.state.add_dns_rule_kind, val);
+                                    if let Err(err) = validate_dns_rule_match(&match_condition) {
+                                        this.state.preferences_error = Some(err.to_string());
+                                        cx.notify();
+                                        return;
+                                    }
                                     let (original_index, target_revision, editing) =
                                         match this.state.dns_edit.as_ref() {
                                             Some(DnsEditTarget {
@@ -3660,7 +3986,19 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                     }
                                     this.state.preferences_error = None;
                                     let return_focus = if editing {
-                                        this.state.dns_return_focus.clone()
+                                        let saved_rule_key = original_index
+                                            .and_then(|index| next.dns.rules.get(index))
+                                            .map(dns_rule_focus_key);
+                                        let previous =
+                                            this.state.dns_return_focus.clone().filter(|key| {
+                                                key.starts_with("dns-rule-focus:")
+                                                    && next.dns.rules.iter().any(|rule| {
+                                                        dns_rule_focus_key(rule) == *key
+                                                    })
+                                            });
+                                        Some(saved_rule_key.or(previous).unwrap_or_else(|| {
+                                            DNS_RULES_LIST_FOCUS_KEY.to_string()
+                                        }))
                                     } else {
                                         None
                                     };
@@ -3669,9 +4007,17 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                         this.state.clear_dns_edit();
                                     }
                                     this.state.add_dns_rule_server = None;
+                                    if cx.has_global::<DnsRuleEditorUi>() {
+                                        cx.global_mut::<DnsRuleEditorUi>().server_menu_open = false;
+                                    }
                                     this.clear_dns_draft_inputs(window, cx);
                                     if editing {
-                                        this.focus_dns_return(return_focus.as_deref(), window, cx);
+                                        focus_dns_rule_return(
+                                            this,
+                                            return_focus.as_deref(),
+                                            window,
+                                            cx,
+                                        );
                                     }
                                     cx.notify();
                                 })),
@@ -3680,6 +4026,9 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                 ),
         );
     }
+    let dns_rules_card = dns_rules_card
+        .track_focus(&rules_list_focus)
+        .tab_stop(false);
 
     let dns_advanced_card = section_card(tr("Advanced DNS Settings"), None, cx)
         .child(stacked_setting_row(
@@ -4032,7 +4381,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
         )),
         cx,
     );
-    for entry in effective.entries().iter().take(12) {
+    for entry in effective.entries().iter() {
         let scope = entry.scope().to_string();
         let transport = entry
             .transport()
@@ -4054,6 +4403,15 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                 .text_color(muted)
                 .child(SharedString::from(line)),
         );
+    }
+    for name in &profile_subscriptions {
+        effective_card =
+            effective_card.child(div().w_full().min_w_0().text_xs().text_color(muted).child(
+                SharedString::from(format!(
+                    "nodes from \"{}\" use the imported profile's DNS instead",
+                    name
+                )),
+            ));
     }
 
     let mut primary_card = section_card(
@@ -4095,6 +4453,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
         Button::new("pref-dns-advanced")
             .ghost()
             .small()
+            .disabled(!dns.enabled)
             .label(if view.state.dns_advanced_open {
                 tr("Advanced (Hide)")
             } else {
@@ -4155,6 +4514,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                         .map(|(idx, (st, lbl))| {
                             Button::new(("pref-dns-strategy", idx))
                                 .xsmall()
+                                .disabled(!dns.enabled)
                                 .when(st == dns.strategy, |b| b.primary())
                                 .when(st != dns.strategy, |b| b.ghost())
                                 .label(lbl)
@@ -5149,9 +5509,15 @@ mod tests {
         let err = dns_change_is_valid(&saved, &bad_subnet).unwrap_err();
         assert!(err.starts_with("DNS: Client Subnet: "), "{err}");
 
+        let mut legacy = saved.clone();
+        legacy.dns.client_subnet = Some("not-a-subnet".to_string());
+        assert!(dns_change_is_valid(&legacy, &legacy).is_ok());
+        let mut repaired = legacy.clone();
+        repaired.dns.enabled = true;
+        assert!(dns_change_is_valid(&legacy, &repaired).is_ok());
         let mut still_invalid = invalid.clone();
         still_invalid.dns.client_subnet = Some("not-a-subnet".to_string());
-        assert!(dns_change_is_valid(&invalid, &still_invalid).is_ok());
+        assert!(dns_change_is_valid(&invalid, &still_invalid).is_err());
         assert!(dns_change_is_valid(&invalid, &valid).is_ok());
     }
 

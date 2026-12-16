@@ -204,7 +204,6 @@ pub struct ShellState {
     pub add_dns_protocol: DnsProtocol,
     pub add_dns_rule_kind: DnsRuleMatchKind,
     pub add_dns_detour: DnsDetourChoice,
-    pub dns_server_port: Option<u16>,
     pub dns_edit: Option<DnsEditTarget>,
     pub dns_return_focus: Option<String>,
     pub dns_delete_confirm_tag: Option<String>,
@@ -279,7 +278,6 @@ impl ShellState {
             add_dns_protocol: DnsProtocol::Doh,
             add_dns_rule_kind: DnsRuleMatchKind::DomainSuffix,
             add_dns_detour: DnsDetourChoice::Default,
-            dns_server_port: None,
             dns_edit: None,
             dns_return_focus: None,
             dns_delete_confirm_tag: None,
@@ -384,7 +382,6 @@ impl ShellState {
         self.dns_delete_confirm_tag = None;
         self.dns_provider_picker_open = false;
         self.dns_pending_provider = None;
-        self.dns_server_port = None;
         self.dns_server_editor_open = false;
         self.add_dns_detour = DnsDetourChoice::Default;
         self.add_dns_rule_server = None;
@@ -2711,7 +2708,8 @@ impl ShellView {
                 );
 
             if expanded {
-                for node in matching_nodes {
+                let node_count = matching_nodes.len();
+                for (index, node) in matching_nodes.into_iter().enumerate() {
                     let node_id = node.id;
                     let name = node.node.remark().unwrap_or("Unnamed Node").to_string();
                     let subtitle = format_node_subtitle(&node.node);
@@ -2864,6 +2862,44 @@ impl ShellView {
                                                 .child(pill),
                                         )
                                     })
+                                    .child(
+                                        Button::new(("node-up", node_id.as_u128() as u64))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::ArrowUp)
+                                            .disabled(moves_blocked || index == 0)
+                                            .accessibility_label(tr("Move Node Up"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this
+                                                    .state
+                                                    .move_subscription_node(sub_id, node_id, -1)
+                                                {
+                                                    (this.callbacks.on_save_subscriptions)(
+                                                        &mut this.state,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("node-down", node_id.as_u128() as u64))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::ArrowDown)
+                                            .disabled(moves_blocked || index + 1 >= node_count)
+                                            .accessibility_label(tr("Move Node Down"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this
+                                                    .state
+                                                    .move_subscription_node(sub_id, node_id, 1)
+                                                {
+                                                    (this.callbacks.on_save_subscriptions)(
+                                                        &mut this.state,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
                                     .child(
                                         Switch::new(("sub-node-enable", node_id.as_u128() as u64))
                                             .checked(node.enabled)

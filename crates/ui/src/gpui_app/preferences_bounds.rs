@@ -1233,6 +1233,7 @@ fn dns_flow_each_matcher_type_adds_rule(cx: &mut TestAppContext) {
         for (idx, value, _) in &cases {
             click_control(window, ("dns-rule-kind", *idx), cx);
             type_into_input(window, "geosite category or domain", value, cx);
+            click_control(window, "dns-rule-server-dropdown", cx);
             click_control(window, ("dns-rule-server", 0usize), cx);
             click_control(window, "dns-add-rule", cx);
         }
@@ -1388,6 +1389,7 @@ fn dns_rule_target_selector_saves_selected_tag(cx: &mut TestAppContext) {
     with_dns_scene(cx, state, |window, scene, cx| {
         open_dns_advanced(window, cx);
         type_into_input(window, "geosite category or domain", "selected.example", cx);
+        click_control(window, "dns-rule-server-dropdown", cx);
         click_control(window, ("dns-rule-server", 1usize), cx);
         click_control(window, "dns-add-rule", cx);
 
@@ -1784,6 +1786,7 @@ fn assert_dns_rule_matcher_saves(
         open_dns_advanced(window, cx);
         click_control(window, ("dns-rule-kind", kind_index), cx);
         type_into_input(window, "geosite category or domain", value, cx);
+        click_control(window, "dns-rule-server-dropdown", cx);
         click_control(window, ("dns-rule-server", 1usize), cx);
         click_control(window, "dns-add-rule", cx);
 
