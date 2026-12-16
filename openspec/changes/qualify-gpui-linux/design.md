@@ -78,6 +78,6 @@ The GTK-only controller extraction may proceed during the qualification hold. St
 | 2 | `extract-desktop-controller` | Headless state tests and existing joined GTK cases agree | Revert controller wiring alone. |
 | 3 | `add-gpui-shell` | Isolated preview passes Linux lifecycle and renderer checks alongside the default GTK build | Drop the optional dependency and pin change together. |
 | 4 | `port-gpui-workflows` | Complete opt-in client passes parity, race and profile round-trip tests | Keep GTK as default. Block GPUI publication. |
-| 5 | `switch-linux-releases-to-gpui` | Packaged gates and rollback rehearsal pass, then observe one release before removing GTK | Restore the previous verified package after orderly shutdown. |
+| 5 | `switch-linux-releases-to-gpui` | Package checks and rollback rehearsal pass. Keep GTK as an optional source build after GPUI promotion | Restore the previous verified package after orderly shutdown. |
 
 A hold means missing evidence or a remediable gap. Reject if a required platform, acceptable toolchain or control set proves infeasible, or if the simpler GTK fix removes the measured advantage. Record the result even if the remaining changes are withdrawn.

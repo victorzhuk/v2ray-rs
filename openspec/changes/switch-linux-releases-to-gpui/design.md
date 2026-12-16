@@ -6,17 +6,17 @@ Stage 5 follows `port-gpui-workflows`. Reuse the toolchain and dependency revisi
 
 ## Goals / Non-Goals
 
-Ship one desktop executable per channel with a tested path back to GTK. Preserve the current Linux targets, installer verification, package identities, helper privileges, CLI and persisted formats. Exclude new distribution channels, protocol work, schema changes and permanent dual rendering.
+Ship one desktop executable per channel with a tested path back to GTK. Preserve the current Linux targets, installer verification, package identities, helper privileges, CLI and persisted formats. Exclude new distribution channels, protocol work, schema changes and runtime frontend switching.
 
 ## Decisions
 
-### Separate qualification, promotion and retirement
+### Separate release promotion from source builds
 
 | Phase | Standard build and release | Additional verification |
 | --- | --- | --- |
 | Unpublished candidate | `gtk-ui,geodata-fetch` | `cargo build --locked --release -p v2ray-rs-ui --no-default-features --features gpui-ui,geodata-fetch` in a separate target directory |
 | First GPUI release | `gpui-ui,geodata-fetch` | Test `--no-default-features --features gtk-ui,geodata-fetch` and compile both features together |
-| After observation | GPUI unconditional, `geodata-fetch` remains a default feature | Remove both temporary selectors and rerun default and all-features checks |
+| After observation | `gpui-ui,geodata-fetch` | Continue GTK-only builds and tests on a GTK host and verify GTK-free GPUI packages |
 
 Use the existing `v2ray-rs-ui` target and install it as `v2ray-rs`. A second published binary or automatic fallback could claim the same profile or duplicate session cleanup. Keep packaging tests on single-frontend builds. Combined features only exercise compatibility during development.
 
@@ -41,4 +41,4 @@ Keep the no-display CLI check separate. Run the installed tarball on Debian 13 a
 1. Retain the last shipped GTK version, artifact URLs and digests. Install both versions in separate prefixes. Use a disposable XDG tree, no live subscriptions and one process at a time. Create the fixture with GTK, save edits in GPUI, then reopen and verify it with the original GTK artifact. Never reset the profile to make the test pass.
 2. Record the candidate revision, package digests, matrix results and downgrade evidence. If any gate fails, keep GTK as default. After success switch the defaults, release jobs, packaging metadata, installers and docs together. Repeat the checks against the actual release revision before publication. Keep the existing GitHub Release then AUR order.
 3. Observe the first public GPUI version through the next release candidate review. For a blocking regression, pause rollout, cleanly stop the active session and restore the verified GTK package and its matching helpers using the documented package channel. Preserve the profile and recovery journals. If cleanup is pending, resolve it before switching. Rehearse again after fixes.
-4. Frontend retirement after the observation window is tracked by the separate `retire-gpui-frontend` change. Retain rollback instructions and historical version handling until it completes.
+4. Keep both Cargo features and the GTK implementation as specified in `retain-gtk-linux-source-build`. Preserve rollback instructions and historical installer checks.

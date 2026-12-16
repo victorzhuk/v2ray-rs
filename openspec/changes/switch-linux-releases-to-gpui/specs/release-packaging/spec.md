@@ -2,7 +2,7 @@
 
 ### Requirement: Linux frontend promotion requires package evidence
 
-GTK SHALL remain the default until unpublished GPUI packages pass the full application workflow, graphics, performance, installation and rollback checks. After promotion, standard builds and release packages SHALL select GPUI with geodata fetching enabled. Publication SHALL require passing quality and packaging checks for the tagged revision.
+GTK SHALL remain the default until unpublished GPUI packages pass the full application workflow, graphics, performance, installation and rollback checks. After promotion, standard builds and release packages SHALL select only GPUI with geodata fetching enabled. GTK SHALL remain selectable for source builds. Publication SHALL require passing quality and packaging checks for the tagged revision.
 
 #### Scenario: An acceptance result is missing
 
@@ -51,5 +51,3 @@ The first GPUI release SHALL retain a verified, versioned GTK rollback target. R
 - **WHEN** a GTK fixture is opened, edited and closed in GPUI and reopened with the previous GTK artifact
 - **THEN** settings, subscriptions, manual nodes and routing rules SHALL reflect the intended edits and preserve untouched entries and stable IDs
 - **AND** incompatible profile stamps, data loss or residual session ownership SHALL block promotion
-
-Frontend retirement after the first published GPUI release is specified in the separate `retire-gpui-frontend` change.
