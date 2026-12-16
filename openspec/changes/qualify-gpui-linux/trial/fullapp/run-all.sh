@@ -26,6 +26,10 @@ fi
 
 GATE_FILTER=${1:-${GATE:-all}}
 GATE_FILTER=${GATE_FILTER^^}
+if [[ $GATE_FILTER != ALL && ! $GATE_FILTER =~ ^G([1-9]|1[0-8])(,G([1-9]|1[0-8]))*$ ]]; then
+    echo "Expected ALL or a comma-separated list of gates G1 through G18" >&2
+    exit 1
+fi
 SCRATCH=${BOUNDED_WORK:-$QUAL_SCRATCH_DEFAULT}
 OUT_ROOT=$SCRATCH/out
 RUN_ALL_LOG=$OUT_ROOT/run-all.log
@@ -175,7 +179,7 @@ for entry in "${TABLE[@]}"; do
     IFS='|' read -r id item kind spec limit prereq <<<"$entry"
     key=$(row_key "$id" "$spec")
     log=$OUT_ROOT/$key.log
-    if [[ ,$GATE_FILTER, != *,all,* && ,$GATE_FILTER, != *,"$id",* ]]; then
+    if [[ $GATE_FILTER != ALL && ,$GATE_FILTER, != *,"$id",* ]]; then
         continue
     fi
     echo "===== $key $item ====="

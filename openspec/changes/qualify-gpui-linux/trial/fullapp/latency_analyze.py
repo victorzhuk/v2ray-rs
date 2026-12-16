@@ -565,19 +565,22 @@ def summarize(backend, dir_path, rc, reason):
         baseline = gtk["median_p95_ms"]
         absolute = cand is not None and cand <= 50
         zero_lost = candidate["lost"] == 0
-        if backend not in X11 and baseline is None:
-            relative = "unmeasured"
-        elif cand is not None and cand <= 25:
-            relative = "not_applicable"
-        elif cand is None or baseline is None:
+        if cand is None or baseline is None:
             relative = "unmeasured"
         else:
             relative = "pass" if cand <= 0.8 * baseline else "fail"
-        passed = absolute and zero_lost and relative != "fail"
-        verdict.update(absolute=absolute, zero_lost=zero_lost, relative=relative,
-                       budget="pass" if passed else "fail")
-        if gating and not passed:
+        budget = "pass" if absolute and zero_lost and relative != "fail" else "fail"
+        if gating and budget == "fail":
             rc, status = 1, "fail"
+        elif gating and any(
+            len(batch) != 5 or controls.get(build, {}).get("status") != "pass"
+            or any(run["p95_ms"] is None for run in batch)
+            for build, batch in runs.items()
+        ):
+            rc, status = 2, "unmeasured"
+            budget = relative = "unmeasured"
+            reason = "Hardware comparison requires passing controls and five measured runs per build"
+        verdict.update(absolute=absolute, zero_lost=zero_lost, relative=relative, budget=budget)
     if rc == 0 and not runs["candidate"]:
         status = "selftest_pass"
     compared = runs["candidate"][0]["compared_steps"] if all(runs.values()) else []
