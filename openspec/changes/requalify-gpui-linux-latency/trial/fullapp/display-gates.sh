@@ -3,7 +3,7 @@
 #
 # Host:      display-gates.sh [G1|G2|G3|G4|G5|all]
 #            Each gate re-executes itself inside BOUNDED through qual_docker.
-#            G1 and G2 add QUAL_WITH_GPU=1 QUAL_WITH_WAYLAND=1; G3 to G5 run
+#            G1 and G2 add QUAL_WITH_GPU=1; G3 to G5 run
 #            in the plain BOUNDED container.
 # Container: display-gates.sh <gate> runs the gate body against APP_BIN.
 # Outputs:   $QUAL_WORK/out/<gate>/ (harness.log, app log, frames, adapter).
@@ -41,15 +41,15 @@ if ! qual_is_container; then
             qual_docker "${prefix}display-gates.sh" "$1"
     }
     case $gate in
-    G1) run_container G1 1 1 ;;
-    G2) run_container G2 1 1 ;;
+    G1) run_container G1 1 0 ;;
+    G2) run_container G2 1 0 ;;
     G3 | G4 | G5) run_container "$gate" 0 0 ;;
     all)
         rc_total=0
         for g in G1 G2 G3 G4 G5; do
             echo "== $g =="
             case $g in
-            G1 | G2) run_container "$g" 1 1 ;;
+            G1 | G2) run_container "$g" 1 0 ;;
             *) run_container "$g" 0 0 ;;
             esac || rc_total=1
         done

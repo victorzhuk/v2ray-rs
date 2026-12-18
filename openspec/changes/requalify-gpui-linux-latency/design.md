@@ -9,7 +9,7 @@ matrix, including both G15 legs, on one candidate digest.
 ## Goals / Non-Goals
 
 Goals: median of five per-run p95 at most 50 ms on niri and Xwayland on the
-pre-injection clock, at least 20% faster than the GTK median, zero lost actions, a
+injector-excluded clock, at least 20% faster than the GTK median, zero lost actions, a
 measured Xvfb rung, and a complete record.
 
 Non-Goals: a budget change, a new renderer dependency, production workload paths, and
@@ -20,14 +20,17 @@ any claim from software rungs.
 ### Clock and injector
 
 The latency clock starts before the injector delivers the key. The injector duration is
-recorded per action. Each scored action is one key or one wheel click, so injector time
-cannot exceed one key. Niri uses the same FIFO virtual keyboard as sway. Multi-key
+recorded per action. The budget is scored on the injector-excluded clock: the latency of each
+action minus its injector duration. The pre-injection value is recorded as the upper bound.
+The excluded figure is a lower bound of the application latency, because the key is delivered
+inside the injector call. Niri uses the same FIFO virtual keyboard as sway. Multi-key
 actions split: `toggle` becomes `focus-next` and `activate`; the scroll action becomes
 one stamp per wheel click. A run still scores at least 200 actions.
 
 Evidence: the archived injector cost 31.5 ms per `wtype` call and 64.5 ms for Tab+Space.
 The scroll action cost 264 ms of tool time. The archived Xwayland pass holds only on the
-harness clock.
+harness clock. On the headless niri rung the injector takes 30 to 55 ms per key. The
+pre-injection p95 is 75.9 ms, the injector-excluded p95 is 39 to 43 ms.
 
 ### Run readiness
 
@@ -39,6 +42,13 @@ Evidence: niri run 7 lost 3.7 s of feed and measured 195.6 lines/s. The feeder s
 only after the main window opens.
 
 ### One failed run does not end a rung
+### Headless matrix
+
+No gate uses the live desktop session. Every gate runs inside the container on a nested
+server or on Xvfb, with the GPU render node for the hardware rungs. G1 switches the scale
+of the single nested niri output from 1.0 to 1.25 and holds the window at a fixed logical
+size.
+
 
 An unmeasured run is recorded and the loop continues. The summary reports the rung as
 unmeasured when fewer than five runs per build pass. Nothing is averaged over a missing

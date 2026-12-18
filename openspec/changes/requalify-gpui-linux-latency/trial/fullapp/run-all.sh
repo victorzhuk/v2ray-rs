@@ -26,9 +26,22 @@ fi
 
 GATE_FILTER=${1:-${GATE:-all}}
 GATE_FILTER=${GATE_FILTER^^}
-if [[ $GATE_FILTER != ALL && ! $GATE_FILTER =~ ^G([1-9]|1[0-8])(,G([1-9]|1[0-8]))*$ ]]; then
+if [[ $GATE_FILTER != ALL && ! $GATE_FILTER =~ ^G([1-9]|1[0-8])(-(soft|hard))?(,G([1-9]|1[0-8])(-(soft|hard))?)*$ ]]; then
     echo "Expected ALL or a comma-separated list of gates G1 through G18" >&2
     exit 1
+fi
+if [[ $GATE_FILTER != ALL ]]; then
+    IFS=, read -r -a gate_tokens <<<"$GATE_FILTER"
+    for token in "${gate_tokens[@]}"; do
+        case $token in
+        *-soft|*-hard)
+            if [[ $token != G15-soft && $token != G15-hard ]]; then
+                echo "Expected ALL or G1 to G18, with -soft or -hard on G15" >&2
+                exit 1
+            fi
+            ;;
+        esac
+    done
 fi
 SCRATCH=${BOUNDED_WORK:-$QUAL_SCRATCH_DEFAULT}
 revision=$(git rev-parse HEAD) || exit 1
@@ -298,7 +311,7 @@ for entry in "${TABLE[@]}"; do
     IFS='|' read -r id item kind spec limit prereq <<<"$entry"
     key=$(row_key "$id" "$spec")
     log=$OUT_ROOT/$key.log
-    if [[ $GATE_FILTER != ALL && ,$GATE_FILTER, != *,"$id",* ]]; then
+    if [[ $GATE_FILTER != ALL && ,$GATE_FILTER, != *,"$id",* && ,$GATE_FILTER, != *,"$key",* ]]; then
         continue
     fi
     echo "===== $key $item ====="

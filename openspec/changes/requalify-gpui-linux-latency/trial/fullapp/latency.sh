@@ -12,10 +12,8 @@ mode=${1:-hard}
 case $mode in
 soft|hard)
     if [[ $mode = hard ]]; then
-        if [[ ${QUAL_WITH_GPU:-0} != 1 || ${QUAL_WITH_WAYLAND:-0} != 1 ||
-            ! -e /dev/dri/renderD128 || ! -S /run/wayland-0 ||
-            ! -S /run/user/1000/niri.wayland-0.sock ]]; then
-            echo 'UNMEASURED: hard rungs require GPU and host niri sockets' >&2
+        if [[ ${QUAL_WITH_GPU:-0} != 1 || ! -e /dev/dri/renderD128 ]]; then
+            echo 'UNMEASURED: hard rungs require the GPU render node' >&2
             exit 2
         fi
         rungs=(xwayland niri)

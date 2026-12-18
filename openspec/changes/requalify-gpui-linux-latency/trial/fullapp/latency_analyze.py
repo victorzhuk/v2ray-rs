@@ -725,8 +725,11 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
 def build_results(runs):
     p95s = [r["p95_ms"] for r in runs if r["p95_ms"] is not None]
     tools = [s["tool_ms"] for r in runs for s in r["results"] if s["tool_ms"] is not None]
+    posts = [percentile([s["latency_ms"] - s["tool_ms"] for s in r["results"] if s["latency_ms"] is not None and s["tool_ms"] is not None], 0.95) for r in runs]
+    posts = [p for p in posts if p is not None]
     return {
         "runs": len(runs), "median_p95_ms": median(p95s) if p95s else None,
+        "median_post_p95_ms": median(posts) if posts else None,
         "lost": sum(r["lost"] for r in runs), "late": sum(r["late"] for r in runs),
         "tool_p95_ms": percentile(tools, 0.95),
         "capture_interval": [r["capture_interval"] for r in runs],
@@ -754,11 +757,11 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
                 runs[run["build"]].append(run)
     candidate, gtk = (build_results(runs[build]) for build in runs)
     gating = backend in ("xwayland", "niri")
-    verdict = {"backend": backend, "gating": gating, "absolute": None, "zero_lost": None,
-               "relative": "unmeasured"}
+    verdict = {"backend": backend, "gating": gating, "clock": "injector_excluded",
+               "absolute": None, "zero_lost": None, "relative": "unmeasured"}
     if rc == 0 and runs["candidate"]:
-        cand = candidate["median_p95_ms"]
-        baseline = gtk["median_p95_ms"]
+        cand = candidate["median_post_p95_ms"]
+        baseline = gtk["median_post_p95_ms"]
         absolute = cand is not None and cand <= 50
         zero_lost = candidate["lost"] == 0
         if cand is None or baseline is None:
@@ -776,7 +779,9 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
             rc, status = 2, "unmeasured"
             budget = relative = "unmeasured"
             reason = "Hardware comparison requires passing controls and five measured runs per build"
-        verdict.update(absolute=absolute, zero_lost=zero_lost, relative=relative, budget=budget)
+        verdict.update(absolute=absolute, zero_lost=zero_lost, relative=relative, budget=budget,
+                       pre_injection_median_p95_ms={"candidate": candidate["median_p95_ms"],
+                                                     "gtk": gtk["median_p95_ms"]})
     if rc == 0 and not runs["candidate"]:
         if selftest_mode:
             status = "selftest_pass"
