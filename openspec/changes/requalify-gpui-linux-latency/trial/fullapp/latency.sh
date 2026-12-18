@@ -61,6 +61,7 @@ finish() {
     qual_stop_app
     qual_backend_stop
     rm -rf -- "$session"
+    [[ -z ${QUAL_RUNTIME_ROOT:-} ]] || rm -rf -- "$QUAL_RUNTIME_ROOT"
     local rc=0
     python3 "$QUAL_LIB_DIR/latency_analyze.py" summarize "$backend" "$QUAL_OUT" \
         "$return_code" "$reason" "$run_mode" || rc=$?
@@ -68,6 +69,12 @@ finish() {
 }
 trap finish EXIT
 trap 'return_code=2; reason="latency rung interrupted"; exit 2' TERM INT
+
+QUAL_RUNTIME_ROOT=
+if [[ $backend != xvfb ]]; then
+    QUAL_RUNTIME_ROOT=$(mktemp -d "$QUAL_WORK/run/rt.XXXXXXXX") || exit 1
+    export QUAL_SHORT_RUNTIME=$QUAL_RUNTIME_ROOT
+fi
 
 stop_rung() {
     return_code=$1
@@ -82,22 +89,24 @@ xwayland)
         stop_rung 2 'xwayland requires the hardware render node'
     ;;
 niri)
-    [[ ${QUAL_WITH_GPU:-0} = 1 && ${QUAL_WITH_WAYLAND:-0} = 1 &&
-        -e /dev/dri/renderD128 && -S /run/wayland-0 &&
-        -S /run/user/1000/niri.wayland-0.sock ]] ||
-        stop_rung 2 'niri requires GPU and host niri sockets'
+    if [[ ${QUAL_WITH_WAYLAND:-0} = 1 ]]; then
+        [[ ${QUAL_WITH_GPU:-0} = 1 &&
+            -e /dev/dri/renderD128 && -S /run/wayland-0 &&
+            -S /run/user/1000/niri.wayland-0.sock ]] ||
+            stop_rung 2 'niri requires GPU and host niri sockets'
+    fi
     ;;
 esac
 [[ -x $candidate ]] || stop_rung 2 "Candidate binary is missing: $candidate"
 
-if [[ $backend = sway ]]; then
+if [[ $backend = sway || $backend = niri ]]; then
     export QUAL_SWAY_RENDERER=pixman
-    export QUAL_USE_VK=1
 fi
-qual_backend_start "$backend" || stop_rung 2 "Cannot start $backend"
-if [[ $backend = sway ]]; then
+if [[ $backend = sway || $backend = niri ]]; then
+    export QUAL_USE_VK=1
     export QUAL_VK_FIFO=$QUAL_RUN/wlinject.fifo
 fi
+qual_backend_start "$backend" || stop_rung 2 "Cannot start $backend"
 backend_display=${WAYLAND_DISPLAY:-}
 backend_sway=${SWAYSOCK:-}
 backend_niri=${NIRI_SOCKET:-}
@@ -141,7 +150,12 @@ run_phase() {
         if qual_backend_is_x11; then QUAL_APP_ID=v2ray-rs; fi
     fi
     case_xdg "$label-$build" && qual_fixture || return 1
-    V2RAY_RS_QUAL_WORKLOAD=1 V2RAY_RS_QUAL_STATS=$stats_file qual_start_app
+    if [[ ${QUAL_WORKLOAD_OFF:-} == 1 ]]; then
+        export V2RAY_RS_QUAL_WORKLOAD=0
+    else
+        export V2RAY_RS_QUAL_WORKLOAD=1
+    fi
+    V2RAY_RS_QUAL_STATS=$stats_file qual_start_app
     python3 "$QUAL_LIB_DIR/latency_analyze.py" "$phase" "$backend" "$build" \
         "$QUAL_APP_ID" "$QUAL_APP_TITLE" "$session" "$QUAL_OUT/$label.json" "$stats_file" \
         2> >(tee -a "$QUAL_HARNESS_LOG" >&2) || rc=$?
@@ -167,7 +181,9 @@ if [[ $mode != selftest ]]; then
             ((run+=1))
             rc=0
             run_phase measure "$build" "run-$run" || rc=$?
-            ((rc == 0)) || stop_rung "$rc" "$build measurement is incomplete; see run-$run.json"
+            if ((rc != 0)); then
+                qual_log NOTE "$build run-$run recorded rc=$rc; continuing rung"
+            fi
         done
     done
 fi

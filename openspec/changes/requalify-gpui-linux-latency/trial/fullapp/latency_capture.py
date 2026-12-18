@@ -185,6 +185,38 @@ def clipped(x, y, w, h, ox, oy, ow, oh):
         oy + oh, math.floor(y + h)) - top
 
 
+def niri_viewport(win):
+    if os.environ.get("QUAL_NIRI_NESTED") != "1":
+        return VIEWPORT
+    workspaces = ipc("niri", "msg", "--json", "workspaces")
+    workspace = next((ws for ws in workspaces if ws["id"] == win["workspace_id"]), None)
+    if workspace is None:
+        raise CaptureError(f"niri workspace {win['workspace_id']} is missing")
+    outputs = ipc("niri", "msg", "--json", "outputs")
+    output = outputs.get(workspace["output"], {}).get("logical")
+    if not output:
+        raise CaptureError(f"niri output {workspace['output']} has no logical size")
+    return int(output["width"]), int(output["height"])
+
+
+def warm_niri_capture(rect, deadline_s=15.0):
+    """Pull frames until the nested compositor serves steady 60 Hz captures."""
+    x, y, w, h = rect
+    cmd = ["grim", "-g", f"{x},{y} {w}x{h}", "-t", "ppm", "-"]
+    deadline = time.monotonic() + deadline_s
+    previous = None
+    steady = 0
+    while time.monotonic() < deadline and steady < 5:
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           check=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            break
+        now = time.monotonic()
+        steady = steady + 1 if previous is not None and now - previous <= 0.04 else 0
+        previous = now
+
+
 def wait_window(backend, app_id, title, build=None):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -193,6 +225,7 @@ def wait_window(backend, app_id, title, build=None):
             if win:
                 wid = win["id"]
                 focus(backend, app_id, wid)
+                viewport = niri_viewport(win)
                 try:
                     if not win.get("is_floating"):
                         subprocess.run(
@@ -201,9 +234,15 @@ def wait_window(backend, app_id, title, build=None):
                         )
                         # Let the tile become a floating window before sizing it.
                         time.sleep(0.2)
+                    if os.environ.get("QUAL_NIRI_NESTED") == "1":
+                        subprocess.run(
+                            ["niri", "msg", "action", "move-floating-window",
+                             "--id", str(wid), "--x", "0", "--y", "0"],
+                            check=True, timeout=3,
+                        )
                     # Pin the window to the shared viewport so every step repaints inside the region.
-                    for action, size in (("set-window-width", VIEWPORT[0]),
-                                         ("set-window-height", VIEWPORT[1])):
+                    for action, size in (("set-window-width", viewport[0]),
+                                         ("set-window-height", viewport[1])):
                         subprocess.run(
                             ["niri", "msg", "action", action, "--id", str(wid), str(size)],
                             check=True, timeout=3,
@@ -217,10 +256,16 @@ def wait_window(backend, app_id, title, build=None):
                 time.sleep(0.7)
                 match = window(backend, app_id, title)
                 if match:
-                    if tuple(match[0][2:]) != VIEWPORT:
+                    rect = match[0]
+                    expected = niri_viewport(win)
+                    if rect[0] < 0 or rect[1] < 0 or any(
+                        abs(size - exp) > 4
+                        for size, exp in zip(rect[2:], expected)
+                    ):
                         raise CaptureError(
-                            f"niri window viewport {match[0]} != {VIEWPORT}"
+                            f"niri window viewport {rect} != {expected}"
                         )
+                    warm_niri_capture(rect)
                     return match
             time.sleep(0.25)
             continue

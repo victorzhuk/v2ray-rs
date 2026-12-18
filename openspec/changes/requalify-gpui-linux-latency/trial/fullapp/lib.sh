@@ -167,16 +167,20 @@ qual_summary() {
 qual_env_xdg() {
     local case=$1
     local root=$QUAL_RUN/$case
+    local runtime=$root/runtime
+    if [[ -n ${QUAL_SHORT_RUNTIME:-} ]]; then
+        runtime=$QUAL_SHORT_RUNTIME/app-$case
+    fi
     export QUAL_XDG=$root
     QUAL_HOME=$root/home
-    mkdir -p "$QUAL_HOME"/{config,data,cache} "$root/runtime" "$root/state"
-    chmod 700 "$root/runtime"
+    mkdir -p "$QUAL_HOME"/{config,data,cache} "$runtime" "$root/state"
+    chmod 700 "$runtime"
     export HOME=$QUAL_HOME
     export XDG_CONFIG_HOME=$QUAL_HOME/config
     export XDG_DATA_HOME=$QUAL_HOME/data
     export XDG_CACHE_HOME=$QUAL_HOME/cache
     export XDG_STATE_HOME=$root/state
-    export XDG_RUNTIME_DIR=$root/runtime
+    export XDG_RUNTIME_DIR=$runtime
     if [[ -n ${QUAL_BACKEND_RUNTIME:-} && $QUAL_BACKEND_RUNTIME != "$XDG_RUNTIME_DIR" && -d $QUAL_BACKEND_RUNTIME ]]; then
         local sock
         for sock in "$QUAL_BACKEND_RUNTIME"/wayland-* \
@@ -578,7 +582,11 @@ qual_vk_type() {
 
 qual_backend_start() {
     QUAL_BACKEND=${1:-$QUAL_BACKEND}
-    if [[ $QUAL_BACKEND != xvfb && ( -z ${XDG_RUNTIME_DIR:-} || ! -d $XDG_RUNTIME_DIR ) ]]; then
+    if [[ -n ${QUAL_SHORT_RUNTIME:-} && $QUAL_BACKEND != xvfb ]]; then
+        export XDG_RUNTIME_DIR=$QUAL_SHORT_RUNTIME/backend
+        mkdir -p "$XDG_RUNTIME_DIR"
+        chmod 700 "$XDG_RUNTIME_DIR"
+    elif [[ $QUAL_BACKEND != xvfb && ( -z ${XDG_RUNTIME_DIR:-} || ! -d $XDG_RUNTIME_DIR ) ]]; then
         export XDG_RUNTIME_DIR=$QUAL_RUN/_backend-runtime
         rm -rf -- "$XDG_RUNTIME_DIR"
         mkdir -p "$XDG_RUNTIME_DIR"
@@ -622,15 +630,20 @@ qual_backend_start() {
         ;;
     niri)
         if [[ ${QUAL_WITH_GPU:-0} = 1 && -e /run/wayland-0 &&
-            ${QUAL_USE_VK:-0} != 1 ]]; then
+            (${QUAL_USE_VK:-0} != 1 || -n ${QUAL_VK_FIFO:-}) ]]; then
             ln -sf /run/wayland-0 "$XDG_RUNTIME_DIR/wayland-0"
             export WAYLAND_DISPLAY=wayland-0
             export NIRI_SOCKET=${NIRI_SOCKET:-/run/user/1000/niri.wayland-0.sock}
             unset DISPLAY
+            if [[ -n ${QUAL_VK_FIFO:-} ]]; then
+                qual_wlinject_start "$WAYLAND_DISPLAY" ||
+                    qual_fail "niri key injector failed to start"
+            fi
             return 0
         fi
         # Nested niri on a headless sway keeps compositor actions reliable even
         # when the host session is locked; it uses the same pipes/protocols.
+        export QUAL_NIRI_NESTED=1
         qual_start_headless_sway
         QUAL_BACKEND_EXTRA_PID=$QUAL_BACKEND_PID
         local outer_display=$WAYLAND_DISPLAY

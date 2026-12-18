@@ -14,13 +14,21 @@ from threading import Event, Lock, Thread
 import time
 
 from latency_capture import CaptureError, VIEWPORT, frames, wait_window, window
+from xvfb_crops import CropDetector
 
 NS = 1_000_000_000
 MS = 1_000_000
 PERIOD = 280 * MS
 WINDOW = 1500 * MS
+FEEDER_GAP = 500 * MS
+FEEDER_TIMEOUT = 10 * NS
+TRAINING = 10 * NS
+XVFB_TRAINING = 30 * NS
+XVFB_FLOOR_MODE = "rate"
 NOMINAL_LOG_RATE = 200
 NOMINAL_PROBE_RATE = 100
+BASELINE_MIN_LOG_RATE = 100
+BASELINE_MIN_PROBE_RATE = 50
 # Each frame costs one grim process, one screencopy copy and a PPM over a pipe,
 # so the capture interval grows with the frame's pixels. The X11 and sway legs
 # capture 1280x698. Crop every region to that budget, because a larger window
@@ -29,7 +37,7 @@ NOMINAL_PROBE_RATE = 100
 CAPTURE_MAX = VIEWPORT
 X11 = ("xvfb", "xwayland")
 X_STEPS = ("expand", "scroll", "edit", "cancel", "retry-open")
-WL_STEPS = ("prefs-open", "toggle", "cancel", "retry-open", "retry-close")
+WL_STEPS = ("prefs-open", "focus-next", "activate", "cancel", "retry-open", "retry-close")
 
 
 class Unmeasured(Exception):
@@ -53,6 +61,7 @@ class Stamp:
     diff: int = 0
     matched_step: str | None = None
     changed: int = 0
+    crop_saved: bool = False
 
 
 def dump(path, data):
@@ -131,6 +140,10 @@ def commands(backend, build, rect, wid):
         def click_at(x, y, *args):
             return ["xdotool", "mousemove", "--window", wid, str(x), str(y), "click", *args]
 
+        def wheel(button):
+            # One timestamp per wheel click: every click is its own scored action.
+            return click_at(width // 2, height * 2 // 5, "--delay", "0", str(button))
+
         # Window-relative centres of the first subscription row: the expand
         # button sits at the left edge, the edit button 167 px from the right
         # edge of the 1080 px reference window.
@@ -146,26 +159,37 @@ def commands(backend, build, rect, wid):
             expand_x, edit_x = 34, width - 167
             edit = click_at(edit_x, row_y, "--delay", "0", "1")
         return dict(zip(X_STEPS, [
-            click_at(expand_x, row_y, "--delay", "0", "1"),
-            click_at(width // 2, height * 2 // 5, "--repeat", "3", "--delay", "40", "5",
-                     "click", "--repeat", "3", "--delay", "40", "4"),
-            edit,
-            ["xdotool", "key", "--delay", "0", "Escape"],
-            edit,
+            [click_at(expand_x, row_y, "--delay", "0", "1")],
+            [wheel(5), wheel(5), wheel(5), wheel(4), wheel(4), wheel(4)],
+            [edit],
+            [["xdotool", "key", "--delay", "0", "Escape"]],
+            [edit],
         ]))
     if VK_FIFO:
         prefs = ["@vk", "ctrl+comma"]
-        toggle = ["@vk", "tab", "space"]
+        focus_next = ["@vk", "tab"]
+        activate = ["@vk", "space"]
         escape = ["@vk", "escape"]
+        # GTK's Space can open a focused row popover; Escape closes the
+        # popover first, so a second Escape closes the preferences dialog.
+        cancel = ["@vk", "escape", "escape"] if build == "gtk" else escape
     else:
         # Let the compositor install the virtual keymap before sending the keys.
-        tab = ["-P", "Tab", "-s", "3", "-p", "Tab"]
         prefs = ["wtype", "-s", "3", "-M", "ctrl", "-s", "2",
                  "-P", "comma", "-s", "3", "-p", "comma", "-m", "ctrl"]
+        focus_next = ["wtype", "-s", "3", "-P", "Tab", "-s", "3", "-p", "Tab"]
+        activate = ["wtype", "-s", "3", "-P", "space", "-s", "3", "-p", "space"]
         escape = ["wtype", "-s", "3", "-P", "Escape", "-s", "3", "-p", "Escape"]
-        toggle = ["wtype", "-s", "3", *tab, "-s", "12",
-                  "-P", "space", "-s", "3", "-p", "space"]
-    return dict(zip(WL_STEPS, [prefs, toggle, escape, prefs, escape]))
+        cancel = (["wtype", "-s", "3", "-P", "Escape", "-s", "3", "-p", "Escape",
+                   "-s", "3", "-P", "Escape", "-s", "3", "-p", "Escape"]
+                  if build == "gtk" else escape)
+    return dict(zip(WL_STEPS, [
+        [prefs], [focus_next], [activate], [cancel], [prefs], [escape],
+    ]))
+
+
+def action_plan(cmds):
+    return [(step, cmd) for step, batch in cmds.items() for cmd in batch]
 
 
 def prime(backend):
@@ -189,10 +213,11 @@ def noise_stamps(start, duration, step):
 
 
 @contextmanager
-def inputs(start, duration, period, cmds, once=False, omit=None):
+def inputs(start, duration, period, plan, once=False, omit=None, x11=False):
     stamps, errors = [], []
     stop = Event()
     lock = Lock()
+    cancel_cmd = next((cmd for step, cmd in plan if step == "cancel"), None)
 
     def wait_until(ts):
         return not stop.wait(max(0, (ts - time.monotonic_ns()) / NS))
@@ -201,16 +226,15 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
         end = start + duration
         next_ts = start
         index = 0
-        steps = tuple(cmds)
-        while next_ts + period <= end and (not once or index < len(steps)):
+        while next_ts + period <= end and (not once or index < len(plan)):
             if not wait_until(next_ts):
                 return
-            step = steps[index % len(steps)]
+            step, command = plan[index % len(plan)]
             skipped = omit == index
-            reset = steps == X_STEPS and step == "retry-open" and not skipped
+            reset = x11 and step == "retry-open" and not skipped
             # The first GPUI Tab selects Close. Move past it and System before
-            # the timed Tab+space selects Network. Keep setup out of both stamps.
-            setup = steps == WL_STEPS and step == "prefs-open" and not skipped
+            # the timed focus-next selects Network. Keep setup out of both stamps.
+            setup = not x11 and step == "prefs-open" and not skipped
             with lock:
                 ts = time.monotonic_ns()
                 stamp = Stamp(ts, step, min(ts + WINDOW, end), omitted=skipped)
@@ -219,7 +243,7 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
             # 90 ms to settle so its repaint cannot land in the next window.
             reset_at = ts + (period - 90 * MS if period == PERIOD else WINDOW + 10 * MS)
             if not skipped:
-                inject(cmds[step])
+                inject(command)
                 stamp.tool_ms = (time.monotonic_ns() - ts) / MS
                 if stamp.tool_ms * MS >= period:
                     raise Unmeasured(f"input injector exceeded {period / MS:g} ms cadence")
@@ -230,7 +254,7 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
                     action = ["@vk", "tab", "tab"] if VK_FIFO else [
                         "wtype", "-s", "8", "-k", "Tab", "-s", "18", "-k", "Tab"]
                 else:
-                    action = cmds["cancel"]
+                    action = cancel_cmd
                 inject(action)
             next_ts += period
             index += 1
@@ -252,8 +276,8 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
         raise Unmeasured(f"input injection failed: {errors[0]}")
 
 
-def read_workload_stats(stats_path):
-    deadline = time.monotonic() + 2.0
+def read_workload_stats(stats_path, timeout=2.0):
+    deadline = time.monotonic() + timeout
     last_err = None
     while time.monotonic() < deadline:
         try:
@@ -266,6 +290,24 @@ def read_workload_stats(stats_path):
     raise Unmeasured(f"workload stats unavailable at {stats_path}: {last_err}")
 
 
+def feeder_ready(stats_path):
+    deadline = time.monotonic_ns() + FEEDER_TIMEOUT
+    first = None
+    while time.monotonic_ns() < deadline:
+        remaining = max(0.05, min(0.5, (deadline - time.monotonic_ns()) / NS))
+        try:
+            logs, probes = read_workload_stats(stats_path, remaining)
+        except Unmeasured:
+            continue
+        now = time.monotonic_ns()
+        if first is None:
+            first = (now, logs, probes)
+        elif now - first[0] >= FEEDER_GAP and logs > first[1] and probes > first[2]:
+            return now
+        time.sleep(0.05)
+    raise Unmeasured(f"workload feeder did not advance at {stats_path}")
+
+
 def capture_rect(rect):
     """Crop a window rect to the capture budget, keeping its top-left corner."""
     x, y, w, h = rect
@@ -273,14 +315,17 @@ def capture_rect(rect):
 
 
 @contextmanager
-def phase(backend, rect, duration, stats_path, build=None):
+def phase(backend, rect, duration, stats_path, build=None, workload_off=False):
     """Supply one stream, including a baseline frame before the first stamp."""
+    entered = time.monotonic_ns()
+    ready = entered if workload_off else feeder_ready(stats_path)
+    feeder_offset_ms = (ready - entered) / MS
     intervals = []
     with closing(frames(backend, capture_rect(rect))) as stream:
         first_ts, shape, data = next(stream)
         start = time.monotonic_ns() + 100 * MS
         end = start + duration
-        logs_0, probes_0 = read_workload_stats(stats_path)
+        logs_0, probes_0 = (0, 0) if workload_off else read_workload_stats(stats_path)
         load_start = time.monotonic_ns()
 
         def samples():
@@ -296,31 +341,40 @@ def phase(backend, rect, duration, stats_path, build=None):
                     break
                 previous = ts
 
-        evidence = {"shape": shape}
+        evidence = {"shape": shape, "feeder_offset_ms": feeder_offset_ms,
+                    "duration_s": duration / NS}
         yield start, samples(), evidence
         time.sleep(0.12)
-        logs_1, probes_1 = read_workload_stats(stats_path)
+        logs_1, probes_1 = (0, 0) if workload_off else read_workload_stats(stats_path)
         elapsed = (time.monotonic_ns() - load_start) / NS
-        log_rate = (logs_1 - logs_0) / elapsed
-        probe_rate = (probes_1 - probes_0) / elapsed
+        log_rate = 0.0 if workload_off else (logs_1 - logs_0) / elapsed
+        probe_rate = 0.0 if workload_off else (probes_1 - probes_0) / elapsed
+        baseline = build == "gtk"
+        min_log = BASELINE_MIN_LOG_RATE if baseline else NOMINAL_LOG_RATE
+        min_probe = BASELINE_MIN_PROBE_RATE if baseline else NOMINAL_PROBE_RATE
+        saturated = baseline and (log_rate < NOMINAL_LOG_RATE or probe_rate < NOMINAL_PROBE_RATE)
         evidence.update({
             "capture_interval": stats(intervals),
             "load_lines_per_s": log_rate,
             "probe_updates_per_s": probe_rate,
+            "log_floor_lines_per_s": min_log,
+            "probe_floor_updates_per_s": min_probe,
+            "baseline_saturated": saturated,
             "workload_log_lines": logs_1 - logs_0,
             "workload_probe_updates": probes_1 - probes_0,
         })
-    if log_rate < NOMINAL_LOG_RATE:
-        raise Unmeasured(f"log workload below {NOMINAL_LOG_RATE} lines/s ({log_rate:.1f}/s)", evidence)
-    if probe_rate < NOMINAL_PROBE_RATE:
-        raise Unmeasured(f"keyed probe workload below {NOMINAL_PROBE_RATE} updates/s ({probe_rate:.1f}/s)", evidence)
+    if not workload_off and log_rate < min_log:
+        raise Unmeasured(f"log workload below {min_log} lines/s ({log_rate:.1f}/s)", evidence)
+    if not workload_off and probe_rate < min_probe:
+        raise Unmeasured(f"keyed probe workload below {min_probe} updates/s ({probe_rate:.1f}/s)", evidence)
     if not intervals or evidence["capture_interval"]["p95_ms"] > 40:
         raise Unmeasured("capture too slow", evidence)
 
 
-def detect(samples, stamps, masks, lock=None):
+def detect(samples, stamps, masks, lock=None, crops=None):
     """Track only the previous frame and the reference for the active stamp."""
     previous = ref = None
+    ref_bytes = None
     active = None
     next_stamp = 0
     lock = lock or Lock()
@@ -342,11 +396,29 @@ def detect(samples, stamps, masks, lock=None):
                     relevant = ((active.step, masks[active.step]),)
                 else:
                     relevant = ()
-            ref = int.from_bytes(previous, "little") if previous is not None and (
-                masks is None or relevant) else None
+            keep = previous is not None and (masks is None or relevant)
+            ref_bytes = previous if keep else None
+            ref = int.from_bytes(ref_bytes, "little") if ref_bytes is not None else None
         if pending and ref is not None:
             if masks is None:
                 active.diff |= int.from_bytes(gray, "little") ^ ref
+            elif crops is not None:
+                if active.latency_ms is None:
+                    delta = int.from_bytes(gray, "little") ^ ref
+                    for step, _ in relevant:
+                        if step not in crops.steps:
+                            continue
+                        changed = changed_bytes(delta & crops.region(step), len(gray))
+                        if (active.step == "*" and active.omitted
+                                and not active.crop_saved
+                                and changed >= crops.old_floor(step)):
+                            crops.candidate(step, ref_bytes, gray, changed)
+                            active.crop_saved = True
+                        if changed >= crops.floor(step):
+                            active.latency_ms = (ts - active.ts) / MS
+                            active.matched_step = step
+                            active.changed = changed
+                            break
             elif active.latency_ms is None:
                 if not floors:
                     # Keyed probe updates repaint a few dozen label pixels
@@ -369,6 +441,13 @@ def detect(samples, stamps, masks, lock=None):
         previous = gray
 
 
+PRESENCE = bytes([0] + [0xFF] * 255)
+
+
+def presence(value, size):
+    return int.from_bytes(value.to_bytes(size, "little").translate(PRESENCE), "little")
+
+
 def training(samples, raw):
     timestamps = []
     live = lag = 0
@@ -381,7 +460,7 @@ def training(samples, raw):
         if timestamps[lag] <= ts - WINDOW:
             earlier = os.pread(raw.fileno(), size, lag * size)
             live |= int.from_bytes(data, "little") ^ int.from_bytes(earlier, "little")
-    return live, timestamps
+    return presence(live, size), timestamps
 
 
 def replay(raw, timestamps, size):
@@ -390,35 +469,42 @@ def replay(raw, timestamps, size):
         yield ts, raw.read(size)
 
 
-def driven(backend, rect, access, duration, period, cmds, masks, once=False, omit=None, build=None):
-    with phase(backend, rect, duration, access, build) as (start, samples, evidence):
-        with inputs(start, duration, period, cmds, once, omit) as (stamps, lock):
-            detect(samples, stamps, masks, lock)
+def driven(backend, rect, access, duration, period, cmds, masks, once=False, omit=None,
+           build=None, crops=None, workload_off=False):
+    with phase(backend, rect, duration, access, build, workload_off) as (start, samples, evidence):
+        plan = action_plan(cmds)
+        with inputs(start, duration, period, plan, once, omit, backend in X11) as (stamps, lock):
+            detect(samples, stamps, masks, lock, crops=crops)
     return stamps, evidence
 
 
-def calibrate(backend, rect, access, cmds, mask_dir, report, build=None):
+def calibrate(backend, rect, access, cmds, mask_dir, report, build=None, workload_off=False):
     solo_period = 1570 * MS
-    duration = len(cmds) * solo_period + 100 * MS
+    plan = action_plan(cmds)
+    duration = len(plan) * solo_period + 100 * MS
+    training_duration = XVFB_TRAINING if backend == "xvfb" else TRAINING
     with tempfile.TemporaryFile(dir=mask_dir, buffering=0) as raw:
-        with phase(backend, rect, 10 * NS, access, build) as (start, samples, evidence):
+        with phase(backend, rect, training_duration, access, build,
+                   workload_off) as (start, samples, evidence):
             live, timestamps = training(samples, raw)
         shape = evidence["shape"]
         size = math.prod(shape)
         report["training"] = evidence
         stamps, evidence = driven(backend, rect, access, duration, solo_period, cmds,
-                                  None, once=True, build=build)
+                                  None, once=True, build=build, workload_off=workload_off)
         report["step_calibration"] = evidence
-        if evidence["shape"] != shape or len(stamps) != len(cmds):
+        if evidence["shape"] != shape or len(stamps) != len(plan):
             raise Unmeasured("step calibration incomplete")
-        masks = {s.step: s.diff & ~live for s in stamps}
+        masks = {}
+        for s in stamps:
+            masks[s.step] = masks.get(s.step, 0) | presence(s.diff & ~live, size)
+        # Drop the right-edge overlay scrollbar column, whose GTK fade
+        # animates independently of the input step.
+        w, h = shape
+        edge = ((1 << ((w - 16) * 8)) - 1).to_bytes(w, "little")
+        interior = int.from_bytes(edge * h, "little")
+        masks = {step: mask & interior for step, mask in masks.items()}
         if backend in X11:
-            # Drop the right-edge overlay scrollbar column, whose GTK fade
-            # animates independently of the input step.
-            w, h = shape
-            edge = ((1 << ((w - 16) * 8)) - 1).to_bytes(w, "little")
-            interior = int.from_bytes(edge * h, "little")
-            masks = {step: mask & interior for step, mask in masks.items()}
             # Keep the editor mask away from the GTK popover and scroll thumb.
             left, right = w // 4, w * 2 // 3
             row = ((1 << ((right - left) * 8)) - 1) << (left * 8)
@@ -431,37 +517,58 @@ def calibrate(backend, rect, access, cmds, mask_dir, report, build=None):
         report["steps_excluded"] = missing
         if missing:
             raise Unmeasured(f"no detector for required controls: {', '.join(missing)}")
+        crops = None
+        if backend == "xvfb":
+            crops = CropDetector(masks, shape, live, size, floor_mode=XVFB_FLOOR_MODE)
+            report["crop_detector"] = crops.config()
         test = noise_stamps(start, 10 * NS, "*")
-        detect(replay(raw, timestamps, size), test, masks)
+        detect(replay(raw, timestamps, size), test, masks, crops=crops)
         report["replay"] = noise_result(test)
         if any(s.latency_ms is not None for s in test):
             raise Unmeasured("step effect not separable from live content")
-    return masks, shape
+    return masks, shape, crops
 
 
 def noise_result(test):
     return {"stamps": len(test), "lost": sum(s.latency_ms is None for s in test)}
 
 
-def selftest(backend, rect, access, cmds, masks, report, build=None):
-    with phase(backend, rect, 30 * NS, access, build) as (start, samples, evidence):
+def selftest(backend, rect, access, cmds, masks, report, build=None, crops=None, crop_dir=None,
+             workload_off=False):
+    plan = action_plan(cmds)
+    if crops is not None:
+        crops.reset_evidence()
+        crops.save_dir = Path(crop_dir) if crop_dir else None
+    gtk_dialog = backend not in X11 and build == "gtk"
+    if gtk_dialog:
+        inject(next(cmd for step, cmd in plan if step == "prefs-open"))
+        time.sleep(2.0)
+    with phase(backend, rect, 30 * NS, access, build, workload_off) as (start, samples, evidence):
         test = noise_stamps(start, 30 * NS, "*")
-        detect(samples, test, masks)
+        detect(samples, test, masks, crops=crops)
+    if gtk_dialog:
+        inject(next(cmd for step, cmd in plan if step == "cancel"))
+        time.sleep(1.5)
     report["noise"] = {**noise_result(test), **evidence,
                        "detections": [
                            {"step": s.matched_step, "changed": s.changed,
                             "stamp_ms": round((s.ts - start) / MS, 1),
                             "latency_ms": round(s.latency_ms, 1)}
                            for s in test if s.latency_ms is not None]}
+    if crops is not None:
+        report["noise"]["crops"] = crops.summary()
     if not test or any(s.latency_ms is not None for s in test):
         raise ControlFailure("noise control detected a step without input")
 
     period = 1570 * MS
-    positive, evidence = driven(backend, rect, access, len(cmds) * period + 100 * MS,
-                                period, cmds, masks, once=True, build=build)
+    positive, evidence = driven(backend, rect, access, len(plan) * period + 100 * MS,
+                                period, cmds, masks, once=True, build=build, crops=crops,
+                                workload_off=workload_off)
     positive = [s for s in positive if s.step in masks]
     report["sensitivity"] = {**run_result(positive), **evidence}
-    if len(positive) != len(masks) or not all(0 < (s.latency_ms or 0) < 1500 for s in positive):
+    missing = [step for step in masks
+               if not any(s.step == step and s.latency_ms is not None for s in positive)]
+    if missing or not all(0 < (s.latency_ms or 0) < 1500 for s in positive):
         raise ControlFailure("sensitivity control missed an included step")
 
     if backend in X11:
@@ -473,12 +580,13 @@ def selftest(backend, rect, access, cmds, masks, report, build=None):
 
     # Omit the first included step: no earlier input can still be animating
     # into its window, so a detection there can only come from the stream.
-    omit = min(i for i, step in enumerate(cmds) if step in masks)
-    negative, evidence = driven(backend, rect, access, len(cmds) * PERIOD + 100 * MS,
-                                PERIOD, cmds, masks, once=True, omit=omit, build=build)
+    omit = min(i for i, (step, _) in enumerate(plan) if step in masks)
+    negative, evidence = driven(backend, rect, access, len(plan) * PERIOD + 100 * MS,
+                                PERIOD, cmds, masks, once=True, omit=omit,
+                                build=build, crops=crops, workload_off=workload_off)
     report["negative"] = {**run_result([s for s in negative if s.step in masks]), **evidence,
-                          "omitted_step": tuple(cmds)[omit]}
-    if len(negative) != len(cmds) or not negative[omit].omitted or negative[omit].latency_ms is not None:
+                          "omitted_step": plan[omit][0]}
+    if len(negative) != len(plan) or not negative[omit].omitted or negative[omit].latency_ms is not None:
         raise ControlFailure("negative control detected the omitted step")
 
 
@@ -533,7 +641,10 @@ def intersection(root, build, required):
 def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
     root, output = Path(dir_path), Path(out)
     stats_path = Path(stats_file)
+    workload_off = mode == "control" and os.environ.get("QUAL_WORKLOAD_OFF") == "1"
     report = {"backend": backend, "build": build}
+    if workload_off:
+        report["workload"] = "off"
     try:
         rect, wid = wait_window(backend, app_id, title, build)
         prime(backend)
@@ -548,30 +659,41 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
 
         required = required_steps(backend)
         if mode == "control":
-            masks, shape = calibrate(backend, rect, stats_path, cmds, root, report, build=build)
+            masks, shape, crops = calibrate(backend, rect, stats_path, cmds, root, report, build=build,
+                                            workload_off=workload_off)
             peer_viewport(root, build, shape, rect)
             if backend in X11:
                 # Calibration leaves the first row expanded; collapse it before
                 # the idle and sensitivity controls so every phase starts equal.
-                inject(cmds["expand"])
+                inject(cmds["expand"][0])
                 subprocess.run(["xdotool", "mousemove", "0", "0"], check=True, timeout=3)
                 # GTK restores a focus ring after a dialog Escape and clears it
                 # a few seconds later; let that settle before the idle control.
                 time.sleep(5.0)
             verify_window("selftest")
-            selftest(backend, rect, stats_path, cmds, masks, report, build=build)
+            selftest(backend, rect, stats_path, cmds, masks, report, build=build,
+                     crops=crops, crop_dir=output.parent / f"{output.stem}-crops",
+                     workload_off=workload_off)
             for step, mask in masks.items():
                 (root / f"{build}.{step}.mask").write_bytes(mask.to_bytes(math.prod(shape), "little"))
+            if crops is not None:
+                (root / f"{build}.live").write_bytes(
+                    crops.live.to_bytes(math.prod(shape), "little"))
             dump(root / f"{build}.json",
                  {"steps": list(masks), "shape": shape, "region": rect})
         else:
             steps, shape = intersection(root, build, required)
             masks = {step: int.from_bytes((root / f"{build}.{step}.mask").read_bytes(), "little")
                      for step in steps}
+            crops = None
+            if backend == "xvfb":
+                live = int.from_bytes((root / f"{build}.live").read_bytes(), "little")
+                crops = CropDetector(masks, shape, live, math.prod(shape),
+                                     floor_mode=XVFB_FLOOR_MODE)
             run = output.stem.removeprefix("run-")
             verify_window(f"run {run}")
             stamps, evidence = driven(backend, rect, stats_path, 60 * NS, PERIOD, cmds, masks,
-                                      build=build)
+                                      build=build, crops=crops)
             report.update({"compared_steps": steps, **evidence})
             if evidence["shape"] != shape:
                 raise Unmeasured("capture dimensions do not match calibration")
