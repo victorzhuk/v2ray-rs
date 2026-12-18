@@ -478,6 +478,8 @@ measured attempt `89a9d78433a0-03368ddd2a45`.
 
 **FAIL (Hold).** Niri latency is above the 50 ms budget, the Xvfb rung failed,
 the niri rung is incomplete, and the CI leg of G18 had no run for the measured
-revision. Publication of the GPUI release stays blocked. Do not archive this
-change. The next requalification needs a new candidate and the corrected
-harness, which scores from the pre-injection clock.
+revision. Publication of the GPUI release stays blocked. The 2026-12-15
+disposition kept a failed change out of the archive. On 2026-12-18 the
+maintainer ordered the archive of this change with the failure recorded; the
+archive is not a pass. The next requalification needs a new change, a new
+candidate and the corrected harness, which scores from the pre-injection clock.

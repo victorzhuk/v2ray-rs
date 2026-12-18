@@ -9,8 +9,8 @@ G16 and G17 pass. G18 has no CI run. G1 to G14 pass.
 Cargo already selects GPUI in the source tree. The shell and workflow changes are archived.
 Their completion does not establish qualification.
 
-The harness now scores from the pre-injection clock and enforces the workload floors on both builds.
-The shell and feeder review fixes have no latency measurement. Do not archive this change.
+The shell and feeder review fixes have no latency measurement. The verdict is FAIL (Hold).
+The maintainer archived the change on 2026-12-18 with the failure recorded. The archive is not a pass.
 The next requalification needs a new candidate and the corrected harness.
 Use fresh output for each revision and candidate digest. Never merge earlier gate rows into a new candidate summary.
 A partial run can diagnose a failure. Acceptance requires the complete matrix, including both G15 legs, on one candidate.

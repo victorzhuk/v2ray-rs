@@ -5,7 +5,7 @@ The replay uses the GTK subscription and log components from the baseline commit
 Run this from the repository root with Bubblewrap, Xvfb, xauth, xprop and D-Bus installed. Set `XVFB_BIN_DIR` if Xvfb and xvfb-run are outside `/usr/bin`.
 
 ```bash
-trial=openspec/changes/qualify-gpui-linux/trial/gtk
+trial=openspec/changes/archive/2026-12-18-qualify-gpui-linux/trial/gtk
 copy=scratchpad/gtk-reference
 bash "$trial/prepare.sh" "$copy"
 timeout -k 15s 20m make -C "$copy" build-ui CARGO_FLAGS='--locked --offline --jobs 2'
