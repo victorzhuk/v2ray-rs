@@ -99,7 +99,7 @@ niri)
 esac
 [[ -x $candidate ]] || stop_rung 2 "Candidate binary is missing: $candidate"
 
-if [[ $backend = sway || $backend = niri ]]; then
+if [[ ($backend = sway || $backend = niri) && ${QUAL_WITH_GPU:-0} != 1 ]]; then
     export QUAL_SWAY_RENDERER=pixman
 fi
 if [[ $backend = sway || $backend = niri ]]; then

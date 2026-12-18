@@ -199,17 +199,61 @@ def niri_viewport(win):
     return int(output["width"]), int(output["height"])
 
 
-def warm_niri_capture(rect, deadline_s=15.0):
-    """Pull frames until the nested compositor serves steady 60 Hz captures."""
+def outer_target(rect):
+    """Map a nested niri rect onto the outer sway surface that shows it.
+
+    A capture on the nested compositor waits for niri to service a new client,
+    and that wait reaches 140 ms while the app renders on the GPU. The outer
+    sway serves the same pixels from its own output without that wait.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    current = os.environ.get("WAYLAND_DISPLAY")
+    try:
+        names = sorted(name for name in os.listdir(runtime)
+                       if re.fullmatch(r"wayland-\d+", name) and name != current)
+    except OSError as err:
+        raise CaptureError(f"outer sway socket unreadable: {err}") from err
+    if len(names) != 1:
+        raise CaptureError(f"outer sway socket not unique: {names}")
+    tree = ipc("swaymsg", "-t", "get_tree", "--raw")
+    surfaces = [win["rect"] for win in sway_windows(tree)
+                if win.get("rect", {}).get("width") and win["rect"].get("height")]
+    if not surfaces:
+        raise CaptureError("outer sway shows no surface for the nested compositor")
+    surface = max(surfaces, key=lambda rect_: rect_["width"] * rect_["height"])
     x, y, w, h = rect
-    cmd = ["grim", "-g", f"{x},{y} {w}x{h}", "-t", "ppm", "-"]
+    outputs = ipc("niri", "msg", "--json", "outputs")
+    logical = [out["logical"] for out in outputs.values() if out.get("logical")]
+    origin = next((out for out in logical
+                   if out["x"] <= x < out["x"] + out["width"]
+                   and out["y"] <= y < out["y"] + out["height"]), None)
+    if origin is None:
+        raise CaptureError(f"no niri output holds {rect}")
+    mapped = clipped(surface["x"] + x - origin["x"], surface["y"] + y - origin["y"], w, h,
+                     surface["x"], surface["y"], surface["width"], surface["height"])
+    if min(mapped[2:]) <= 0:
+        raise CaptureError(f"nested rect {rect} is outside the outer surface {surface}")
+    return dict(os.environ, WAYLAND_DISPLAY=names[0]), mapped
+
+
+def capture_command(backend, rect):
+    env = capture_env(backend)
+    if backend == "niri" and os.environ.get("QUAL_NIRI_NESTED") == "1":
+        env, rect = outer_target(rect)
+    x, y, w, h = rect
+    return ["grim", "-g", f"{x},{y} {w}x{h}", "-t", "ppm", "-"], env
+
+
+def warm_niri_capture(rect, deadline_s=15.0):
+    """Pull frames until the capture source serves steady 60 Hz captures."""
+    cmd, env = capture_command("niri", rect)
     deadline = time.monotonic() + deadline_s
     previous = None
     steady = 0
     while time.monotonic() < deadline and steady < 5:
         try:
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=True, timeout=3)
+                           env=env, check=True, timeout=3)
         except (OSError, subprocess.SubprocessError):
             break
         now = time.monotonic()
@@ -347,8 +391,7 @@ def frames(backend, rect):
                     except subprocess.TimeoutExpired:
                         proc.kill()
         raise CaptureError("ffmpeg frame stream ended")
-    cmd = ["grim", "-g", f"{x},{y} {w}x{h}", "-t", "ppm", "-"]
-    env = capture_env(backend)
+    cmd, env = capture_command(backend, rect)
     while True:
         ppm = subprocess.check_output(cmd, env=env, timeout=3)
         ts = time.monotonic_ns()
