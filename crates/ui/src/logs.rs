@@ -5,7 +5,7 @@ use relm4::prelude::*;
 
 use crate::desktop::runner::{LogDelivery, MAX_LOG_LINES};
 use crate::i18n::tr;
-use crate::qual_workload::WorkloadStats;
+use crate::qual_workload::WorkloadDelivery;
 
 pub struct LogsPage {
     running: bool,
@@ -17,7 +17,7 @@ pub struct LogsPage {
 #[derive(Debug)]
 pub enum LogsMsg {
     Paint,
-    QualAppendBatch(Vec<String>, Arc<WorkloadStats>),
+    QualAppendBatch(Vec<String>, Arc<WorkloadDelivery>),
     Clear,
     SetRunning(bool),
 }
@@ -121,12 +121,13 @@ impl SimpleComponent for LogsPage {
                 }
                 self.append_lines(&update.lines);
             }
-            LogsMsg::QualAppendBatch(lines, stats) => {
+            LogsMsg::QualAppendBatch(lines, delivery) => {
                 let count = lines.len() as u64;
                 if !lines.is_empty() {
                     self.append_lines(&lines);
                 }
-                stats.record_logs(count);
+                delivery.stats().record_logs(count);
+                delivery.consume();
             }
             LogsMsg::Clear => {
                 self.logs.clear();

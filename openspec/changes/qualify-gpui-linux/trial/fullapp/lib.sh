@@ -95,6 +95,14 @@ qual_is_container() {
     [[ -d $QUAL_WORK && ( -e /.dockerenv || ${QUAL_FORCE_CONTAINER:-0} = 1 )]]
 }
 
+qual_binary_sha256() {
+    local sum
+    sum=$(sha256sum -- "$1" 2>/dev/null) || return 1
+    sum=${sum%% *}
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$sum"
+}
+
 # --- container side: bookkeeping ---------------------------------------------
 
 qual_setup_gate() {
@@ -213,7 +221,9 @@ qual_start_app() {
     local -a cmd=("$QUAL_APP_BIN" --profile development)
     ((tray)) && cmd+=(--install-icons)
     cmd+=("${extra[@]}")
-    qual_log APP "start: ${cmd[*]}"
+    local digest
+    digest=$(qual_binary_sha256 "${cmd[0]}") || digest=missing
+    qual_log APP "start: ${cmd[*]} sha256=$digest"
     PATH="$QUAL_WORK/bin:$PATH" \
         V2RAY_RS_LOCALE_DIR="${V2RAY_RS_LOCALE_DIR:-$QUAL_WORK/locale}" \
         "${cmd[@]}" >>"$QUAL_OUT/app-$QUAL_GATE.log" 2>&1 &
@@ -812,6 +822,7 @@ qual_compare_ae() {
 qual_capture_frame() {
     local name=$1
     local path=$QUAL_OUT/frames/$name.png
+    rm -f -- "$path" || return 1
     # The compositor screenshot path only applies to the host niri socket;
     # a nested niri rung (QUAL_USE_VK) is captured with grim like sway.
     if [[ $QUAL_BACKEND = niri && ${QUAL_WITH_GPU:-0} = 1 &&
@@ -820,7 +831,9 @@ qual_capture_frame() {
         wid=$(qual_window_ids | head -n1)
         [[ -n $wid ]] || return 1
         host_path=$HOST_WORK${path#/work}
-        rm -f -- "$host_path"
+        if [[ $host_path != "$path" ]]; then
+            rm -f -- "$host_path" || return 1
+        fi
         niri msg action screenshot-window --id "$wid" --write-to-disk true \
             --show-pointer false --path "$host_path" >/dev/null 2>&1 || return 1
         while ((try < 50)); do
@@ -834,11 +847,11 @@ qual_capture_frame() {
         return 1
     fi
     if [[ $QUAL_BACKEND = xwayland && -n ${QUAL_CAPTURE_WAYLAND_DISPLAY:-} ]]; then
-        WAYLAND_DISPLAY=$QUAL_CAPTURE_WAYLAND_DISPLAY grim "$path"
+        WAYLAND_DISPLAY=$QUAL_CAPTURE_WAYLAND_DISPLAY grim "$path" || return 1
     elif qual_backend_is_x11; then
-        import -window root -silent "$path"
+        import -window root -silent "$path" || return 1
     else
-        grim "$path"
+        grim "$path" || return 1
     fi
     [[ -s $path ]]
 }

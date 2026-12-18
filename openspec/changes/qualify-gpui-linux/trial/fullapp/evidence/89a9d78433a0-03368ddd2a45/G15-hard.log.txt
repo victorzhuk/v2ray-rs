@@ -1,0 +1,192 @@
+Device has no primary node
+Device has no primary node
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/selftest-candidate-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/selftest-candidate-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:26:30 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.3' (uid=1000 pid=102 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+fuse: device /dev/fuse not found. Kernel module not loaded?
+error: fuse init failed: Can't mount path /home/qual/.cache/doc
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.692: Document portal fuse mount point unknown: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name :1.6 was not provided by any .service files
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.692: Choosing gtk.portal for org.freedesktop.impl.portal.Lockdown as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:171): Gtk-WARNING **: 21:26:30.703: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.704: Choosing gtk.portal for org.freedesktop.impl.portal.Access as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:174): Gtk-WARNING **: 21:26:30.710: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.723: Failed to create RealtimeKit proxy: Could not connect: No such file or directory
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.723: Choosing gtk.portal for org.freedesktop.impl.portal.Settings as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:188): Gtk-WARNING **: 21:26:30.729: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.730: Failed to create settings proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.730: Not providing Settings portal: No working backend
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.730: Choosing gtk.portal for org.freedesktop.impl.portal.FileChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:191): Gtk-WARNING **: 21:26:30.736: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.737: Failed to create file chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.737: Choosing gtk.portal for org.freedesktop.impl.portal.AppChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:194): Gtk-WARNING **: 21:26:30.742: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.743: Failed to create app chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.743: Choosing gtk.portal for org.freedesktop.impl.portal.Print as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:199): Gtk-WARNING **: 21:26:30.749: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.750: Failed to create print proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.750: Choosing gtk.portal for org.freedesktop.impl.portal.Notification as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:202): Gtk-WARNING **: 21:26:30.756: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.756: Failed to create notification proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.756: Choosing gtk.portal for org.freedesktop.impl.portal.Inhibit as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:207): Gtk-WARNING **: 21:26:30.762: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.763: Failed to create inhibit proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.763: The location portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.763: The camera portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.763: Choosing gtk.portal for org.freedesktop.impl.portal.Account as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:210): Gtk-WARNING **: 21:26:30.769: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.770: Failed to create account proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.770: Choosing gtk.portal for org.freedesktop.impl.portal.Email as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=102 comm="/work/bin/candidate/v2ray-rs --profile development")
+
+(xdg-desktop-portal-gtk:213): Gtk-WARNING **: 21:26:30.779: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.780: Failed to create email proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.780: Choosing gtk.portal for org.freedesktop.impl.portal.DynamicLauncher as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=152 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+
+(xdg-desktop-portal-gtk:225): Gtk-WARNING **: 21:26:30.786: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:152): xdg-desktop-portal-WARNING **: 21:26:30.787: Failed to create dynamic_launcher proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Desktop'
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/selftest-gtk-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/selftest-gtk-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:27:40 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+dbus-daemon[3915]: Activating service name='org.a11y.atspi.Registry' requested by ':1.1' (uid=1000 pid=3891 comm="/work/bin/gtk-keyed/v2ray-rs --profile development")
+dbus-daemon[3915]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-1-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-1-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:28:52 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-2-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-2-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:29:53 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-3-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-3-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:30:56 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-4-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-4-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:31:57 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-5-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-5-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:33:00 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-6-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-6-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:34:01 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-7-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-7-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:35:04 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-8-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-8-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:36:05 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-9-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-9-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:37:08 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+fixture: wrote /work/run/latency/xwayland/session.oEPl7ejf/run-10-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.oEPl7ejf/run-10-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:38:09 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+00:00:00.000 [ERROR] [swaymsg/main.c:561] Unknown message type get_windows
+21:39:12 [DONE] Measurements and controls: /work/out/attempts/89a9d78433a0-03368ddd2a45/latency/xwayland
+drmGetDeviceFromDevId failed: Invalid argument
+drmGetDeviceFromDevId failed: Invalid argument
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/selftest-candidate-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/selftest-candidate-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:39:12 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/selftest-gtk-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/selftest-gtk-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:40:14 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-1-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-1-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:41:21 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-2-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-2-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:42:24 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-3-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-3-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:43:32 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-4-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-4-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:44:35 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-5-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-5-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:45:42 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-6-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-6-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:46:45 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development
+fixture: wrote /work/run/latency/niri/session.IjGLHNsW/run-7-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.IjGLHNsW/run-7-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+21:47:53 [APP] start: /work/bin/candidate/v2ray-rs --profile development
+UNMEASURED: log workload below 200 lines/s (195.6/s)
+21:48:56 [DONE] candidate measurement is incomplete; see run-7.json

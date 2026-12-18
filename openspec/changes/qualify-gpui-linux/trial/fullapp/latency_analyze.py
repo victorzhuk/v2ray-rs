@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, Lock, Thread
 import time
 
-from latency_capture import CaptureError, frames, wait_window, window
+from latency_capture import CaptureError, VIEWPORT, frames, wait_window, window
 
 NS = 1_000_000_000
 MS = 1_000_000
@@ -21,14 +21,12 @@ PERIOD = 280 * MS
 WINDOW = 1500 * MS
 NOMINAL_LOG_RATE = 200
 NOMINAL_PROBE_RATE = 100
-BASELINE_MIN_LOG_RATE = 100
-BASELINE_MIN_PROBE_RATE = 50
 # Each frame costs one grim process, one screencopy copy and a PPM over a pipe,
 # so the capture interval grows with the frame's pixels. The X11 and sway legs
 # capture 1280x698. Crop every region to that budget, because a larger window
 # or a fractional output scale captures several times the pixels and trips the
 # 40 ms floor on capture cost alone.
-CAPTURE_MAX = (1280, 698)
+CAPTURE_MAX = VIEWPORT
 X11 = ("xvfb", "xwayland")
 X_STEPS = ("expand", "scroll", "edit", "cancel", "retry-open")
 WL_STEPS = ("prefs-open", "toggle", "cancel", "retry-open", "retry-close")
@@ -38,10 +36,6 @@ class Unmeasured(Exception):
     def __init__(self, reason, evidence=None):
         super().__init__(reason)
         self.evidence = evidence
-
-
-class MissingPreferences(Unmeasured):
-    pass
 
 
 class ControlFailure(Exception):
@@ -55,7 +49,6 @@ class Stamp:
     cutoff: int
     omitted: bool = False
     tool_ms: float | None = None
-    delivered: int | None = None
     latency_ms: float | None = None
     diff: int = 0
     matched_step: str | None = None
@@ -228,7 +221,6 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
             if not skipped:
                 inject(cmds[step])
                 stamp.tool_ms = (time.monotonic_ns() - ts) / MS
-                stamp.delivered = ts + int(stamp.tool_ms * MS)
                 if stamp.tool_ms * MS >= period:
                     raise Unmeasured(f"input injector exceeded {period / MS:g} ms cadence")
             if (reset or setup) and wait_until(next_ts + period - 100 * MS if setup else reset_at):
@@ -311,22 +303,17 @@ def phase(backend, rect, duration, stats_path, build=None):
         elapsed = (time.monotonic_ns() - load_start) / NS
         log_rate = (logs_1 - logs_0) / elapsed
         probe_rate = (probes_1 - probes_0) / elapsed
-        baseline = build == "gtk"
-        min_log = BASELINE_MIN_LOG_RATE if baseline else NOMINAL_LOG_RATE
-        min_probe = BASELINE_MIN_PROBE_RATE if baseline else NOMINAL_PROBE_RATE
-        saturated = baseline and (log_rate < NOMINAL_LOG_RATE or probe_rate < NOMINAL_PROBE_RATE)
         evidence.update({
             "capture_interval": stats(intervals),
             "load_lines_per_s": log_rate,
             "probe_updates_per_s": probe_rate,
             "workload_log_lines": logs_1 - logs_0,
             "workload_probe_updates": probes_1 - probes_0,
-            "baseline_saturated": saturated,
         })
-    if log_rate < min_log:
-        raise Unmeasured(f"log workload below {min_log} lines/s ({log_rate:.1f}/s)", evidence)
-    if probe_rate < min_probe:
-        raise Unmeasured(f"keyed probe workload below {min_probe} updates/s ({probe_rate:.1f}/s)", evidence)
+    if log_rate < NOMINAL_LOG_RATE:
+        raise Unmeasured(f"log workload below {NOMINAL_LOG_RATE} lines/s ({log_rate:.1f}/s)", evidence)
+    if probe_rate < NOMINAL_PROBE_RATE:
+        raise Unmeasured(f"keyed probe workload below {NOMINAL_PROBE_RATE} updates/s ({probe_rate:.1f}/s)", evidence)
     if not intervals or evidence["capture_interval"]["p95_ms"] > 40:
         raise Unmeasured("capture too slow", evidence)
 
@@ -375,7 +362,7 @@ def detect(samples, stamps, masks, lock=None):
                     selected = delta & mask
                     changed = changed_bytes(selected, len(gray))
                     if changed >= floors[step]:
-                        active.latency_ms = max(0.0, (ts - (active.delivered if active.delivered is not None else active.ts)) / MS)
+                        active.latency_ms = (ts - active.ts) / MS
                         active.matched_step = step
                         active.changed = changed
                         break
@@ -440,11 +427,10 @@ def calibrate(backend, rect, access, cmds, mask_dir, report, build=None):
                 masks[step] &= content
         report["mask_pixels"] = {step: changed_bytes(mask, size) for step, mask in masks.items()}
         masks = {step: mask for step, mask in masks.items() if report["mask_pixels"][step] >= 64}
-        report["steps_excluded"] = [step for step in cmds if step not in masks]
-        if backend not in X11 and "prefs-open" not in masks:
-            raise MissingPreferences("Ctrl+comma did not open preferences")
-        if not masks:
-            raise Unmeasured("step effect not separable from live content")
+        missing = [step for step in cmds if step not in masks]
+        report["steps_excluded"] = missing
+        if missing:
+            raise Unmeasured(f"no detector for required controls: {', '.join(missing)}")
         test = noise_stamps(start, 10 * NS, "*")
         detect(replay(raw, timestamps, size), test, masks)
         report["replay"] = noise_result(test)
@@ -508,16 +494,40 @@ def run_result(stamps):
     }
 
 
-def intersection(root, build):
-    own = json.loads((root / f"{build}.json").read_text())
+def required_steps(backend):
+    return X_STEPS if backend in X11 else WL_STEPS
+
+
+def peer_viewport(root, build, shape, region):
     peer_path = root / ("gtk.json" if build == "candidate" else "candidate.json")
-    available = own["steps"]
+    if not peer_path.is_file():
+        return
+    peer = json.loads(peer_path.read_text())
+    peer_shape = tuple(peer["shape"])
+    peer_region = tuple(peer.get("region", ()))
+    if peer_shape != tuple(shape) or peer_region != tuple(region):
+        raise Unmeasured(
+            f"viewports differ: {build} {tuple(region)} {tuple(shape)} != "
+            f"peer {peer_region} {peer_shape}")
+
+
+def intersection(root, build, required):
+    own = json.loads((root / f"{build}.json").read_text())
+    if not own.get("region"):
+        raise Unmeasured(f"calibration viewport missing for {build}")
+    missing = [step for step in required if step not in own["steps"]]
+    if missing:
+        raise Unmeasured(f"missing detectors for required controls: {', '.join(missing)}")
+    peer_path = root / ("gtk.json" if build == "candidate" else "candidate.json")
     if peer_path.is_file():
         peer = json.loads(peer_path.read_text())
-        available = [step for step in available if step in peer["steps"]]
-    if not available:
-        raise Unmeasured("no steps are separable in both builds")
-    return available, tuple(own["shape"])
+        peer_missing = [step for step in required if step not in peer["steps"]]
+        if peer_missing:
+            raise Unmeasured(f"peer build missing detectors for: {', '.join(peer_missing)}")
+        if not peer.get("region"):
+            raise Unmeasured("peer calibration viewport missing")
+    peer_viewport(root, build, own["shape"], own["region"])
+    return list(required), tuple(own["shape"])
 
 
 def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
@@ -536,8 +546,10 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
             if current != rect:
                 raise Unmeasured(f"window moved or hidden before {build} {label}: {current} != {rect}")
 
+        required = required_steps(backend)
         if mode == "control":
             masks, shape = calibrate(backend, rect, stats_path, cmds, root, report, build=build)
+            peer_viewport(root, build, shape, rect)
             if backend in X11:
                 # Calibration leaves the first row expanded; collapse it before
                 # the idle and sensitivity controls so every phase starts equal.
@@ -550,9 +562,10 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
             selftest(backend, rect, stats_path, cmds, masks, report, build=build)
             for step, mask in masks.items():
                 (root / f"{build}.{step}.mask").write_bytes(mask.to_bytes(math.prod(shape), "little"))
-            dump(root / f"{build}.json", {"steps": list(masks), "shape": shape})
+            dump(root / f"{build}.json",
+                 {"steps": list(masks), "shape": shape, "region": rect})
         else:
-            steps, shape = intersection(root, build)
+            steps, shape = intersection(root, build, required)
             masks = {step: int.from_bytes((root / f"{build}.{step}.mask").read_bytes(), "little")
                      for step in steps}
             run = output.stem.removeprefix("run-")
@@ -564,17 +577,15 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
                 raise Unmeasured("capture dimensions do not match calibration")
             compared = [s for s in stamps if s.step in masks]
             report.update(run_result(compared), stamps=len(stamps), compared_stamps=len(compared))
-            if len(stamps) < 200:
-                raise Unmeasured(f"fewer than 200 input stamps ({len(stamps)})")
+            observed = {s.step for s in compared}
+            missing = [step for step in required if step not in observed]
+            if missing:
+                raise Unmeasured(f"run scored no action for required controls: {', '.join(missing)}")
+            if len(compared) < 200:
+                raise Unmeasured(f"fewer than 200 scored actions ({len(compared)})")
     except ControlFailure as err:
         report.update(status="fail", reason=str(err))
         return 1
-    except MissingPreferences as err:
-        if build == "gtk":
-            report.update(status="baseline_unavailable", reason=str(err), steps_excluded=list(cmds))
-            return 0
-        report.update(status="unmeasured", reason=str(err))
-        return 2
     except (CaptureError, Unmeasured, OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
         report.update(status="unmeasured", reason=str(err))
         if isinstance(err, Unmeasured) and err.evidence:
@@ -599,13 +610,13 @@ def build_results(runs):
         "capture_interval": [r["capture_interval"] for r in runs],
         "load_lines_per_s": [r["load_lines_per_s"] for r in runs],
         "probe_updates_per_s": [r["probe_updates_per_s"] for r in runs],
-        "baseline_saturated": [r.get("baseline_saturated", False) for r in runs],
     }
 
 
-def summarize(backend, dir_path, rc, reason):
+def summarize(backend, dir_path, rc, reason, invocation="measure"):
     out = Path(dir_path)
     rc = int(rc)
+    selftest_mode = invocation == "selftest"
     status = ("pass", "fail", "unmeasured", "unsupported")[rc]
     runs = {"candidate": [], "gtk": []}
     controls = {}
@@ -645,7 +656,11 @@ def summarize(backend, dir_path, rc, reason):
             reason = "Hardware comparison requires passing controls and five measured runs per build"
         verdict.update(absolute=absolute, zero_lost=zero_lost, relative=relative, budget=budget)
     if rc == 0 and not runs["candidate"]:
-        status = "selftest_pass"
+        if selftest_mode:
+            status = "selftest_pass"
+        else:
+            rc, status = 1, "fail"
+            reason = reason or "no candidate measurement runs"
     compared = runs["candidate"][0]["compared_steps"] if all(runs.values()) else []
     dump(out / "results.json", {
         "backend": backend, "status": status, "candidate": candidate, "gtk": gtk,

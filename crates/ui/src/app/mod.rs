@@ -236,7 +236,7 @@ pub enum AppMsg {
     TunOperatorRecovered(bool),
     QualWorkloadTick(
         crate::qual_workload::WorkloadTick,
-        Arc<crate::qual_workload::WorkloadStats>,
+        Arc<crate::qual_workload::WorkloadDelivery>,
     ),
 }
 
@@ -1642,8 +1642,12 @@ impl SimpleComponent for App {
             let stats = crate::qual_workload::WorkloadStats::from_env();
             let s = sender.input_sender().clone();
             crate::qual_workload::spawn(&runtime, keys, stats, move |tick, stats| {
-                s.emit(AppMsg::QualWorkloadTick(tick, stats));
-                true
+                let delivery = crate::qual_workload::WorkloadDelivery::new(stats);
+                let sent = s.send(AppMsg::QualWorkloadTick(tick, delivery)).is_ok();
+                if !sent {
+                    log::warn!("qualification workload stopped: application channel closed");
+                }
+                sent
             });
         }
 
@@ -2406,18 +2410,33 @@ impl App {
             AppMsg::SwitchView(view_index) => {
                 self.current_view = view_index;
             }
-            AppMsg::QualWorkloadTick(tick, stats) => {
-                self.logs_page.emit(LogsMsg::QualAppendBatch(
-                    tick.lines.into_iter().collect(),
-                    Arc::clone(&stats),
-                ));
-                self.subscriptions_page
-                    .emit(SubscriptionsMsg::QualProbeUpdate {
+            AppMsg::QualWorkloadTick(tick, delivery) => {
+                let logs_sent = self
+                    .logs_page
+                    .sender()
+                    .send(LogsMsg::QualAppendBatch(
+                        tick.lines.into_iter().collect(),
+                        Arc::clone(&delivery),
+                    ))
+                    .is_ok();
+                if !logs_sent {
+                    log::warn!("qualification workload log consumer unavailable");
+                    delivery.consume();
+                }
+                let probes_sent = self
+                    .subscriptions_page
+                    .sender()
+                    .send(SubscriptionsMsg::QualProbeUpdate {
                         sub_id: tick.sub_id,
                         node_id: tick.node_id,
                         latency_ms: tick.latency_ms,
-                        stats,
-                    });
+                        delivery: Arc::clone(&delivery),
+                    })
+                    .is_ok();
+                if !probes_sent {
+                    log::warn!("qualification workload probe consumer unavailable");
+                    delivery.consume();
+                }
             }
         }
     }

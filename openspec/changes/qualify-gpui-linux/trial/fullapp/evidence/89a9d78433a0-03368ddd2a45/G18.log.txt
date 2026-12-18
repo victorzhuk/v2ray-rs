@@ -1,0 +1,18 @@
+[g18] checkout created: $XDG_STATE_HOME/ovnfs/checkouts/qualify-compiler
+[g18] checkout HEAD=89a9d78433a0a8af8718b9cd1c11a9b82df108ba, dirty=38 entries
+[g18] PASS: rustup toolchain install 1.100.0 --profile minimal
+[g18] PASS: rustup target add x86_64-unknown-linux-musl --toolchain 1.100.0
+[g18] PASS: rustup component add clippy --toolchain 1.100.0
+[g18] PASS: check (exit=0, log: check.log)
+[g18] PASS: test (exit=0, log: test.log)
+[g18] PASS: clippy (exit=0, log: clippy.log)
+[g18] PASS: musl (exit=0, log: musl.log)
+[g18] musl v2ray-rs-netctl 961237ea96af9ed2...
+[g18] musl v2ray-rs-run 32b9980d450b10ac...
+[g18] musl v2ray-rs-antidpi c966fc82f9d9311a...
+[g18] PASS: musl binaries built and digested
+[g18] PASS: gh run list --workflow CI for 89a9d78433a0a8af8718b9cd1c11a9b82df108ba (ci-status.json)
+ci runs: []
+[g18] FAIL: no successful CI run for 89a9d78433a0a8af8718b9cd1c11a9b82df108ba (ci-status.json)
+[g18] summary at $SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/compiler/summary.json (decision: proceed on 1.100.0 / blockers recorded)
+[g18] DONE: G18 1 failing checks

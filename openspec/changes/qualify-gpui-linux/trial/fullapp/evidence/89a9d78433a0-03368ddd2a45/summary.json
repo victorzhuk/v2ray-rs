@@ -1,0 +1,205 @@
+{
+  "generated": "2026-12-17T21:48:56+00:00",
+  "attempt_id": "89a9d78433a0-03368ddd2a45",
+  "filter": "G15",
+  "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+  "candidate": {
+    "path": "/work/bin/candidate/v2ray-rs",
+    "sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+  },
+  "discarded_stale_rows": 0,
+  "certified": false,
+  "certification_reason": "incomplete or failing gates: G15-soft=fail, G15-hard=unmeasured, G18=fail",
+  "gates": [
+    {
+      "id": "G1",
+      "item": "native wayland hardware 1x and 1.25 (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G1 (gpu=1 wayland=1)",
+      "log": "G1.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G2",
+      "item": "hardware X11 via xwayland-satellite (q2.2 s2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G2 (gpu=1 wayland=1)",
+      "log": "G2.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G3",
+      "item": "software X11 via Xvfb (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G3 (gpu=0 wayland=0)",
+      "log": "G3.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G4",
+      "item": "nested wayland headless sway (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G4 (gpu=0 wayland=0)",
+      "log": "G4.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G5",
+      "item": "no false passes (q2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "display-gates.sh G5 (gpu=0 wayland=0)",
+      "log": "G5.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G6",
+      "item": "keyboard EN and RU (s2.2 q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G6.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G7",
+      "item": "screen reader (s2.2 q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G7.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G8",
+      "item": "IME preedit and commit (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G8.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G9",
+      "item": "clipboard paste and copy (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G9.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G10",
+      "item": "portal cancel fallback (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G10.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G11",
+      "item": "theme light dark system (q2.3)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G11.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G12",
+      "item": "tray restore paths (s2.2 q2.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
+      "log": "G12.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G13",
+      "item": "suspend resume renderer loss (q2.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "lifecycle.sh suspend",
+      "log": "G13.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G14",
+      "item": "SIGTERM during writes (q2.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "lifecycle.sh sigterm",
+      "log": "G14.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G15",
+      "item": "input latency under load (q2.5)",
+      "status": "fail",
+      "rc": "1",
+      "reason": "latency.sh soft",
+      "log": "G15-soft.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G15",
+      "item": "input latency under load (q2.5)",
+      "status": "unmeasured",
+      "rc": "2",
+      "reason": "latency.sh hard",
+      "log": "G15-hard.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G16",
+      "item": "launch RSS idle size (q2.5 s2.2)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "perf.sh",
+      "log": "G16.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G17",
+      "item": "dependency control set (q1.4)",
+      "status": "pass",
+      "rc": "0",
+      "reason": "host bash deps.sh, outputs $SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/deps",
+      "log": "G17.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    },
+    {
+      "id": "G18",
+      "item": "compiler on 1.100.0 (q1.5)",
+      "status": "fail",
+      "rc": "1",
+      "reason": "host bash compiler.sh, outputs $SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/compiler",
+      "log": "G18.log",
+      "revision": "89a9d78433a0a8af8718b9cd1c11a9b82df108ba",
+      "candidate_sha256": "03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6"
+    }
+  ]
+}

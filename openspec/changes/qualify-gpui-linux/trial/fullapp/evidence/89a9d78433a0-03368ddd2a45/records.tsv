@@ -1,0 +1,19 @@
+G1	native wayland hardware 1x and 1.25 (q2.2)	pass	0	display-gates.sh G1 (gpu=1 wayland=1)	G1.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G2	hardware X11 via xwayland-satellite (q2.2 s2.2)	pass	0	display-gates.sh G2 (gpu=1 wayland=1)	G2.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G3	software X11 via Xvfb (q2.2)	pass	0	display-gates.sh G3 (gpu=0 wayland=0)	G3.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G4	nested wayland headless sway (q2.2)	pass	0	display-gates.sh G4 (gpu=0 wayland=0)	G4.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G5	no false passes (q2.2)	pass	0	display-gates.sh G5 (gpu=0 wayland=0)	G5.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G6	keyboard EN and RU (s2.2 q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G6.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G7	screen reader (s2.2 q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G7.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G8	IME preedit and commit (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G8.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G9	clipboard paste and copy (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G9.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G10	portal cancel fallback (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G10.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G11	theme light dark system (q2.3)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G11.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G12	tray restore paths (s2.2 q2.4)	pass	0	backends: xvfb=pass xwayland=pass niri=pass sway=pass	G12.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G13	suspend resume renderer loss (q2.4)	pass	0	lifecycle.sh suspend	G13.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G14	SIGTERM during writes (q2.4)	pass	0	lifecycle.sh sigterm	G14.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G15	input latency under load (q2.5)	fail	1	latency.sh soft	G15-soft.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G15	input latency under load (q2.5)	unmeasured	2	latency.sh hard	G15-hard.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G16	launch RSS idle size (q2.5 s2.2)	pass	0	perf.sh	G16.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G17	dependency control set (q1.4)	pass	0	host bash deps.sh, outputs $SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/deps	G17.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6
+G18	compiler on 1.100.0 (q1.5)	fail	1	host bash compiler.sh, outputs $SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/compiler	G18.log	89a9d78433a0a8af8718b9cd1c11a9b82df108ba	03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6

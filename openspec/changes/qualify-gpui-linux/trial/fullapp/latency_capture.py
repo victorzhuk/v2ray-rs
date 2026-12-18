@@ -9,6 +9,9 @@ import sys
 import time
 
 
+VIEWPORT = (1280, 698)
+
+
 class CaptureError(Exception):
     pass
 
@@ -53,12 +56,15 @@ def sway_windows(node):
 def select_window(windows, app_id, title):
     visible = [w for w in windows if w.get("visible", True) and not
                (w.get("hidden") or w.get("is_hidden"))]
-    exact = next((w for w in visible if w.get("app_id") == app_id), None)
-    if exact is not None:
+    exact = next(
+        (w for w in visible if w.get("app_id") == app_id or
+         (w.get("window_properties") or {}).get("class") == app_id), None)
+    if exact is not None or not title:
         return exact
     return next(
         (w for w in visible if not w.get("app_id") and title.casefold() in
-         (w.get("title") or w.get("name") or "").casefold()), None)
+         (w.get("title") or w.get("name") or
+          (w.get("window_properties") or {}).get("title") or "").casefold()), None)
 
 
 def x11_window(app_id, title):
@@ -86,15 +92,13 @@ def window(backend, app_id, title):
         rect = clipped(x, y, w, h, 0, 0, width, height)
     elif backend in ("sway", "xwayland"):
         env = capture_env(backend)
-        try:
-            windows = ipc("swaymsg", "-t", "get_windows", "--raw", env=env)
-        except subprocess.CalledProcessError:
-            # Sway 1.12 exposes the same rectangles through get_tree.
-            windows = sway_windows(ipc("swaymsg", "-t", "get_tree", "--raw", env=env))
-        win = select_window(windows, app_id, title)
+        tree = ipc("swaymsg", "-t", "get_tree", "--raw", env=env)
+        win = select_window(sway_windows(tree), app_id, title)
         if not win:
             return None
         rect = tuple(win["rect"][key] for key in ("x", "y", "width", "height"))
+        if backend == "sway":
+            wid = win.get("id")
     else:
         win = select_window(ipc("niri", "msg", "--json", "windows"), app_id, title)
         if not win:
@@ -157,19 +161,23 @@ def wait_window(backend, app_id, title, build=None):
             if win:
                 wid = win["id"]
                 focus(backend, app_id, wid)
-                if not win.get("is_floating"):
-                    subprocess.run(
-                        ["niri", "msg", "action", "toggle-window-floating", "--id", str(wid)],
-                        check=False, timeout=3,
-                    )
-                    # Let the tile become a floating window before sizing it.
-                    time.sleep(0.2)
-                # Pin the window to the capture budget so every step repaints inside the region.
-                for action, size in (("set-window-width", 1280), ("set-window-height", 698)):
-                    subprocess.run(
-                        ["niri", "msg", "action", action, "--id", str(wid), str(size)],
-                        check=False, timeout=3,
-                    )
+                try:
+                    if not win.get("is_floating"):
+                        subprocess.run(
+                            ["niri", "msg", "action", "toggle-window-floating", "--id", str(wid)],
+                            check=True, timeout=3,
+                        )
+                        # Let the tile become a floating window before sizing it.
+                        time.sleep(0.2)
+                    # Pin the window to the shared viewport so every step repaints inside the region.
+                    for action, size in (("set-window-width", VIEWPORT[0]),
+                                         ("set-window-height", VIEWPORT[1])):
+                        subprocess.run(
+                            ["niri", "msg", "action", action, "--id", str(wid), str(size)],
+                            check=True, timeout=3,
+                        )
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+                    raise CaptureError(f"niri window resize failed: {err}") from err
                 # Keys reach the app only while the compositor reports its
                 # surface focused, and a live desktop can take focus back.
                 if not niri_focused(wid, deadline):
@@ -177,6 +185,10 @@ def wait_window(backend, app_id, title, build=None):
                 time.sleep(0.7)
                 match = window(backend, app_id, title)
                 if match:
+                    if tuple(match[0][2:]) != VIEWPORT:
+                        raise CaptureError(
+                            f"niri window viewport {match[0]} != {VIEWPORT}"
+                        )
                     return match
             time.sleep(0.25)
             continue
@@ -184,17 +196,56 @@ def wait_window(backend, app_id, title, build=None):
         if match:
             rect, wid = match
             focus(backend, app_id, wid)
-            if backend == "sway" and build == "gtk":
-                # Pin the window to the capture budget. The preferences dialog
+            if backend == "xvfb":
+                try:
+                    subprocess.run(
+                        ["xdotool", "windowmove", "--sync", str(wid), "0", "0"],
+                        check=True, timeout=3,
+                    )
+                    subprocess.run(
+                        ["xdotool", "windowsize", "--sync", str(wid),
+                         str(VIEWPORT[0]), str(VIEWPORT[1])],
+                        check=True, timeout=3,
+                    )
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+                    raise CaptureError(f"xvfb window resize failed: {err}") from err
+            elif backend == "sway":
+                # Pin both builds to the shared viewport. The preferences dialog
                 # never exceeds its parent window, so its repaint stays inside
                 # the region instead of falling outside a top-left crop.
-                for command in ("resize setwidth 1280", "resize setheight 698"):
-                    subprocess.run(["swaymsg", f'[app_id="{app_id}"] {command}'],
-                                   check=False, timeout=3)
+                for command in (
+                    f"[con_id={wid}] floating enable",
+                    f"[con_id={wid}] resize set width {VIEWPORT[0]} px "
+                    f"height {VIEWPORT[1]} px",
+                ):
+                    try:
+                        result = subprocess.run(
+                            ["swaymsg", command],
+                            capture_output=True, text=True, timeout=3,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as err:
+                        raise CaptureError(f"sway window resize failed: {err}") from err
+                    if result.returncode != 0:
+                        raise CaptureError(
+                            f"sway window resize failed: {result.stderr.strip() or result.stdout.strip()}"
+                        )
+                    try:
+                        replies = json.loads(result.stdout)
+                    except ValueError as err:
+                        raise CaptureError(f"sway window resize reply invalid: {err}") from err
+                    if not isinstance(replies, list) or not replies or any(
+                        not isinstance(reply, dict) or not reply.get("success")
+                        for reply in replies
+                    ):
+                        raise CaptureError(f"sway window resize rejected: {result.stdout.strip()}")
             # Let compositor placement/opening animations settle before fixing the region.
             time.sleep(0.7)
             match = window(backend, app_id, title)
             if match:
+                if backend in ("xvfb", "sway") and tuple(match[0][2:]) != VIEWPORT:
+                    raise CaptureError(
+                        f"{backend} window viewport {match[0]} != {VIEWPORT}"
+                    )
                 return match
         time.sleep(0.25)
     raise CaptureError(f"no visible window for {app_id} or {title}")

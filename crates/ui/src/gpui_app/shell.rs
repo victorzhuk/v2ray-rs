@@ -2,7 +2,9 @@
 //! GPUI shell view and presentation state built on `gpui-kit`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use gpui_kit::base::StyledExt as _;
@@ -13,6 +15,7 @@ use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable, IconName, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
@@ -36,7 +39,16 @@ use crate::gpui_app::theme;
 use crate::gpui_app::workflows::{DnsDetourChoice, SourcesWorkflow, strip_v2raytun_import_prefix};
 use crate::i18n::tr;
 
-gpui_kit::actions!(v2ray_rs_ui, [CloseModalOrForm, OpenPreferences, QuitApp]);
+gpui_kit::actions!(
+    v2ray_rs_ui,
+    [
+        CloseModalOrForm,
+        OpenPreferences,
+        QuitApp,
+        SubListTabNext,
+        SubListTabPrev
+    ]
+);
 
 /// Registers global GPUI keybindings (`Esc`, `Ctrl+,`, `Ctrl+Q`).
 pub fn bind_global_keys(cx: &mut App) {
@@ -44,6 +56,8 @@ pub fn bind_global_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseModalOrForm, None),
         KeyBinding::new("ctrl-,", OpenPreferences, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("tab", SubListTabNext, Some("SubList")),
+        KeyBinding::new("shift-tab", SubListTabPrev, Some("SubList")),
     ]);
 }
 
@@ -403,6 +417,10 @@ impl ShellState {
 
     pub fn append_log_batch(&mut self, batch: Vec<String>) {
         self.persisted_log_lines.extend(batch.iter().cloned());
+        self.logs.append_batch(batch);
+    }
+
+    pub fn append_workload_log_batch(&mut self, batch: impl IntoIterator<Item = String>) {
         self.logs.append_batch(batch);
     }
 
@@ -1341,7 +1359,29 @@ pub(crate) type PrefFocusBounds = Rc<RefCell<HashMap<String, (FocusHandle, Bound
 const SUB_CARD_ROW_HEIGHT: Pixels = px(54.);
 const SUB_NODE_ROW_HEIGHT: Pixels = px(48.);
 const LOG_LINE_ROW_HEIGHT: Pixels = px(18.);
+const LOG_TAIL_LIMIT: usize = 500;
 
+fn log_search_indices(
+    lines: &std::collections::VecDeque<String>,
+    query: &str,
+) -> Option<Vec<usize>> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let mut indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, line)| line.to_lowercase().contains(&query))
+        .take(LOG_TAIL_LIMIT)
+        .map(|(index, _)| index)
+        .collect();
+    indices.reverse();
+    Some(indices)
+}
+
+#[derive(Clone, Copy)]
 enum SubListRow {
     Subscription {
         sub_index: usize,
@@ -1357,6 +1397,52 @@ enum SubListRow {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum SubFocusRow {
+    Subscription(Uuid),
+    Node(Uuid, Uuid),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SubFocusControl {
+    Expand,
+    Refresh,
+    Ping,
+    RealDelay,
+    Availability,
+    Edit,
+    Sort,
+    Up,
+    Down,
+    Delete,
+    Toggle,
+    NodeUp,
+    NodeDown,
+    NodeToggle,
+    NodeConnect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SubFocusKey {
+    row: SubFocusRow,
+    control: SubFocusControl,
+}
+
+#[derive(Default)]
+struct SubListFocusState {
+    row_handles: HashMap<SubFocusRow, FocusHandle>,
+    active: Option<SubFocusKey>,
+    active_row: Option<SubFocusRow>,
+    active_row_index: Option<usize>,
+    last_order: Vec<SubFocusKey>,
+}
+
+struct SubListCache {
+    key: u64,
+    rows: Rc<Vec<SubListRow>>,
+    sizes: Rc<Vec<Size<Pixels>>>,
+}
+
 pub struct ShellView {
     pub state: ShellState,
     pub(crate) callbacks: ShellCallbacks,
@@ -1367,8 +1453,12 @@ pub struct ShellView {
     pub(crate) pref_scroll: Entity<ScrollHandle>,
     pub(crate) pref_focus_bounds: PrefFocusBounds,
     sub_list_scroll: VirtualListScrollHandle,
+    sub_list_cache: RefCell<Option<SubListCache>>,
+    sub_focus: RefCell<SubListFocusState>,
     logs_scroll: UniformListScrollHandle,
     last_log_total: Cell<usize>,
+    last_log_shown: Cell<usize>,
+    logs_initialized: Cell<bool>,
 }
 
 impl ShellView {
@@ -1424,6 +1514,10 @@ impl ShellView {
             pending_reveal: Cell::new(false),
         });
         let initial_log_total = state.logs.total_appended;
+        cx.on_focus_lost(window, |this, window, cx| {
+            this.restore_sub_list_focus(window, cx);
+        })
+        .detach();
         Self {
             state,
             callbacks,
@@ -1434,8 +1528,12 @@ impl ShellView {
             pref_scroll,
             pref_focus_bounds,
             sub_list_scroll: VirtualListScrollHandle::new(),
+            sub_list_cache: RefCell::new(None),
+            sub_focus: RefCell::new(SubListFocusState::default()),
             logs_scroll: UniformListScrollHandle::new(),
             last_log_total: Cell::new(initial_log_total),
+            last_log_shown: Cell::new(0),
+            logs_initialized: Cell::new(false),
         }
     }
 
@@ -2419,6 +2517,491 @@ impl ShellView {
             )
     }
 
+    fn sub_row_focus_handle(&self, row: SubFocusRow, cx: &mut Context<Self>) -> FocusHandle {
+        if let Some(handle) = self.sub_focus.borrow().row_handles.get(&row) {
+            return handle.clone();
+        }
+        let handle = cx.focus_handle();
+        self.sub_focus
+            .borrow_mut()
+            .row_handles
+            .insert(row, handle.clone());
+        handle
+    }
+
+    fn sub_list_cache_key(&self) -> u64 {
+        let query = self.state.filter_query.trim().to_lowercase();
+        let has_query = !query.is_empty();
+        let filtering = has_query || self.state.filter_mode != NodeFilterMode::All;
+        let mut hasher = DefaultHasher::new();
+        self.state.collection_revision().hash(&mut hasher);
+        self.state.filter_mode.label().hash(&mut hasher);
+        query.hash(&mut hasher);
+        for sub in &self.state.subscriptions {
+            sub.id.hash(&mut hasher);
+            (self.state.expanded_subs.contains(&sub.id) || has_query).hash(&mut hasher);
+            sub.nodes.len().hash(&mut hasher);
+            if has_query {
+                sub.name.to_lowercase().contains(&query).hash(&mut hasher);
+            }
+            if filtering {
+                for node in &sub.nodes {
+                    node.id.hash(&mut hasher);
+                    self.state
+                        .subscription_node_visible(sub.id, node)
+                        .hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    fn cached_subscription_list_rows(&self) -> (Rc<Vec<SubListRow>>, Rc<Vec<Size<Pixels>>>) {
+        let key = self.sub_list_cache_key();
+        let cached = {
+            let cache = self.sub_list_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|cache| cache.key == key)
+                .map(|cache| (Rc::clone(&cache.rows), Rc::clone(&cache.sizes)))
+        };
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let rows = Rc::new(self.subscription_list_rows());
+        let sizes = Rc::new(
+            rows.iter()
+                .map(|row| match row {
+                    SubListRow::Subscription { .. } => size(px(0.), SUB_CARD_ROW_HEIGHT),
+                    SubListRow::Node { .. } => size(px(0.), SUB_NODE_ROW_HEIGHT),
+                })
+                .collect::<Vec<_>>(),
+        );
+        self.sub_list_cache.borrow_mut().replace(SubListCache {
+            key,
+            rows: Rc::clone(&rows),
+            sizes: Rc::clone(&sizes),
+        });
+        (rows, sizes)
+    }
+
+    fn subscription_list_rows(&self) -> Vec<SubListRow> {
+        let query = self.state.filter_query.trim().to_lowercase();
+        let has_query = !query.is_empty();
+        let status_filtering = self.state.filter_mode != NodeFilterMode::All;
+        let mut rows = Vec::with_capacity(self.state.subscriptions.len());
+        for (sub_index, sub) in self.state.subscriptions.iter().enumerate() {
+            let sub_id = sub.id;
+            let expanded = self.state.expanded_subs.contains(&sub_id) || has_query;
+            if has_query || status_filtering {
+                let matching: Vec<usize> = sub
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| self.state.subscription_node_visible(sub_id, n))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let query_matches_name = has_query && sub.name.to_lowercase().contains(&query);
+                if matching.is_empty() && !query_matches_name {
+                    continue;
+                }
+                rows.push(SubListRow::Subscription {
+                    sub_index,
+                    sub_id,
+                    expanded,
+                });
+                if expanded {
+                    let visible_count = matching.len();
+                    for (visible_index, node_index) in matching.into_iter().enumerate() {
+                        rows.push(SubListRow::Node {
+                            sub_index,
+                            sub_id,
+                            node_index,
+                            visible_index,
+                            visible_count,
+                        });
+                    }
+                }
+            } else {
+                rows.push(SubListRow::Subscription {
+                    sub_index,
+                    sub_id,
+                    expanded,
+                });
+                if expanded {
+                    let visible_count = sub.nodes.len();
+                    for node_index in 0..visible_count {
+                        rows.push(SubListRow::Node {
+                            sub_index,
+                            sub_id,
+                            node_index,
+                            visible_index: node_index,
+                            visible_count,
+                        });
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn sub_focus_order(&self, rows: &[SubListRow]) -> Vec<(SubFocusKey, usize)> {
+        let sub_count = self.state.subscriptions.len();
+        let moves_blocked = self.state.moves_blocked();
+        let real_delay_enabled = self.state.desktop.settings.real_delay.enabled;
+        let connect_enabled = self.state.connect_button_enabled();
+        let mut order = Vec::new();
+        for (row_index, row) in rows.iter().enumerate() {
+            match *row {
+                SubListRow::Subscription {
+                    sub_index, sub_id, ..
+                } => {
+                    let Some(sub) = self.state.subscriptions.get(sub_index) else {
+                        continue;
+                    };
+                    let row = SubFocusRow::Subscription(sub_id);
+                    let mut push = |control: SubFocusControl, enabled: bool| {
+                        if enabled {
+                            order.push((SubFocusKey { row, control }, row_index));
+                        }
+                    };
+                    push(SubFocusControl::Expand, true);
+                    push(
+                        SubFocusControl::Refresh,
+                        !self.state.refreshing_subs.contains(&sub_id),
+                    );
+                    let has_nodes = !sub.nodes.is_empty();
+                    push(
+                        SubFocusControl::Ping,
+                        !self.state.pinging_subs.contains(&sub_id) && has_nodes,
+                    );
+                    push(
+                        SubFocusControl::RealDelay,
+                        !self.state.real_delay_subs.contains(&sub_id)
+                            && has_nodes
+                            && real_delay_enabled,
+                    );
+                    push(
+                        SubFocusControl::Availability,
+                        !self.state.availability_subs.contains(&sub_id) && has_nodes,
+                    );
+                    push(SubFocusControl::Edit, true);
+                    push(
+                        SubFocusControl::Sort,
+                        !moves_blocked && sub.nodes.len() >= 2,
+                    );
+                    push(SubFocusControl::Up, !moves_blocked && sub_index != 0);
+                    push(
+                        SubFocusControl::Down,
+                        !moves_blocked && sub_index + 1 < sub_count,
+                    );
+                    push(SubFocusControl::Delete, true);
+                    push(SubFocusControl::Toggle, true);
+                }
+                SubListRow::Node {
+                    sub_index,
+                    sub_id,
+                    node_index,
+                    visible_index,
+                    visible_count,
+                } => {
+                    let Some(sub) = self.state.subscriptions.get(sub_index) else {
+                        continue;
+                    };
+                    let Some(node) = sub.nodes.get(node_index) else {
+                        continue;
+                    };
+                    let row = SubFocusRow::Node(sub_id, node.id);
+                    let mut push = |control: SubFocusControl, enabled: bool| {
+                        if enabled {
+                            order.push((SubFocusKey { row, control }, row_index));
+                        }
+                    };
+                    push(
+                        SubFocusControl::NodeUp,
+                        !moves_blocked && visible_index != 0,
+                    );
+                    push(
+                        SubFocusControl::NodeDown,
+                        !moves_blocked && visible_index + 1 < visible_count,
+                    );
+                    push(SubFocusControl::NodeToggle, true);
+                    push(
+                        SubFocusControl::NodeConnect,
+                        sub.enabled && node.enabled && connect_enabled,
+                    );
+                }
+            }
+        }
+        order
+    }
+
+    fn focused_sub_row(&self, window: &Window, cx: &App) -> Option<SubFocusRow> {
+        let state = self.sub_focus.borrow();
+        state
+            .row_handles
+            .iter()
+            .find(|(_, handle)| handle.contains_focused(window, cx))
+            .map(|(row, _)| *row)
+    }
+
+    fn focus_sub_key(
+        &mut self,
+        target: SubFocusKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let rows = self.subscription_list_rows();
+        let order = self.sub_focus_order(&rows);
+        let Some((_, row_index)) = order.iter().find(|(key, _)| *key == target).copied() else {
+            return false;
+        };
+        self.sub_list_scroll
+            .scroll_to_item(row_index, ScrollStrategy::Nearest);
+        {
+            let mut state = self.sub_focus.borrow_mut();
+            state.active = Some(target);
+            state.active_row = Some(target.row);
+            state.active_row_index = Some(row_index);
+        }
+        let handle = self.sub_row_focus_handle(target.row, cx);
+        if handle.is_rendered(window) {
+            Self::focus_sub_control(target, &order, &handle, window, cx);
+            cx.notify();
+            return true;
+        }
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.focus_sub_key_pending(target, window, cx);
+            });
+        });
+        cx.notify();
+        true
+    }
+
+    fn focus_sub_key_pending(
+        &mut self,
+        target: SubFocusKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.subscription_list_rows();
+        let order = self.sub_focus_order(&rows);
+        let Some((_, row_index)) = order.iter().find(|(key, _)| *key == target).copied() else {
+            return;
+        };
+        self.sub_list_scroll
+            .scroll_to_item(row_index, ScrollStrategy::Nearest);
+        let handle = self.sub_row_focus_handle(target.row, cx);
+        if !handle.is_rendered(window) {
+            let entity = cx.entity();
+            window.on_next_frame(move |window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.focus_sub_key_pending(target, window, cx);
+                });
+            });
+            cx.notify();
+            return;
+        }
+        Self::focus_sub_control(target, &order, &handle, window, cx);
+        cx.notify();
+    }
+
+    fn focus_sub_control(
+        target: SubFocusKey,
+        order: &[(SubFocusKey, usize)],
+        handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ordinal = order
+            .iter()
+            .take_while(|(key, _)| *key != target)
+            .filter(|(key, _)| key.row == target.row)
+            .count();
+        handle.focus(window, cx);
+        for _ in 0..=ordinal {
+            window.focus_next(cx);
+        }
+    }
+
+    fn adjacent_sub_row_target(
+        &self,
+        row: SubFocusRow,
+        forward: bool,
+        order: &[(SubFocusKey, usize)],
+    ) -> Option<SubFocusKey> {
+        let current_row_index = order.iter().find(|(key, _)| key.row == row)?.1;
+        let target_row = if forward {
+            order
+                .iter()
+                .find(|(key, row_index)| *row_index > current_row_index && key.row != row)
+                .map(|(key, _)| key.row)?
+        } else {
+            order
+                .iter()
+                .rev()
+                .find(|(key, row_index)| *row_index < current_row_index && key.row != row)
+                .map(|(key, _)| key.row)?
+        };
+        if forward {
+            order
+                .iter()
+                .find(|(key, _)| key.row == target_row)
+                .map(|(key, _)| *key)
+        } else {
+            order
+                .iter()
+                .rev()
+                .find(|(key, _)| key.row == target_row)
+                .map(|(key, _)| *key)
+        }
+    }
+
+    fn on_sub_list_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.subscription_list_rows();
+        let order = self.sub_focus_order(&rows);
+        if order.is_empty() {
+            if forward {
+                window.focus_next(cx);
+            } else {
+                window.focus_prev(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let focused_row = self.focused_sub_row(window, cx);
+        let active = self.sub_focus.borrow().active;
+        if let Some(active) = active.filter(|key| Some(key.row) == focused_row) {
+            let target = order
+                .iter()
+                .position(|(key, _)| *key == active)
+                .and_then(|index| {
+                    if forward {
+                        order.get(index + 1).map(|(key, _)| *key)
+                    } else {
+                        index
+                            .checked_sub(1)
+                            .and_then(|index| order.get(index).map(|(key, _)| *key))
+                    }
+                });
+            if let Some(target) = target
+                && self.focus_sub_key(target, window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(row) = focused_row
+                && let Some(target) = self.adjacent_sub_row_target(row, forward, &order)
+                && self.focus_sub_key(target, window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+            self.sub_focus.borrow_mut().active = None;
+            if forward {
+                window.focus_next(cx);
+            } else {
+                window.focus_prev(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+        let new_row = self.focused_sub_row(window, cx);
+        if new_row == focused_row {
+            let row_index = focused_row.and_then(|row| {
+                order
+                    .iter()
+                    .find(|(key, _)| key.row == row)
+                    .map(|(_, row_index)| *row_index)
+            });
+            let mut state = self.sub_focus.borrow_mut();
+            state.active = None;
+            state.active_row = focused_row;
+            state.active_row_index = row_index;
+            drop(state);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(row) = focused_row
+            && let Some(target) = self.adjacent_sub_row_target(row, forward, &order)
+            && self.focus_sub_key(target, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        self.sub_focus.borrow_mut().active = None;
+        cx.stop_propagation();
+    }
+
+    fn restore_sub_list_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.state.modal != ModalView::None
+            || self.state.surface != PrimarySurface::Workspace
+            || self.state.active_tab != SourceTab::Subscriptions
+        {
+            return false;
+        }
+        let rows = self.subscription_list_rows();
+        let order = self.sub_focus_order(&rows);
+        let (active_row, active, last_order, previous_index) = {
+            let state = self.sub_focus.borrow();
+            (
+                state.active_row,
+                state.active,
+                state.last_order.clone(),
+                state.active_row_index,
+            )
+        };
+        let Some(active_row) = active_row else {
+            return false;
+        };
+        if let Some((_, row_index)) = order.iter().find(|(key, _)| key.row == active_row) {
+            if previous_index == Some(*row_index) {
+                return false;
+            }
+            let target = active
+                .filter(|key| key.row == active_row && order.iter().any(|(k, _)| k == key))
+                .or_else(|| {
+                    order
+                        .iter()
+                        .find(|(key, _)| key.row == active_row)
+                        .map(|(key, _)| *key)
+                });
+            return target.is_some_and(|target| self.focus_sub_key(target, window, cx));
+        }
+        let mut target_row = None;
+        if let Some(position) = last_order.iter().position(|key| key.row == active_row) {
+            let candidates = last_order[position + 1..]
+                .iter()
+                .map(|key| key.row)
+                .chain(last_order[..position].iter().rev().map(|key| key.row));
+            for row in candidates {
+                if order.iter().any(|(key, _)| key.row == row) {
+                    target_row = Some(row);
+                    break;
+                }
+            }
+        }
+        let target_row = target_row.or_else(|| order.first().map(|(key, _)| key.row));
+        if let Some(target_row) = target_row
+            && let Some((target, _)) = order.iter().find(|(key, _)| key.row == target_row)
+            && self.focus_sub_key(*target, window, cx)
+        {
+            return true;
+        }
+        let mut state = self.sub_focus.borrow_mut();
+        state.active = None;
+        state.active_row = None;
+        state.active_row_index = None;
+        false
+    }
+
     fn render_subscription_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
 
@@ -2444,74 +3027,38 @@ impl ShellView {
                 .into_any_element();
         }
 
-        let query = self.state.filter_query.trim().to_lowercase();
-        let has_query = !query.is_empty();
-        let status_filtering = self.state.filter_mode != NodeFilterMode::All;
-
-        let mut rows = Vec::with_capacity(self.state.subscriptions.len());
-        let mut item_sizes = Vec::with_capacity(self.state.subscriptions.len());
-
-        for (sub_index, sub) in self.state.subscriptions.iter().enumerate() {
-            let sub_id = sub.id;
-            let expanded = self.state.expanded_subs.contains(&sub_id) || has_query;
-            if has_query || status_filtering {
-                let matching: Vec<usize> = sub
-                    .nodes
+        let (rows, item_sizes) = self.cached_subscription_list_rows();
+        let order = self.sub_focus_order(&rows);
+        let scroll_to = {
+            let mut state = self.sub_focus.borrow_mut();
+            state.last_order = order.iter().map(|(key, _)| *key).collect();
+            let active_row = state.active_row;
+            active_row.and_then(|row| {
+                let row_index = order
                     .iter()
-                    .enumerate()
-                    .filter(|(_, n)| self.state.subscription_node_visible(sub_id, n))
-                    .map(|(idx, _)| idx)
-                    .collect();
-                let query_matches_name = has_query && sub.name.to_lowercase().contains(&query);
-                if matching.is_empty() && !query_matches_name {
-                    continue;
+                    .find(|(key, _)| key.row == row)
+                    .map(|(_, row_index)| *row_index)?;
+                if state.active_row_index == Some(row_index) {
+                    return None;
                 }
-                rows.push(SubListRow::Subscription {
-                    sub_index,
-                    sub_id,
-                    expanded,
-                });
-                item_sizes.push(size(px(0.), SUB_CARD_ROW_HEIGHT));
-                if expanded {
-                    let visible_count = matching.len();
-                    for (visible_index, node_index) in matching.into_iter().enumerate() {
-                        rows.push(SubListRow::Node {
-                            sub_index,
-                            sub_id,
-                            node_index,
-                            visible_index,
-                            visible_count,
-                        });
-                        item_sizes.push(size(px(0.), SUB_NODE_ROW_HEIGHT));
-                    }
-                }
-            } else {
-                rows.push(SubListRow::Subscription {
-                    sub_index,
-                    sub_id,
-                    expanded,
-                });
-                item_sizes.push(size(px(0.), SUB_CARD_ROW_HEIGHT));
-                if expanded {
-                    let visible_count = sub.nodes.len();
-                    for node_index in 0..visible_count {
-                        rows.push(SubListRow::Node {
-                            sub_index,
-                            sub_id,
-                            node_index,
-                            visible_index: node_index,
-                            visible_count,
-                        });
-                        item_sizes.push(size(px(0.), SUB_NODE_ROW_HEIGHT));
-                    }
-                }
-            }
+                state.active_row_index = Some(row_index);
+                Some(row_index)
+            })
+        };
+        if let Some(row_index) = scroll_to {
+            self.sub_list_scroll
+                .scroll_to_item(row_index, ScrollStrategy::Nearest);
         }
 
-        let rows = Rc::new(rows);
-        let item_sizes = Rc::new(item_sizes);
-
         div()
+            .id("subscriptions-list-pane")
+            .key_context("SubList")
+            .on_action(cx.listener(|this, _: &SubListTabNext, window, cx| {
+                this.on_sub_list_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubListTabPrev, window, cx| {
+                this.on_sub_list_tab(false, window, cx);
+            }))
             .relative()
             .flex_1()
             .min_h_0()
@@ -2570,6 +3117,13 @@ impl ShellView {
                                             .child(
                                                 h_flex()
                                                     .id(("sub-group", sub_id.as_u128() as u64))
+                                                    .track_focus(
+                                                        &this.sub_row_focus_handle(
+                                                            SubFocusRow::Subscription(sub_id),
+                                                            cx,
+                                                        ),
+                                                    )
+                                                    .tab_stop(false)
                                                     .w_full()
                                                     .h_full()
                                                     .border_1()
@@ -3038,6 +3592,13 @@ impl ShellView {
                                                         "sub-node-row",
                                                         node_id.as_u128() as u64,
                                                     ))
+                                                    .track_focus(
+                                                        &this.sub_row_focus_handle(
+                                                            SubFocusRow::Node(sub_id, node_id),
+                                                            cx,
+                                                        ),
+                                                    )
+                                                    .tab_stop(false)
                                                     .w_full()
                                                     .h_full()
                                                     .pl_6()
@@ -3556,39 +4117,25 @@ impl ShellView {
         let muted = cx.theme().muted_foreground;
         let bg = cx.theme().background;
         let mono_font = cx.theme().mono_font_family.clone();
-        let log_query = self
-            .inputs
-            .log_filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let log_filter_value = self.inputs.log_filter.read(cx).value().to_string();
+        let log_query = log_filter_value.trim().to_lowercase();
         let total_logs = self.state.logs.len();
-        let filtered_indices: Option<Rc<Vec<usize>>> = if log_query.is_empty() {
-            None
-        } else {
-            let indices: Vec<usize> = self
-                .state
-                .logs
-                .lines()
-                .iter()
-                .enumerate()
-                .filter(|(_, line)| line.to_lowercase().contains(&log_query))
-                .map(|(idx, _)| idx)
-                .collect();
-            Some(Rc::new(indices))
-        };
+        let filtered_indices: Option<Rc<Vec<usize>>> =
+            log_search_indices(self.state.logs.lines(), &log_filter_value).map(Rc::new);
         let shown_count = filtered_indices
             .as_ref()
             .map_or(total_logs, |indices| indices.len());
 
         let total_appended = self.state.logs.total_appended;
-        if total_appended != self.last_log_total.get() {
-            self.last_log_total.set(total_appended);
-            if shown_count > 0 {
-                self.logs_scroll
-                    .scroll_to_item(shown_count - 1, ScrollStrategy::Bottom);
-            }
+        let appended = total_appended != self.last_log_total.get();
+        self.last_log_total.set(total_appended);
+        let shown_changed = shown_count != self.last_log_shown.get();
+        self.last_log_shown.set(shown_count);
+        let initialized = self.logs_initialized.replace(true);
+        let at_tail = self.logs_scroll.is_scrolled_to_end().unwrap_or(true);
+        if shown_count > 0 && at_tail && (initialized || (appended && shown_changed)) {
+            self.logs_scroll
+                .scroll_to_item(shown_count - 1, ScrollStrategy::Bottom);
         }
 
         v_flex()
@@ -3632,28 +4179,27 @@ impl ShellView {
                                     .label(tr("Copy"))
                                     .disabled(shown_count == 0)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let query = this
-                                            .inputs
-                                            .log_filter
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_lowercase();
-                                        let mut tail: Vec<&str> = this
-                                            .state
-                                            .logs
-                                            .lines()
-                                            .iter()
-                                            .rev()
-                                            .filter(|line| {
-                                                query.is_empty()
-                                                    || line.to_lowercase().contains(&query)
-                                            })
-                                            .take(500)
-                                            .map(String::as_str)
-                                            .collect();
-                                        tail.reverse();
-                                        let copy_text = tail.join("\n");
+                                        let query =
+                                            this.inputs.log_filter.read(cx).value().to_string();
+                                        let lines = this.state.logs.lines();
+                                        let copy_text = match log_search_indices(lines, &query) {
+                                            Some(indices) => indices
+                                                .iter()
+                                                .filter_map(|&index| lines.get(index))
+                                                .map(String::as_str)
+                                                .collect::<Vec<_>>()
+                                                .join("\n"),
+                                            None => {
+                                                let mut tail: Vec<&str> = lines
+                                                    .iter()
+                                                    .rev()
+                                                    .take(LOG_TAIL_LIMIT)
+                                                    .map(String::as_str)
+                                                    .collect();
+                                                tail.reverse();
+                                                tail.join("\n")
+                                            }
+                                        };
                                         if !copy_text.is_empty() {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text,
@@ -3714,15 +4260,25 @@ impl ShellView {
                                             Some(indices) => *indices.get(ix)?,
                                             None => ix,
                                         };
-                                        let line = lines.get(line_idx)?;
+                                        let line = lines.get(line_idx)?.clone();
                                         Some(
                                             div()
+                                                .id(("log-row", line_idx))
                                                 .h(LOG_LINE_ROW_HEIGHT)
                                                 .w_full()
                                                 .px_4()
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
-                                                .child(Label::new(line.clone()).text_xs())
+                                                .tooltip({
+                                                    let line = line.clone();
+                                                    move |window, cx| {
+                                                        Tooltip::new(line.clone())
+                                                            .max_w(px(640.))
+                                                            .whitespace_normal()
+                                                            .build(window, cx)
+                                                    }
+                                                })
+                                                .child(Label::new(line).text_xs())
                                                 .into_any_element(),
                                         )
                                     })

@@ -21,6 +21,7 @@ mod nodes;
 pub(crate) mod platform;
 #[cfg(feature = "gtk-ui")]
 mod preferences;
+#[cfg(any(feature = "gtk-ui", feature = "gpui-ui"))]
 pub(crate) mod qual_workload;
 #[cfg(feature = "gtk-ui")]
 mod subscriptions;

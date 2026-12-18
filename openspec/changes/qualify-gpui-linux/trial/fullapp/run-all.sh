@@ -36,8 +36,7 @@ candidate=/work/bin/candidate/v2ray-rs
 candidate_host=$SCRATCH/bin/candidate/v2ray-rs
 candidate_sha=
 if [[ -f $candidate_host ]]; then
-    candidate_sha=$(sha256sum "$candidate_host") || exit 1
-    candidate_sha=${candidate_sha%% *}
+    candidate_sha=$(qual_binary_sha256 "$candidate_host") || exit 1
 fi
 attempt_id="${revision:0:12}-${candidate_sha:+${candidate_sha:0:12}}"
 [[ -n $candidate_sha ]] || attempt_id="${revision:0:12}-missing"
@@ -122,24 +121,61 @@ row_key() {
     fi
 }
 
-# Read and merge under the same lock. Rows from a different revision or
-# candidate digest are discarded so a partial run cannot certify another binary.
+gtk_keyed_rel=bin/gtk-keyed/v2ray-rs
+gtk_legacy_rel=bin/gtk-0.22.1/v2ray-rs
+gate_baseline_rel() {
+    case ${1:-} in
+    G7) printf '%s\n' "$gtk_legacy_rel" ;;
+    G15) printf '%s\n' "$gtk_keyed_rel" ;;
+    G16)
+        if [[ -x $SCRATCH/$gtk_keyed_rel ]]; then
+            printf '%s\n' "$gtk_keyed_rel"
+        else
+            printf '%s\n' "$gtk_legacy_rel"
+        fi
+        ;;
+    esac
+}
+gate_baseline_digest() {
+    local rel
+    rel=$(gate_baseline_rel "${1:-}") || true
+    if [[ -n $rel && -x $SCRATCH/$rel ]]; then
+        qual_binary_sha256 "$SCRATCH/$rel" || printf '%s\n' '-'
+    else
+        printf '%s\n' '-'
+    fi
+}
+
+# Read and merge under the same lock. Rows from a different revision or binary
+# digests are discarded so a partial run cannot certify another binary.
 gate_record() (
     local update=${1:-} entry key rid item kind spec log line
-    local rec_id rec_item rec_status rec_rc rec_reason rec_log rec_rev rec_sha extra
+    local rec_id rec_item rec_status rec_rc rec_reason rec_log rec_rev rec_sha
+    local rec_base_path rec_base_sha extra
     local stale_discarded=0
     local sha_field=${candidate_sha:--}
+    local want_rel want_path want_sha
     local -A prev=()
     flock -x 9 || exit 1
     if [[ -f $RECORDS ]]; then
-        while IFS=$'\t' read -r rec_id rec_item rec_status rec_rc rec_reason rec_log rec_rev rec_sha extra; do
+        while IFS=$'\t' read -r rec_id rec_item rec_status rec_rc rec_reason rec_log rec_rev rec_sha rec_base_path rec_base_sha extra; do
             [[ -n $rec_id ]] || continue
-            if [[ -z $candidate_sha || -n $extra || $rec_rev != "$revision" || $rec_sha != "$candidate_sha" ]]; then
+            want_rel=$(gate_baseline_rel "$rec_id")
+            if [[ -n $want_rel ]]; then
+                want_path=/work/$want_rel
+            else
+                want_path=-
+            fi
+            want_sha=$(gate_baseline_digest "$rec_id")
+            if [[ -z $candidate_sha || -n $extra || $rec_rev != "$revision" ||
+                $rec_sha != "$candidate_sha" || $rec_base_path != "$want_path" ||
+                $rec_base_sha != "$want_sha" ]]; then
                 stale_discarded=$((stale_discarded + 1))
                 continue
             fi
-            printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
-                "$rec_id" "$rec_item" "$rec_status" "$rec_rc" "$rec_reason" "$rec_log" "$rec_rev" "$rec_sha"
+            printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+                "$rec_id" "$rec_item" "$rec_status" "$rec_rc" "$rec_reason" "$rec_log" \
+                "$rec_rev" "$rec_sha" "$rec_base_path" "$rec_base_sha"
             case $rec_id:$rec_log in
                 G15:G15-soft.log|G15:G15-hard.log) prev[${rec_log%.log}]=$line ;;
                 G15:*) stale_discarded=$((stale_discarded + 1)) ;;
@@ -148,7 +184,15 @@ gate_record() (
         done <"$RECORDS"
     fi
     if [[ -n $update ]]; then
-        printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "${@:2}" "$revision" "$sha_field"
+        want_rel=$(gate_baseline_rel "${2:-}")
+        if [[ -n $want_rel ]]; then
+            want_path=/work/$want_rel
+        else
+            want_path=-
+        fi
+        want_sha=$(gate_baseline_digest "${2:-}")
+        printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+            "${@:2}" "$revision" "$sha_field" "$want_path" "$want_sha"
         prev[$update]=$line
     fi
     {
@@ -159,8 +203,15 @@ gate_record() (
             if [[ ${prev[$key]+present} ]]; then
                 printf '%s\n' "${prev[$key]}"
             else
-                printf '%s\t%s\tnotrun\t-\tno record\t%s\t%s\t%s\n' \
-                    "$rid" "$item" "$log" "$revision" "$sha_field"
+                want_rel=$(gate_baseline_rel "$rid")
+                if [[ -n $want_rel ]]; then
+                    want_path=/work/$want_rel
+                else
+                    want_path=-
+                fi
+                want_sha=$(gate_baseline_digest "$rid")
+                printf '%s\t%s\tnotrun\t-\tno record\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$rid" "$item" "$log" "$revision" "$sha_field" "$want_path" "$want_sha"
             fi
         done
     } >"$RECORDS.tmp" && mv "$RECORDS.tmp" "$RECORDS" || exit 1
@@ -174,12 +225,26 @@ import re
 import sys
 
 records, gate_filter, revision, path, sha, attempt_id, discarded, expected = sys.argv[1:]
-fields = ("id", "item", "status", "rc", "reason", "log", "revision", "candidate_sha256")
+fields = ("id", "item", "status", "rc", "reason", "log", "revision",
+          "candidate_sha256", "baseline_path", "baseline_sha256")
 with open(records, newline="") as src:
     gates = [dict(zip(fields, row)) for row in csv.reader(
         src, delimiter="\t", quoting=csv.QUOTE_NONE)]
 expected_count = int(expected)
 valid_sha = bool(re.fullmatch(r"[0-9a-f]{64}", sha))
+baseline_required = {"G15", "G16"}
+missing_baseline = [
+    g["log"].removesuffix(".log")
+    for g in gates
+    if g.get("id") in baseline_required
+    and not re.fullmatch(r"[0-9a-f]{64}", g.get("baseline_sha256") or "")
+]
+bad_baseline = [
+    g["log"].removesuffix(".log")
+    for g in gates
+    if (g.get("baseline_sha256") or "") != "-"
+    and not re.fullmatch(r"[0-9a-f]{64}", g.get("baseline_sha256") or "")
+]
 mismatched = [
     g["log"].removesuffix(".log")
     for g in gates
@@ -190,13 +255,19 @@ not_passed = [
     for g in gates
     if g.get("status") != "pass"
 ]
-certified = bool(revision) and valid_sha and len(gates) == expected_count and not mismatched and not not_passed
+certified = (bool(revision) and valid_sha and len(gates) == expected_count
+             and not mismatched and not bad_baseline and not missing_baseline
+             and not not_passed)
 if not valid_sha:
     cert_reason = "candidate binary digest missing"
 elif len(gates) != expected_count:
     cert_reason = f"gate table count mismatch ({len(gates)} != {expected_count})"
 elif mismatched:
     cert_reason = f"identity mismatch: {', '.join(mismatched)}"
+elif bad_baseline:
+    cert_reason = f"invalid baseline digest: {', '.join(bad_baseline)}"
+elif missing_baseline:
+    cert_reason = f"baseline digest missing: {', '.join(missing_baseline)}"
 elif not_passed:
     cert_reason = f"incomplete or failing gates: {', '.join(not_passed)}"
 else:
@@ -240,6 +311,14 @@ for entry in "${TABLE[@]}"; do
 
     status=pass
     rc=0
+    pre_cand_sha=
+    pre_base_rel=
+    pre_base_sha=
+    if [[ $kind != host ]]; then
+        pre_cand_sha=$(qual_binary_sha256 "$candidate_host" 2>/dev/null || true)
+        pre_base_rel=$(gate_baseline_rel "$id")
+        pre_base_sha=$(gate_baseline_digest "$id")
+    fi
     case $kind in
     display)
         gpu=0
@@ -345,6 +424,32 @@ for entry in "${TABLE[@]}"; do
         reason="host bash $spec, outputs $OUT_ROOT/$subdir"
         ;;
     esac
+
+    if [[ $kind != host ]]; then
+        post_cand_sha=$(qual_binary_sha256 "$candidate_host" 2>/dev/null || true)
+        post_base_rel=$(gate_baseline_rel "$id")
+        post_base_sha=$(gate_baseline_digest "$id")
+        if [[ $pre_cand_sha != "$candidate_sha" || $post_cand_sha != "$pre_cand_sha" ]]; then
+            status=fail
+            rc=1
+            reason+="; candidate digest mismatch (${pre_cand_sha:-missing} -> ${post_cand_sha:-missing}, attempt ${candidate_sha:-missing})"
+        fi
+        if [[ $pre_base_rel != "$post_base_rel" || $pre_base_sha != "$post_base_sha" ]]; then
+            status=fail
+            rc=1
+            reason+="; baseline digest mismatch (${pre_base_rel:-none}=$pre_base_sha -> ${post_base_rel:-none}=$post_base_sha)"
+        fi
+        if [[ $id = G16 && $status = pass ]]; then
+            results=$OUT_ROOT/perf/results.kv
+            got_cand_sha=$(awk -F= '$1 == "candidate_sha256" {print $2; exit}' "$results" 2>/dev/null || true)
+            got_base_sha=$(awk -F= '$1 == "gtk_sha256" {print $2; exit}' "$results" 2>/dev/null || true)
+            if [[ $got_cand_sha != "$candidate_sha" || $got_base_sha != "$post_base_sha" ]]; then
+                status=fail
+                rc=1
+                reason+="; perf results digest mismatch (candidate=${got_cand_sha:-missing} gtk=${got_base_sha:-missing})"
+            fi
+        fi
+    fi
 
     case $status in
     fail) overall_fail=1 ;;

@@ -1,0 +1,15 @@
+[g17] G17 dependency control set; repo=$PROJECTS/v2ray-rs out=$SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/deps
+[g17] HEAD=89a9d78433a0a8af8718b9cd1c11a9b82df108ba, dirty=38 entries
+[g17] PASS: cargo metadata --locked --format-version 1
+[g17] PASS: cargo tree --locked -e features -i gpui-kit
+[g17] cargo audit exit=0; summary lines in cargo-audit-summary.txt
+[g17] PASS: cargo audit --file Cargo.lock run (exit=0)
+[g17] PASS: clean cargo build --release --locked (run 1)
+[g17] run 1 digest 1e897d17f58b295e...
+[g17] PASS: run 1 binary starts (--help exit 0; build-1.start-rc)
+[g17] PASS: clean cargo build --release --locked (run 2)
+[g17] run 2 digest 94c8a519ba9ced52...
+[g17] PASS: run 2 binary starts (--help exit 0; build-2.start-rc)
+[g17] PASS: crate table, renames, controls, stats written
+[g17] summary at $SCRATCH/out/attempts/89a9d78433a0-03368ddd2a45/deps/summary.json and deps-summary.md
+[g17] DONE: G17 all checks passed

@@ -39,17 +39,18 @@ selftest) backend=${2:-} ;;
 esac
 case $backend in xvfb|xwayland|niri|sway) ;; *) echo 'Invalid latency rung' >&2; exit 1 ;; esac
 
-# Keep each rung's output and scratch profiles separate, including backend sockets.
+# Keep each invocation's output and scratch profiles separate, including backend sockets.
 QUAL_GATE=latency
-QUAL_OUT=$QUAL_OUT_ROOT/latency/$backend
-QUAL_RUN=$QUAL_WORK/run/latency/$backend
-mkdir -p "$QUAL_OUT" "$QUAL_RUN" || exit 1
+base_out=$QUAL_OUT_ROOT/latency/$backend
+base_run=$QUAL_WORK/run/latency/$backend
+mkdir -p "$base_out" "$base_run" || exit 1
+QUAL_OUT=$(mktemp -d "$base_out/invocation.XXXXXXXX") || exit 1
+QUAL_RUN=$(mktemp -d "$base_run/session.XXXXXXXX") || exit 1
 QUAL_HARNESS_LOG=$QUAL_OUT/harness.log
 : >"$QUAL_HARNESS_LOG"
-rm -f -- "$QUAL_OUT"/run-[0-9]*.json "$QUAL_OUT"/selftest-{candidate,gtk}.json \
-    "$QUAL_OUT"/*-workload.json "$QUAL_OUT"/{results,verdict}.json || exit 1
-session=$(mktemp -d "$QUAL_RUN/session.XXXXXXXX") || exit 1
-QUAL_RUN=$session
+session=$QUAL_RUN
+run_mode=measure
+if [[ $mode = selftest ]]; then run_mode=selftest; fi
 candidate=$QUAL_APP_BIN
 candidate_id=$QUAL_APP_ID
 GTK_BIN=${GTK_BIN:-/work/bin/gtk-keyed/v2ray-rs}
@@ -62,7 +63,7 @@ finish() {
     rm -rf -- "$session"
     local rc=0
     python3 "$QUAL_LIB_DIR/latency_analyze.py" summarize "$backend" "$QUAL_OUT" \
-        "$return_code" "$reason" || rc=$?
+        "$return_code" "$reason" "$run_mode" || rc=$?
     exit "$rc"
 }
 trap finish EXIT
@@ -156,11 +157,6 @@ for build in "${builds[@]}"; do
     rc=0
     run_phase control "$build" "selftest-$build" || rc=$?
     ((rc == 0)) || stop_rung "$rc" "$build selftest did not pass; see selftest-$build.json"
-    # A native Wayland GTK control can record baseline_unavailable without
-    # writing a calibration file. Keep that build out of measurement.
-    if [[ $build = gtk && ( $backend = sway || $backend = niri ) && ! -f $session/gtk.json ]]; then
-        continue
-    fi
     measure_builds+=("$build")
 done
 

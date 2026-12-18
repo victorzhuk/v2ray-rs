@@ -24,7 +24,34 @@ fi
 IDLE_BUDGET_POINTS=1.0
 
 qual_setup_gate perf
-qual_log SETUP "backend=$backend runs=$RUNS candidate=$CANDIDATE_BIN gtk=$GTK_BIN"
+: >"$QUAL_OUT/results.kv"
+emit_result() { printf '%s\n' "$1" >>"$QUAL_OUT/results.kv"; }
+
+missing=()
+[[ -x $CANDIDATE_BIN ]] || missing+=("candidate binary $CANDIDATE_BIN")
+[[ -x $GTK_BIN ]] || missing+=("GTK baseline binary $GTK_BIN")
+for cmd in ps stat getconf awk python3 identify sha256sum date sleep sort tr head seq; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("comparator $cmd")
+done
+if (( ${#missing[@]} )); then
+    printf '%s\n' "${missing[@]}" >"$QUAL_OUT/UNMEASURED"
+    [[ -x $GTK_BIN ]] || printf 'no GTK baseline binary at %s\n' "$GTK_BIN" >"$QUAL_OUT/UNMEASURED-gtk"
+    qual_log UNMEASURED "missing prerequisites: ${missing[*]}"
+    exit 2
+fi
+candidate_sha=$(qual_binary_sha256 "$CANDIDATE_BIN") || {
+    qual_log UNMEASURED "cannot read candidate digest: $CANDIDATE_BIN"
+    exit 2
+}
+gtk_sha=$(qual_binary_sha256 "$GTK_BIN") || {
+    qual_log UNMEASURED "cannot read GTK baseline digest: $GTK_BIN"
+    exit 2
+}
+emit_result "candidate_bin=$CANDIDATE_BIN"
+emit_result "candidate_sha256=$candidate_sha"
+emit_result "gtk_bin=$GTK_BIN"
+emit_result "gtk_sha256=$gtk_sha"
+qual_log SETUP "backend=$backend runs=$RUNS candidate=$CANDIDATE_BIN sha256=$candidate_sha gtk=$GTK_BIN sha256=$gtk_sha"
 
 qual_backend_start "$backend" || exit 1
 if [[ $backend = sway ]]; then
@@ -39,8 +66,6 @@ qual_case_xdg() {
     [[ -n $QUAL_SESSION_ADDR ]] && export DBUS_SESSION_BUS_ADDRESS=$QUAL_SESSION_ADDR
     return 0
 }
-
-emit_result() { printf '%s\n' "$1" >>"$QUAL_OUT/results.kv"; }
 
 CLK=$(getconf CLK_TCK)
 
@@ -183,9 +208,17 @@ if [[ -x $GTK_BIN ]]; then
 else
     printf 'no GTK baseline binary at %s\n' "$GTK_BIN" >"$QUAL_OUT/UNMEASURED-gtk"
     qual_log UNMEASURED "GTK baseline binary missing at $GTK_BIN"
+    exit 2
 fi
 
 # --- gate checks -----------------------------------------------------------------
+
+current_candidate_sha=$(qual_binary_sha256 "$CANDIDATE_BIN" 2>/dev/null || true)
+current_gtk_sha=$(qual_binary_sha256 "$GTK_BIN" 2>/dev/null || true)
+[[ $current_candidate_sha = "$candidate_sha" ]] ||
+    qual_fail "candidate binary digest changed during measurement ($candidate_sha -> ${current_candidate_sha:-missing})"
+[[ $current_gtk_sha = "$gtk_sha" ]] ||
+    qual_fail "GTK baseline digest changed during measurement ($gtk_sha -> ${current_gtk_sha:-missing})"
 
 if [[ -n ${G_START:-} && -n ${C_START:-} ]]; then
     if awk "BEGIN{exit !($C_START <= 1.2 * $G_START)}"; then

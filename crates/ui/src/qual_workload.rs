@@ -2,14 +2,14 @@
 //!
 //! Active only when `profile == AppProfile::Development` and
 //! `V2RAY_RS_QUAL_WORKLOAD=1`. Emits 2 log lines and 1 keyed node probe update
-//! every 9.8 ms (~204 log lines/s and ~102 keyed probe updates/s), matching the
+//! every 9.6 ms (~208 log lines/s and ~104 keyed probe updates/s), matching the
 //! qualification design workload without touching production profiles.
-
-#![allow(dead_code)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tokio::time::MissedTickBehavior;
@@ -17,8 +17,8 @@ use uuid::Uuid;
 use v2ray_rs_core::models::Subscription;
 use v2ray_rs_core::profile::AppProfile;
 
-pub(crate) const WORKLOAD_ENV: &str = "V2RAY_RS_QUAL_WORKLOAD";
-pub(crate) const STATS_ENV: &str = "V2RAY_RS_QUAL_STATS";
+const WORKLOAD_ENV: &str = "V2RAY_RS_QUAL_WORKLOAD";
+const STATS_ENV: &str = "V2RAY_RS_QUAL_STATS";
 const TICK_INTERVAL: Duration = Duration::from_micros(9_600);
 const SEED: usize = 42;
 const STRIDE: usize = 137;
@@ -35,11 +35,63 @@ pub(crate) struct WorkloadTick {
 
 #[derive(Debug)]
 pub(crate) struct WorkloadStats {
+    snapshot: Arc<SnapshotState>,
+    in_flight: AtomicUsize,
+    writer: Option<StatsWriter>,
+}
+
+#[derive(Debug)]
+struct SnapshotState {
     started: Instant,
     log_lines: AtomicU64,
     probe_updates: AtomicU64,
-    in_flight: AtomicUsize,
     stats_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct StatsWriter {
+    flush: Option<SyncSender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StatsWriter {
+    fn spawn(snapshot: Arc<SnapshotState>) -> Option<Self> {
+        snapshot.stats_path.as_ref()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new()
+            .name("qual-workload-stats".into())
+            .spawn(move || {
+                loop {
+                    match rx.recv() {
+                        Ok(()) => write_snapshot(&snapshot),
+                        Err(_) => {
+                            write_snapshot(&snapshot);
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            flush: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn request(&self) {
+        if let Some(tx) = &self.flush {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
+impl Drop for StatsWriter {
+    fn drop(&mut self) {
+        self.flush.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl WorkloadStats {
@@ -47,14 +99,19 @@ impl WorkloadStats {
         let stats_path = std::env::var_os(STATS_ENV)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let stats = Arc::new(Self {
+        let snapshot = Arc::new(SnapshotState {
             started: Instant::now(),
             log_lines: AtomicU64::new(0),
             probe_updates: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
             stats_path,
         });
-        stats.flush_snapshot();
+        let writer = StatsWriter::spawn(Arc::clone(&snapshot));
+        let stats = Arc::new(Self {
+            snapshot,
+            in_flight: AtomicUsize::new(0),
+            writer,
+        });
+        stats.request_flush();
         stats
     }
 
@@ -84,39 +141,76 @@ impl WorkloadStats {
     }
 
     pub(crate) fn record_logs(&self, count: u64) {
-        self.log_lines.fetch_add(count, Ordering::Relaxed);
+        self.snapshot.log_lines.fetch_add(count, Ordering::Relaxed);
     }
 
     pub(crate) fn record_probes(&self, count: u64) {
-        let total = self.probe_updates.fetch_add(count, Ordering::Relaxed) + count;
+        let total = self
+            .snapshot
+            .probe_updates
+            .fetch_add(count, Ordering::Relaxed)
+            + count;
         if total.is_multiple_of(FLUSH_EVERY_PROBES) {
-            self.flush_snapshot();
+            self.request_flush();
         }
     }
 
-    pub(crate) fn flush_snapshot(&self) {
-        let Some(path) = &self.stats_path else {
-            return;
-        };
-        let logs = self.log_lines.load(Ordering::Relaxed);
-        let probes = self.probe_updates.load(Ordering::Relaxed);
-        let elapsed = self.started.elapsed().as_secs_f64();
-        let logs_rate = if elapsed > 0.0 {
-            logs as f64 / elapsed
-        } else {
-            0.0
-        };
-        let probes_rate = if elapsed > 0.0 {
-            probes as f64 / elapsed
-        } else {
-            0.0
-        };
-        let body = format!(
-            "{{\n  \"log_lines\": {logs},\n  \"probe_updates\": {probes},\n  \"elapsed_s\": {elapsed:.6},\n  \"log_lines_per_s\": {logs_rate:.3},\n  \"probe_updates_per_s\": {probes_rate:.3}\n}}\n"
-        );
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+    fn request_flush(&self) {
+        if let Some(writer) = &self.writer {
+            writer.request();
+        }
+    }
+}
+
+fn write_snapshot(state: &SnapshotState) {
+    let Some(path) = &state.stats_path else {
+        return;
+    };
+    let logs = state.log_lines.load(Ordering::Relaxed);
+    let probes = state.probe_updates.load(Ordering::Relaxed);
+    let elapsed = state.started.elapsed().as_secs_f64();
+    let logs_rate = if elapsed > 0.0 {
+        logs as f64 / elapsed
+    } else {
+        0.0
+    };
+    let probes_rate = if elapsed > 0.0 {
+        probes as f64 / elapsed
+    } else {
+        0.0
+    };
+    let body = format!(
+        "{{\n  \"log_lines\": {logs},\n  \"probe_updates\": {probes},\n  \"elapsed_s\": {elapsed:.6},\n  \"log_lines_per_s\": {logs_rate:.3},\n  \"probe_updates_per_s\": {probes_rate:.3}\n}}\n"
+    );
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(feature = "gtk-ui")]
+#[derive(Debug)]
+pub(crate) struct WorkloadDelivery {
+    stats: Arc<WorkloadStats>,
+    consumers: AtomicUsize,
+}
+
+#[cfg(feature = "gtk-ui")]
+impl WorkloadDelivery {
+    pub(crate) fn new(stats: Arc<WorkloadStats>) -> Arc<Self> {
+        Arc::new(Self {
+            stats,
+            consumers: AtomicUsize::new(2),
+        })
+    }
+
+    pub(crate) fn stats(&self) -> &WorkloadStats {
+        &self.stats
+    }
+
+    pub(crate) fn consume(&self) {
+        if self.consumers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.stats.release_slot();
         }
     }
 }
@@ -179,7 +273,7 @@ pub(crate) fn spawn(
             step = step.wrapping_add(1);
             if !emit(tick, Arc::clone(&stats)) {
                 stats.release_slot();
-                stats.flush_snapshot();
+                stats.request_flush();
                 break;
             }
         }

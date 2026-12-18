@@ -2358,19 +2358,27 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             });
         }
         UiEvent::QualWorkloadTick(tick, stats) => {
-            view.update(cx, |shell, cx| {
-                shell.state.append_log_batch(tick.lines.into_iter().collect());
-                shell.state.apply_tcp_probe(
-                    ConnectionNodeRef::Subscription {
-                        subscription_id: tick.sub_id,
-                        node_id: tick.node_id,
-                    },
-                    Some(tick.latency_ms),
-                );
+            let applied = view.update(cx, |shell, cx| {
+                shell.state.append_workload_log_batch(tick.lines);
+                let known = shell.state.subscriptions.iter().any(|sub| {
+                    sub.id == tick.sub_id && sub.nodes.iter().any(|n| n.id == tick.node_id)
+                });
+                if known {
+                    shell.state.apply_tcp_probe(
+                        ConnectionNodeRef::Subscription {
+                            subscription_id: tick.sub_id,
+                            node_id: tick.node_id,
+                        },
+                        Some(tick.latency_ms),
+                    );
+                }
                 cx.notify();
+                known
             });
             stats.record_logs(2);
-            stats.record_probes(1);
+            if applied {
+                stats.record_probes(1);
+            }
             stats.release_slot();
         }
         UiEvent::Notice(msg) => {
