@@ -234,6 +234,10 @@ pub enum AppMsg {
     /// The confirmed operator recovery finished; the flag reports whether the
     /// journal was cleared.
     TunOperatorRecovered(bool),
+    QualWorkloadTick(
+        crate::qual_workload::WorkloadTick,
+        Arc<crate::qual_workload::WorkloadStats>,
+    ),
 }
 
 impl App {
@@ -1632,12 +1636,23 @@ impl SimpleComponent for App {
             }
         });
 
+        let runtime = tokio::runtime::Handle::current();
+        if crate::qual_workload::is_enabled(paths.profile()) {
+            let keys = crate::qual_workload::collect_keys(&subscriptions);
+            let stats = crate::qual_workload::WorkloadStats::from_env();
+            let s = sender.input_sender().clone();
+            crate::qual_workload::spawn(&runtime, keys, stats, move |tick, stats| {
+                s.emit(AppMsg::QualWorkloadTick(tick, stats));
+                true
+            });
+        }
+
         let model = App {
             desktop: Desktop {
                 has_active_nodes,
                 ..Desktop::new(settings)
             },
-            runtime: tokio::runtime::Handle::current(),
+            runtime,
             runner,
             paths,
             store,
@@ -1682,6 +1697,7 @@ impl SimpleComponent for App {
             });
         }
         root.add_action(&prefs_action);
+        relm4::main_application().set_accels_for_action("win.preferences", &["<Primary>comma"]);
 
         let view_config_action = gtk::gio::SimpleAction::new("view-generated-config", None);
         {
@@ -2389,6 +2405,19 @@ impl App {
             }
             AppMsg::SwitchView(view_index) => {
                 self.current_view = view_index;
+            }
+            AppMsg::QualWorkloadTick(tick, stats) => {
+                self.logs_page.emit(LogsMsg::QualAppendBatch(
+                    tick.lines.into_iter().collect(),
+                    Arc::clone(&stats),
+                ));
+                self.subscriptions_page
+                    .emit(SubscriptionsMsg::QualProbeUpdate {
+                        sub_id: tick.sub_id,
+                        node_id: tick.node_id,
+                        latency_ms: tick.latency_ms,
+                        stats,
+                    });
             }
         }
     }

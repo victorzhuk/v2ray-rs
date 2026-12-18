@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use adw::prelude::*;
 use relm4::prelude::*;
 
 use crate::desktop::runner::{LogDelivery, MAX_LOG_LINES};
 use crate::i18n::tr;
+use crate::qual_workload::WorkloadStats;
 
 pub struct LogsPage {
     running: bool,
@@ -14,6 +17,7 @@ pub struct LogsPage {
 #[derive(Debug)]
 pub enum LogsMsg {
     Paint,
+    QualAppendBatch(Vec<String>, Arc<WorkloadStats>),
     Clear,
     SetRunning(bool),
 }
@@ -115,28 +119,14 @@ impl SimpleComponent for LogsPage {
                 if update.lines.is_empty() {
                     return;
                 }
-                let text = update.lines.join("\n");
-                let mut end_iter = self.log_buffer.end_iter();
-                if self.log_buffer.char_count() > 0 {
-                    self.log_buffer.insert(&mut end_iter, "\n");
-                    end_iter = self.log_buffer.end_iter();
+                self.append_lines(&update.lines);
+            }
+            LogsMsg::QualAppendBatch(lines, stats) => {
+                let count = lines.len() as u64;
+                if !lines.is_empty() {
+                    self.append_lines(&lines);
                 }
-                self.log_buffer.insert(&mut end_iter, &text);
-
-                let line_count = self.log_buffer.line_count();
-                if line_count > MAX_LOG_LINES as i32 {
-                    let excess = line_count - MAX_LOG_LINES as i32;
-                    let mut start = self.log_buffer.start_iter();
-                    if let Some(mut trim_to) = self.log_buffer.iter_at_line(excess) {
-                        self.log_buffer.delete(&mut start, &mut trim_to);
-                    }
-                }
-
-                if let Some(mark) = self.log_buffer.mark("insert") {
-                    let end = self.log_buffer.end_iter();
-                    self.log_buffer.move_mark(&mark, &end);
-                    self.text_view.scroll_to_mark(&mark, 0.0, false, 0.0, 0.0);
-                }
+                stats.record_logs(count);
             }
             LogsMsg::Clear => {
                 self.logs.clear();
@@ -145,6 +135,33 @@ impl SimpleComponent for LogsPage {
             LogsMsg::SetRunning(running) => {
                 self.running = running;
             }
+        }
+    }
+}
+
+impl LogsPage {
+    fn append_lines(&self, lines: &[String]) {
+        let text = lines.join("\n");
+        let mut end_iter = self.log_buffer.end_iter();
+        if self.log_buffer.char_count() > 0 {
+            self.log_buffer.insert(&mut end_iter, "\n");
+            end_iter = self.log_buffer.end_iter();
+        }
+        self.log_buffer.insert(&mut end_iter, &text);
+
+        let line_count = self.log_buffer.line_count();
+        if line_count > MAX_LOG_LINES as i32 {
+            let excess = line_count - MAX_LOG_LINES as i32;
+            let mut start = self.log_buffer.start_iter();
+            if let Some(mut trim_to) = self.log_buffer.iter_at_line(excess) {
+                self.log_buffer.delete(&mut start, &mut trim_to);
+            }
+        }
+
+        if let Some(mark) = self.log_buffer.mark("insert") {
+            let end = self.log_buffer.end_iter();
+            self.log_buffer.move_mark(&mark, &end);
+            self.text_view.scroll_to_mark(&mark, 0.0, false, 0.0, 0.0);
         }
     }
 }

@@ -153,6 +153,12 @@ pub enum SubscriptionsMsg {
     SetActiveNode(Option<(Uuid, Uuid)>),
     SetTunActive(bool),
     ExpanderToggled(Uuid, bool),
+    QualProbeUpdate {
+        sub_id: Uuid,
+        node_id: Uuid,
+        latency_ms: u64,
+        stats: Arc<crate::qual_workload::WorkloadStats>,
+    },
 }
 
 #[derive(Debug)]
@@ -1141,6 +1147,24 @@ impl Component for SubscriptionsPage {
                 } else {
                     self.expanded_subs.remove(&id);
                 }
+                return;
+            }
+            SubscriptionsMsg::QualProbeUpdate {
+                sub_id,
+                node_id,
+                latency_ms,
+                stats,
+            } => {
+                if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == sub_id)
+                    && let Some(node) = sub.nodes.iter_mut().find(|n| n.id == node_id)
+                {
+                    node.last_latency_ms = Some(latency_ms);
+                }
+                if let Some(widgets) = self.node_widgets.get(&(sub_id, node_id)) {
+                    update_latency_label(&widgets.latency, Some(latency_ms));
+                }
+                stats.record_probes(1);
+                stats.release_slot();
                 return;
             }
         }

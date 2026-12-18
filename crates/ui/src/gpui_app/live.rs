@@ -112,6 +112,10 @@ enum UiEvent {
         tun_ready: bool,
         antidpi_ready: bool,
     },
+    QualWorkloadTick(
+        crate::qual_workload::WorkloadTick,
+        Arc<crate::qual_workload::WorkloadStats>,
+    ),
     Notice(String),
 }
 
@@ -817,6 +821,11 @@ pub fn run_production_gpui() -> Result<(), String> {
     let rt_handle = rt.handle().clone();
     let paths_for_theme = ctx.paths.clone();
     let live_for_loop = Arc::clone(&live);
+    let qual_keys = if crate::qual_workload::is_enabled(&ctx.profile) {
+        Some(crate::qual_workload::collect_keys(&state.subscriptions))
+    } else {
+        None
+    };
 
     let startup_error = Arc::new(Mutex::new(None::<String>));
     let startup_error_for_window = Arc::clone(&startup_error);
@@ -842,6 +851,13 @@ pub fn run_production_gpui() -> Result<(), String> {
                     }
                     cx.update(|cx| cx.quit());
                     return;
+                }
+                if let Some(keys) = qual_keys {
+                    let stats = crate::qual_workload::WorkloadStats::from_env();
+                    let tx = live_for_open.ui_tx.clone();
+                    crate::qual_workload::spawn(&rt_for_open, keys, stats, move |tick, stats| {
+                        tx.send(UiEvent::QualWorkloadTick(tick, stats)).is_ok()
+                    });
                 }
                 while let Some(event) = ui_rx.recv().await {
                     let live_ref = Arc::clone(&live_for_loop);
@@ -2340,6 +2356,22 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
                 cx.notify();
             });
+        }
+        UiEvent::QualWorkloadTick(tick, stats) => {
+            view.update(cx, |shell, cx| {
+                shell.state.append_log_batch(tick.lines.into_iter().collect());
+                shell.state.apply_tcp_probe(
+                    ConnectionNodeRef::Subscription {
+                        subscription_id: tick.sub_id,
+                        node_id: tick.node_id,
+                    },
+                    Some(tick.latency_ms),
+                );
+                cx.notify();
+            });
+            stats.record_logs(2);
+            stats.record_probes(1);
+            stats.release_slot();
         }
         UiEvent::Notice(msg) => {
             view.update(cx, |shell, cx| {
