@@ -17,4 +17,4 @@ if [[ $1 = sway ]]; then
 fi
 qual_backend_start "$1" || exit 1
 trap 'qual_backend_stop' EXIT
-exec python3 "$QUAL_LIB_DIR/a11y.py" --spawn --out "/work/out/a11y-$1"
+exec python3 "$QUAL_LIB_DIR/a11y.py" --spawn --out "$QUAL_OUT_ROOT/a11y-$1"

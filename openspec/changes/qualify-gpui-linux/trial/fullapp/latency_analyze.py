@@ -13,12 +13,22 @@ import tempfile
 from threading import Event, Lock, Thread
 import time
 
-from latency_capture import CaptureError, frames, wait_window
+from latency_capture import CaptureError, frames, wait_window, window
 
 NS = 1_000_000_000
 MS = 1_000_000
 PERIOD = 280 * MS
 WINDOW = 1500 * MS
+NOMINAL_LOG_RATE = 200
+NOMINAL_PROBE_RATE = 100
+BASELINE_MIN_LOG_RATE = 100
+BASELINE_MIN_PROBE_RATE = 50
+# Each frame costs one grim process, one screencopy copy and a PPM over a pipe,
+# so the capture interval grows with the frame's pixels. The X11 and sway legs
+# capture 1280x698. Crop every region to that budget, because a larger window
+# or a fractional output scale captures several times the pixels and trips the
+# 40 ms floor on capture cost alone.
+CAPTURE_MAX = (1280, 698)
 X11 = ("xvfb", "xwayland")
 X_STEPS = ("expand", "scroll", "edit", "cancel", "retry-open")
 WL_STEPS = ("prefs-open", "toggle", "cancel", "retry-open", "retry-close")
@@ -45,6 +55,7 @@ class Stamp:
     cutoff: int
     omitted: bool = False
     tool_ms: float | None = None
+    delivered: int | None = None
     latency_ms: float | None = None
     diff: int = 0
     matched_step: str | None = None
@@ -217,6 +228,7 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
             if not skipped:
                 inject(cmds[step])
                 stamp.tool_ms = (time.monotonic_ns() - ts) / MS
+                stamp.delivered = ts + int(stamp.tool_ms * MS)
                 if stamp.tool_ms * MS >= period:
                     raise Unmeasured(f"input injector exceeded {period / MS:g} ms cadence")
             if (reset or setup) and wait_until(next_ts + period - 100 * MS if setup else reset_at):
@@ -248,15 +260,35 @@ def inputs(start, duration, period, cmds, once=False, omit=None):
         raise Unmeasured(f"input injection failed: {errors[0]}")
 
 
+def read_workload_stats(stats_path):
+    deadline = time.monotonic() + 2.0
+    last_err = None
+    while time.monotonic() < deadline:
+        try:
+            data = json.loads(stats_path.read_text())
+            if "log_lines" in data and "probe_updates" in data:
+                return int(data["log_lines"]), int(data["probe_updates"])
+        except (OSError, ValueError) as err:
+            last_err = err
+        time.sleep(0.05)
+    raise Unmeasured(f"workload stats unavailable at {stats_path}: {last_err}")
+
+
+def capture_rect(rect):
+    """Crop a window rect to the capture budget, keeping its top-left corner."""
+    x, y, w, h = rect
+    return x, y, min(w, CAPTURE_MAX[0]), min(h, CAPTURE_MAX[1])
+
+
 @contextmanager
-def phase(backend, rect, duration, access):
+def phase(backend, rect, duration, stats_path, build=None):
     """Supply one stream, including a baseline frame before the first stamp."""
     intervals = []
-    with access.open("rb") as log, closing(frames(backend, rect)) as stream:
+    with closing(frames(backend, capture_rect(rect))) as stream:
         first_ts, shape, data = next(stream)
         start = time.monotonic_ns() + 100 * MS
         end = start + duration
-        log.seek(0, os.SEEK_END)
+        logs_0, probes_0 = read_workload_stats(stats_path)
         load_start = time.monotonic_ns()
 
         def samples():
@@ -274,19 +306,27 @@ def phase(backend, rect, duration, access):
 
         evidence = {"shape": shape}
         yield start, samples(), evidence
-        size = os.fstat(log.fileno()).st_size - log.tell()
+        time.sleep(0.12)
+        logs_1, probes_1 = read_workload_stats(stats_path)
         elapsed = (time.monotonic_ns() - load_start) / NS
-        lines = 0
-        while size > 0:
-            chunk = log.read(min(size, 65536))
-            if not chunk:
-                break
-            size -= len(chunk)
-            lines += chunk.count(b"\n")
-        rate = lines / elapsed
-        evidence.update({"capture_interval": stats(intervals), "load_lines_per_s": rate})
-    if rate < 200:
-        raise Unmeasured(f"xray load below 200 lines/s ({rate:.1f}/s)", evidence)
+        log_rate = (logs_1 - logs_0) / elapsed
+        probe_rate = (probes_1 - probes_0) / elapsed
+        baseline = build == "gtk"
+        min_log = BASELINE_MIN_LOG_RATE if baseline else NOMINAL_LOG_RATE
+        min_probe = BASELINE_MIN_PROBE_RATE if baseline else NOMINAL_PROBE_RATE
+        saturated = baseline and (log_rate < NOMINAL_LOG_RATE or probe_rate < NOMINAL_PROBE_RATE)
+        evidence.update({
+            "capture_interval": stats(intervals),
+            "load_lines_per_s": log_rate,
+            "probe_updates_per_s": probe_rate,
+            "workload_log_lines": logs_1 - logs_0,
+            "workload_probe_updates": probes_1 - probes_0,
+            "baseline_saturated": saturated,
+        })
+    if log_rate < min_log:
+        raise Unmeasured(f"log workload below {min_log} lines/s ({log_rate:.1f}/s)", evidence)
+    if probe_rate < min_probe:
+        raise Unmeasured(f"keyed probe workload below {min_probe} updates/s ({probe_rate:.1f}/s)", evidence)
     if not intervals or evidence["capture_interval"]["p95_ms"] > 40:
         raise Unmeasured("capture too slow", evidence)
 
@@ -298,6 +338,7 @@ def detect(samples, stamps, masks, lock=None):
     next_stamp = 0
     lock = lock or Lock()
     relevant = ()
+    floors = {}
     for ts, gray in samples:
         new_ref = False
         with lock:
@@ -320,12 +361,21 @@ def detect(samples, stamps, masks, lock=None):
             if masks is None:
                 active.diff |= int.from_bytes(gray, "little") ^ ref
             elif active.latency_ms is None:
+                if not floors:
+                    # Keyed probe updates repaint a few dozen label pixels
+                    # without input; a real step repaints its whole mask.
+                    size = len(gray)
+                    floors.update({step: max(16, changed_bytes(mask, size) // 100)
+                                   for step, mask in masks.items()
+                                   if mask.bit_length() <= size * 8})
                 delta = int.from_bytes(gray, "little") ^ ref
                 for step, mask in relevant:
+                    if step not in floors:
+                        continue
                     selected = delta & mask
                     changed = changed_bytes(selected, len(gray))
-                    if changed >= 16:
-                        active.latency_ms = (ts - active.ts) / MS
+                    if changed >= floors[step]:
+                        active.latency_ms = max(0.0, (ts - (active.delivered if active.delivered is not None else active.ts)) / MS)
                         active.matched_step = step
                         active.changed = changed
                         break
@@ -353,24 +403,24 @@ def replay(raw, timestamps, size):
         yield ts, raw.read(size)
 
 
-def driven(backend, rect, access, duration, period, cmds, masks, once=False, omit=None):
-    with phase(backend, rect, duration, access) as (start, samples, evidence):
+def driven(backend, rect, access, duration, period, cmds, masks, once=False, omit=None, build=None):
+    with phase(backend, rect, duration, access, build) as (start, samples, evidence):
         with inputs(start, duration, period, cmds, once, omit) as (stamps, lock):
             detect(samples, stamps, masks, lock)
     return stamps, evidence
 
 
-def calibrate(backend, rect, access, cmds, mask_dir, report):
+def calibrate(backend, rect, access, cmds, mask_dir, report, build=None):
     solo_period = 1570 * MS
     duration = len(cmds) * solo_period + 100 * MS
     with tempfile.TemporaryFile(dir=mask_dir, buffering=0) as raw:
-        with phase(backend, rect, 10 * NS, access) as (start, samples, evidence):
+        with phase(backend, rect, 10 * NS, access, build) as (start, samples, evidence):
             live, timestamps = training(samples, raw)
         shape = evidence["shape"]
         size = math.prod(shape)
         report["training"] = evidence
         stamps, evidence = driven(backend, rect, access, duration, solo_period, cmds,
-                                  None, once=True)
+                                  None, once=True, build=build)
         report["step_calibration"] = evidence
         if evidence["shape"] != shape or len(stamps) != len(cmds):
             raise Unmeasured("step calibration incomplete")
@@ -407,8 +457,8 @@ def noise_result(test):
     return {"stamps": len(test), "lost": sum(s.latency_ms is None for s in test)}
 
 
-def selftest(backend, rect, access, cmds, masks, report):
-    with phase(backend, rect, 30 * NS, access) as (start, samples, evidence):
+def selftest(backend, rect, access, cmds, masks, report, build=None):
+    with phase(backend, rect, 30 * NS, access, build) as (start, samples, evidence):
         test = noise_stamps(start, 30 * NS, "*")
         detect(samples, test, masks)
     report["noise"] = {**noise_result(test), **evidence,
@@ -422,7 +472,7 @@ def selftest(backend, rect, access, cmds, masks, report):
 
     period = 1570 * MS
     positive, evidence = driven(backend, rect, access, len(cmds) * period + 100 * MS,
-                                period, cmds, masks, once=True)
+                                period, cmds, masks, once=True, build=build)
     positive = [s for s in positive if s.step in masks]
     report["sensitivity"] = {**run_result(positive), **evidence}
     if len(positive) != len(masks) or not all(0 < (s.latency_ms or 0) < 1500 for s in positive):
@@ -439,7 +489,7 @@ def selftest(backend, rect, access, cmds, masks, report):
     # into its window, so a detection there can only come from the stream.
     omit = min(i for i, step in enumerate(cmds) if step in masks)
     negative, evidence = driven(backend, rect, access, len(cmds) * PERIOD + 100 * MS,
-                                PERIOD, cmds, masks, once=True, omit=omit)
+                                PERIOD, cmds, masks, once=True, omit=omit, build=build)
     report["negative"] = {**run_result([s for s in negative if s.step in masks]), **evidence,
                           "omitted_step": tuple(cmds)[omit]}
     if len(negative) != len(cmds) or not negative[omit].omitted or negative[omit].latency_ms is not None:
@@ -470,17 +520,24 @@ def intersection(root, build):
     return available, tuple(own["shape"])
 
 
-def collect(mode, backend, build, app_id, title, dir_path, out):
+def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
     root, output = Path(dir_path), Path(out)
-    access = output.parent / "xray-access.log"
+    stats_path = Path(stats_file)
     report = {"backend": backend, "build": build}
     try:
-        rect, wid = wait_window(backend, app_id, title)
+        rect, wid = wait_window(backend, app_id, title, build)
         prime(backend)
         cmds = commands(backend, build, rect, wid)
         report["region"] = rect
+
+        def verify_window(label):
+            match = window(backend, app_id, title)
+            current = match[0] if match and isinstance(match[0], tuple) else match
+            if current != rect:
+                raise Unmeasured(f"window moved or hidden before {build} {label}: {current} != {rect}")
+
         if mode == "control":
-            masks, shape = calibrate(backend, rect, access, cmds, root, report)
+            masks, shape = calibrate(backend, rect, stats_path, cmds, root, report, build=build)
             if backend in X11:
                 # Calibration leaves the first row expanded; collapse it before
                 # the idle and sensitivity controls so every phase starts equal.
@@ -489,7 +546,8 @@ def collect(mode, backend, build, app_id, title, dir_path, out):
                 # GTK restores a focus ring after a dialog Escape and clears it
                 # a few seconds later; let that settle before the idle control.
                 time.sleep(5.0)
-            selftest(backend, rect, access, cmds, masks, report)
+            verify_window("selftest")
+            selftest(backend, rect, stats_path, cmds, masks, report, build=build)
             for step, mask in masks.items():
                 (root / f"{build}.{step}.mask").write_bytes(mask.to_bytes(math.prod(shape), "little"))
             dump(root / f"{build}.json", {"steps": list(masks), "shape": shape})
@@ -497,7 +555,10 @@ def collect(mode, backend, build, app_id, title, dir_path, out):
             steps, shape = intersection(root, build)
             masks = {step: int.from_bytes((root / f"{build}.{step}.mask").read_bytes(), "little")
                      for step in steps}
-            stamps, evidence = driven(backend, rect, access, 60 * NS, PERIOD, cmds, masks)
+            run = output.stem.removeprefix("run-")
+            verify_window(f"run {run}")
+            stamps, evidence = driven(backend, rect, stats_path, 60 * NS, PERIOD, cmds, masks,
+                                      build=build)
             report.update({"compared_steps": steps, **evidence})
             if evidence["shape"] != shape:
                 raise Unmeasured("capture dimensions do not match calibration")
@@ -537,6 +598,8 @@ def build_results(runs):
         "tool_p95_ms": percentile(tools, 0.95),
         "capture_interval": [r["capture_interval"] for r in runs],
         "load_lines_per_s": [r["load_lines_per_s"] for r in runs],
+        "probe_updates_per_s": [r["probe_updates_per_s"] for r in runs],
+        "baseline_saturated": [r.get("baseline_saturated", False) for r in runs],
     }
 
 

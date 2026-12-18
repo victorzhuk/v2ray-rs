@@ -14,7 +14,13 @@ cd "$(dirname "$0")" || exit 1
 backend=${1:-sway}
 RUNS=${PERF_RUNS:-10}
 CANDIDATE_BIN=${CANDIDATE_BIN:-$QUAL_APP_BIN}
-GTK_BIN=${GTK_BIN:-/work/bin/gtk-0.22.1/v2ray-rs}
+if [[ -z ${GTK_BIN:-} ]]; then
+    if [[ -x /work/bin/gtk-keyed/v2ray-rs ]]; then
+        GTK_BIN=/work/bin/gtk-keyed/v2ray-rs
+    else
+        GTK_BIN=/work/bin/gtk-0.22.1/v2ray-rs
+    fi
+fi
 IDLE_BUDGET_POINTS=1.0
 
 qual_setup_gate perf

@@ -31,17 +31,26 @@ if [[ $GATE_FILTER != ALL && ! $GATE_FILTER =~ ^G([1-9]|1[0-8])(,G([1-9]|1[0-8])
     exit 1
 fi
 SCRATCH=${BOUNDED_WORK:-$QUAL_SCRATCH_DEFAULT}
-OUT_ROOT=$SCRATCH/out
+revision=$(git rev-parse HEAD) || exit 1
+candidate=/work/bin/candidate/v2ray-rs
+candidate_host=$SCRATCH/bin/candidate/v2ray-rs
+candidate_sha=
+if [[ -f $candidate_host ]]; then
+    candidate_sha=$(sha256sum "$candidate_host") || exit 1
+    candidate_sha=${candidate_sha%% *}
+fi
+attempt_id="${revision:0:12}-${candidate_sha:+${candidate_sha:0:12}}"
+[[ -n $candidate_sha ]] || attempt_id="${revision:0:12}-missing"
+OUT_ROOT=${QUAL_HOST_OUT_ROOT:-$SCRATCH/out/attempts/$attempt_id}
+if [[ $OUT_ROOT == "$SCRATCH"/* ]]; then
+    QUAL_CONTAINER_OUT_ROOT="/work/${OUT_ROOT#"$SCRATCH"/}"
+else
+    QUAL_CONTAINER_OUT_ROOT="/work/out"
+fi
+export QUAL_CONTAINER_OUT_ROOT
 RUN_ALL_LOG=$OUT_ROOT/run-all.log
 RECORDS=$OUT_ROOT/records.tsv
 mkdir -p "$OUT_ROOT" || exit 1
-revision=$(git rev-parse HEAD) || exit 1
-candidate=/work/bin/candidate/v2ray-rs
-candidate_sha=
-if [[ -f $SCRATCH/bin/candidate/v2ray-rs ]]; then
-    candidate_sha=$(sha256sum "$SCRATCH/bin/candidate/v2ray-rs") || exit 1
-    candidate_sha=${candidate_sha%% *}
-fi
 exec > >(tee -a "$RUN_ALL_LOG") 2>&1
 
 PREFIX=${QUAL_SCRIPT_PREFIX:-}
@@ -59,7 +68,7 @@ have_image() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
 have_gpu() { [[ -e /dev/dri/renderD128 ]]; }
 have_niri_socket() {
     local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-    [[ -S $rt/wayland-1 && -S $rt/niri.wayland-1.25863.sock ]]
+    [[ -S $rt/wayland-1 ]] && qual_host_niri_socket >/dev/null
 }
 image_has() { # <binary> inside the image, no network
     docker run --rm --network none --user 1000:1000 \
@@ -77,8 +86,8 @@ prereq_ok() {
     esac
 }
 
-export -f qual_docker
-export QUAL_SCRATCH_DEFAULT
+export -f qual_docker qual_host_niri_socket
+export QUAL_SCRATCH_DEFAULT QUAL_CONTAINER_OUT_ROOT
 [[ -n ${BOUNDED_WORK:-} ]] && export BOUNDED_WORK
 [[ -n ${BOUNDED_IMAGE:-} ]] && export BOUNDED_IMAGE
 
@@ -98,8 +107,8 @@ TABLE=(
     "G12|tray restore paths (s2.2 q2.4)|backends|tray-restore.sh|3000|image"
     "G13|suspend resume renderer loss (q2.4)|script|lifecycle.sh suspend|1800|image"
     "G14|SIGTERM during writes (q2.4)|script|lifecycle.sh sigterm|900|image"
-    "G15|input latency under load (q2.5)|script|latency.sh soft|3600|xray"
-    "G15|input latency under load (q2.5)|script|latency.sh hard|3600|gpu-wayland-xray"
+    "G15|input latency under load (q2.5)|script|latency.sh soft|3600|image"
+    "G15|input latency under load (q2.5)|script|latency.sh hard|3600|gpu-wayland"
     "G16|launch RSS idle size (q2.5 s2.2)|script|perf.sh|2400|image"
     "G17|dependency control set (q1.4)|host|deps.sh|3600|cargo"
     "G18|compiler on 1.100.0 (q1.5)|host|compiler.sh|3600|ovnfs"
@@ -113,24 +122,33 @@ row_key() {
     fi
 }
 
-# Read and merge under the same lock. Different gate groups can run together.
+# Read and merge under the same lock. Rows from a different revision or
+# candidate digest are discarded so a partial run cannot certify another binary.
 gate_record() (
-    local update=${1:-} entry key rid item kind spec log line rec_id rec_log
+    local update=${1:-} entry key rid item kind spec log line
+    local rec_id rec_item rec_status rec_rc rec_reason rec_log rec_rev rec_sha extra
+    local stale_discarded=0
+    local sha_field=${candidate_sha:--}
     local -A prev=()
     flock -x 9 || exit 1
     if [[ -f $RECORDS ]]; then
-        while IFS= read -r line; do
-            rec_id=${line%%$'\t'*}
-            rec_log=${line##*$'\t'}
+        while IFS=$'\t' read -r rec_id rec_item rec_status rec_rc rec_reason rec_log rec_rev rec_sha extra; do
+            [[ -n $rec_id ]] || continue
+            if [[ -z $candidate_sha || -n $extra || $rec_rev != "$revision" || $rec_sha != "$candidate_sha" ]]; then
+                stale_discarded=$((stale_discarded + 1))
+                continue
+            fi
+            printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+                "$rec_id" "$rec_item" "$rec_status" "$rec_rc" "$rec_reason" "$rec_log" "$rec_rev" "$rec_sha"
             case $rec_id:$rec_log in
                 G15:G15-soft.log|G15:G15-hard.log) prev[${rec_log%.log}]=$line ;;
-                G15:*) ;; # The legacy single row measures neither group.
-                *) [[ -z $rec_id ]] || prev[$rec_id]=$line ;;
+                G15:*) stale_discarded=$((stale_discarded + 1)) ;;
+                *) prev[$rec_id]=$line ;;
             esac
         done <"$RECORDS"
     fi
     if [[ -n $update ]]; then
-        printf -v line '%s\t%s\t%s\t%s\t%s\t%s' "${@:2}"
+        printf -v line '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "${@:2}" "$revision" "$sha_field"
         prev[$update]=$line
     fi
     {
@@ -141,27 +159,57 @@ gate_record() (
             if [[ ${prev[$key]+present} ]]; then
                 printf '%s\n' "${prev[$key]}"
             else
-                printf '%s\t%s\tnotrun\t-\tno record\t%s\n' "$rid" "$item" "$log"
+                printf '%s\t%s\tnotrun\t-\tno record\t%s\t%s\t%s\n' \
+                    "$rid" "$item" "$log" "$revision" "$sha_field"
             fi
         done
     } >"$RECORDS.tmp" && mv "$RECORDS.tmp" "$RECORDS" || exit 1
-    python3 - "$RECORDS" "$GATE_FILTER" "$revision" "$candidate" "$candidate_sha" <<'PY'
+    python3 - "$RECORDS" "$GATE_FILTER" "$revision" "$candidate" "$candidate_sha" \
+        "$attempt_id" "$stale_discarded" "${#TABLE[@]}" <<'PY'
 import csv
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import sys
 
-records, gate_filter, revision, path, sha = sys.argv[1:]
-fields = ("id", "item", "status", "rc", "reason", "log")
+records, gate_filter, revision, path, sha, attempt_id, discarded, expected = sys.argv[1:]
+fields = ("id", "item", "status", "rc", "reason", "log", "revision", "candidate_sha256")
 with open(records, newline="") as src:
     gates = [dict(zip(fields, row)) for row in csv.reader(
         src, delimiter="\t", quoting=csv.QUOTE_NONE)]
+expected_count = int(expected)
+valid_sha = bool(re.fullmatch(r"[0-9a-f]{64}", sha))
+mismatched = [
+    g["log"].removesuffix(".log")
+    for g in gates
+    if g.get("revision") != revision or g.get("candidate_sha256") != sha
+]
+not_passed = [
+    f"{g['log'].removesuffix('.log')}={g['status']}"
+    for g in gates
+    if g.get("status") != "pass"
+]
+certified = bool(revision) and valid_sha and len(gates) == expected_count and not mismatched and not not_passed
+if not valid_sha:
+    cert_reason = "candidate binary digest missing"
+elif len(gates) != expected_count:
+    cert_reason = f"gate table count mismatch ({len(gates)} != {expected_count})"
+elif mismatched:
+    cert_reason = f"identity mismatch: {', '.join(mismatched)}"
+elif not_passed:
+    cert_reason = f"incomplete or failing gates: {', '.join(not_passed)}"
+else:
+    cert_reason = "all gates passed for revision and candidate digest"
 summary = {
     "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    "attempt_id": attempt_id,
     "filter": gate_filter,
     "revision": revision,
     "candidate": {"path": path, "sha256": sha or None},
+    "discarded_stale_rows": int(discarded),
+    "certified": certified,
+    "certification_reason": cert_reason,
     "gates": gates,
 }
 tmp = Path(records).with_name("summary.json.tmp")

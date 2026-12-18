@@ -24,7 +24,7 @@ Checked items record prior work on the cited inputs. A new release candidate req
 
 ## 4. Requalify the full application
 
-- [ ] 4.1 Isolate records by revision and candidate digest. Replay a partial run against old passing rows and verify it cannot certify a different binary.
+- [x] 4.1 Isolate records by revision and candidate digest. Replay a partial run against old passing rows and verify it cannot certify a different binary.
 - [ ] 4.2 Restore the design workload of 200 log lines and 100 keyed updates per second. Verify matched fixtures, controls and the faster GTK baseline. Resolve niri window detection.
 - [ ] 4.3 Repeat G1 through G18 on one candidate. Require five measured runs per build on each hardware backend, median p95 <=50 ms, >=20% improvement and zero lost actions. Retain raw results and record missing gates on failure.
 - [ ] 4.4 Link the verdict and digests to release task 2.2. Keep publication blocked on any failed or missing result.

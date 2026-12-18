@@ -53,8 +53,11 @@ def sway_windows(node):
 def select_window(windows, app_id, title):
     visible = [w for w in windows if w.get("visible", True) and not
                (w.get("hidden") or w.get("is_hidden"))]
-    return next((w for w in visible if w.get("app_id") == app_id), None) or next(
-        (w for w in visible if title.casefold() in
+    exact = next((w for w in visible if w.get("app_id") == app_id), None)
+    if exact is not None:
+        return exact
+    return next(
+        (w for w in visible if not w.get("app_id") and title.casefold() in
          (w.get("title") or w.get("name") or "").casefold()), None)
 
 
@@ -98,16 +101,21 @@ def window(backend, app_id, title):
             return None
         workspaces = ipc("niri", "msg", "--json", "workspaces")
         workspace = next((ws for ws in workspaces if ws["id"] == win["workspace_id"]), None)
-        layout = win["layout"]
-        pos = layout["tile_pos_in_workspace_view"]
-        if not workspace or not workspace["is_active"] or pos is None:
+        if not workspace or not workspace["is_active"]:
             return None
         outputs = ipc("niri", "msg", "--json", "outputs")
         output = outputs[workspace["output"]]["logical"]
         ox, oy, ow, oh = (output[key] for key in ("x", "y", "width", "height"))
-        dx, dy = layout["window_offset_in_tile"]
-        rect = clipped(ox + pos[0] + dx, oy + pos[1] + dy, *layout["window_size"],
-                       ox, oy, ow, oh)
+        layout = win["layout"]
+        pos = layout.get("tile_pos_in_workspace_view")
+        dx, dy = layout.get("window_offset_in_tile") or (0, 0)
+        ww, wh = layout["window_size"]
+        if pos is not None:
+            rect = clipped(ox + pos[0] + dx, oy + pos[1] + dy, ww, wh, ox, oy, ow, oh)
+        elif win.get("is_floating"):
+            rect = clipped(ox + (ow - ww) / 2, oy + (oh - wh) / 2, ww, wh, ox, oy, ow, oh)
+        else:
+            rect = clipped(ox, oy, min(ww, ow), min(wh, oh), ox, oy, ow, oh)
         wid = win["id"]
     if min(rect[2:]) <= 0:
         return None
@@ -124,19 +132,65 @@ def focus(backend, app_id, wid):
                        check=True, timeout=3)
 
 
+def niri_focused(wid, deadline):
+    """Poll until the compositor reports the window focused or the deadline passes."""
+    while time.monotonic() < deadline:
+        windows = ipc("niri", "msg", "--json", "windows")
+        win = next((w for w in windows if w["id"] == wid), None)
+        if win and win.get("is_focused"):
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def clipped(x, y, w, h, ox, oy, ow, oh):
     left, top = max(ox, math.ceil(x)), max(oy, math.ceil(y))
     return left, top, min(ox + ow, math.floor(x + w)) - left, min(
         oy + oh, math.floor(y + h)) - top
 
 
-def wait_window(backend, app_id, title):
+def wait_window(backend, app_id, title, build=None):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
+        if backend == "niri":
+            win = select_window(ipc("niri", "msg", "--json", "windows"), app_id, title)
+            if win:
+                wid = win["id"]
+                focus(backend, app_id, wid)
+                if not win.get("is_floating"):
+                    subprocess.run(
+                        ["niri", "msg", "action", "toggle-window-floating", "--id", str(wid)],
+                        check=False, timeout=3,
+                    )
+                    # Let the tile become a floating window before sizing it.
+                    time.sleep(0.2)
+                # Pin the window to the capture budget so every step repaints inside the region.
+                for action, size in (("set-window-width", 1280), ("set-window-height", 698)):
+                    subprocess.run(
+                        ["niri", "msg", "action", action, "--id", str(wid), str(size)],
+                        check=False, timeout=3,
+                    )
+                # Keys reach the app only while the compositor reports its
+                # surface focused, and a live desktop can take focus back.
+                if not niri_focused(wid, deadline):
+                    raise CaptureError(f"window {wid} never became focused")
+                time.sleep(0.7)
+                match = window(backend, app_id, title)
+                if match:
+                    return match
+            time.sleep(0.25)
+            continue
         match = window(backend, app_id, title)
         if match:
             rect, wid = match
             focus(backend, app_id, wid)
+            if backend == "sway" and build == "gtk":
+                # Pin the window to the capture budget. The preferences dialog
+                # never exceeds its parent window, so its repaint stays inside
+                # the region instead of falling outside a top-left crop.
+                for command in ("resize setwidth 1280", "resize setheight 698"):
+                    subprocess.run(["swaymsg", f'[app_id="{app_id}"] {command}'],
+                                   check=False, timeout=3)
             # Let compositor placement/opening animations settle before fixing the region.
             time.sleep(0.7)
             match = window(backend, app_id, title)

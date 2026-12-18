@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# G15: measure control latency under a continuous xray access-log load.
+# G15: measure control latency under the design workload (200 log lines/s +
+# 100 keyed probe updates/s) across GPUI candidate and keyed-label GTK baseline.
 # Usage: latency.sh soft|hard|xvfb|xwayland|niri|sway | latency.sh selftest <rung>
 set -uo pipefail
 
@@ -40,33 +41,23 @@ case $backend in xvfb|xwayland|niri|sway) ;; *) echo 'Invalid latency rung' >&2;
 
 # Keep each rung's output and scratch profiles separate, including backend sockets.
 QUAL_GATE=latency
-QUAL_OUT=$QUAL_WORK/out/latency/$backend
+QUAL_OUT=$QUAL_OUT_ROOT/latency/$backend
 QUAL_RUN=$QUAL_WORK/run/latency/$backend
 mkdir -p "$QUAL_OUT" "$QUAL_RUN" || exit 1
 QUAL_HARNESS_LOG=$QUAL_OUT/harness.log
 : >"$QUAL_HARNESS_LOG"
 rm -f -- "$QUAL_OUT"/run-[0-9]*.json "$QUAL_OUT"/selftest-{candidate,gtk}.json \
-    "$QUAL_OUT"/{results,verdict}.json || exit 1
+    "$QUAL_OUT"/*-workload.json "$QUAL_OUT"/{results,verdict}.json || exit 1
 session=$(mktemp -d "$QUAL_RUN/session.XXXXXXXX") || exit 1
 QUAL_RUN=$session
 candidate=$QUAL_APP_BIN
 candidate_id=$QUAL_APP_ID
-GTK_BIN=${GTK_BIN:-/work/bin/gtk-0.22.1/v2ray-rs}
-XRAY_BIN=${XRAY_BIN:-/work/bin/xray}
-access_log=$QUAL_OUT/xray-access.log
+GTK_BIN=${GTK_BIN:-/work/bin/gtk-keyed/v2ray-rs}
 return_code=2
 reason='latency rung did not complete'
-xray_pid=
-traffic_pid=
 
 finish() {
     qual_stop_app
-    for pid in "$traffic_pid" "$xray_pid"; do
-        if [[ -n $pid ]]; then
-            kill -TERM "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-        fi
-    done
     qual_backend_stop
     rm -rf -- "$session"
     local rc=0
@@ -138,71 +129,10 @@ if [[ $backend != xvfb ]]; then
     esac
 fi
 
-# Generate real SOCKS connections to a loopback destination. Keep xray and the
-# traffic workers alive through calibration, controls, and all ten runs.
-if [[ ! -x $XRAY_BIN ]]; then
-    XRAY_BIN=$(command -v xray) || stop_rung 2 'No xray binary for the access-log workload'
-fi
-: >"$access_log" || stop_rung 2 'Cannot open the xray access log'
-python3 - "$access_log" "$QUAL_OUT/xray-config.json" <<'PY' || stop_rung 2 'Cannot write xray configuration'
-import json
-from pathlib import Path
-import sys
-
-access_log, config = sys.argv[1:]
-Path(config).write_text(json.dumps({
-    "log": {"loglevel": "warning", "access": access_log},
-    "inbounds": [{"port": 10808, "listen": "127.0.0.1", "protocol": "socks"}],
-    "outbounds": [{"protocol": "freedom"}],
-}, indent=2) + "\n")
-PY
-"$XRAY_BIN" run -c "$QUAL_OUT/xray-config.json" >"$QUAL_OUT/xray.log" 2>&1 &
-xray_pid=$!
-python3 - <<'PY' &
-import asyncio
-import time
-
-TARGET = 240
-WORKERS = 4
-STOP = time.monotonic() + 1500
-
-
-async def worker(index):
-    tick = time.monotonic() + index / TARGET
-    while tick < STOP:
-        await asyncio.sleep(max(0, tick - time.monotonic()))
-        writer = None
-        try:
-            async with asyncio.timeout(1):
-                reader, writer = await asyncio.open_connection("127.0.0.1", 10808)
-                writer.write(b"\x05\x01\x00")
-                await reader.readexactly(2)
-                writer.write(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x09")
-                await reader.readexactly(4)
-        except (OSError, EOFError):
-            # Xray records the request even if the loopback destination refuses it.
-            pass
-        finally:
-            if writer is not None:
-                writer.close()
-        tick = max(tick + WORKERS / TARGET, time.monotonic())
-
-
-async def main():
-    await asyncio.gather(*(worker(i) for i in range(WORKERS)))
-
-
-asyncio.run(main())
-PY
-traffic_pid=$!
-for ((i=0; i<50; i++)); do
-    [[ -s $access_log ]] && break
-    sleep 0.1
-done
-[[ -s $access_log ]] || stop_rung 2 'Xray emitted no access logs'
-
 run_phase() {
     local phase=$1 build=$2 label=$3 rc=0
+    local stats_file=$QUAL_OUT/$label-workload.json
+    rm -f -- "$stats_file"
     QUAL_APP_BIN=$candidate
     QUAL_APP_ID=$candidate_id
     if [[ $build = gtk ]]; then
@@ -210,9 +140,9 @@ run_phase() {
         if qual_backend_is_x11; then QUAL_APP_ID=v2ray-rs; fi
     fi
     case_xdg "$label-$build" && qual_fixture || return 1
-    qual_start_app
+    V2RAY_RS_QUAL_WORKLOAD=1 V2RAY_RS_QUAL_STATS=$stats_file qual_start_app
     python3 "$QUAL_LIB_DIR/latency_analyze.py" "$phase" "$backend" "$build" \
-        "$QUAL_APP_ID" "$QUAL_APP_TITLE" "$session" "$QUAL_OUT/$label.json" \
+        "$QUAL_APP_ID" "$QUAL_APP_TITLE" "$session" "$QUAL_OUT/$label.json" "$stats_file" \
         2> >(tee -a "$QUAL_HARNESS_LOG" >&2) || rc=$?
     qual_stop_app
     unset QUAL_APP_PID

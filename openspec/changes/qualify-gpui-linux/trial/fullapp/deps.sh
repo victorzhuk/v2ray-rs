@@ -73,11 +73,12 @@ fi
 
 # --- two clean release builds ---------------------------------------------------
 build_bin=target/release/v2ray-rs-ui
+jobs=${QUAL_CARGO_JOBS:-2}
 for run in 1 2; do
     rc=0
     {
         timeout 300 cargo clean &&
-            timeout 2400 cargo build --release --locked
+            timeout 2400 cargo build --release --locked -j "$jobs"
     } >>"$OUT_DIR/build-$run.log" 2>&1 || rc=$?
     g17_check "$rc" "clean cargo build --release --locked (run $run)"
     if [[ -x $build_bin ]]; then

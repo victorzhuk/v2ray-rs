@@ -13,6 +13,7 @@ QUAL_APP_ID=${QUAL_APP_ID:-com.github.v2ray-rs.dev}
 QUAL_APP_TITLE=${QUAL_APP_TITLE:-V2Ray Manager}
 QUAL_SNI_BASE=${QUAL_SNI_BASE:-org.kde.StatusNotifierItem}
 QUAL_WORK=${QUAL_WORK:-/work}
+QUAL_OUT_ROOT=${QUAL_OUT_ROOT:-$QUAL_WORK/out}
 QUAL_LIB_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 QUAL_FIXTURE=${QUAL_FIXTURE:-$QUAL_LIB_DIR/fixture.sh}
 QUAL_WATCHER=${QUAL_WATCHER:-$QUAL_LIB_DIR/fake_watcher.py}
@@ -34,6 +35,22 @@ QUAL_SCRATCH_DEFAULT=${BOUNDED_WORK:-$HOME/.cache/omp/scratch/v2ray-rs-ship-reti
 #   QUAL_WITH_NETADMIN=1 add CAP_NET_ADMIN and drop back to uid 1000 with the
 #                       capability kept in the inherited/ambient sets
 #   BOUNDED_IMAGE, BOUNDED_WORK  image and scratch root
+qual_host_niri_socket() {
+    local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    local sock
+    if [[ -n ${NIRI_SOCKET:-} && -S ${NIRI_SOCKET:-} ]]; then
+        printf '%s\n' "$NIRI_SOCKET"
+        return 0
+    fi
+    for sock in "$rt"/niri.wayland-1.*.sock "$rt"/niri.wayland-*.sock; do
+        if [[ -S $sock ]]; then
+            printf '%s\n' "$sock"
+            return 0
+        fi
+    done
+    return 1
+}
+
 qual_docker() {
     local script=$1
     shift
@@ -43,15 +60,18 @@ qual_docker() {
     [[ ${QUAL_WITH_GPU:-0} = 1 ]] && mounts+=(--device /dev/dri/renderD128)
     if [[ ${QUAL_WITH_WAYLAND:-0} = 1 ]]; then
         local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+        local niri_sock
+        niri_sock=$(qual_host_niri_socket) || niri_sock="$rt/niri.wayland-1.25863.sock"
         mounts+=(
             -v "$rt/wayland-1:/run/wayland-0"
-            -v "$rt/niri.wayland-1.25863.sock:/run/user/1000/niri.wayland-0.sock"
+            -v "$niri_sock:/run/user/1000/niri.wayland-0.sock"
         )
     fi
     local -a docker_args=(--rm --init --cpus 4 --memory 8g --memory-swap 8g
         --pids-limit 512 --network none --ipc private
         -e QUAL_WITH_GPU="${QUAL_WITH_GPU:-0}"
         -e QUAL_WITH_WAYLAND="${QUAL_WITH_WAYLAND:-0}"
+        -e QUAL_OUT_ROOT="${QUAL_CONTAINER_OUT_ROOT:-/work/out}"
         -e HOST_WORK="$scratch"
         --user 1000:1000 -v "$scratch:/work" "${mounts[@]}")
     local -a inner=(bash "/work/$script" "$@")
@@ -79,7 +99,7 @@ qual_is_container() {
 
 qual_setup_gate() {
     QUAL_GATE=$1
-    QUAL_OUT=$QUAL_WORK/out/$QUAL_GATE
+    QUAL_OUT=$QUAL_OUT_ROOT/$QUAL_GATE
     QUAL_RUN=$QUAL_WORK/run/$QUAL_GATE
     mkdir -p "$QUAL_OUT/frames" "$QUAL_RUN"
     QUAL_HARNESS_LOG=$QUAL_OUT/harness.log
@@ -696,9 +716,13 @@ if backend == "sway":
     print("\n".join(str(i) for i in found))
 else:
     raw = subprocess.check_output(["niri", "msg", "--json", "windows"])
-    wins = json.loads(raw or "[]")
-    print("\n".join(str(w["id"]) for w in wins
-                    if w.get("app_id") == app_id and not w.get("is_hidden")))
+    wins = [w for w in json.loads(raw or "[]") if w.get("app_id") == app_id]
+    for wid in [w["id"] for w in wins if w.get("is_hidden")]:
+        # niri reports a window as hidden while it is outside the active
+        # workspace view; bring it into view before the next visibility poll.
+        subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(wid)],
+                       check=False, timeout=3)
+    print("\n".join(str(w["id"]) for w in wins if not w.get("is_hidden")))
 PY
     fi
 }
@@ -788,8 +812,10 @@ qual_compare_ae() {
 qual_capture_frame() {
     local name=$1
     local path=$QUAL_OUT/frames/$name.png
+    # The compositor screenshot path only applies to the host niri socket;
+    # a nested niri rung (QUAL_USE_VK) is captured with grim like sway.
     if [[ $QUAL_BACKEND = niri && ${QUAL_WITH_GPU:-0} = 1 &&
-        -e /run/wayland-0 && -n ${HOST_WORK:-} ]]; then
+        ${NIRI_SOCKET:-} = /run/user/1000/* && -e /run/wayland-0 && -n ${HOST_WORK:-} ]]; then
         local wid host_path try=0
         wid=$(qual_window_ids | head -n1)
         [[ -n $wid ]] || return 1

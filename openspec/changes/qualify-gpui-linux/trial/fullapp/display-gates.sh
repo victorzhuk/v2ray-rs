@@ -202,7 +202,7 @@ gate_g1() {
         sleep 0.5
     fi
 
-    local host_out=${HOST_WORK:-/work}/out/g1/frames
+    local host_out=${HOST_WORK:-/work}${QUAL_OUT#/work}/frames
     local move_rc=0
     niri_move_window "$wid" "$out_a" || move_rc=1
     sleep 1

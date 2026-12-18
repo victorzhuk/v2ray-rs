@@ -80,10 +80,11 @@ run_step() { # <name> <timeout-seconds> <cmd...>
 }
 
 : >"$OUT_DIR/steps.tsv"
-run_step check 1800 cargo +"$TOOLCHAIN" check --workspace --locked --all-features
-run_step test 3600 env RUST_TEST_THREADS=4 cargo +"$TOOLCHAIN" test --workspace --locked -j 4
-run_step clippy 1800 cargo +"$TOOLCHAIN" clippy --workspace --all-features -- -D warnings
-run_step musl 2400 cargo +"$TOOLCHAIN" build --release --locked --target "$MUSL_TARGET" \
+jobs=${QUAL_CARGO_JOBS:-2}
+run_step check 1800 cargo +"$TOOLCHAIN" check --workspace --locked --all-features -j "$jobs"
+run_step test 3600 env RUST_TEST_THREADS=4 cargo +"$TOOLCHAIN" test --workspace --locked -j "$jobs"
+run_step clippy 1800 cargo +"$TOOLCHAIN" clippy --workspace --all-features -j "$jobs" -- -D warnings
+run_step musl 2400 cargo +"$TOOLCHAIN" build --release --locked -j "$jobs" --target "$MUSL_TARGET" \
     -p v2ray-rs-netctl -p v2ray-rs-run -p v2ray-rs-antidpi
 
 : >"$OUT_DIR/digest-musl.txt"

@@ -358,6 +358,12 @@ fi
 qual_start_app
 if ! qual_wait_window; then
     qual_fail "no window appeared"
+    if [[ $backend = niri ]]; then
+        qual_log NOTE "niri state: WAYLAND_DISPLAY=$WAYLAND_DISPLAY NIRI_SOCKET=${NIRI_SOCKET:-} runtime=$XDG_RUNTIME_DIR"
+        niri msg --json windows 2>&1 | head -c 2000 >&2
+        niri msg --json workspaces 2>&1 | head -c 2000 >&2
+        qual_window_ids 2>&1 | head -c 2000 >&2
+    fi
     qual_summary
     exit 1
 fi
