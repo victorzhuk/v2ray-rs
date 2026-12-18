@@ -45,7 +45,7 @@ The DNS page SHALL show dedicated `remote` and `domestic` rows as the primary su
 - **THEN** the primary DNS section SHALL indicate that custom DNS rules are active (e.g. via subtitle text or an info row), so the user is aware without expanding Advanced
 
 ### Requirement: Advanced DNS controls
-Advanced DNS controls SHALL contain the full server list, the `use_custom_rules` toggle, the editable custom-rule list, FakeIP settings, and sing-box-only detour fields.
+Advanced DNS controls SHALL contain the full server list, the `use_custom_rules` toggle, the editable custom-rule list, FakeIP settings, and detour fields for xray and sing-box.
 
 #### Scenario: Enable custom rules in Advanced
 - **WHEN** the user expands Advanced and enables custom DNS rules
@@ -60,7 +60,7 @@ The DNS page SHALL display the list of configured DNS servers with controls to a
 
 #### Scenario: Add DNS server via dialog
 - **WHEN** the user clicks the add button in the Servers group
-- **THEN** a dialog SHALL appear with fields for tag, protocol (dropdown), address, port, and detour (optional dropdown, visible only when backend is sing-box)
+- **THEN** the dialog SHALL offer tag, protocol selection, address, port and optional detour selection for supported backends
 
 #### Scenario: Edit existing DNS server
 - **WHEN** the user activates an existing server row
@@ -115,7 +115,7 @@ The DNS page SHALL have a rules section with a toggle between auto-derived rules
 
 #### Scenario: Add custom DNS rule
 - **WHEN** the user adds a DNS rule
-- **THEN** a dialog SHALL appear with match type (GeoSite, Domain Suffix), match value, and target server tag (dropdown of configured servers)
+- **THEN** a dialog SHALL appear with match type (GeoSite, Domain Suffix, Domain Keyword, Domain Full), match value, and target server tag (dropdown of configured servers)
 
 #### Scenario: Rules section in Advanced
 - **WHEN** the user wants to manage DNS routing rules
@@ -324,3 +324,48 @@ The DNS rule dialog SHALL validate GeoSite, Domain Suffix, Domain Keyword, and D
 #### Scenario: Stored invalid DNS suffix, GeoSite, or full-domain row badged on load
 - **WHEN** stored settings contain custom DNS rules with Domain Suffix `.ru`, GeoSite `GOOGLE`, or Domain Full `*.example.com`
 - **THEN** settings SHALL load unchanged and each invalid rule row SHALL carry error styling and show its validation error as the subtitle
+
+### Requirement: DNS protocol labels are human-readable across all six protocols
+The DNS Preferences page SHALL display human-readable uppercase/standard protocol labels (`UDP`, `TCP`, `DoH`, `DoT`, `DoQ`, `H3`) on server rows and allow selecting all six protocols when adding or editing a DNS server.
+
+#### Scenario: Server row displays formatted protocol label
+- **WHEN** a DNS server is configured with protocol `Doh` or `Udp`
+- **THEN** its row SHALL display `DoH` or `UDP` rather than Rust debug names (`Doh`, `Udp`)
+
+#### Scenario: User adds a TCP or H3 DNS server
+- **WHEN** the user selects `TCP` or `H3` in the DNS server form, enters a tag and address, and saves
+- **THEN** the saved `DnsServerConfig` SHALL persist the chosen protocol and display any backend downgrade warning required for the active backend
+
+### Requirement: DNS controls and Effective DNS summary wrap within card bounds
+The DNS Preferences page SHALL wrap provider presets, strategy options, server/rule/host forms, and long `Effective DNS Summary` scope lists within the card width so no toggle, input, or action button overflows horizontally.
+
+#### Scenario: Long geosite list in Effective DNS stays inside card
+- **WHEN** `Effective DNS Summary` contains a resolver scoped to twenty comma-separated `geosite:*` categories
+- **THEN** the scope text SHALL wrap cleanly across lines inside the card and SHALL NOT widen the Preferences viewport or push toggles off-screen
+
+#### Scenario: Provider presets and server form stay clickable at narrow width
+- **WHEN** the user opens Preferences -> DNS in a narrow window
+- **THEN** all eight providers in the picker and all switches and form actions in Advanced SHALL fit their containers
+
+### Requirement: GPUI DNS edits target the original entry
+GPUI MAY present server and rule dialogs inline within Preferences. Each editor SHALL retain validation, cancellation and focus return.
+GPUI SHALL reject a stale target before committing. A draft SHALL NOT mutate saved settings until accepted.
+
+#### Scenario: An intervening deletion shifts a rule
+- **WHEN** another rule is removed while a rule editor is open
+- **THEN** saving the stale draft SHALL report the conflict without overwriting any rule
+
+#### Scenario: Static overrides share a domain
+- **WHEN** the user deletes one of two different addresses for the same domain
+- **THEN** the other pair SHALL survive reload
+- **AND** editing another pair into that surviving pair SHALL fail without saving
+
+#### Scenario: A referenced server changes tag
+- **WHEN** the user renames a server to an unused valid tag
+- **THEN** the server and all matching rule references SHALL persist together
+- **AND** a duplicate tag SHALL leave both collections unchanged
+
+#### Scenario: A protocol change preserves intent
+- **WHEN** a user switches from DoH to UDP with an unset port
+- **THEN** the displayed default SHALL change from 443 to 53 while the saved port remains unset
+- **AND** an explicitly configured port SHALL survive the same change even if it matched the old default
