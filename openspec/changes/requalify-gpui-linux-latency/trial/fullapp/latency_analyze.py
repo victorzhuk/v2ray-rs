@@ -156,7 +156,7 @@ def commands(backend, build, rect, wid):
             edit = click_at(width - 25, 115, "--delay", "0", "1")
         else:
             row_y = 124
-            expand_x, edit_x = 34, width - 167
+            expand_x, edit_x = 49, width - 167
             edit = click_at(edit_x, row_y, "--delay", "0", "1")
         return dict(zip(X_STEPS, [
             [click_at(expand_x, row_y, "--delay", "0", "1")],

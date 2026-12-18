@@ -374,7 +374,7 @@ def frames(backend, rect):
         src = f"{os.environ.get('DISPLAY', ':99').split('.')[0]}.0+{x},{y}"
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-use_wallclock_as_timestamps",
                "1", "-copyts", "-f", "x11grab", "-framerate", "120", "-video_size",
-               f"{w}x{h}", "-i", src, "-vf", "format=gray", "-f", "rawvideo",
+               f"{w}x{h}", "-draw_mouse", "0", "-i", src, "-vf", "format=gray", "-f", "rawvideo",
                "-pix_fmt", "gray", "-fps_mode", "passthrough", "-flush_packets", "1", "pipe:1"]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
             try:
