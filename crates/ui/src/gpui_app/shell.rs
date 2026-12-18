@@ -10,10 +10,12 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{Disableable, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable, IconName, Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
@@ -1336,6 +1338,25 @@ impl ShellInputs {
 
 pub(crate) type PrefFocusBounds = Rc<RefCell<HashMap<String, (FocusHandle, Bounds<Pixels>)>>>;
 
+const SUB_CARD_ROW_HEIGHT: Pixels = px(54.);
+const SUB_NODE_ROW_HEIGHT: Pixels = px(48.);
+const LOG_LINE_ROW_HEIGHT: Pixels = px(18.);
+
+enum SubListRow {
+    Subscription {
+        sub_index: usize,
+        sub_id: Uuid,
+        expanded: bool,
+    },
+    Node {
+        sub_index: usize,
+        sub_id: Uuid,
+        node_index: usize,
+        visible_index: usize,
+        visible_count: usize,
+    },
+}
+
 pub struct ShellView {
     pub state: ShellState,
     pub(crate) callbacks: ShellCallbacks,
@@ -1345,6 +1366,9 @@ pub struct ShellView {
     pub(crate) dns_row_focus: HashMap<String, FocusHandle>,
     pub(crate) pref_scroll: Entity<ScrollHandle>,
     pub(crate) pref_focus_bounds: PrefFocusBounds,
+    sub_list_scroll: VirtualListScrollHandle,
+    logs_scroll: UniformListScrollHandle,
+    last_log_total: Cell<usize>,
 }
 
 impl ShellView {
@@ -1399,6 +1423,7 @@ impl ShellView {
             scroll: pref_scroll.clone(),
             pending_reveal: Cell::new(false),
         });
+        let initial_log_total = state.logs.total_appended;
         Self {
             state,
             callbacks,
@@ -1408,6 +1433,9 @@ impl ShellView {
             dns_row_focus: HashMap::new(),
             pref_scroll,
             pref_focus_bounds,
+            sub_list_scroll: VirtualListScrollHandle::new(),
+            logs_scroll: UniformListScrollHandle::new(),
+            last_log_total: Cell::new(initial_log_total),
         }
     }
 
@@ -2392,554 +2420,908 @@ impl ShellView {
     }
 
     fn render_subscription_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let card_bg = cx.theme().secondary.opacity(0.35);
-        let active_bg = cx.theme().primary.opacity(0.12);
-        let success_fg = cx.theme().success;
-        let sub_count = self.state.subscriptions.len();
-
-        let mut container = v_flex()
-            .id("subscriptions-list")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .p_3()
-            .gap_2();
 
         if self.state.subscriptions.is_empty() {
-            return container.child(
-                v_flex()
-                    .p_6()
-                    .gap_2()
-                    .items_center()
-                    .child(Label::new(tr("No Subscriptions")).font_semibold())
-                    .child(
-                        Label::new(tr("Click 'Add Subscription' to import proxy nodes."))
-                            .text_sm()
-                            .text_color(muted),
-                    ),
-            );
+            return div()
+                .id("subscriptions-list-empty")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_3()
+                .child(
+                    v_flex()
+                        .p_6()
+                        .gap_2()
+                        .items_center()
+                        .child(Label::new(tr("No Subscriptions")).font_semibold())
+                        .child(
+                            Label::new(tr("Click 'Add Subscription' to import proxy nodes."))
+                                .text_sm()
+                                .text_color(muted),
+                        ),
+                )
+                .into_any_element();
         }
 
         let query = self.state.filter_query.trim().to_lowercase();
+        let has_query = !query.is_empty();
         let status_filtering = self.state.filter_mode != NodeFilterMode::All;
-        let moves_blocked = self.state.moves_blocked();
-        let info_fg = cx.theme().info;
 
-        for (index, sub) in self.state.subscriptions.iter().enumerate() {
+        let mut rows = Vec::with_capacity(self.state.subscriptions.len());
+        let mut item_sizes = Vec::with_capacity(self.state.subscriptions.len());
+
+        for (sub_index, sub) in self.state.subscriptions.iter().enumerate() {
             let sub_id = sub.id;
-            let has_query = !query.is_empty();
             let expanded = self.state.expanded_subs.contains(&sub_id) || has_query;
-            let is_refreshing = self.state.refreshing_subs.contains(&sub_id);
-            let is_pinging = self.state.pinging_subs.contains(&sub_id);
-            let is_real_delay = self.state.real_delay_subs.contains(&sub_id);
-            let is_availability = self.state.availability_subs.contains(&sub_id);
-            let enabled_count = sub.nodes.iter().filter(|n| n.enabled).count();
-            let source_hint = match &sub.source {
-                SubscriptionSource::Url { url } => url.clone(),
-                SubscriptionSource::File { path } => path.clone(),
-            };
-            let edit_name = sub.name.clone();
-            let edit_src = source_hint.clone();
-            let matching_nodes: Vec<_> = sub
-                .nodes
-                .iter()
-                .filter(|n| self.state.subscription_node_visible(sub_id, n))
-                .collect();
-            let query_matches_name = has_query && sub.name.to_lowercase().contains(&query);
-            if (has_query || status_filtering) && matching_nodes.is_empty() && !query_matches_name {
-                continue;
-            }
-
-            let mut group = v_flex()
-                .id(("sub-group", sub_id.as_u128() as u64))
-                .w_full()
-                .border_1()
-                .border_color(border)
-                .rounded_md()
-                .bg(card_bg)
-                .p_2()
-                .gap_1()
-                .drag_over::<SourceDrag>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-                .on_drop(cx.listener(move |this, drag: &SourceDrag, _, cx| {
-                    if this.moves_blocked(cx) {
-                        return;
+            if has_query || status_filtering {
+                let matching: Vec<usize> = sub
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| self.state.subscription_node_visible(sub_id, n))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let query_matches_name = has_query && sub.name.to_lowercase().contains(&query);
+                if matching.is_empty() && !query_matches_name {
+                    continue;
+                }
+                rows.push(SubListRow::Subscription {
+                    sub_index,
+                    sub_id,
+                    expanded,
+                });
+                item_sizes.push(size(px(0.), SUB_CARD_ROW_HEIGHT));
+                if expanded {
+                    let visible_count = matching.len();
+                    for (visible_index, node_index) in matching.into_iter().enumerate() {
+                        rows.push(SubListRow::Node {
+                            sub_index,
+                            sub_id,
+                            node_index,
+                            visible_index,
+                            visible_count,
+                        });
+                        item_sizes.push(size(px(0.), SUB_NODE_ROW_HEIGHT));
                     }
-                    let SourceDrag::Subscription {
-                        subscription_id: source_id,
-                        revision,
-                    } = *drag
-                    else {
-                        return;
-                    };
-                    if source_id == sub_id {
-                        return;
+                }
+            } else {
+                rows.push(SubListRow::Subscription {
+                    sub_index,
+                    sub_id,
+                    expanded,
+                });
+                item_sizes.push(size(px(0.), SUB_CARD_ROW_HEIGHT));
+                if expanded {
+                    let visible_count = sub.nodes.len();
+                    for node_index in 0..visible_count {
+                        rows.push(SubListRow::Node {
+                            sub_index,
+                            sub_id,
+                            node_index,
+                            visible_index: node_index,
+                            visible_count,
+                        });
+                        item_sizes.push(size(px(0.), SUB_NODE_ROW_HEIGHT));
                     }
-                    if this
-                        .state
-                        .move_subscription_to(source_id, sub_id, revision)
-                        .is_ok()
-                    {
-                        (this.callbacks.on_save_subscriptions)(&mut this.state);
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(("sub-drag", sub_id.as_u128() as u64))
-                                        .when(!moves_blocked, |grip| {
-                                            grip.on_drag(
-                                                SourceDrag::Subscription {
-                                                    subscription_id: sub_id,
-                                                    revision: self.state.collection_revision(),
-                                                },
-                                                drag_preview(sub.name.clone()),
-                                            )
-                                        })
-                                        .child(Label::new("⋮⋮").text_xs().text_color(muted)),
-                                )
-                                .child(
-                                    Button::new(("sub-expand", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .small()
-                                        .icon(if expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .label(format!(
-                                            "{} ({}/{})",
-                                            sub.name,
-                                            enabled_count,
-                                            sub.nodes.len()
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.toggle_subscription_expanded(sub_id);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(source_hint),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    Button::new(("sub-refresh", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::RefreshCw)
-                                        .disabled(is_refreshing)
-                                        .accessibility_label(tr("Refresh Subscription"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            (this.callbacks.on_refresh_subscription)(
-                                                &mut this.state,
-                                                sub_id,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-ping", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if is_pinging { "..." } else { "Ping" })
-                                        .disabled(is_pinging || sub.nodes.is_empty())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            (this.callbacks.on_ping_subscription)(
-                                                &mut this.state,
-                                                sub_id,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-real-delay", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if is_real_delay { "..." } else { "Delay" })
-                                        .disabled(
-                                            is_real_delay
-                                                || sub.nodes.is_empty()
-                                                || !self.state.desktop.settings.real_delay.enabled,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            (this.callbacks.on_real_delay_subscription)(
-                                                &mut this.state,
-                                                sub_id,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-availability", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if is_availability { "..." } else { "Check" })
-                                        .disabled(is_availability || sub.nodes.is_empty())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            (this.callbacks.on_availability_subscription)(
-                                                &mut this.state,
-                                                sub_id,
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-edit", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Settings2)
-                                        .accessibility_label(tr("Edit Subscription"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.state.editing_subscription = Some(sub_id);
-                                            let n = edit_name.clone();
-                                            let s = edit_src.clone();
-                                            this.inputs
-                                                .edit_sub_name
-                                                .update(cx, |inp, cx| inp.set_value(n, window, cx));
-                                            this.inputs
-                                                .edit_sub_url
-                                                .update(cx, |inp, cx| inp.set_value(s, window, cx));
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-sort", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::SortAscending)
-                                        .disabled(moves_blocked || sub.nodes.len() < 2)
-                                        .accessibility_label(tr("Sort by Latency"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.state.sort_subscription_by_latency(sub_id) {
-                                                (this.callbacks.on_save_subscriptions)(
-                                                    &mut this.state,
-                                                );
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-up", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ArrowUp)
-                                        .disabled(moves_blocked || index == 0)
-                                        .accessibility_label(tr("Move Up"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.state.move_subscription(sub_id, -1) {
-                                                (this.callbacks.on_save_subscriptions)(
-                                                    &mut this.state,
-                                                );
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-down", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ArrowDown)
-                                        .disabled(moves_blocked || index + 1 >= sub_count)
-                                        .accessibility_label(tr("Move Down"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.state.move_subscription(sub_id, 1) {
-                                                (this.callbacks.on_save_subscriptions)(
-                                                    &mut this.state,
-                                                );
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("sub-delete", sub_id.as_u128() as u64))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .accessibility_label(tr("Delete Subscription"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.state.delete_subscription(sub_id) {
-                                                (this.callbacks.on_save_subscriptions)(
-                                                    &mut this.state,
-                                                );
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Switch::new(("sub-toggle", sub_id.as_u128() as u64))
-                                        .checked(sub.enabled)
-                                        .accessibility_label(format!(
-                                            "{} {}",
-                                            tr("Enable"),
-                                            sub.name
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.toggle_subscription_enabled(sub_id);
-                                            (this.callbacks.on_save_subscriptions)(&mut this.state);
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-
-            if expanded {
-                let node_count = matching_nodes.len();
-                for (index, node) in matching_nodes.into_iter().enumerate() {
-                    let node_id = node.id;
-                    let name = node.node.remark().unwrap_or("Unnamed Node").to_string();
-                    let subtitle = format_node_subtitle(&node.node);
-                    let latency =
-                        format_latency_pill(node.last_latency_ms, node.last_real_delay_ms);
-                    let target = ConnectionNodeRef::Subscription {
-                        subscription_id: sub_id,
-                        node_id,
-                    };
-                    let egress_pill = self.state.node_egress.get(&target).map(|e| {
-                        if e.location.is_empty() {
-                            e.address.clone()
-                        } else {
-                            e.location.clone()
-                        }
-                    });
-                    let verdict_pill = self
-                        .state
-                        .node_verdicts
-                        .get(&target)
-                        .and_then(format_verdict_pill);
-                    let is_active = self.state.active_node == Some(target);
-                    let drag_label = name.clone();
-
-                    group = group.child(
-                        h_flex()
-                            .id(("sub-node-row", node_id.as_u128() as u64))
-                            .w_full()
-                            .pl_6()
-                            .pr_2()
-                            .py_1()
-                            .rounded_sm()
-                            .when(is_active, |row| row.bg(active_bg))
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .drag_over::<SourceDrag>(|style, _, _, cx| {
-                                style.bg(cx.theme().drop_target)
-                            })
-                            .on_drop(cx.listener(move |this, drag: &SourceDrag, _, cx| {
-                                if this.moves_blocked(cx) {
-                                    return;
-                                }
-                                match *drag {
-                                    SourceDrag::Node {
-                                        subscription_id: source_sub,
-                                        node_id: source_node,
-                                        revision,
-                                    } => {
-                                        if source_sub != sub_id || source_node == node_id {
-                                            return;
-                                        }
-                                        if this
-                                            .state
-                                            .move_subscription_node_to(
-                                                source_sub,
-                                                source_node,
-                                                sub_id,
-                                                node_id,
-                                                revision,
-                                            )
-                                            .is_ok()
-                                        {
-                                            (this.callbacks.on_save_subscriptions)(&mut this.state);
-                                            cx.notify();
-                                        }
-                                    }
-                                    SourceDrag::Subscription {
-                                        subscription_id: source_id,
-                                        revision,
-                                    } => {
-                                        if source_id == sub_id {
-                                            return;
-                                        }
-                                        if this
-                                            .state
-                                            .move_subscription_to(source_id, sub_id, revision)
-                                            .is_ok()
-                                        {
-                                            (this.callbacks.on_save_subscriptions)(&mut this.state);
-                                            cx.notify();
-                                        }
-                                    }
-                                    SourceDrag::ManualNode { .. } => {}
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .id(("node-drag", node_id.as_u128() as u64))
-                                    .when(!moves_blocked, |grip| {
-                                        grip.on_drag(
-                                            SourceDrag::Node {
-                                                subscription_id: sub_id,
-                                                node_id,
-                                                revision: self.state.collection_revision(),
-                                            },
-                                            drag_preview(drag_label.clone()),
-                                        )
-                                    })
-                                    .child(Label::new("⋮⋮").text_xs().text_color(muted)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Label::new(name).text_sm())
-                                    .child(Label::new(subtitle).text_xs().text_color(muted)),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_2()
-                                    .items_center()
-                                    .when_some(egress_pill, |row, pill| {
-                                        row.child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.))
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(border)
-                                                .text_xs()
-                                                .text_color(info_fg)
-                                                .child(pill),
-                                        )
-                                    })
-                                    .when_some(verdict_pill, |row, pill| {
-                                        row.child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.))
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(border)
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(pill),
-                                        )
-                                    })
-                                    .when_some(latency, |row, pill| {
-                                        row.child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.))
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(border)
-                                                .text_xs()
-                                                .text_color(success_fg)
-                                                .child(pill),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(("node-up", node_id.as_u128() as u64))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::ArrowUp)
-                                            .disabled(moves_blocked || index == 0)
-                                            .accessibility_label(tr("Move Node Up"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this
-                                                    .state
-                                                    .move_subscription_node(sub_id, node_id, -1)
-                                                {
-                                                    (this.callbacks.on_save_subscriptions)(
-                                                        &mut this.state,
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("node-down", node_id.as_u128() as u64))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::ArrowDown)
-                                            .disabled(moves_blocked || index + 1 >= node_count)
-                                            .accessibility_label(tr("Move Node Down"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this
-                                                    .state
-                                                    .move_subscription_node(sub_id, node_id, 1)
-                                                {
-                                                    (this.callbacks.on_save_subscriptions)(
-                                                        &mut this.state,
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Switch::new(("sub-node-enable", node_id.as_u128() as u64))
-                                            .checked(node.enabled)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.toggle_subscription_node_enabled(
-                                                    sub_id, node_id,
-                                                );
-                                                (this.callbacks.on_save_subscriptions)(
-                                                    &mut this.state,
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("node-connect", node_id.as_u128() as u64))
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Play)
-                                            .label(tr("Connect"))
-                                            .disabled(
-                                                !sub.enabled
-                                                    || !node.enabled
-                                                    || !self.state.connect_button_enabled(),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                (this.callbacks.on_connect_node)(
-                                                    &mut this.state,
-                                                    target,
-                                                    ConnectOrigin::User,
-                                                );
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    );
                 }
             }
-            container = container.child(group);
         }
-        container
+
+        let rows = Rc::new(rows);
+        let item_sizes = Rc::new(item_sizes);
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                v_virtual_list(
+                    cx.entity(),
+                    "subscriptions-list",
+                    item_sizes,
+                    move |this, range, _window, cx| {
+                        let border = cx.theme().border;
+                        let muted = cx.theme().muted_foreground;
+                        let card_bg = cx.theme().secondary.opacity(0.35);
+                        let active_bg = cx.theme().primary.opacity(0.12);
+                        let success_fg = cx.theme().success;
+                        let info_fg = cx.theme().info;
+                        let sub_count = this.state.subscriptions.len();
+                        let moves_blocked = this.state.moves_blocked();
+                        let collection_rev = this.state.collection_revision();
+
+                        let mut elements = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(row) = rows.get(ix) else {
+                                continue;
+                            };
+                            match *row {
+                                SubListRow::Subscription {
+                                    sub_index,
+                                    sub_id,
+                                    expanded,
+                                } => {
+                                    let Some(sub) = this.state.subscriptions.get(sub_index) else {
+                                        continue;
+                                    };
+                                    let is_refreshing =
+                                        this.state.refreshing_subs.contains(&sub_id);
+                                    let is_pinging = this.state.pinging_subs.contains(&sub_id);
+                                    let is_real_delay =
+                                        this.state.real_delay_subs.contains(&sub_id);
+                                    let is_availability =
+                                        this.state.availability_subs.contains(&sub_id);
+                                    let enabled_count =
+                                        sub.nodes.iter().filter(|n| n.enabled).count();
+                                    let source_hint = match &sub.source {
+                                        SubscriptionSource::Url { url } => url.clone(),
+                                        SubscriptionSource::File { path } => path.clone(),
+                                    };
+                                    let edit_name = sub.name.clone();
+                                    let edit_src = source_hint.clone();
+
+                                    elements.push(
+                                        div()
+                                            .w_full()
+                                            .h(SUB_CARD_ROW_HEIGHT)
+                                            .pb_2()
+                                            .child(
+                                                h_flex()
+                                                    .id(("sub-group", sub_id.as_u128() as u64))
+                                                    .w_full()
+                                                    .h_full()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .rounded_md()
+                                                    .bg(card_bg)
+                                                    .px_2()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .drag_over::<SourceDrag>(|style, _, _, cx| {
+                                                        style.bg(cx.theme().drop_target)
+                                                    })
+                                                    .on_drop(cx.listener(
+                                                        move |this, drag: &SourceDrag, _, cx| {
+                                                            if this.moves_blocked(cx) {
+                                                                return;
+                                                            }
+                                                            let SourceDrag::Subscription {
+                                                                subscription_id: source_id,
+                                                                revision,
+                                                            } = *drag
+                                                            else {
+                                                                return;
+                                                            };
+                                                            if source_id == sub_id {
+                                                                return;
+                                                            }
+                                                            if this
+                                                                .state
+                                                                .move_subscription_to(
+                                                                    source_id, sub_id, revision,
+                                                                )
+                                                                .is_ok()
+                                                            {
+                                                                (this.callbacks
+                                                                    .on_save_subscriptions)(
+                                                                    &mut this.state,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .id((
+                                                                        "sub-drag",
+                                                                        sub_id.as_u128() as u64,
+                                                                    ))
+                                                                    .when(!moves_blocked, |grip| {
+                                                                        grip.on_drag(
+                                                                            SourceDrag::Subscription {
+                                                                                subscription_id:
+                                                                                    sub_id,
+                                                                                revision:
+                                                                                    collection_rev,
+                                                                            },
+                                                                            drag_preview(
+                                                                                sub.name.clone(),
+                                                                            ),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        Label::new("⋮⋮")
+                                                                            .text_xs()
+                                                                            .text_color(muted),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-expand",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(if expanded {
+                                                                    IconName::ChevronDown
+                                                                } else {
+                                                                    IconName::ChevronRight
+                                                                })
+                                                                .label(format!(
+                                                                    "{} ({}/{})",
+                                                                    sub.name,
+                                                                    enabled_count,
+                                                                    sub.nodes.len()
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.state
+                                                                            .toggle_subscription_expanded(
+                                                                                sub_id,
+                                                                            );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child(source_hint),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_none()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-refresh",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::RefreshCw)
+                                                                .disabled(is_refreshing)
+                                                                .accessibility_label(tr(
+                                                                    "Refresh Subscription",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        (this.callbacks
+                                                                            .on_refresh_subscription)(
+                                                                            &mut this.state,
+                                                                            sub_id,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-ping",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(if is_pinging {
+                                                                    "..."
+                                                                } else {
+                                                                    "Ping"
+                                                                })
+                                                                .disabled(
+                                                                    is_pinging
+                                                                        || sub.nodes.is_empty(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        (this.callbacks
+                                                                            .on_ping_subscription)(
+                                                                            &mut this.state,
+                                                                            sub_id,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-real-delay",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(if is_real_delay {
+                                                                    "..."
+                                                                } else {
+                                                                    "Delay"
+                                                                })
+                                                                .disabled(
+                                                                    is_real_delay
+                                                                        || sub.nodes.is_empty()
+                                                                        || !this
+                                                                            .state
+                                                                            .desktop
+                                                                            .settings
+                                                                            .real_delay
+                                                                            .enabled,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        (this.callbacks
+                                                                            .on_real_delay_subscription)(
+                                                                            &mut this.state,
+                                                                            sub_id,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-availability",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(if is_availability {
+                                                                    "..."
+                                                                } else {
+                                                                    "Check"
+                                                                })
+                                                                .disabled(
+                                                                    is_availability
+                                                                        || sub.nodes.is_empty(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        (this.callbacks
+                                                                            .on_availability_subscription)(
+                                                                            &mut this.state,
+                                                                            sub_id,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-edit",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::Settings2)
+                                                                .accessibility_label(tr(
+                                                                    "Edit Subscription",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.state
+                                                                            .editing_subscription =
+                                                                            Some(sub_id);
+                                                                        let n = edit_name.clone();
+                                                                        let s = edit_src.clone();
+                                                                        this.inputs
+                                                                            .edit_sub_name
+                                                                            .update(cx, |inp, cx| {
+                                                                                inp.set_value(
+                                                                                    n, window, cx,
+                                                                                )
+                                                                            });
+                                                                        this.inputs
+                                                                            .edit_sub_url
+                                                                            .update(cx, |inp, cx| {
+                                                                                inp.set_value(
+                                                                                    s, window, cx,
+                                                                                )
+                                                                            });
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-sort",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::SortAscending)
+                                                                .disabled(
+                                                                    moves_blocked
+                                                                        || sub.nodes.len() < 2,
+                                                                )
+                                                                .accessibility_label(tr(
+                                                                    "Sort by Latency",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this
+                                                                            .state
+                                                                            .sort_subscription_by_latency(
+                                                                                sub_id,
+                                                                            )
+                                                                        {
+                                                                            (this.callbacks
+                                                                                .on_save_subscriptions)(
+                                                                                &mut this.state,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-up",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::ArrowUp)
+                                                                .disabled(
+                                                                    moves_blocked || sub_index == 0,
+                                                                )
+                                                                .accessibility_label(tr("Move Up"))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this
+                                                                            .state
+                                                                            .move_subscription(
+                                                                                sub_id, -1,
+                                                                            )
+                                                                        {
+                                                                            (this.callbacks
+                                                                                .on_save_subscriptions)(
+                                                                                &mut this.state,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-down",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::ArrowDown)
+                                                                .disabled(
+                                                                    moves_blocked
+                                                                        || sub_index + 1
+                                                                            >= sub_count,
+                                                                )
+                                                                .accessibility_label(tr(
+                                                                    "Move Down",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this
+                                                                            .state
+                                                                            .move_subscription(
+                                                                                sub_id, 1,
+                                                                            )
+                                                                        {
+                                                                            (this.callbacks
+                                                                                .on_save_subscriptions)(
+                                                                                &mut this.state,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "sub-delete",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::Delete)
+                                                                .accessibility_label(tr(
+                                                                    "Delete Subscription",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this
+                                                                            .state
+                                                                            .delete_subscription(
+                                                                                sub_id,
+                                                                            )
+                                                                        {
+                                                                            (this.callbacks
+                                                                                .on_save_subscriptions)(
+                                                                                &mut this.state,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Switch::new((
+                                                                    "sub-toggle",
+                                                                    sub_id.as_u128() as u64,
+                                                                ))
+                                                                .checked(sub.enabled)
+                                                                .accessibility_label(format!(
+                                                                    "{} {}",
+                                                                    tr("Enable"),
+                                                                    sub.name
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.state
+                                                                            .toggle_subscription_enabled(
+                                                                                sub_id,
+                                                                            );
+                                                                        (this.callbacks
+                                                                            .on_save_subscriptions)(
+                                                                            &mut this.state,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                }
+                                SubListRow::Node {
+                                    sub_index,
+                                    sub_id,
+                                    node_index,
+                                    visible_index,
+                                    visible_count,
+                                } => {
+                                    let Some(sub) = this.state.subscriptions.get(sub_index) else {
+                                        continue;
+                                    };
+                                    let Some(node) = sub.nodes.get(node_index) else {
+                                        continue;
+                                    };
+                                    let node_id = node.id;
+                                    let name =
+                                        node.node.remark().unwrap_or("Unnamed Node").to_string();
+                                    let subtitle = format_node_subtitle(&node.node);
+                                    let latency = format_latency_pill(
+                                        node.last_latency_ms,
+                                        node.last_real_delay_ms,
+                                    );
+                                    let target = ConnectionNodeRef::Subscription {
+                                        subscription_id: sub_id,
+                                        node_id,
+                                    };
+                                    let egress_pill =
+                                        this.state.node_egress.get(&target).map(|e| {
+                                            if e.location.is_empty() {
+                                                e.address.clone()
+                                            } else {
+                                                e.location.clone()
+                                            }
+                                        });
+                                    let verdict_pill = this
+                                        .state
+                                        .node_verdicts
+                                        .get(&target)
+                                        .and_then(format_verdict_pill);
+                                    let is_active = this.state.active_node == Some(target);
+                                    let drag_label = name.clone();
+
+                                    elements.push(
+                                        div()
+                                            .w_full()
+                                            .h(SUB_NODE_ROW_HEIGHT)
+                                            .pb_1()
+                                            .child(
+                                                h_flex()
+                                                    .id((
+                                                        "sub-node-row",
+                                                        node_id.as_u128() as u64,
+                                                    ))
+                                                    .w_full()
+                                                    .h_full()
+                                                    .pl_6()
+                                                    .pr_2()
+                                                    .rounded_sm()
+                                                    .bg(if is_active {
+                                                        active_bg
+                                                    } else {
+                                                        card_bg.opacity(0.6)
+                                                    })
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .drag_over::<SourceDrag>(|style, _, _, cx| {
+                                                        style.bg(cx.theme().drop_target)
+                                                    })
+                                                    .on_drop(cx.listener(
+                                                        move |this, drag: &SourceDrag, _, cx| {
+                                                            if this.moves_blocked(cx) {
+                                                                return;
+                                                            }
+                                                            match *drag {
+                                                                SourceDrag::Node {
+                                                                    subscription_id: source_sub,
+                                                                    node_id: source_node,
+                                                                    revision,
+                                                                } => {
+                                                                    if source_sub != sub_id
+                                                                        || source_node == node_id
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    if this
+                                                                        .state
+                                                                        .move_subscription_node_to(
+                                                                            source_sub,
+                                                                            source_node,
+                                                                            sub_id,
+                                                                            node_id,
+                                                                            revision,
+                                                                        )
+                                                                        .is_ok()
+                                                                    {
+                                                                        (this.callbacks
+                                                                            .on_save_subscriptions)(
+                                                                            &mut this.state,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                                SourceDrag::Subscription {
+                                                                    subscription_id: source_id,
+                                                                    revision,
+                                                                } => {
+                                                                    if source_id == sub_id {
+                                                                        return;
+                                                                    }
+                                                                    if this
+                                                                        .state
+                                                                        .move_subscription_to(
+                                                                            source_id, sub_id,
+                                                                            revision,
+                                                                        )
+                                                                        .is_ok()
+                                                                    {
+                                                                        (this.callbacks
+                                                                            .on_save_subscriptions)(
+                                                                            &mut this.state,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                                SourceDrag::ManualNode { .. } => {}
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .id((
+                                                                "node-drag",
+                                                                node_id.as_u128() as u64,
+                                                            ))
+                                                            .when(!moves_blocked, |grip| {
+                                                                grip.on_drag(
+                                                                    SourceDrag::Node {
+                                                                        subscription_id: sub_id,
+                                                                        node_id,
+                                                                        revision: collection_rev,
+                                                                    },
+                                                                    drag_preview(
+                                                                        drag_label.clone(),
+                                                                    ),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Label::new("⋮⋮")
+                                                                    .text_xs()
+                                                                    .text_color(muted),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(Label::new(name).text_sm())
+                                                            .child(
+                                                                Label::new(subtitle)
+                                                                    .text_xs()
+                                                                    .text_color(muted),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_none()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .when_some(egress_pill, |row, pill| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.))
+                                                                        .rounded_sm()
+                                                                        .border_1()
+                                                                        .border_color(border)
+                                                                        .text_xs()
+                                                                        .text_color(info_fg)
+                                                                        .child(pill),
+                                                                )
+                                                            })
+                                                            .when_some(verdict_pill, |row, pill| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.))
+                                                                        .rounded_sm()
+                                                                        .border_1()
+                                                                        .border_color(border)
+                                                                        .text_xs()
+                                                                        .text_color(muted)
+                                                                        .child(pill),
+                                                                )
+                                                            })
+                                                            .when_some(latency, |row, pill| {
+                                                                row.child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(1.))
+                                                                        .rounded_sm()
+                                                                        .border_1()
+                                                                        .border_color(border)
+                                                                        .text_xs()
+                                                                        .text_color(success_fg)
+                                                                        .child(pill),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Button::new((
+                                                                    "node-up",
+                                                                    node_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::ArrowUp)
+                                                                .disabled(
+                                                                    moves_blocked
+                                                                        || visible_index == 0,
+                                                                )
+                                                                .accessibility_label(tr(
+                                                                    "Move Node Up",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this
+                                                                            .state
+                                                                            .move_subscription_node(
+                                                                                sub_id, node_id, -1,
+                                                                            )
+                                                                        {
+                                                                            (this.callbacks
+                                                                                .on_save_subscriptions)(
+                                                                                &mut this.state,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "node-down",
+                                                                    node_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::ArrowDown)
+                                                                .disabled(
+                                                                    moves_blocked
+                                                                        || visible_index + 1
+                                                                            >= visible_count,
+                                                                )
+                                                                .accessibility_label(tr(
+                                                                    "Move Node Down",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if this
+                                                                            .state
+                                                                            .move_subscription_node(
+                                                                                sub_id, node_id, 1,
+                                                                            )
+                                                                        {
+                                                                            (this.callbacks
+                                                                                .on_save_subscriptions)(
+                                                                                &mut this.state,
+                                                                            );
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Switch::new((
+                                                                    "sub-node-enable",
+                                                                    node_id.as_u128() as u64,
+                                                                ))
+                                                                .checked(node.enabled)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.state
+                                                                            .toggle_subscription_node_enabled(
+                                                                                sub_id, node_id,
+                                                                            );
+                                                                        (this.callbacks
+                                                                            .on_save_subscriptions)(
+                                                                            &mut this.state,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "node-connect",
+                                                                    node_id.as_u128() as u64,
+                                                                ))
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(IconName::Play)
+                                                                .label(tr("Connect"))
+                                                                .disabled(
+                                                                    !sub.enabled
+                                                                        || !node.enabled
+                                                                        || !this
+                                                                            .state
+                                                                            .connect_button_enabled(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        (this.callbacks
+                                                                            .on_connect_node)(
+                                                                            &mut this.state,
+                                                                            target,
+                                                                            ConnectOrigin::User,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                }
+                            }
+                        }
+                        elements
+                    },
+                )
+                .track_scroll(&self.sub_list_scroll)
+                .size_full()
+                .p_3(),
+            )
+            .child(Scrollbar::vertical(&self.sub_list_scroll))
+            .into_any_element()
     }
 
     fn render_manual_nodes_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3182,19 +3564,32 @@ impl ShellView {
             .trim()
             .to_lowercase();
         let total_logs = self.state.logs.len();
-        let mut tail_preview: Vec<String> = self
-            .state
-            .logs
-            .lines()
-            .iter()
-            .rev()
-            .filter(|line| log_query.is_empty() || line.to_lowercase().contains(&log_query))
-            .take(500)
-            .cloned()
-            .collect();
-        tail_preview.reverse();
-        let shown_count = tail_preview.len();
-        let copy_logs_text = tail_preview.join("\n");
+        let filtered_indices: Option<Rc<Vec<usize>>> = if log_query.is_empty() {
+            None
+        } else {
+            let indices: Vec<usize> = self
+                .state
+                .logs
+                .lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.to_lowercase().contains(&log_query))
+                .map(|(idx, _)| idx)
+                .collect();
+            Some(Rc::new(indices))
+        };
+        let shown_count = filtered_indices
+            .as_ref()
+            .map_or(total_logs, |indices| indices.len());
+
+        let total_appended = self.state.logs.total_appended;
+        if total_appended != self.last_log_total.get() {
+            self.last_log_total.set(total_appended);
+            if shown_count > 0 {
+                self.logs_scroll
+                    .scroll_to_item(shown_count - 1, ScrollStrategy::Bottom);
+            }
+        }
 
         v_flex()
             .id("logs-pane")
@@ -3235,14 +3630,38 @@ impl ShellView {
                                     .xsmall()
                                     .icon(IconName::Copy)
                                     .label(tr("Copy"))
-                                    .disabled(copy_logs_text.is_empty())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_logs_text.clone(),
-                                        ));
-                                        this.state.status_notice =
-                                            Some(tr("Logs copied to clipboard"));
-                                        cx.notify();
+                                    .disabled(shown_count == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let query = this
+                                            .inputs
+                                            .log_filter
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_lowercase();
+                                        let mut tail: Vec<&str> = this
+                                            .state
+                                            .logs
+                                            .lines()
+                                            .iter()
+                                            .rev()
+                                            .filter(|line| {
+                                                query.is_empty()
+                                                    || line.to_lowercase().contains(&query)
+                                            })
+                                            .take(500)
+                                            .map(String::as_str)
+                                            .collect();
+                                        tail.reverse();
+                                        let copy_text = tail.join("\n");
+                                        if !copy_text.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text,
+                                            ));
+                                            this.state.status_notice =
+                                                Some(tr("Logs copied to clipboard"));
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .child(
@@ -3276,18 +3695,45 @@ impl ShellView {
                 )
             })
             .child(
-                v_flex()
-                    .id("logs-content")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .px_4()
-                    .py_2()
-                    .gap(px(2.))
                     .font_family(mono_font)
                     .text_xs()
-                    .children(tail_preview.into_iter().map(Label::new)),
+                    .child(
+                        uniform_list(
+                            "logs-content",
+                            shown_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                                let lines = this.state.logs.lines();
+                                range
+                                    .filter_map(|ix| {
+                                        let line_idx = match &filtered_indices {
+                                            Some(indices) => *indices.get(ix)?,
+                                            None => ix,
+                                        };
+                                        let line = lines.get(line_idx)?;
+                                        Some(
+                                            div()
+                                                .h(LOG_LINE_ROW_HEIGHT)
+                                                .w_full()
+                                                .px_4()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(Label::new(line.clone()).text_xs())
+                                                .into_any_element(),
+                                        )
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(&self.logs_scroll)
+                        .size_full()
+                        .py_2(),
+                    )
+                    .child(Scrollbar::vertical(&self.logs_scroll)),
             )
     }
 
