@@ -373,8 +373,13 @@ qual_newest_socket() {
     local dir=$1 pattern=$2 exclude=${3:-}
     local -a find_args=("$dir" -maxdepth 1 -name "$pattern" ! -name '*.lock')
     [[ -n $exclude ]] && find_args+=(! -name "$exclude")
-    find "${find_args[@]}" -printf '%T@ %p\n' 2>/dev/null |
-        sort -nr | head -n1 | cut -d' ' -f2-
+    local path
+    while read -r _ path; do
+        [[ -S $path ]] || continue
+        printf '%s\n' "$path"
+        return 0
+    done < <(find "${find_args[@]}" -printf '%T@ %p\n' 2>/dev/null | sort -nr)
+    return 1
 }
 
 qual_start_headless_sway() {
