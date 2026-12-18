@@ -462,10 +462,22 @@ These runs verify the fixes and do not enter the record. They are the first
 numbers free of the harness clock and they sit above the 50 ms budget on a
 software backend.
 
+### Compiler and CI leg on the recorded revision
+
+Revision `13aec6cb` passed CI run `50281517739` (format, test, clippy, advisory
+audit, isolated routing acceptance). G18 then ran on that revision in a clean
+checkout: check, test, clippy and the musl builds of `v2ray-rs-netctl`,
+`v2ray-rs-run` and `v2ray-rs-antidpi` exited 0 on toolchain 1.100.0. The
+decision is proceed, with no blockers. Evidence:
+[compiler/](trial/fullapp/evidence/13aec6cb9993-c07d9e493c2f/compiler/),
+[summary.json](trial/fullapp/evidence/13aec6cb9993-c07d9e493c2f/summary.json).
+This leg closes task 1.5. It does not change the verdict, which rests on the
+measured attempt `89a9d78433a0-03368ddd2a45`.
+
 ### Disposition
 
 **FAIL (Hold).** Niri latency is above the 50 ms budget, the Xvfb rung failed,
-the niri rung is incomplete, and the CI leg of G18 has no run. Publication of
-the GPUI release stays blocked. Do not archive this change. The next
-requalification needs a new candidate and the corrected harness, which scores
-from the pre-injection clock.
+the niri rung is incomplete, and the CI leg of G18 had no run for the measured
+revision. Publication of the GPUI release stays blocked. Do not archive this
+change. The next requalification needs a new candidate and the corrected
+harness, which scores from the pre-injection clock.

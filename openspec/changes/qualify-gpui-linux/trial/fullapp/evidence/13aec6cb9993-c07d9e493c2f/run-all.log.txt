@@ -1,0 +1,2 @@
+===== G18 compiler on 1.100.0 (q1.5) =====
+===== run-all done: summary at $SCRATCH/out/attempts/13aec6cb9993-c07d9e493c2f/summary.json =====
