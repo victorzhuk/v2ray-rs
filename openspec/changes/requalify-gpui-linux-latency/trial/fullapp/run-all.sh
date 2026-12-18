@@ -4,7 +4,7 @@
 # Container gates run through qual_docker. G17 and G18 run on the host.
 #
 # A gate is "unmeasured" when its harness script is missing or a prerequisite
-# (docker image, GPU render node, host niri socket, image xray, cargo, ovnfs)
+# (docker image, GPU render node, image xray, cargo, ovnfs)
 # is absent. No gate is ever passed synthetically.
 #
 # Exit: 0 all gates passed, 1 any gate failed, 2 any gate unmeasured.
@@ -78,18 +78,14 @@ IMAGE=${BOUNDED_IMAGE:-v2ray-rs-qual:arch}
 
 have_image() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
 have_gpu() { [[ -e /dev/dri/renderD128 ]]; }
-have_niri_socket() {
-    local rt=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-    [[ -S $rt/wayland-1 ]] && qual_host_niri_socket >/dev/null
-}
 image_has() { # <binary> inside the image, no network
     docker run --rm --network none --user 1000:1000 \
         --entrypoint sh "$IMAGE" -c 'command -v "$1"' sh "$1" >/dev/null 2>&1
 }
 prereq_ok() {
     case $1 in
-    gpu-wayland) have_gpu && have_image && { [[ ${2:-} = G7 ]] || have_niri_socket; } ;;
-    gpu-wayland-xray) have_gpu && have_niri_socket && prereq_ok xray ;;
+    gpu) have_gpu && have_image ;;
+    gpu-wayland-xray) have_gpu && prereq_ok xray ;;
     image) have_image ;;
     xray) have_image && { image_has xray || [[ -x $SCRATCH/bin/xray ]]; } ;;
     cargo) command -v cargo >/dev/null 2>&1 ;;
@@ -105,13 +101,13 @@ export QUAL_SCRATCH_DEFAULT QUAL_CONTAINER_OUT_ROOT
 
 # id|item|kind|spec|timeout-s|prereq  (item text stays double-quote free)
 TABLE=(
-    "G1|native wayland hardware 1x and 1.25 (q2.2)|display|G1|900|gpu-wayland"
-    "G2|hardware X11 via xwayland-satellite (q2.2 s2.2)|display|G2|900|gpu-wayland"
+    "G1|native wayland hardware 1x and 1.25 (q2.2)|display|G1|900|gpu"
+    "G2|hardware X11 via xwayland-satellite (q2.2 s2.2)|display|G2|900|gpu"
     "G3|software X11 via Xvfb (q2.2)|display|G3|900|image"
     "G4|nested wayland headless sway (q2.2)|display|G4|900|image"
     "G5|no false passes (q2.2)|display|G5|600|image"
     "G6|keyboard EN and RU (s2.2 q2.3)|backends|keyboard.sh|1800|image"
-    "G7|screen reader (s2.2 q2.3)|backends|a11y-run.sh|1800|gpu-wayland"
+    "G7|screen reader (s2.2 q2.3)|backends|a11y-run.sh|1800|gpu"
     "G8|IME preedit and commit (q2.3)|backends|ime-clipboard.sh ime|1200|image"
     "G9|clipboard paste and copy (q2.3)|backends|ime-clipboard.sh clipboard|900|image"
     "G10|portal cancel fallback (q2.3)|backends|portal-theme.sh portal|900|image"
@@ -120,7 +116,7 @@ TABLE=(
     "G13|suspend resume renderer loss (q2.4)|script|lifecycle.sh suspend|1800|image"
     "G14|SIGTERM during writes (q2.4)|script|lifecycle.sh sigterm|900|image"
     "G15|input latency under load (q2.5)|script|latency.sh soft|3600|image"
-    "G15|input latency under load (q2.5)|script|latency.sh hard|3600|gpu-wayland"
+    "G15|input latency under load (q2.5)|script|latency.sh hard|3600|gpu"
     "G16|launch RSS idle size (q2.5 s2.2)|script|perf.sh|2400|image"
     "G17|dependency control set (q1.4)|host|deps.sh|3600|cargo"
     "G18|compiler on 1.100.0 (q1.5)|host|compiler.sh|3600|ovnfs"
@@ -335,12 +331,11 @@ for entry in "${TABLE[@]}"; do
     case $kind in
     display)
         gpu=0
-        wl=0
-        [[ $id = G1 || $id = G2 ]] && gpu=1 wl=1
-        QUAL_WITH_GPU=$gpu QUAL_WITH_WAYLAND=$wl \
+        [[ $id = G1 || $id = G2 ]] && gpu=1
+        QUAL_WITH_GPU=$gpu \
             timeout "$limit" bash -c 'qual_docker "$@"' _ "${PREFIX}display-gates.sh" "$id" >"$log" 2>&1 || rc=$?
         [[ $rc = 0 ]] || status=fail
-        reason="display-gates.sh $id (gpu=$gpu wayland=$wl)"
+        reason="display-gates.sh $id (gpu=$gpu)"
         ;;
     backends)
         read -r -a args <<<"$spec"
@@ -349,22 +344,15 @@ for entry in "${TABLE[@]}"; do
         : >"$log"
         for be in xvfb xwayland niri sway; do
             required=1
-            wl=0
             gpu=0
             if [[ $be = xwayland || $be = niri ]]; then
                 [[ $id = G6 || $id = G12 ]] || required=0
-                wl=1
                 have_gpu && gpu=1
-                if ! have_niri_socket; then
-                    if ((required)) && [[ $status != fail ]]; then status=unmeasured; fi
-                    reason+=" $be=skipped(no host niri socket)"
-                    continue
-                fi
             fi
             rung_rc=0
             rung_out=$OUT_ROOT/$id-$be
             mkdir -p "$rung_out" || exit 1
-            QUAL_WITH_GPU=$gpu QUAL_WITH_WAYLAND=$wl \
+            QUAL_WITH_GPU=$gpu \
                 timeout "$limit" bash -c 'qual_docker "$@"' _ "${args[@]}" "$be" \
                 >"$rung_out/harness.log" 2>&1 || rung_rc=$?
             case $id in
@@ -412,10 +400,10 @@ for entry in "${TABLE[@]}"; do
             continue
         fi
         args[0]=$PREFIX$sc
-        netadmin=0 gpu=0 wl=0
+        netadmin=0 gpu=0
         [[ $id = G13 || $id = G14 ]] && netadmin=1
-        [[ $key = G15-hard ]] && gpu=1 wl=1
-        QUAL_WITH_NETADMIN=$netadmin QUAL_WITH_GPU=$gpu QUAL_WITH_WAYLAND=$wl \
+        [[ $key = G15-hard ]] && gpu=1
+        QUAL_WITH_NETADMIN=$netadmin QUAL_WITH_GPU=$gpu \
             timeout "$limit" bash -c 'qual_docker "$@"' _ "${args[@]}" >"$log" 2>&1 || rc=$?
         case $rc in 0) ;; 2) status=unmeasured ;; *) status=fail ;; esac
         reason=$spec

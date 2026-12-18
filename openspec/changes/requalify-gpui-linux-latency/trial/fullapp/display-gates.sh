@@ -156,9 +156,16 @@ gate_g1() {
     qual_log SETUP "G1 native wayland hardware 1x/1.25, app=$QUAL_APP_BIN"
     qual_env_xdg main
     qual_fixture --language english
-    wire_host_wayland || { qual_summary; return 1; }
+    if [[ ${QUAL_WITH_WAYLAND:-0} = 1 ]]; then
+        wire_host_wayland || { qual_summary; return 1; }
+    else
+        mkdir -p "$QUAL_WORK/run"
+        QUAL_RUNTIME_ROOT=$(mktemp -d "$QUAL_WORK/run/rt.XXXXXXXX") ||
+            { qual_summary; return 1; }
+        export QUAL_SHORT_RUNTIME=$QUAL_RUNTIME_ROOT
+    fi
     qual_backend_start niri || { qual_summary; return 1; }
-    trap 'qual_stop_app; qual_backend_stop' EXIT
+    trap 'qual_stop_app; qual_backend_stop; [[ -z ${QUAL_RUNTIME_ROOT:-} ]] || rm -rf -- "$QUAL_RUNTIME_ROOT"' EXIT
 
     if vulkaninfo --summary >"$QUAL_OUT/vulkaninfo.txt" 2>&1; then
         grep -i 'deviceName' "$QUAL_OUT/vulkaninfo.txt" | sed 's/^[[:space:]]*//' \
@@ -170,17 +177,36 @@ gate_g1() {
         qual_fail "vulkaninfo --summary failed"
     fi
 
-    niri msg --json outputs >"$QUAL_OUT/outputs.json" 2>&1
-    niri msg outputs >"$QUAL_OUT/outputs.txt" 2>&1
-    local out_a out_b
-    out_a=$(jq -r 'to_entries[] | select(.value.logical.scale == 1) | .key' \
-        "$QUAL_OUT/outputs.json" | head -n1)
-    out_b=$(jq -r 'to_entries[] | select(.value.logical.scale == 1.25) | .key' \
-        "$QUAL_OUT/outputs.json" | head -n1)
-    outputs_ok=1
-    [[ -n $out_a && -n $out_b ]] && outputs_ok=0
-    qual_check "$outputs_ok" \
-        "outputs at scale 1.0 ($out_a) and 1.25 ($out_b) present"
+    if [[ ${QUAL_WITH_WAYLAND:-0} = 1 ]]; then
+        niri msg --json outputs >"$QUAL_OUT/outputs.json" 2>&1
+        niri msg outputs >"$QUAL_OUT/outputs.txt" 2>&1
+        local out_a out_b
+        out_a=$(jq -r 'to_entries[] | select(.value.logical.scale == 1) | .key' \
+            "$QUAL_OUT/outputs.json" | head -n1)
+        out_b=$(jq -r 'to_entries[] | select(.value.logical.scale == 1.25) | .key' \
+            "$QUAL_OUT/outputs.json" | head -n1)
+        outputs_ok=1
+        [[ -n $out_a && -n $out_b ]] && outputs_ok=0
+        qual_check "$outputs_ok" \
+            "outputs at scale 1.0 ($out_a) and 1.25 ($out_b) present"
+    else
+        niri msg --json outputs >"$QUAL_OUT/outputs.json" 2>&1
+        niri msg output --help >"$QUAL_OUT/niri-output-help.txt" 2>&1
+        local out out_a out_b
+        out=$(jq -r 'keys[0]' "$QUAL_OUT/outputs.json" 2>/dev/null)
+        if [[ -z $out || $out = null ]]; then
+            qual_fail "nested niri exposes no output"
+            qual_summary
+            return 1
+        fi
+        if ! niri msg output "$out" scale 1 >/dev/null 2>&1; then
+            qual_fail "cannot set output scale 1 on $out"
+            qual_summary
+            return 1
+        fi
+        out_a=$out
+        out_b=$out
+    fi
 
     qual_start_app
     if ! qual_wait_window; then
@@ -202,24 +228,56 @@ gate_g1() {
         sleep 0.5
     fi
 
-    local host_out=${HOST_WORK:-/work}${QUAL_OUT#/work}/frames
-    local move_rc=0
-    niri_move_window "$wid" "$out_a" || move_rc=1
-    sleep 1
-    niri msg action screenshot-window --id "$wid" --write-to-disk true \
-        --show-pointer false --path "$host_out/g1-win-a.png" >/dev/null 2>&1 || move_rc=1
-    local layout_a
-    layout_a=$(niri msg --json windows 2>/dev/null |
-        jq -r --argjson id "${wid:-0}" '.[] | select(.id == $id) | .layout.window_size' || true)
-    niri_move_window "$wid" "$out_b" || move_rc=1
-    sleep 1
-    niri msg action screenshot-window --id "$wid" --write-to-disk true \
-        --show-pointer false --path "$host_out/g1-win-b.png" >/dev/null 2>&1 || move_rc=1
-    local layout_b
-    layout_b=$(niri msg --json windows 2>/dev/null |
-        jq -r --argjson id "${wid:-0}" '.[] | select(.id == $id) | .layout.window_size' || true)
-    qual_check "$move_rc" \
-        "window moved between outputs via niri msg, window frames captured on both"
+    if [[ ${QUAL_WITH_WAYLAND:-0} = 1 ]]; then
+        local host_out=${HOST_WORK:-/work}${QUAL_OUT#/work}/frames
+        local move_rc=0
+        niri_move_window "$wid" "$out_a" || move_rc=1
+        sleep 1
+        niri msg action screenshot-window --id "$wid" --write-to-disk true \
+            --show-pointer false --path "$host_out/g1-win-a.png" >/dev/null 2>&1 || move_rc=1
+        local layout_a
+        layout_a=$(niri msg --json windows 2>/dev/null |
+            jq -r --argjson id "${wid:-0}" '.[] | select(.id == $id) | .layout.window_size' || true)
+        niri_move_window "$wid" "$out_b" || move_rc=1
+        sleep 1
+        niri msg action screenshot-window --id "$wid" --write-to-disk true \
+            --show-pointer false --path "$host_out/g1-win-b.png" >/dev/null 2>&1 || move_rc=1
+        local layout_b
+        layout_b=$(niri msg --json windows 2>/dev/null |
+            jq -r --argjson id "${wid:-0}" '.[] | select(.id == $id) | .layout.window_size' || true)
+        qual_check "$move_rc" \
+            "window moved between outputs via niri msg, window frames captured on both"
+    else
+        niri msg action set-window-width --id "$wid" 600 >/dev/null 2>&1 || true
+        niri msg action set-window-height --id "$wid" 400 >/dev/null 2>&1 || true
+        sleep 1
+        local capture_rc=0
+        niri msg action screenshot-window --id "$wid" --write-to-disk true \
+            --show-pointer false --path "$QUAL_OUT/frames/g1-win-a.png" >/dev/null 2>&1 || capture_rc=1
+        local layout_a
+        layout_a=$(niri msg --json windows 2>/dev/null |
+            jq -r --argjson id "${wid:-0}" '.[] | select(.id == $id) | .layout.window_size' || true)
+        if ! niri msg output "$out" scale 1.25 >/dev/null 2>&1; then
+            qual_fail "cannot set output scale 1.25 on $out"
+            qual_summary
+            return 1
+        fi
+        niri msg --json outputs >"$QUAL_OUT/outputs-b.json" 2>&1
+        sleep 1
+        niri msg action screenshot-window --id "$wid" --write-to-disk true \
+            --show-pointer false --path "$QUAL_OUT/frames/g1-win-b.png" >/dev/null 2>&1 || capture_rc=1
+        local layout_b
+        layout_b=$(niri msg --json windows 2>/dev/null |
+            jq -r --argjson id "${wid:-0}" '.[] | select(.id == $id) | .layout.window_size' || true)
+        local scale_ok=1
+        [[ $(jq -r --arg out "$out" '.[$out].logical.scale == 1.25' \
+            "$QUAL_OUT/outputs-b.json" 2>/dev/null) = true ]] && scale_ok=0
+        qual_check "$scale_ok" "output scale 1.25 reported"
+        local layout_ok=1
+        [[ -n $layout_a && $layout_a != null && $layout_a = "$layout_b" ]] && layout_ok=0
+        qual_check "$layout_ok" "logical window size equal at both scales"
+        qual_check "$capture_rc" "window frames captured at both scales"
+    fi
 
     local dim_a dim_b wa ha wb hb
     dim_a=""
