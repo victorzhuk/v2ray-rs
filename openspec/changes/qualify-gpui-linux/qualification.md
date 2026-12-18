@@ -449,6 +449,9 @@ the harness. They are fixed in later commits and are not latency-measured:
   one viewport, each gate records the digest of the binary it executes, G16 is
   unmeasured without a baseline or comparator, and the niri frame capture
   requires a fresh image.
+- Commit history: the shell fix commit `63ca5b1` also carries the harness
+  fixes and most evidence of this attempt, and the sway viewport fix
+  `71d897d` also carries the four record documents.
 
 The fixed build `c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898`
 passed the keyboard (G6) and screen reader (G7) scripts on Xvfb and sway in
