@@ -359,3 +359,110 @@ criteria fail on revision `331677e3ca`. Do not push the release switch,
 archive the qualification, run the release rehearsal, or tag `v0.23.0`.
 Resolve the hardware Xwayland latency under the 50 ms budget or obtain an
 explicit project-owner budget decision before continuing.
+
+## Full application requalification (2026-12-18)
+
+Attempt `89a9d78433a0-03368ddd2a45` measured the tree of revision
+`89a9d78433a0a8af8718b9cd1c11a9b82df108ba` plus the uncommitted work of this
+change. The measured sources are committed as `4e1573f300f6` (virtualized
+lists), `9a2dfb93c49f` (workload feeder and GTK `Ctrl+comma` shortcut) and
+`1e6583354f2a` (harness). The review fixes that follow are not part of the
+measured tree and have no latency measurement.
+
+Candidate binary SHA-256 `03368ddd2a452197751130384c3d8f80111158fa258c93c89322e818ab29e9f6`.
+GTK baselines are the keyed-label build `8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec`
+for G15 and the earlier keyed build `a485e2ed228077c2d1f748f8ef4af7f49accf9174bd977a5a4f0538a485cbc2b`
+for G16. Hardware is unchanged from the 2026-12-15 attempt. Evidence is under
+[trial/fullapp/evidence/89a9d78433a0-03368ddd2a45](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/):
+[records.tsv](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/records.tsv),
+[summary.json](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/summary.json), one
+gate log per gate, and the latency, performance, dependency and compiler
+results. Frames, build logs and `cargo-metadata.json` stay in scratch.
+
+| Gate | Verdict | Evidence |
+| --- | --- | --- |
+| G1-G5 | Pass | [G1](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G1.log.txt), [G2](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G2.log.txt), [G3](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G3.log.txt), [G4](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G4.log.txt), [G5](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G5.log.txt) |
+| G6-G12 | Pass on Xvfb, Xwayland, niri and sway | [G6](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G6.log.txt), [G7](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G7.log.txt), [G8](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G8.log.txt), [G9](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G9.log.txt), [G10](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G10.log.txt), [G11](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G11.log.txt), [G12](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G12.log.txt) |
+| G13, G14 | Pass | [G13](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G13.log.txt), [G14](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G14.log.txt) |
+| G15 | Soft leg fail, hard leg unmeasured | [G15-soft](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G15-soft.log.txt), [G15-hard](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G15-hard.log.txt), [latency/](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/latency/) |
+| G16 | Pass | [G16](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G16.log.txt), [perf/](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/perf/) |
+| G17 | Pass | [G17](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G17.log.txt), [deps/](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/deps/) |
+| G18 | Fail on the CI leg | [G18](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/G18.log.txt), [compiler/](trial/fullapp/evidence/89a9d78433a0-03368ddd2a45/compiler/) |
+
+### G15 latency detail
+
+The workload was the design workload: 200 log lines and 100 keyed probe updates
+per second. The harness clock starts when the injector returns. The upper bound
+starts before the injection and is computed offline from the retained
+per-action results. Values are the median of per-run p95.
+
+| Rung | Candidate, harness clock | Candidate, upper bound | GTK, harness clock | Lost candidate / GTK | Harness verdict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Xwayland, hardware, gating | 35.5 ms, 5 runs | 294 to 297 ms; 33 to 38 ms without the scroll step | 133.8 ms | 0 / 256 | Pass |
+| niri, hardware, gating | 56.7 to 61.7 ms, 3 of 5 runs | 117 to 126 ms | 212 to 233 ms | 0 / 97 to 103 | Unmeasured |
+| sway, software | 49.6 ms, 5 runs | 105 ms | 191.4 ms | 0 / 608 | Recorded, pass |
+| Xvfb, software | Not measured | Not measured | Not measured | Not measured | Fail: the noise control detected a step without input |
+
+Niri fails the 50 ms budget under the most favorable clock on all three
+measured runs, and two of five runs are missing. The Xwayland pass depends on
+the clock: the scroll injection takes 264 ms of tool time that the harness
+subtracts. This record claims no absolute pass on Xwayland. The candidate is
+2.4 to 3.9 times faster than GTK under both clocks on every measured rung, so
+the relative criterion holds.
+
+### G16, G17 and G18
+
+- **G16:** startup median 466 ms against 4493 ms. RSS after 60 s 243 MB against
+  1277 MB. Window-open idle 0.00% against 2.23%. Tray-only idle 0.00% against
+  0.00%. Binary 66.6 MB against 22.1 MB. G16 used the earlier keyed GTK build
+  `a485e2ed`; G15 used `8a8a2ba1`.
+- **G17:** 918 crates, 39 direct, 246 renamed edges, 99 duplicate groups, no
+  non-registry source. Audit exited 0. Two clean release builds started with
+  exit 0.
+- **G18:** check, test, clippy and musl builds passed on toolchain 1.100.0.
+  The CI leg has no run for the revision, so the gate fails.
+
+### Deviations
+
+- GTK ran at 198.4 to 199.6 log lines per second against 208.4 for the
+  candidate. The harness of this attempt accepted a lower GTK load floor.
+- The sway and Xvfb viewport checks of this attempt did not verify the window
+  size before capture.
+
+### Fixes after the measured tree
+
+The two reviews of this session produced findings on the shell, the feeder and
+the harness. They are fixed in later commits and are not latency-measured:
+
+- Shell: Tab and Shift+Tab reach the next control outside the mounted range,
+  focus survives reorder and deletion, the log pane follows the tail only while
+  the reader is at the tail, search covers the 500 newest matches, synthetic
+  lines skip the second history and row caches are reused.
+- Feeder: stats snapshots use one background writer, the bounded slot is
+  released after both consumers, only applied probes count, and the module is
+  gated on a UI feature.
+- Harness: the score uses the pre-injection clock with the injector duration
+  recorded separately, both builds must meet the 200 lines/s and 100 updates/s
+  floors, a rung is unmeasured below 200 scored actions or without a detector
+  for every required control, a zero-candidate summary fails, each invocation
+  writes its own files, a failed resize fails the setup, both builds must share
+  one viewport, each gate records the digest of the binary it executes, G16 is
+  unmeasured without a baseline or comparator, and the niri frame capture
+  requires a fresh image.
+
+The fixed build `c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898`
+passed the keyboard (G6) and screen reader (G7) scripts on Xvfb and sway in
+containers. One sway G15 rung with the corrected scorer measured the fixed
+build against GTK `8a8a2ba1` on the pre-injection clock: candidate 77.6 ms,
+GTK 262.8 ms, 5 runs each, zero lost candidate actions against 606 for GTK.
+These runs verify the fixes and do not enter the record. They are the first
+numbers free of the harness clock and they sit above the 50 ms budget on a
+software backend.
+
+### Disposition
+
+**FAIL (Hold).** Niri latency is above the 50 ms budget, the Xvfb rung failed,
+the niri rung is incomplete, and the CI leg of G18 has no run. Publication of
+the GPUI release stays blocked. Do not archive this change. The next
+requalification needs a new candidate and the corrected harness, which scores
+from the pre-injection clock.

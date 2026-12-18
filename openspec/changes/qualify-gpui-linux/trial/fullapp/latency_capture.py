@@ -136,6 +136,38 @@ def focus(backend, app_id, wid):
                        check=True, timeout=3)
 
 
+def sway_command(command):
+    try:
+        result = subprocess.run(["swaymsg", command], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise CaptureError(f"sway window resize failed: {err}") from err
+    if result.returncode != 0:
+        raise CaptureError(
+            f"sway window resize failed: {result.stderr.strip() or result.stdout.strip()}"
+        )
+    try:
+        replies = json.loads(result.stdout)
+    except ValueError as err:
+        raise CaptureError(f"sway window resize reply invalid: {err}") from err
+    if not isinstance(replies, list) or not replies or any(
+        not isinstance(reply, dict) or not reply.get("success") for reply in replies
+    ):
+        raise CaptureError(f"sway window resize rejected: {result.stdout.strip()}")
+
+
+def sway_pinned(backend, app_id, title):
+    """Report the rect once it holds the shared viewport for a settled window."""
+    target = (0, 0) + VIEWPORT
+    held = 0
+    for _ in range(12):
+        time.sleep(0.25)
+        match = window(backend, app_id, title)
+        held = held + 1 if match and tuple(match[0]) == target else 0
+        if held == 8:
+            return True
+    return False
+
+
 def niri_focused(wid, deadline):
     """Poll until the compositor reports the window focused or the deadline passes."""
     while time.monotonic() < deadline:
@@ -213,39 +245,35 @@ def wait_window(backend, app_id, title, build=None):
                 # Pin both builds to the shared viewport. The preferences dialog
                 # never exceeds its parent window, so its repaint stays inside
                 # the region instead of falling outside a top-left crop.
-                for command in (
-                    f"[con_id={wid}] floating enable",
-                    f"[con_id={wid}] resize set width {VIEWPORT[0]} px "
-                    f"height {VIEWPORT[1]} px",
-                ):
-                    try:
-                        result = subprocess.run(
-                            ["swaymsg", command],
-                            capture_output=True, text=True, timeout=3,
-                        )
-                    except (OSError, subprocess.TimeoutExpired) as err:
-                        raise CaptureError(f"sway window resize failed: {err}") from err
-                    if result.returncode != 0:
-                        raise CaptureError(
-                            f"sway window resize failed: {result.stderr.strip() or result.stdout.strip()}"
-                        )
-                    try:
-                        replies = json.loads(result.stdout)
-                    except ValueError as err:
-                        raise CaptureError(f"sway window resize reply invalid: {err}") from err
-                    if not isinstance(replies, list) or not replies or any(
-                        not isinstance(reply, dict) or not reply.get("success")
-                        for reply in replies
-                    ):
-                        raise CaptureError(f"sway window resize rejected: {result.stdout.strip()}")
+                # The default normal border adds its width and title bar to the
+                # container rect, so only a borderless container has a rect
+                # equal to the requested size.
+                for command in (f"[con_id={wid}] border none",
+                                f"[con_id={wid}] floating enable"):
+                    sway_command(command)
+                    # The float transition arranges on the next transaction,
+                    # and a resize sent before it is dropped.
+                    time.sleep(0.4)
+                for _ in range(4):
+                    sway_command(f"[con_id={wid}] resize set width {VIEWPORT[0]} px "
+                                 f"height {VIEWPORT[1]} px")
+                    # A window that outgrew the output keeps part of its area
+                    # outside it, where the capture region cannot follow.
+                    sway_command(f"[con_id={wid}] move absolute position 0 0")
+                    # GTK re-asserts its own client size within a second of a
+                    # resize, so the first right rect is not yet the final one.
+                    if sway_pinned(backend, app_id, title):
+                        break
             # Let compositor placement/opening animations settle before fixing the region.
             time.sleep(0.7)
             match = window(backend, app_id, title)
             if match:
-                if backend in ("xvfb", "sway") and tuple(match[0][2:]) != VIEWPORT:
+                if backend == "sway" and tuple(match[0]) != (0, 0) + VIEWPORT:
                     raise CaptureError(
-                        f"{backend} window viewport {match[0]} != {VIEWPORT}"
+                        f"sway window viewport {match[0]} != {(0, 0) + VIEWPORT}"
                     )
+                if backend == "xvfb" and tuple(match[0][2:]) != VIEWPORT:
+                    raise CaptureError(f"xvfb window viewport {match[0]} != {VIEWPORT}")
                 return match
         time.sleep(0.25)
     raise CaptureError(f"no visible window for {app_id} or {title}")

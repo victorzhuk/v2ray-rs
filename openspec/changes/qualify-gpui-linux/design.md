@@ -2,14 +2,18 @@
 
 ## Current decision
 
-**Hold publication.** The [full application attempt](qualification.md#final-qualification-2026-12-15) failed G15 on Xwayland.
-Native niri latency remains unmeasured. G16 and G18 did not run. Cargo already selects GPUI in the source tree.
-The shell and workflow changes are archived. Their completion does not establish qualification.
+**Hold publication.** The [full application requalification](qualification.md#full-application-requalification-2026-12-18)
+failed on revision `89a9d78` with candidate `03368ddd`. Niri latency is 56.7 to 61.7 ms on 3 of 5 runs
+against the 50 ms budget. The Xvfb rung failed and the Xwayland pass holds only on the harness clock.
+G16 and G17 pass. G18 has no CI run. G1 to G14 pass.
+Cargo already selects GPUI in the source tree. The shell and workflow changes are archived.
+Their completion does not establish qualification.
 
+The harness now scores from the pre-injection clock and enforces the workload floors on both builds.
+The shell and feeder review fixes have no latency measurement. Do not archive this change.
+The next requalification needs a new candidate and the corrected harness.
 Use fresh output for each revision and candidate digest. Never merge earlier gate rows into a new candidate summary.
 A partial run can diagnose a failure. Acceptance requires the complete matrix, including both G15 legs, on one candidate.
-Restore the specified keyed probe workload and compare against the faster GTK baseline. Retain the original budgets.
-The recorded 240 lines/s run omitted keyed probes and cannot establish a pass.
 
 ## Original trial context
 
