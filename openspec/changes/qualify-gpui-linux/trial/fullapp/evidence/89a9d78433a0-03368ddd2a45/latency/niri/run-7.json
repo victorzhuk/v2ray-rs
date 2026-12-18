@@ -1,0 +1,27 @@
+{
+  "backend": "niri",
+  "build": "candidate",
+  "region": [
+    4286,
+    48,
+    1280,
+    698
+  ],
+  "status": "unmeasured",
+  "reason": "log workload below 200 lines/s (195.6/s)",
+  "failed_phase": {
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 11.755593,
+      "p95_ms": 13.357672
+    },
+    "load_lines_per_s": 195.608921051655,
+    "probe_updates_per_s": 97.8044605258275,
+    "workload_log_lines": 11780,
+    "workload_probe_updates": 5890,
+    "baseline_saturated": false
+  }
+}

@@ -1,0 +1,16 @@
+gpui-kit v0.13.0
+├── gpui-kit feature "assets"
+│       ├── v2ray-rs-ui feature "default" (command-line)
+│       ├── v2ray-rs-ui feature "geodata-fetch"
+│       │   └── v2ray-rs-ui feature "default" (command-line)
+│       └── v2ray-rs-ui feature "gpui-ui"
+│           └── v2ray-rs-ui feature "default" (command-line)
+│   [dev-dependencies]
+├── gpui-kit feature "component"
+│   [dev-dependencies]
+├── gpui-kit feature "gpui-pre"
+│   [dev-dependencies]
+├── gpui-kit feature "test-support"
+│   [dev-dependencies]
+└── gpui-kit feature "x11"
+    [dev-dependencies]

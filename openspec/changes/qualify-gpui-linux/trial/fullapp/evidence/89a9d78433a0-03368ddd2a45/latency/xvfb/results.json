@@ -1,0 +1,34 @@
+{
+  "backend": "xvfb",
+  "status": "fail",
+  "candidate": {
+    "runs": 0,
+    "median_p95_ms": null,
+    "lost": 0,
+    "late": 0,
+    "tool_p95_ms": null,
+    "capture_interval": [],
+    "load_lines_per_s": [],
+    "probe_updates_per_s": [],
+    "baseline_saturated": []
+  },
+  "gtk": {
+    "runs": 0,
+    "median_p95_ms": null,
+    "lost": 0,
+    "late": 0,
+    "tool_p95_ms": null,
+    "capture_interval": [],
+    "load_lines_per_s": [],
+    "probe_updates_per_s": [],
+    "baseline_saturated": []
+  },
+  "compared_steps": [],
+  "candidate_only_steps": [],
+  "steps_excluded": {
+    "candidate": []
+  },
+  "selftest": {
+    "candidate": "fail"
+  }
+}

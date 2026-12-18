@@ -1,0 +1,92 @@
+{
+  "backend": "niri",
+  "status": "unmeasured",
+  "candidate": {
+    "runs": 3,
+    "median_p95_ms": 59.620535,
+    "lost": 0,
+    "late": 83,
+    "tool_p95_ms": 64.063422,
+    "capture_interval": [
+      {
+        "p50_ms": 11.74177,
+        "p95_ms": 13.187748
+      },
+      {
+        "p50_ms": 11.686675,
+        "p95_ms": 13.14891
+      },
+      {
+        "p50_ms": 11.975235,
+        "p95_ms": 13.605427
+      }
+    ],
+    "load_lines_per_s": [
+      208.18489805440942,
+      208.55847380749665,
+      208.5402463375829
+    ],
+    "probe_updates_per_s": [
+      104.09244902720471,
+      104.27923690374833,
+      104.27012316879144
+    ],
+    "baseline_saturated": [
+      false,
+      false,
+      false
+    ]
+  },
+  "gtk": {
+    "runs": 3,
+    "median_p95_ms": 230.294264,
+    "lost": 297,
+    "late": 116,
+    "tool_p95_ms": 64.022634,
+    "capture_interval": [
+      {
+        "p50_ms": 11.869409,
+        "p95_ms": 13.088352
+      },
+      {
+        "p50_ms": 11.852103,
+        "p95_ms": 13.148291
+      },
+      {
+        "p50_ms": 11.836379,
+        "p95_ms": 13.093763
+      }
+    ],
+    "load_lines_per_s": [
+      207.63560052750248,
+      208.13084558043855,
+      208.1878563989124
+    ],
+    "probe_updates_per_s": [
+      103.9506445379211,
+      104.26465461432306,
+      104.27657825691257
+    ],
+    "baseline_saturated": [
+      false,
+      false,
+      false
+    ]
+  },
+  "compared_steps": [
+    "prefs-open",
+    "toggle",
+    "cancel",
+    "retry-open",
+    "retry-close"
+  ],
+  "candidate_only_steps": [],
+  "steps_excluded": {
+    "candidate": [],
+    "gtk": []
+  },
+  "selftest": {
+    "candidate": "pass",
+    "gtk": "pass"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "backend": "xvfb",
+  "gating": false,
+  "absolute": null,
+  "zero_lost": null,
+  "relative": "unmeasured",
+  "gate": "fail",
+  "reason": "candidate selftest did not pass; see selftest-candidate.json"
+}

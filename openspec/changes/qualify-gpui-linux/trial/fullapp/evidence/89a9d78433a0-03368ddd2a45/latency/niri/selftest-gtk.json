@@ -1,0 +1,182 @@
+{
+  "backend": "niri",
+  "build": "gtk",
+  "region": [
+    4286,
+    48,
+    1280,
+    698
+  ],
+  "training": {
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 12.393688,
+      "p95_ms": 13.626137
+    },
+    "load_lines_per_s": 207.27365443373722,
+    "probe_updates_per_s": 103.63682721686861,
+    "workload_log_lines": 2120,
+    "workload_probe_updates": 1060,
+    "baseline_saturated": false
+  },
+  "step_calibration": {
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 11.926375,
+      "p95_ms": 13.103621
+    },
+    "load_lines_per_s": 210.3651866134099,
+    "probe_updates_per_s": 105.18259330670494,
+    "workload_log_lines": 1720,
+    "workload_probe_updates": 860,
+    "baseline_saturated": false
+  },
+  "mask_pixels": {
+    "prefs-open": 723098,
+    "toggle": 67974,
+    "cancel": 68339,
+    "retry-open": 15415,
+    "retry-close": 874644
+  },
+  "steps_excluded": [],
+  "replay": {
+    "stamps": 35,
+    "lost": 35
+  },
+  "noise": {
+    "stamps": 107,
+    "lost": 107,
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 12.734383,
+      "p95_ms": 14.889825
+    },
+    "load_lines_per_s": 207.75561039290992,
+    "probe_updates_per_s": 103.87780519645496,
+    "workload_log_lines": 6280,
+    "workload_probe_updates": 3140,
+    "baseline_saturated": false,
+    "detections": []
+  },
+  "sensitivity": {
+    "stamps": 5,
+    "measured": 5,
+    "lost": 0,
+    "late": 4,
+    "p50_ms": 179.206426,
+    "p95_ms": 1150.809133,
+    "tool_p50_ms": 32.165582,
+    "tool_p95_ms": 63.603547,
+    "results": [
+      {
+        "step": "prefs-open",
+        "latency_ms": 527.985241,
+        "tool_ms": 32.165582,
+        "lost": false
+      },
+      {
+        "step": "toggle",
+        "latency_ms": 179.206426,
+        "tool_ms": 63.603547,
+        "lost": false
+      },
+      {
+        "step": "cancel",
+        "latency_ms": 8.201494,
+        "tool_ms": 32.710008,
+        "lost": false
+      },
+      {
+        "step": "retry-open",
+        "latency_ms": 1150.809133,
+        "tool_ms": 31.522342,
+        "lost": false
+      },
+      {
+        "step": "retry-close",
+        "latency_ms": 140.042484,
+        "tool_ms": 31.518244,
+        "lost": false
+      }
+    ],
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 11.569539,
+      "p95_ms": 13.109052
+    },
+    "load_lines_per_s": 207.94966988757486,
+    "probe_updates_per_s": 103.97483494378743,
+    "workload_log_lines": 1700,
+    "workload_probe_updates": 850,
+    "baseline_saturated": false
+  },
+  "negative": {
+    "stamps": 5,
+    "measured": 0,
+    "lost": 5,
+    "late": 0,
+    "p50_ms": null,
+    "p95_ms": null,
+    "tool_p50_ms": 31.482687,
+    "tool_p95_ms": 63.636669,
+    "results": [
+      {
+        "step": "prefs-open",
+        "latency_ms": null,
+        "tool_ms": null,
+        "lost": true
+      },
+      {
+        "step": "toggle",
+        "latency_ms": null,
+        "tool_ms": 63.636669,
+        "lost": true
+      },
+      {
+        "step": "cancel",
+        "latency_ms": null,
+        "tool_ms": 15.512027,
+        "lost": true
+      },
+      {
+        "step": "retry-open",
+        "latency_ms": null,
+        "tool_ms": 31.482687,
+        "lost": true
+      },
+      {
+        "step": "retry-close",
+        "latency_ms": null,
+        "tool_ms": 31.589708,
+        "lost": true
+      }
+    ],
+    "shape": [
+      1280,
+      698
+    ],
+    "capture_interval": {
+      "p50_ms": 12.077698,
+      "p95_ms": 13.376441
+    },
+    "load_lines_per_s": 208.19401792068527,
+    "probe_updates_per_s": 104.09700896034263,
+    "workload_log_lines": 360,
+    "workload_probe_updates": 180,
+    "baseline_saturated": false,
+    "omitted_step": "prefs-open"
+  },
+  "status": "pass"
+}

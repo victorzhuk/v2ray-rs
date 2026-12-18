@@ -1,0 +1,10 @@
+{
+  "backend": "sway",
+  "gating": false,
+  "absolute": true,
+  "zero_lost": true,
+  "relative": "pass",
+  "budget": "pass",
+  "gate": "recorded",
+  "reason": null
+}

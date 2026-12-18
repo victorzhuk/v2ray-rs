@@ -1,0 +1,1326 @@
+{
+  "backend": "sway",
+  "build": "candidate",
+  "region": [
+    0,
+    22,
+    1280,
+    698
+  ],
+  "compared_steps": [
+    "prefs-open",
+    "toggle",
+    "cancel",
+    "retry-open",
+    "retry-close"
+  ],
+  "shape": [
+    1280,
+    698
+  ],
+  "capture_interval": {
+    "p50_ms": 16.19105,
+    "p95_ms": 17.01631
+  },
+  "load_lines_per_s": 208.18376513016898,
+  "probe_updates_per_s": 104.09188256508449,
+  "workload_log_lines": 12540,
+  "workload_probe_updates": 6270,
+  "baseline_saturated": false,
+  "stamps": 214,
+  "measured": 214,
+  "lost": 0,
+  "late": 5,
+  "p50_ms": 26.197623,
+  "p95_ms": 49.282031,
+  "tool_p50_ms": 55.293415,
+  "tool_p95_ms": 60.601055,
+  "results": [
+    {
+      "step": "prefs-open",
+      "latency_ms": 44.497173,
+      "tool_ms": 56.36394,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 11.495614,
+      "tool_ms": 60.28415,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 4.53623,
+      "tool_ms": 30.15777,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 45.09032,
+      "tool_ms": 57.229516,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 24.125517,
+      "tool_ms": 30.15268,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 35.712681,
+      "tool_ms": 55.290537,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 19.452932,
+      "tool_ms": 60.31094,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 25.560055,
+      "tool_ms": 30.159272,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 37.887081,
+      "tool_ms": 55.301586,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 2.659485,
+      "tool_ms": 30.166336,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 44.424367,
+      "tool_ms": 56.07442,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 13.131488,
+      "tool_ms": 60.267549,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 5.017628,
+      "tool_ms": 30.147721,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 46.467392,
+      "tool_ms": 58.048165,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 25.22562,
+      "tool_ms": 30.155284,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 37.28681,
+      "tool_ms": 55.30344,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 20.714788,
+      "tool_ms": 60.416567,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 28.420015,
+      "tool_ms": 30.153341,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 40.105754,
+      "tool_ms": 55.30872,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 5.763691,
+      "tool_ms": 30.158791,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 47.340642,
+      "tool_ms": 56.853334,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 14.472973,
+      "tool_ms": 60.865445,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 21.580554,
+      "tool_ms": 30.162668,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 49.298628,
+      "tool_ms": 55.295305,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 27.723454,
+      "tool_ms": 30.162669,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 40.546526,
+      "tool_ms": 55.264707,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 7.487079,
+      "tool_ms": 60.292145,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 31.026922,
+      "tool_ms": 32.478001,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.799222,
+      "tool_ms": 55.277752,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 20.704979,
+      "tool_ms": 30.158901,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 48.545792,
+      "tool_ms": 55.304802,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 16.593122,
+      "tool_ms": 60.310328,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 22.740199,
+      "tool_ms": 30.149423,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 35.423741,
+      "tool_ms": 55.296707,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 30.008861,
+      "tool_ms": 31.753218,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 41.876599,
+      "tool_ms": 55.289213,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 9.832609,
+      "tool_ms": 60.277386,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 2.456667,
+      "tool_ms": 30.161516,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 45.014789,
+      "tool_ms": 56.314757,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 22.899326,
+      "tool_ms": 30.13706,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 51.532879,
+      "tool_ms": 55.303068,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 15.319563,
+      "tool_ms": 63.248063,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 23.840323,
+      "tool_ms": 30.17489,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 36.372622,
+      "tool_ms": 55.292468,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 0.113693,
+      "tool_ms": 31.239528,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 42.794183,
+      "tool_ms": 55.274586,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 11.384056,
+      "tool_ms": 60.283787,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 3.722992,
+      "tool_ms": 30.192573,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 44.69431,
+      "tool_ms": 56.251138,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 23.81711,
+      "tool_ms": 30.150706,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 36.137573,
+      "tool_ms": 55.30944,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 18.867478,
+      "tool_ms": 61.097557,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 26.202083,
+      "tool_ms": 30.150846,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 37.621254,
+      "tool_ms": 55.273383,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 2.49579,
+      "tool_ms": 30.153981,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 44.689812,
+      "tool_ms": 56.219289,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 11.83088,
+      "tool_ms": 60.268459,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 4.885833,
+      "tool_ms": 30.154542,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 46.466249,
+      "tool_ms": 58.30845,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 25.396158,
+      "tool_ms": 30.157168,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 37.074804,
+      "tool_ms": 55.302587,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 20.141306,
+      "tool_ms": 60.358177,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 27.339847,
+      "tool_ms": 30.156947,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 39.726144,
+      "tool_ms": 55.737429,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 3.467935,
+      "tool_ms": 30.150365,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 45.570386,
+      "tool_ms": 57.299195,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 14.69112,
+      "tool_ms": 60.294387,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 22.336254,
+      "tool_ms": 30.154592,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 47.748011,
+      "tool_ms": 55.283049,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 26.822761,
+      "tool_ms": 30.147689,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 38.155571,
+      "tool_ms": 55.306504,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 5.887843,
+      "tool_ms": 60.313733,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 28.565365,
+      "tool_ms": 30.410571,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 40.330112,
+      "tool_ms": 55.306254,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 4.462392,
+      "tool_ms": 30.160613,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 46.59084,
+      "tool_ms": 58.566821,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 14.458055,
+      "tool_ms": 60.281893,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 21.02718,
+      "tool_ms": 30.157126,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 48.728592,
+      "tool_ms": 55.39556,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 27.855419,
+      "tool_ms": 30.155785,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 39.5316,
+      "tool_ms": 55.284122,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 6.643143,
+      "tool_ms": 60.25361,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 30.415829,
+      "tool_ms": 31.805053,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.067595,
+      "tool_ms": 55.291225,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 20.530533,
+      "tool_ms": 30.147579,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 47.981727,
+      "tool_ms": 55.378197,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 15.552729,
+      "tool_ms": 60.897863,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 22.504228,
+      "tool_ms": 30.152288,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 50.172497,
+      "tool_ms": 55.307094,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 28.915468,
+      "tool_ms": 30.503163,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 41.036459,
+      "tool_ms": 55.290433,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 7.969349,
+      "tool_ms": 60.29627,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 31.198531,
+      "tool_ms": 33.026874,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.989506,
+      "tool_ms": 55.282428,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 21.802027,
+      "tool_ms": 30.150394,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 49.551467,
+      "tool_ms": 55.275986,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 16.090734,
+      "tool_ms": 61.053413,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 23.036291,
+      "tool_ms": 30.149762,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 35.674768,
+      "tool_ms": 55.287737,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 0.091801,
+      "tool_ms": 30.349596,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 42.474404,
+      "tool_ms": 55.293609,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 10.194414,
+      "tool_ms": 60.281472,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 2.274477,
+      "tool_ms": 30.170852,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 44.095812,
+      "tool_ms": 55.732048,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 23.572281,
+      "tool_ms": 30.155763,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 35.974117,
+      "tool_ms": 55.307665,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 15.530346,
+      "tool_ms": 64.622046,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 25.933591,
+      "tool_ms": 30.165502,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 37.788564,
+      "tool_ms": 55.309327,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 2.68332,
+      "tool_ms": 30.182784,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 43.991927,
+      "tool_ms": 55.549096,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 12.036763,
+      "tool_ms": 60.269549,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 3.917705,
+      "tool_ms": 30.155994,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 44.926993,
+      "tool_ms": 56.589909,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 24.439952,
+      "tool_ms": 30.17498,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 37.478606,
+      "tool_ms": 55.286255,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 20.738831,
+      "tool_ms": 60.293153,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 27.006293,
+      "tool_ms": 30.159511,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 39.342456,
+      "tool_ms": 55.31077,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 4.446522,
+      "tool_ms": 30.158539,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 46.33436,
+      "tool_ms": 58.426407,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 13.864717,
+      "tool_ms": 60.294625,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 21.377022,
+      "tool_ms": 30.160472,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 48.521985,
+      "tool_ms": 55.331419,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 27.747277,
+      "tool_ms": 30.147087,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 40.254478,
+      "tool_ms": 55.296243,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 8.531499,
+      "tool_ms": 60.301929,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 0.307644,
+      "tool_ms": 30.643845,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.507645,
+      "tool_ms": 55.279391,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 21.870083,
+      "tool_ms": 30.155924,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 49.803507,
+      "tool_ms": 55.297735,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 17.591996,
+      "tool_ms": 60.598141,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 24.094948,
+      "tool_ms": 30.152898,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 35.804399,
+      "tool_ms": 55.313485,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 0.201647,
+      "tool_ms": 31.159367,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 42.4297,
+      "tool_ms": 55.295942,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 10.846391,
+      "tool_ms": 60.269348,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 3.220784,
+      "tool_ms": 30.166854,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 44.058451,
+      "tool_ms": 55.617071,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 23.615982,
+      "tool_ms": 30.157326,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 35.13511,
+      "tool_ms": 55.309917,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 18.430792,
+      "tool_ms": 62.349361,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 25.853621,
+      "tool_ms": 30.150203,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 38.030426,
+      "tool_ms": 55.302013,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 3.006033,
+      "tool_ms": 30.153238,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 44.555027,
+      "tool_ms": 56.097077,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 11.898275,
+      "tool_ms": 60.283314,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 5.144345,
+      "tool_ms": 30.156885,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 47.01502,
+      "tool_ms": 58.683075,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 26.197623,
+      "tool_ms": 30.157827,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 37.737478,
+      "tool_ms": 55.280492,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 6.210525,
+      "tool_ms": 60.279175,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 29.144876,
+      "tool_ms": 30.610312,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 39.778008,
+      "tool_ms": 55.320237,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 5.208114,
+      "tool_ms": 30.15407,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 46.643206,
+      "tool_ms": 58.482951,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 14.362275,
+      "tool_ms": 60.283834,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 21.093473,
+      "tool_ms": 30.157536,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 49.828933,
+      "tool_ms": 55.296802,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 28.482849,
+      "tool_ms": 30.193222,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 40.269315,
+      "tool_ms": 55.282075,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 8.260703,
+      "tool_ms": 60.289194,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 1.448745,
+      "tool_ms": 30.221275,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.938449,
+      "tool_ms": 55.302644,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 22.090154,
+      "tool_ms": 30.162185,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 50.236394,
+      "tool_ms": 55.319665,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 15.019151,
+      "tool_ms": 63.230806,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 24.999375,
+      "tool_ms": 30.153137,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 36.957492,
+      "tool_ms": 55.30651,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 1.739578,
+      "tool_ms": 30.172434,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 43.599373,
+      "tool_ms": 55.339713,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 11.437164,
+      "tool_ms": 60.285536,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 4.230117,
+      "tool_ms": 30.162415,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 45.818647,
+      "tool_ms": 57.573694,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 24.7234,
+      "tool_ms": 30.149631,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 36.151717,
+      "tool_ms": 55.293235,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 20.263994,
+      "tool_ms": 60.285326,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 27.622823,
+      "tool_ms": 30.153237,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 38.919645,
+      "tool_ms": 55.908264,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 3.990541,
+      "tool_ms": 30.147577,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 46.080104,
+      "tool_ms": 57.590114,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 13.980272,
+      "tool_ms": 60.25556,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 19.948445,
+      "tool_ms": 30.15426,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 48.123329,
+      "tool_ms": 55.301511,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 27.23022,
+      "tool_ms": 30.154971,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 38.160899,
+      "tool_ms": 55.359008,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 6.6576,
+      "tool_ms": 60.294153,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 28.872516,
+      "tool_ms": 30.575466,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 40.615261,
+      "tool_ms": 55.310909,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 5.549942,
+      "tool_ms": 30.160231,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 47.820994,
+      "tool_ms": 59.434366,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 15.324872,
+      "tool_ms": 60.601055,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 21.453345,
+      "tool_ms": 30.181891,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 49.665588,
+      "tool_ms": 55.354319,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 28.63878,
+      "tool_ms": 30.156775,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 39.3292,
+      "tool_ms": 55.342768,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 7.25177,
+      "tool_ms": 60.292459,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 0.220261,
+      "tool_ms": 30.273542,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.351452,
+      "tool_ms": 55.292954,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 21.005718,
+      "tool_ms": 30.157926,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 47.995159,
+      "tool_ms": 55.376992,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 15.572073,
+      "tool_ms": 61.270405,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 22.578656,
+      "tool_ms": 30.159379,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 50.685232,
+      "tool_ms": 55.317701,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 28.975288,
+      "tool_ms": 30.988798,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 40.512589,
+      "tool_ms": 55.293415,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 8.989724,
+      "tool_ms": 60.275757,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 0.120204,
+      "tool_ms": 30.86127,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 42.630804,
+      "tool_ms": 55.300879,
+      "lost": false
+    },
+    {
+      "step": "retry-close",
+      "latency_ms": 21.698812,
+      "tool_ms": 30.147236,
+      "lost": false
+    },
+    {
+      "step": "prefs-open",
+      "latency_ms": 49.282031,
+      "tool_ms": 55.3018,
+      "lost": false
+    },
+    {
+      "step": "toggle",
+      "latency_ms": 16.593911,
+      "tool_ms": 61.83057,
+      "lost": false
+    },
+    {
+      "step": "cancel",
+      "latency_ms": 22.855031,
+      "tool_ms": 30.154038,
+      "lost": false
+    },
+    {
+      "step": "retry-open",
+      "latency_ms": 50.631191,
+      "tool_ms": 55.290179,
+      "lost": false
+    }
+  ],
+  "compared_stamps": 214,
+  "status": "pass"
+}
