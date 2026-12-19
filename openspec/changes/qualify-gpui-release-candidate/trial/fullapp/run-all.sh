@@ -409,6 +409,12 @@ for entry in "${TABLE[@]}"; do
             timeout "$limit" bash -c 'qual_docker "$@"' _ "${args[@]}" >"$log" 2>&1 || rc=$?
         case $rc in 0) ;; 2) status=unmeasured ;; *) status=fail ;; esac
         reason=$spec
+        if [[ $id = G15 ]]; then
+            # latency_analyze.py summarize prints one G15-VERDICT JSON line per rung.
+            verdicts=$(grep '^G15-VERDICT ' "$log" | sed 's/^G15-VERDICT //' | tr '\n' ' ')
+            verdicts=${verdicts% }
+            [[ -z $verdicts ]] || reason+="; $verdicts"
+        fi
         ;;
     host)
         if [[ ! -f $spec ]]; then

@@ -29,6 +29,9 @@ NOMINAL_LOG_RATE = 200
 NOMINAL_PROBE_RATE = 100
 BASELINE_MIN_LOG_RATE = 100
 BASELINE_MIN_PROBE_RATE = 50
+# Owner decision C1: a CPU-bound GTK baseline below its feed floor is saturated.
+BASELINE_MIN_MAIN_CPU_PCT = 90
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 # Each frame costs one grim process, one screencopy copy and a PPM over a pipe,
 # so the capture interval grows with the frame's pixels. The X11 and sway legs
 # capture 1280x698. Crop every region to that budget, because a larger window
@@ -314,8 +317,19 @@ def capture_rect(rect):
     return x, y, min(w, CAPTURE_MAX[0]), min(h, CAPTURE_MAX[1])
 
 
+def main_thread_ticks(pid):
+    """CPU ticks of the main thread, or None when its stat line is unreadable."""
+    try:
+        with open(f"/proc/{pid}/task/{pid}/stat", "rb") as fh:
+            fields = fh.read().rsplit(b")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 @contextmanager
-def phase(backend, rect, duration, stats_path, build=None, workload_off=False):
+def phase(backend, rect, duration, stats_path, build=None, workload_off=False,
+          allow_saturated=False):
     """Supply one stream, including a baseline frame before the first stamp."""
     entered = time.monotonic_ns()
     ready = entered if workload_off else feeder_ready(stats_path)
@@ -327,6 +341,8 @@ def phase(backend, rect, duration, stats_path, build=None, workload_off=False):
         end = start + duration
         logs_0, probes_0 = (0, 0) if workload_off else read_workload_stats(stats_path)
         load_start = time.monotonic_ns()
+        pid = os.environ.get("QUAL_APP_PID")
+        ticks_0 = main_thread_ticks(pid) if pid else None
 
         def samples():
             previous = first_ts
@@ -347,25 +363,31 @@ def phase(backend, rect, duration, stats_path, build=None, workload_off=False):
         time.sleep(0.12)
         logs_1, probes_1 = (0, 0) if workload_off else read_workload_stats(stats_path)
         elapsed = (time.monotonic_ns() - load_start) / NS
+        ticks_1 = main_thread_ticks(pid) if pid else None
+        main_cpu = None if None in (ticks_0, ticks_1) else round(
+            100 * (ticks_1 - ticks_0) / CLK_TCK / elapsed, 2)
         log_rate = 0.0 if workload_off else (logs_1 - logs_0) / elapsed
         probe_rate = 0.0 if workload_off else (probes_1 - probes_0) / elapsed
         baseline = build == "gtk"
         min_log = BASELINE_MIN_LOG_RATE if baseline else NOMINAL_LOG_RATE
         min_probe = BASELINE_MIN_PROBE_RATE if baseline else NOMINAL_PROBE_RATE
-        saturated = baseline and (log_rate < NOMINAL_LOG_RATE or probe_rate < NOMINAL_PROBE_RATE)
+        below_floor = not workload_off and (log_rate < min_log or probe_rate < min_probe)
+        saturated = bool(baseline and below_floor and allow_saturated
+                         and main_cpu is not None and main_cpu >= BASELINE_MIN_MAIN_CPU_PCT)
         evidence.update({
             "capture_interval": stats(intervals),
             "load_lines_per_s": log_rate,
             "probe_updates_per_s": probe_rate,
             "log_floor_lines_per_s": min_log,
             "probe_floor_updates_per_s": min_probe,
+            "main_cpu_pct_mean": main_cpu,
             "baseline_saturated": saturated,
             "workload_log_lines": logs_1 - logs_0,
             "workload_probe_updates": probes_1 - probes_0,
         })
-    if not workload_off and log_rate < min_log:
+    if not saturated and not workload_off and log_rate < min_log:
         raise Unmeasured(f"log workload below {min_log} lines/s ({log_rate:.1f}/s)", evidence)
-    if not workload_off and probe_rate < min_probe:
+    if not saturated and not workload_off and probe_rate < min_probe:
         raise Unmeasured(f"keyed probe workload below {min_probe} updates/s ({probe_rate:.1f}/s)", evidence)
     if not intervals or evidence["capture_interval"]["p95_ms"] > 40:
         raise Unmeasured("capture too slow", evidence)
@@ -470,8 +492,9 @@ def replay(raw, timestamps, size):
 
 
 def driven(backend, rect, access, duration, period, cmds, masks, once=False, omit=None,
-           build=None, crops=None, workload_off=False):
-    with phase(backend, rect, duration, access, build, workload_off) as (start, samples, evidence):
+           build=None, crops=None, workload_off=False, allow_saturated=False):
+    with phase(backend, rect, duration, access, build, workload_off,
+               allow_saturated=allow_saturated) as (start, samples, evidence):
         plan = action_plan(cmds)
         with inputs(start, duration, period, plan, once, omit, backend in X11) as (stamps, lock):
             detect(samples, stamps, masks, lock, crops=crops)
@@ -645,6 +668,7 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
     report = {"backend": backend, "build": build}
     if workload_off:
         report["workload"] = "off"
+    status = "pass"
     try:
         rect, wid = wait_window(backend, app_id, title, build)
         prime(backend)
@@ -693,8 +717,9 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
             run = output.stem.removeprefix("run-")
             verify_window(f"run {run}")
             stamps, evidence = driven(backend, rect, stats_path, 60 * NS, PERIOD, cmds, masks,
-                                      build=build, crops=crops)
+                                      build=build, crops=crops, allow_saturated=True)
             report.update({"compared_steps": steps, **evidence})
+            status = "saturated" if evidence["baseline_saturated"] else "pass"
             if evidence["shape"] != shape:
                 raise Unmeasured("capture dimensions do not match calibration")
             compared = [s for s in stamps if s.step in masks]
@@ -714,7 +739,10 @@ def collect(mode, backend, build, app_id, title, dir_path, out, stats_file):
             report["failed_phase"] = err.evidence
         return 2
     else:
-        report.update(status="pass")
+        report.update(status=status)
+        if status == "saturated":
+            print("SATURATED: baseline feed below its floors with a CPU-bound main thread; "
+                  "reference only", file=sys.stderr)
         return 0
     finally:
         dump(output, report)
@@ -735,6 +763,7 @@ def build_results(runs):
         "capture_interval": [r["capture_interval"] for r in runs],
         "load_lines_per_s": [r["load_lines_per_s"] for r in runs],
         "probe_updates_per_s": [r["probe_updates_per_s"] for r in runs],
+        "main_cpu_pct_mean": [r["main_cpu_pct_mean"] for r in runs],
     }
 
 
@@ -744,6 +773,7 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
     selftest_mode = invocation == "selftest"
     status = ("pass", "fail", "unmeasured", "unsupported")[rc]
     runs = {"candidate": [], "gtk": []}
+    saturated = {"candidate": [], "gtk": []}
     controls = {}
     for build in runs:
         path = out / f"selftest-{build}.json"
@@ -755,13 +785,18 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
             run = json.loads(path.read_text())
             if run["status"] == "pass":
                 runs[run["build"]].append(run)
+            elif run["status"] == "saturated":
+                saturated[run["build"]].append(run)
     candidate, gtk = (build_results(runs[build]) for build in runs)
     gating = backend in ("xwayland", "niri")
+    baseline_saturated = bool(saturated["gtk"])
     verdict = {"backend": backend, "gating": gating, "clock": "injector_excluded",
-               "absolute": None, "zero_lost": None, "relative": "unmeasured"}
+               "absolute": None, "zero_lost": None, "relative": "unmeasured",
+               "baseline_saturated": baseline_saturated,
+               "baseline_main_cpu_pct_mean": None}
     if rc == 0 and runs["candidate"]:
         cand = candidate["median_post_p95_ms"]
-        baseline = gtk["median_post_p95_ms"]
+        baseline = None if baseline_saturated else gtk["median_post_p95_ms"]
         absolute = cand is not None and cand <= 50
         zero_lost = candidate["lost"] == 0
         if cand is None or baseline is None:
@@ -772,14 +807,18 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
         if gating and budget == "fail":
             rc, status = 1, "fail"
         elif gating and any(
-            len(batch) != 5 or controls.get(build, {}).get("status") != "pass"
+            len(runs[build]) + len(saturated[build]) != 5
+            or controls.get(build, {}).get("status") != "pass"
             or any(run["p95_ms"] is None for run in batch)
             for build, batch in runs.items()
         ):
             rc, status = 2, "unmeasured"
             budget = relative = "unmeasured"
-            reason = "Hardware comparison requires passing controls and five measured runs per build"
+            reason = "Hardware comparison requires passing controls and five measured runs per build (baseline runs may be saturated)"
+        cpu = [r["main_cpu_pct_mean"] for r in saturated["gtk"]
+               if r.get("main_cpu_pct_mean") is not None]
         verdict.update(absolute=absolute, zero_lost=zero_lost, relative=relative, budget=budget,
+                       baseline_main_cpu_pct_mean=median(cpu) if cpu else None,
                        pre_injection_median_p95_ms={"candidate": candidate["median_p95_ms"],
                                                      "gtk": gtk["median_p95_ms"]})
     if rc == 0 and not runs["candidate"]:
@@ -788,9 +827,11 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
         else:
             rc, status = 1, "fail"
             reason = reason or "no candidate measurement runs"
-    compared = runs["candidate"][0]["compared_steps"] if all(runs.values()) else []
+    batches = {build: runs[build] + saturated[build] for build in runs}
+    compared = batches["candidate"][0]["compared_steps"] if all(batches.values()) else []
     dump(out / "results.json", {
         "backend": backend, "status": status, "candidate": candidate, "gtk": gtk,
+        "gtk_saturated": build_results(saturated["gtk"]),
         "compared_steps": compared, "candidate_only_steps": (
             runs["candidate"][0]["compared_steps"] if runs["candidate"] and not compared else []),
         "steps_excluded": {b: r.get("steps_excluded", []) for b, r in controls.items()},
@@ -798,6 +839,12 @@ def summarize(backend, dir_path, rc, reason, invocation="measure"):
     })
     gate = status if gating or rc or status == "selftest_pass" else "recorded"
     dump(out / "verdict.json", {**verdict, "gate": gate, "reason": reason or None})
+    print("G15-VERDICT " + json.dumps({
+        "backend": backend, "absolute": verdict["absolute"], "zero_lost": verdict["zero_lost"],
+        "relative": verdict["relative"], "budget": verdict.get("budget"),
+        "baseline_saturated": verdict["baseline_saturated"],
+        "baseline_main_cpu_pct_mean": verdict["baseline_main_cpu_pct_mean"],
+        "gate": gate}, separators=(",", ":")))
     return rc
 
 

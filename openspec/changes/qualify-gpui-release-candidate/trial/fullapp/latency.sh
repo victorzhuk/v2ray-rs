@@ -154,6 +154,8 @@ run_phase() {
         export V2RAY_RS_QUAL_WORKLOAD=1
     fi
     V2RAY_RS_QUAL_STATS=$stats_file qual_start_app
+    # Owner decision C1: latency_analyze.py samples the main thread through this pid.
+    export QUAL_APP_PID
     python3 "$QUAL_LIB_DIR/latency_analyze.py" "$phase" "$backend" "$build" \
         "$QUAL_APP_ID" "$QUAL_APP_TITLE" "$session" "$QUAL_OUT/$label.json" "$stats_file" \
         2> >(tee -a "$QUAL_HARNESS_LOG" >&2) || rc=$?
