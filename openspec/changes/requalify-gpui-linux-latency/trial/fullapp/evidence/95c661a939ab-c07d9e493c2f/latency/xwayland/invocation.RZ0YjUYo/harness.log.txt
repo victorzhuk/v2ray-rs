@@ -1,0 +1,13 @@
+20:04:11 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+20:05:41 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+20:07:14 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+20:08:16 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+20:09:22 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+20:10:25 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+20:11:31 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+20:12:33 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+20:13:38 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+20:14:41 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+20:15:46 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+20:16:48 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+20:17:55 [DONE] Measurements and controls: /work/out/attempts/95c661a939ab-c07d9e493c2f/latency/xwayland/invocation.RZ0YjUYo

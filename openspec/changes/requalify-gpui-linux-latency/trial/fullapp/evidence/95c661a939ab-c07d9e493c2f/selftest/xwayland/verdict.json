@@ -1,0 +1,10 @@
+{
+  "backend": "xwayland",
+  "gating": true,
+  "clock": "injector_excluded",
+  "absolute": null,
+  "zero_lost": null,
+  "relative": "unmeasured",
+  "gate": "selftest_pass",
+  "reason": null
+}

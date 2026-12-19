@@ -1,0 +1,3 @@
+20:01:41 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898
+UNMEASURED: log workload below 200 lines/s (199.6/s)
+20:02:49 [DONE] candidate selftest did not pass; see selftest-candidate.json

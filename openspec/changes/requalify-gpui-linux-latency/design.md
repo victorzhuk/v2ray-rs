@@ -2,9 +2,8 @@
 
 ## Current decision
 
-Measure first. The archived attempt shows which action is slow, not why. Three unscored
-runs on niri name the layer. The fix follows the layer. Acceptance needs the complete
-matrix, including both G15 legs, on one candidate digest.
+No application change. The harness measures on nested servers inside a container. The
+verdict is in `qualification.md`.
 
 ## Goals / Non-Goals
 

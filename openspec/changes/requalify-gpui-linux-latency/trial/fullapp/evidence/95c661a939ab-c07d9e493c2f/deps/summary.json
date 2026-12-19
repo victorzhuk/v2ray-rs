@@ -1,0 +1,26 @@
+{
+  "gate": "G17",
+  "item": "dependency control set (q1.4)",
+  "generated": "2026-12-18T21:17:37+00:00",
+  "digests": {
+    "run1": "4eea623e5c68f9f72bf8a81f85d74f741ee7a0e459b42e0437da9be27eccb57b",
+    "run2": "6af58d4f05218ffd37fa889e8bf1994343179df161a4e15c912bc1be59fb301c"
+  },
+  "start_rcs": {
+    "run1": "0",
+    "run2": "0"
+  },
+  "audit": {
+    "measured": true
+  },
+  "stats": {
+    "crates": 918,
+    "direct": 39,
+    "registry": 909,
+    "workspace_members": 9,
+    "renamed_edges": 246,
+    "duplicate_version_groups": 99,
+    "missing_license": 9,
+    "non_registry_source": 0
+  }
+}

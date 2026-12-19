@@ -1,0 +1,5 @@
+xvfb: G11-xvfb/harness.log (rc=0)
+xwayland: G11-xwayland/harness.log (rc=0)
+niri: G11-niri/harness.log (rc=0)
+sway: G11-sway/harness.log (rc=0)
+backends: xvfb=pass xwayland=pass niri=pass sway=pass

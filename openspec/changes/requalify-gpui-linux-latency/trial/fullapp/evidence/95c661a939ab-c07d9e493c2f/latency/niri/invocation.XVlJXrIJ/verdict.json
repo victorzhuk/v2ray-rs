@@ -1,0 +1,10 @@
+{
+  "backend": "niri",
+  "gating": true,
+  "clock": "injector_excluded",
+  "absolute": null,
+  "zero_lost": null,
+  "relative": "unmeasured",
+  "gate": "unmeasured",
+  "reason": "candidate selftest did not pass; see selftest-candidate.json"
+}

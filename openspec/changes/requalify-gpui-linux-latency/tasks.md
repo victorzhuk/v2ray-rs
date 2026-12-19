@@ -21,18 +21,18 @@ hardware backend. Times assume the candidate and GTK binaries already build.
 - [x] 2.5 Harness: Xvfb expand detector per task 1.5. (20 min) Done in commit `fa60219`.
 - [x] 2.6 App: apply the branch that task 1.6 selects. Record the functions changed. (60 min) One change was built and measured: one notify per frame for workload ticks in `live.rs`. No measured effect (76.0 ms against 75.9 ms). Withdrawn. The application source is unchanged.
 - [x] 2.7 Build the candidate. Record the SHA-256 and the build time. Candidate `c07d9e49` measured. The withdrawn change built as `090656f3` in 1 min 40 s.
-- [ ] 2.8 Harness selftests on niri, Xwayland, sway and Xvfb. Fix detector or injector faults before any scored run. (10 min) niri, sway and Xvfb pass inside the container. Xwayland needs a hardware rung and is not run.
+- [x] 2.8 Harness selftests on niri, Xwayland, sway and Xvfb. Fix detector or injector faults before any scored run. (10 min) niri, sway and Xvfb pass inside the container. Xwayland passes on both builds after the expand click fix in commit `95c661a939`.
 
 ## 3. Verify
 
-- [ ] 3.1 Static checks: `cargo fmt --check --all`; `cargo test --locked -p v2ray-rs-ui --lib -- --test-threads=2` with and without `--no-default-features`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `bash -n` on each changed script; `python3 -m py_compile` on the two Python files. (20 min) Done for the harness: `bash -n` and `py_compile` pass. The Rust tree is unchanged from `17be0bf`; the Rust checks are not rerun.
-- [ ] 3.2 G15 hard leg: niri and Xwayland, 5 scored runs per build. Require median p95 <= 50 ms, >= 20% faster than GTK, zero lost actions. (30 min) niri on the software renderer of the nested compositor: 5 runs per build, candidate 75.9 ms, 0 lost, GTK 249.6 ms. The budget fails, the relative criterion passes. A hardware rung needs the GPU render node inside the container. Xwayland is not run.
-- [ ] 3.3 G15 soft leg: Xvfb and sway, recorded. Require a measured Xvfb rung. (30 min) Selftests pass on both. No scored run yet.
-- [ ] 3.4 G1 to G14, G16 and G17 on the candidate. (about 90 min) Not run.
-- [ ] 3.5 Push. Require a green CI run for the revision. Then G18 in a clean checkout. (about 35 min) Not run.
+- [ ] 3.1 Static checks: `cargo fmt --check --all`; `cargo test --locked -p v2ray-rs-ui --lib -- --test-threads=2` with and without `--no-default-features`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `bash -n` on each changed script; `python3 -m py_compile` on the two Python files. (20 min) Done for the harness and `cargo fmt --check --all`. The Rust tree is unchanged from `17be0bf`; the Rust checks run in CI.
+- [ ] 3.2 G15 hard leg: niri and Xwayland, 5 scored runs per build. Require median p95 <= 50 ms, >= 20% faster than GTK, zero lost actions. (30 min) Xwayland passes: 33.3 to 35.5 ms on the injector-excluded clock in three invocations. niri is unmeasured: the candidate is at 45.0 and 45.9 ms with zero lost actions, and GTK stays under its 100 lines per second floor in all three invocations. Two replacements used.
+- [x] 3.3 G15 soft leg: Xvfb and sway, recorded. Require a measured Xvfb rung. (30 min) Xvfb 30.0 ms and sway 16.2 ms on the injector-excluded clock, zero lost actions. Recorded.
+- [x] 3.4 G1 to G14, G16 and G17 on the candidate. (about 90 min) All pass inside the container on revision `95c661a939ab`.
+- [ ] 3.5 Push. Require a green CI run for the revision. Then G18 in a clean checkout. (about 35 min) G18 ran on the unpushed revision: check, test, clippy and musl pass, the CI status lookup fails. Recorded as a fail.
 
 ## 4. Record
 
-- [ ] 4.1 Add the requalification section to `qualification.md`: revision, digests, both clocks, per-rung table with per-step p50 and p95, workload rates, injector duration, limitations and disposition. (20 min) Diagnosis, measurements and selftests are in commit `ea01f987`. The disposition is open.
-- [ ] 4.2 Check tasks with result notes. Update Current decision in `design.md`. Update the note of release task 2.2 in `switch-linux-releases-to-gpui/tasks.md`. (10 min) Result notes are in this file. The two other documents are not updated.
-- [ ] 4.3 `openspec validate requalify-gpui-linux-latency --type change --strict --no-interactive`. Check every relative link in the new section. Commit `docs(qualify): record the latency requalification`. (10 min) Validation passes. The final commit waits for the disposition.
+- [x] 4.1 Add the requalification section to `qualification.md`: revision, digests, both clocks, per-rung table with per-step p50 and p95, workload rates, injector duration, limitations and disposition. (20 min) Done: final matrix, G15 detail, other gates, deviations and disposition.
+- [x] 4.2 Check tasks with result notes. Update Current decision in `design.md`. Update the note of release task 2.2 in `switch-linux-releases-to-gpui/tasks.md`. (10 min) Done.
+- [ ] 4.3 `openspec validate requalify-gpui-linux-latency --type change --strict --no-interactive`. Check every relative link in the new section. Commit `docs(qualify): record the latency requalification`. (10 min) Validation passes. The signature key is unlocked. Commit 3e86f17979 holds the gate filter fix. This record commit and the push follow.

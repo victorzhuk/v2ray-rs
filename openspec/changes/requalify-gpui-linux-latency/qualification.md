@@ -93,6 +93,83 @@ The nested niri rung supports the relative criterion only. The 50 ms budget need
 hardware-accelerated rung, which needs the GPU render node inside the container. Until
 that rung exists, the absolute budget is unverified.
 
+#### Final matrix
+
+Every gate ran inside the container, on nested niri, nested sway, Xwayland-satellite or
+Xvfb. No gate used the live desktop session. The only device passed to a container is
+`/dev/dri/renderD128`. Revision `95c661a939ab`, candidate digest `c07d9e49`, GTK digest
+`8a8a2ba1`. `summary.json` reports `certified: false`.
+
+#### G15 latency detail
+
+Source: `results.json` and `verdict.json` of each invocation under
+[`evidence/95c661a939ab-c07d9e493c2f/latency`](trial/fullapp/evidence/95c661a939ab-c07d9e493c2f/latency).
+Latencies are the median of the per-run p95 in ms. The injector-excluded figure is a lower
+bound of the application latency. The pre-injection figure is the upper bound.
+
+| Rung | Invocation | Candidate excluded p95 | Candidate pre-injection p95 | Injector p95 | Candidate lost | GTK excluded p95 | GTK lost | Verdict |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Xvfb | `invocation.E8LtRHMN` | 30.0 | 34.1 | 4.3 | 0 | 172.9 | 257 | recorded |
+| sway | `invocation.W4BuUCD4` | 16.2 | 50.1 | 56.5 | 0 | 143.9 | 299 | recorded |
+| Xwayland | `invocation.knsfqhaC` | 33.6 | 36.9 | 3.8 | 0 | 171.8 | 238 | pass |
+| Xwayland | `invocation.RZ0YjUYo` | 33.3 | 36.7 | 3.7 | 0 | 191.9 | 252 | pass |
+| Xwayland | `invocation.HD1tRMjh` | 35.5 | 38.8 | 4.1 | 0 | 189.9 | 261 | pass |
+| niri | `invocation.XVlJXrIJ` | none | none | none | none | none | none | unmeasured: candidate selftest below 200 lines per second |
+| niri | `invocation.mH4oNHvb` | 45.0 | 77.8 | 56.1 | 0 | 219.2, 4 runs | 411 | unmeasured: GTK at 89.0 lines per second |
+| niri | `invocation.P0HBBnw7` | 45.9 | 78.0 | 56.1 | 0 | 185.4, 1 run | 138 | unmeasured: GTK at 76.7 to 83.3 lines per second |
+
+Xwayland is within the 50 ms budget in all three invocations. On niri the candidate is
+within the budget in both measured invocations, with zero lost actions. The niri rung has
+no verdict: the GTK build does not reach its 100 lines per second feeder floor on the
+hardware rung, so the relative criterion cannot be scored.
+
+#### Other gates
+
+Source: [`records.tsv`](trial/fullapp/evidence/95c661a939ab-c07d9e493c2f/records.tsv).
+
+| Gate | Status | Reason |
+| --- | --- | --- |
+| G1 | pass | display-gates.sh G1 (gpu=1) |
+| G2 | pass | display-gates.sh G2 (gpu=1) |
+| G3 | pass | display-gates.sh G3 (gpu=0) |
+| G4 | pass | display-gates.sh G4 (gpu=0) |
+| G5 | pass | display-gates.sh G5 (gpu=0) |
+| G6 | pass | xvfb, xwayland, niri, sway pass |
+| G7 | pass | xvfb, xwayland, niri, sway pass |
+| G8 | pass | xvfb, xwayland, niri, sway pass |
+| G9 | pass | xvfb, xwayland, niri, sway pass |
+| G10 | pass | xvfb, xwayland, niri, sway pass |
+| G11 | pass | xvfb, xwayland, niri, sway pass |
+| G12 | pass | xvfb, xwayland, niri, sway pass |
+| G13 | pass | lifecycle.sh suspend |
+| G14 | pass | lifecycle.sh sigterm |
+| G15 soft | pass | latency.sh soft |
+| G15 hard | unmeasured | latency.sh hard: niri rung, see the table above |
+| G16 | pass | perf.sh |
+| G17 | pass | deps.sh |
+| G18 | fail | compiler.sh: check, test, clippy and musl binaries pass on 1.100.0. The CI status lookup fails for revision `95c661a939ab`, which is not pushed. |
+
+#### Deviations
+
+- Replacements: the hard leg ran three times. `invocation.mH4oNHvb` and
+  `invocation.P0HBBnw7` are the two allowed replacements of the niri rung. The Xwayland
+  rung ran again in each replacement (`invocation.RZ0YjUYo`, `invocation.HD1tRMjh`).
+- Ported gates: the nine gates that used the live session now run on nested servers in
+  the container. G1 switches the scale of one nested output instead of moving the window
+  between two host outputs.
+- Harness fixes during the port: `lib.sh` skips a stale socket entry
+  (`7b8de694c5`); the expand click hits the chevron and Xvfb frames no longer hold the
+  pointer (`95c661a939`); the gate filter keeps the leg suffix lowercase.
+- Capture: nested niri is captured from the outer sway (`44df228a56`).
+- GTK feeder floors decide the rung verdict: 100 lines per second on the hard rung
+  leaves niri unmeasured. `baseline_saturated` is null in every verdict.
+- GPU: hardware rungs use `/dev/dri/renderD128` only.
+- The trace and injector runs of tasks 1.2 and 1.4 ran on the live session and are
+  diagnostic only.
+- `run-all.sh` ran from the repo copy, because it reads the revision with git.
+- Commit `1c4e11df12` holds the analyzer clock, the design record and part of the
+  harness change that `7f1503e366` completes.
+
 #### Harness selftests on isolated displays
 
 One selftest per rung inside the container, after the harness changes in commit `fa60219`.
@@ -113,4 +190,5 @@ each rung. They are not a scored measurement of sway or Xvfb.
 
 ### Disposition
 
-Pending. Publication of the GPUI release stays blocked until this change passes.
+**FAIL (Hold).** G15-hard=unmeasured, G18=fail. Publication of the GPUI release stays
+blocked.

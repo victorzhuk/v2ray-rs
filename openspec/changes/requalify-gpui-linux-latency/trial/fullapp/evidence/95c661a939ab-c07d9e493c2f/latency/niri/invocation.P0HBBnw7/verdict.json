@@ -1,0 +1,15 @@
+{
+  "backend": "niri",
+  "gating": true,
+  "clock": "injector_excluded",
+  "absolute": true,
+  "zero_lost": true,
+  "relative": "unmeasured",
+  "budget": "unmeasured",
+  "pre_injection_median_p95_ms": {
+    "candidate": 77.976032,
+    "gtk": 240.697664
+  },
+  "gate": "unmeasured",
+  "reason": "Hardware comparison requires passing controls and five measured runs per build"
+}
