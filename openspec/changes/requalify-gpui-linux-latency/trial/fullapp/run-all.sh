@@ -26,6 +26,8 @@ fi
 
 GATE_FILTER=${1:-${GATE:-all}}
 GATE_FILTER=${GATE_FILTER^^}
+GATE_FILTER=${GATE_FILTER/-SOFT/-soft}
+GATE_FILTER=${GATE_FILTER/-HARD/-hard}
 if [[ $GATE_FILTER != ALL && ! $GATE_FILTER =~ ^G([1-9]|1[0-8])(-(soft|hard))?(,G([1-9]|1[0-8])(-(soft|hard))?)*$ ]]; then
     echo "Expected ALL or a comma-separated list of gates G1 through G18" >&2
     exit 1
