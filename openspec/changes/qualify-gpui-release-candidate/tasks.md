@@ -2,6 +2,7 @@
 
 Ordered: diagnose, gate, qualify, record. Scored runs are capped at 5 per build on each
 hardware backend. Times assume the candidate and GTK binaries already build.
+Complete tasks 5.1 and 5.2 and declare the task 5.3 criterion before task 3.1.
 
 ## 1. Diagnose the GTK feed drain
 
@@ -28,3 +29,9 @@ hardware backend. Times assume the candidate and GTK binaries already build.
 - [ ] 4.1 Write `docs/qualification/v0.23.0.json` and complete `qualification.md` with the diagnosis link, revision, digests, CI run id, final matrix, G15 detail, other gates, deviations and disposition. (30 min)
 - [ ] 4.2 Check the switch and retain tasks with result notes and record deviations. (20 min)
 - [ ] 4.3 `openspec validate qualify-gpui-release-candidate --type change --strict --no-interactive`. Commit the record and push. (15 min)
+
+## 5. Apply owner decision C1
+
+- [ ] 5.1 Apply the saturated baseline rule in the latency harness. Keep the candidate budgets unchanged.
+- [ ] 5.2 Declare the rule and predeclare the 90 % main-thread CPU threshold in the spec and design.
+- [ ] 5.3 Record `baseline_saturated: true` for niri in the `G15-hard` leg of the final matrix. Require mean main-thread CPU of at least 90 % and gate `pass`.

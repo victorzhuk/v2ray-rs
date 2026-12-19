@@ -5,8 +5,9 @@
 Promotion is on hold. The
 [requalification](../archive/2026-12-19-requalify-gpui-linux-latency/qualification.md)
 passed every gate except G15-hard on nested niri. The candidate is within the latency budget
-and the GTK keyed baseline drains below its feed floor, so the rung is unmeasured. The
-diagnosis runs first. The verdict is in `qualification.md`.
+and the GTK keyed baseline drained below its feed floor, so that attempt left the rung
+unmeasured. The diagnosis selected branch C. The owner chose C1 on 2026-12-19. The rule
+below applies to the final matrix. Promotion stays on hold until that matrix certifies.
 
 ## Goals / Non-Goals
 
@@ -46,9 +47,27 @@ capture off or with 8 CPUs. Mixed when none alone explains the drain.
   A. Fix that consumer in `crates/ui/src/logs.rs` or `crates/ui/src/subscriptions/mod.rs`,
   keep line order and the 10,000-line cap, rebuild the keyed baseline and rerun the nested
   niri GTK row.
-- **C (intrinsic)**: otherwise. Stop and present the evidence to the owner with two options:
-  C1 adds a rule that absolute criteria decide when the GTK baseline is saturated, C2 keeps
-  the hold. Recommend C1. Do not change the spec before the owner answers.
+- **C (intrinsic)**: otherwise. The diagnosis selected C and found no harness or application
+  fix. The owner chose C1 on 2026-12-19 instead of C2, which would have kept the hold without
+  changing the scoring rule. C1 is the owner's scoring decision, not a harness fix.
+
+### Saturated baseline
+
+Declare the CPU threshold before the scored run: a mean of at least 90 % of one CPU over
+the measure window. Read the GTK main-thread CPU time from `/proc/<pid>/task/<pid>/stat`.
+If GTK drains fewer than 100 log lines/s or 50 probe updates/s and meets that threshold,
+record the run as `saturated`. If the feed is below either floor and CPU is below 90 %,
+the run stays `unmeasured`. Capture and reference validity checks do not change.
+
+Keep five runs per build on each hardware backend. Every baseline run must be `pass` or
+`saturated`. If any baseline run is saturated, retain its latency for reference only and
+exclude it from the matched comparison. Set `relative` to `unmeasured` for the rung.
+The latency verdict then uses only the unchanged absolute candidate criteria:
+
+- Median injector-excluded p95 of at most 50 ms.
+- Zero lost actions.
+- At least 200 log lines/s and 100 probe updates/s.
+- Capture interval p95 of at most 40 ms.
 
 ### Publication gate
 
@@ -69,8 +88,12 @@ approved replacement is recorded as a deviation.
 
 ## Risks / Trade-offs
 
-- The diagnosis finds no harness or application fix (branch C). Promotion stays blocked
-  until the owner chooses C1 or C2. The publication gate still lands and is rehearsed.
+- The keyed GTK probes measured 93.7 to 95.03 % mean main-thread CPU. That leaves 3.7
+  percentage points between the lowest probe mean and the threshold.
+- In a mixed batch, the measured GTK subset cannot fail the gate on relative latency.
+  The record still lists that subset.
+- There is no standalone scored rerun. C1 evidence comes from the `G15-hard` leg of the
+  final matrix.
 - The CI build is not reproducible. The tag run then publishes the artifact of the recorded
   run. The gate compares the candidate digest with the staged executable.
 - A gate fails in the final matrix. The result is recorded as it is and the release stays

@@ -13,7 +13,9 @@ publication gate.
 
 - Diagnose the GTK feed drain on nested niri with unscored probe runs. Classify the cause and
   select one branch: a harness lever, a GTK source fix or a stop.
-- Apply the selected branch, then take the candidate from CI at one revision.
+- Apply owner decision C1: when the GTK baseline is saturated, judge input latency on the
+  absolute candidate budgets alone and record the saturation.
+- Take the candidate from CI at one revision after applying C1.
 - Add a qualification report checker and a release workflow job that rejects a missing,
   failed, partial or mismatched report before publication.
 - Repeat G1 through G18 on the CI-built candidate with 5 scored runs per build on each
@@ -31,15 +33,17 @@ None.
 ### Modified Capabilities
 
 - `linux-renderer-compatibility`: a certified matrix record names the tested revision, the
-  candidate SHA-256, every gate status and the CI run that built the candidate.
+  candidate SHA-256, every gate status and the CI run that built the candidate. A saturated
+  baseline contributes reference latency only. The record names the saturation, and the
+  verdict uses the absolute candidate budgets alone.
 
 ## Impact
 
-- Code: none by default. A GTK source fix changes one consumer path only when the diagnosis
-  selects it.
+- Code: no application changes. The diagnosis selected branch C.
 - Harness: `trial/fullapp/` in this change, copied from the archived change
   `2026-12-19-requalify-gpui-linux-latency`, adds `QUAL_CPUS`, `QUAL_BUILDS` and `QUAL_RUNS`
-  diagnostic knobs. No scored-run default changes. The archive is not edited.
+  diagnostic knobs. C1 changes scored-run verdicts when the GTK baseline is saturated.
+  The archive is not edited.
 - Release: `scripts/check-qualification.py`, `scripts/test-qualification.sh`, `Makefile`,
   `.github/workflows/release.yml` and `docs/RELEASE.md`. No new dependencies.
 - Publication of the GPUI release stays blocked until this change passes.

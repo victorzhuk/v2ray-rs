@@ -15,6 +15,9 @@ passed G1 to G14, G15-soft, G16 and G17. G15-hard is unmeasured: the candidate i
 drains 76.7 to 100 lines per second on nested niri, below its 100 lines per second floor.
 `summary.json` reports `certified: false` with `filter` `G18`.
 
+The owner chose C1. The predeclared saturation threshold is a mean GTK main-thread CPU
+share of at least 90 % of one CPU over the measure window, declared before the scored run.
+
 ### Diagnosis
 
 [Findings](trial/gtk-drain/findings.md), 2026-12-19, unscored. Class: cost-bound. Branch: C.
@@ -31,9 +34,7 @@ capture, 138.0 and 69.0 with capture, 95.4 and 47.7 under `QUAL_CPUS=8`. The can
 stays at 19 % CPU and 208.3 lines/s under the same taps.
 
 No lever qualifies for branch A and no consumer file owns the bound, so the rule selects
-branch C. The plan stops before the final revision. Promotion stays on hold until the
-owner decides between a new rule (absolute criteria decide when the GTK baseline is
-saturated) and keeping the hold.
+branch C. The owner chose C1 on 2026-12-19. The harness applies the rule before the final revision.
 
 ### Release candidate qualification
 
