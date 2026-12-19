@@ -147,7 +147,7 @@ Source: [`records.tsv`](trial/fullapp/evidence/95c661a939ab-c07d9e493c2f/records
 | G15 hard | unmeasured | latency.sh hard: niri rung, see the table above |
 | G16 | pass | perf.sh |
 | G17 | pass | deps.sh |
-| G18 | fail | compiler.sh: check, test, clippy and musl binaries pass on 1.100.0. The CI status lookup fails for revision `95c661a939ab`, which is not pushed. |
+| G18 | pass | compiler.sh: check, test, clippy and musl binaries pass on 1.100.0. CI run `50447627174` passes on `ef024e29b5` after the push. |
 
 #### Deviations
 
@@ -169,6 +169,8 @@ Source: [`records.tsv`](trial/fullapp/evidence/95c661a939ab-c07d9e493c2f/records
 - `run-all.sh` ran from the repo copy, because it reads the revision with git.
 - Commit `1c4e11df12` holds the analyzer clock, the design record and part of the
   harness change that `7f1503e366` completes.
+- CI ran on `ef024e29b5`, not on the matrix revision. The difference is files under
+  `openspec/` only; `compiler/ci-status.json` holds the run result.
 
 #### Harness selftests on isolated displays
 
@@ -190,5 +192,4 @@ each rung. They are not a scored measurement of sway or Xvfb.
 
 ### Disposition
 
-**FAIL (Hold).** G15-hard=unmeasured, G18=fail. Publication of the GPUI release stays
-blocked.
+**FAIL (Hold).** G15-hard=unmeasured. Publication of the GPUI release stays blocked.

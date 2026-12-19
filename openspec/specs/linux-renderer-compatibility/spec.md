@@ -38,3 +38,11 @@ A decision to adopt a renderer SHALL include matched baseline and candidate meas
 #### Scenario: A measured improvement breaks a mandatory workflow
 - **WHEN** scrolling improves but keyboard access, screen reader actions, tray recovery or clean exit fails
 - **THEN** the candidate SHALL NOT qualify until that failure is fixed and retested
+
+#### Scenario: The latency clock starts after injection
+- **WHEN** input latency is scored
+- **THEN** the clock SHALL start before the injector delivers the input, the injector duration SHALL be recorded per action, and each scored action SHALL be one input event
+
+#### Scenario: The workload feed is not running for the whole window
+- **WHEN** a run starts before the workload feed advances or the feed falls below the declared rate on either build
+- **THEN** the run SHALL be unmeasured and SHALL NOT count toward the repetition budget
