@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -13,9 +14,11 @@ EXPECTED_LOGS = tuple(
     + ["G15-soft.log", "G15-hard.log", "G16.log", "G17.log", "G18.log"]
 )
 GATE_COUNT = 19
+REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def reject(kind, detail):
+    detail = detail.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     print(f"qualification report {kind}: {detail}", file=sys.stderr)
     sys.exit(1)
 
@@ -93,8 +96,11 @@ def main():
     if bad_gates:
         reject("failed", ", ".join(bad_gates))
 
-    logs = [gate.get("log") if isinstance(gate, dict) else None for gate in gates]
     filter_value = report.get("filter")
+    for gate in gates:
+        if not isinstance(gate, dict) or not isinstance(gate.get("log"), str):
+            reject("partial", f"filter={filter_value} gates={len(gates)}")
+    logs = [gate["log"] for gate in gates]
     if (
         filter_value != "ALL"
         or len(gates) != GATE_COUNT
@@ -106,10 +112,20 @@ def main():
     revision = report.get("revision")
     candidate = report.get("candidate")
     candidate_sha = candidate.get("sha256") if isinstance(candidate, dict) else None
-    if not isinstance(revision, str) or not revision:
-        reject("mismatched", "revision missing from report")
+    if not isinstance(revision, str) or not REVISION_RE.match(revision):
+        reject(
+            "mismatched",
+            f"revision or candidate digest {revision!r} is not a full commit id",
+        )
     if not isinstance(candidate_sha, str) or not candidate_sha:
         reject("mismatched", "candidate digest missing from report")
+    for gate in gates:
+        gate_revision = gate.get("revision")
+        if not isinstance(gate_revision, str) or not REVISION_RE.match(gate_revision):
+            reject(
+                "mismatched",
+                f"revision or candidate digest {gate_revision!r} is not a full commit id for {gate_label(gate)}",
+            )
     short = revision[:12]
 
     ancestor = git(args.repo, "merge-base", "--is-ancestor", revision, "HEAD")

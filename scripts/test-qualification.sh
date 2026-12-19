@@ -125,7 +125,8 @@ tree_b=$(printf '040000 tree %s\tdocs\n040000 tree %s\topenspec\n040000 tree %s\
 commit_b=$(git -C "$git_repo" commit-tree "$tree_b" -p "$commit_a" -m "B")
 
 src_tree_c=$(printf '100644 blob %s\tmain.rs\n' "$main_c" | git -C "$git_repo" mktree)
-tree_c=$(printf '040000 tree %s\tsrc\n' "$src_tree_c" | git -C "$git_repo" mktree)
+tree_c=$(printf '040000 tree %s\tdocs\n040000 tree %s\topenspec\n040000 tree %s\tsrc\n' \
+    "$docs_tree" "$openspec_tree" "$src_tree_c" | git -C "$git_repo" mktree)
 commit_c=$(git -C "$git_repo" commit-tree "$tree_c" -p "$commit_b" -m "C")
 
 set_head() { git -C "$git_repo" update-ref refs/heads/main "$1"; }
