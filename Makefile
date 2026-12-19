@@ -125,7 +125,8 @@ fmt-fix:
 # =============================================================================
 
 .PHONY: test test-core test-ui test-tray test-process test-subscription \
-        test-netctl test-run test-tun-session test-antidpi test-installers test-watch
+        test-netctl test-run test-tun-session test-antidpi test-installers \
+        test-qualification test-watch
 
 test:
 	@printf "$(BLUE)Running all tests...$(RESET)\n"
@@ -172,6 +173,10 @@ test-installers:
 	scripts/test-installers.sh
 	scripts/test-arch-hook.sh
 	scripts/test-arch-hook-namespace.sh
+
+test-qualification:
+	@printf "$(BLUE)Testing release qualification gate...$(RESET)\n"
+	scripts/test-qualification.sh
 
 test-watch:
 	@printf "$(YELLOW)Running tests in watch mode (requires cargo-watch)...$(RESET)\n"

@@ -53,9 +53,18 @@ functions.
    a review date.
 
 Tag pushes and manual dispatch run the same build and verification jobs.
-Publication needs `quality`, `tarball`, `tarball-smoke`, `appimage`,
-`appimage-smoke`, and `arch-packages` to pass on the tagged revision.
-A dispatch on a branch does not publish.
+Publication needs `quality`, `qualification`, `tarball`, `tarball-smoke`,
+`appimage`, `appimage-smoke`, and `arch-packages` to pass on the tagged
+revision. A dispatch on a branch does not publish.
+
+The `qualification` job reads `docs/qualification/v<version>.json`, the
+harness report for the release-candidate matrix, and binds it to the staged
+executable: the report revision must be an ancestor of the checked-out
+revision with an identical tree outside `docs/qualification` and `openspec`,
+all 19 gates must pass with filter `ALL`, and the executable's SHA-256 must
+equal the reported candidate digest. A branch dispatch without a report for
+its version fails this job, and because publication needs it, `release` and
+`aur` are skipped.
 
 The `tarball` job's `Metadata` step checks both Arch `pkgver` fields against
 the workspace version. For tag runs it also checks the tag against that
