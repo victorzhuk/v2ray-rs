@@ -17,7 +17,23 @@ drains 76.7 to 100 lines per second on nested niri, below its 100 lines per seco
 
 ### Diagnosis
 
-Pending. The unscored probe matrix, the class and the branch decision are recorded here.
+[Findings](trial/gtk-drain/findings.md), 2026-12-19, unscored. Class: cost-bound. Branch: C.
+
+With idle input the GTK keyed baseline `8a8a2ba1` drains the full feed (208.3 lines/s,
+104.2 updates/s) on every rung: no capture, harness capture, `QUAL_CPUS=8`, outer output
+at 120 Hz and 144 Hz, the four `GSK_RENDERER` values, capture at 20 fps. Main thread CPU
+stays at 16 to 36 %. Frame callbacks run at 43/s against 104 feeder ticks/s, so GTK is
+not paced by them.
+
+Keyed input alone collapses the drain. The measure-phase plan (4.2 taps/s) puts the GTK
+main thread at 94 to 95 % CPU and the drain at 89.7 lines/s and 44.8 updates/s without
+capture, 138.0 and 69.0 with capture, 95.4 and 47.7 under `QUAL_CPUS=8`. The candidate
+stays at 19 % CPU and 208.3 lines/s under the same taps.
+
+No lever qualifies for branch A and no consumer file owns the bound, so the rule selects
+branch C. The plan stops before the final revision. Promotion stays on hold until the
+owner decides between a new rule (absolute criteria decide when the GTK baseline is
+saturated) and keeping the hold.
 
 ### Release candidate qualification
 

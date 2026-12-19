@@ -1,0 +1,10 @@
+== D5-inject-capture gtk 15:21:54
+exit=0 D5-inject-capture gtk
+{"status":"measured","reason":"workload counters sampled at both instants","r":138.04,"p":69.003,"main":93.7,"inj":{"taps":294,"per_s":4.185,"first_tap_s":0.37,"plan_taps":252,"setup_taps":42,"span_s":70.255,"period_ms":280.0,"steps":{"prefs-open":42,"focus-next":42,"activate":42,"cancel":42,"retry-open":42,"retry-close":42},"ready":true,"fifo":"/work/run/gtk-drain/D5-inject-capture/wlinject.fifo","errors":[]}}
+== D5-inject gtk 15:23:17
+exit=0 D5-inject gtk
+{"status":"measured","reason":"workload counters sampled at both instants","r":89.712,"p":44.806,"main":95.03,"inj":{"taps":294,"per_s":4.185,"first_tap_s":0.423,"plan_taps":252,"setup_taps":42,"span_s":70.255,"period_ms":280.0,"steps":{"prefs-open":42,"focus-next":42,"activate":42,"cancel":42,"retry-open":42,"retry-close":42},"ready":true,"fifo":"/work/run/gtk-drain/D5-inject/wlinject.fifo","errors":[]}}
+== D5-inject-capture candidate 15:24:36
+exit=0 D5-inject-capture candidate
+{"status":"measured","reason":"workload counters sampled at both instants","r":208.334,"p":104.167,"main":19.06,"inj":{"taps":290,"per_s":4.195,"first_tap_s":0.713,"plan_taps":248,"setup_taps":42,"span_s":69.135,"period_ms":280.0,"steps":{"prefs-open":42,"focus-next":42,"activate":41,"cancel":41,"retry-open":41,"retry-close":41},"ready":true,"fifo":"/work/run/gtk-drain/D5-inject-capture/wlinject.fifo","errors":[]}}
+ALL-DONE

@@ -1,0 +1,212 @@
+{
+  "config": "D0-niri",
+  "rung": "niri",
+  "build": "candidate",
+  "binary": "/work/bin/candidate/v2ray-rs",
+  "binary_sha256": "c07d9e493c2fdf3893ae41958ac733037a5ba346aa66cec4e26a2510c9fda898",
+  "app_id": "com.github.v2ray-rs.dev",
+  "conditions": {
+    "capture": "0",
+    "capture_fps": "0",
+    "sway_renderer": "",
+    "sway_mode": "",
+    "gsk_renderer": "",
+    "wayland_debug": "0",
+    "gdk_debug": "auto",
+    "sampler": "1",
+    "maps": "1",
+    "gpu_node": "1",
+    "cpu_max": "400000 100000",
+    "nested": "1",
+    "host_wayland_socket": "0",
+    "outer_sway_config": "/dev/null"
+  },
+  "outer_outputs": [
+    {
+      "name": "HEADLESS-1",
+      "width": 1280,
+      "height": 720,
+      "refresh_mhz": 0
+    }
+  ],
+  "workload": {
+    "reference": "first advance of the workload stats file",
+    "t1_s": 10,
+    "t2_s": 70,
+    "sample_t1": {
+      "log_lines": 2120,
+      "probe_updates": 1060,
+      "elapsed_s": 10.167882,
+      "log_lines_per_s": 208.5,
+      "probe_updates_per_s": 104.25
+    },
+    "sample_t2": {
+      "log_lines": 14640,
+      "probe_updates": 7320,
+      "elapsed_s": 70.263684,
+      "log_lines_per_s": 208.358,
+      "probe_updates_per_s": 104.179
+    },
+    "log_lines_t1": 2120,
+    "log_lines_t2": 14640,
+    "probe_updates_t1": 1060,
+    "probe_updates_t2": 7320,
+    "window_s": 60.096,
+    "log_lines_per_s": 208.334,
+    "probe_updates_per_s": 104.167
+  },
+  "frame_callbacks": null,
+  "sampler": {
+    "pid": 129,
+    "interval_s": 1.0,
+    "samples": 70,
+    "exited": false,
+    "summary": {
+      "main_tid": 129,
+      "main_cpu_pct_mean": 24.77,
+      "main_cpu_pct_max": 27.99,
+      "process_cpu_pct_mean": 25.16,
+      "process_cpu_pct_max": 28.99,
+      "main_running_fraction": 0.243,
+      "threads_seen": 39,
+      "top_threads": [
+        {
+          "tid": 129,
+          "name": "v2ray-rs",
+          "cpu_pct_mean": 24.77
+        },
+        {
+          "tid": 134,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.26
+        },
+        {
+          "tid": 250,
+          "name": "qual-workload-s",
+          "cpu_pct_mean": 0.13
+        },
+        {
+          "tid": 132,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 133,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 135,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 136,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 137,
+          "name": "workspace-write",
+          "cpu_pct_mean": 0.0
+        }
+      ]
+    }
+  },
+  "capture": null,
+  "maps": {
+    "libraries": [
+      "(deleted)",
+      "/dev/dri/renderD128",
+      "/etc/ld.so.cache",
+      "/usr/lib/gconv/gconv-modules.cache",
+      "/usr/lib/ld-linux-x86-64.so.2",
+      "/usr/lib/libEGL.so.1.1.0",
+      "/usr/lib/libEGL_mesa.so.0.0.0",
+      "/usr/lib/libGLdispatch.so.0.0.0",
+      "/usr/lib/libLLVM.so.23.1",
+      "/usr/lib/libSPIRV-Tools.so",
+      "/usr/lib/libVkLayer_MESA_device_select.so",
+      "/usr/lib/libX11-xcb.so.1.0.0",
+      "/usr/lib/libX11.so.6.4.0",
+      "/usr/lib/libXau.so.6.0.0",
+      "/usr/lib/libXdmcp.so.6.0.0",
+      "/usr/lib/libc.so.6",
+      "/usr/lib/libdisplay-info.so.0.3.0",
+      "/usr/lib/libdrm.so.2.134.0",
+      "/usr/lib/libdrm_amdgpu.so.1.134.0",
+      "/usr/lib/libdrm_intel.so.1.134.0",
+      "/usr/lib/libedit.so.0.0.78",
+      "/usr/lib/libelf-0.197.so",
+      "/usr/lib/libexpat.so.1.14.0",
+      "/usr/lib/libffi.so.8.5.3",
+      "/usr/lib/libgallium-26.3.1-arch1.3.so",
+      "/usr/lib/libgbm.so.1.0.0",
+      "/usr/lib/libgcc_s.so.1",
+      "/usr/lib/libicudata.so.78.3",
+      "/usr/lib/libicuuc.so.78.3",
+      "/usr/lib/libm.so.6",
+      "/usr/lib/libncursesw.so.6.6",
+      "/usr/lib/libpciaccess.so.0.11.1",
+      "/usr/lib/libsensors.so.5.0.0",
+      "/usr/lib/libstdc++.so.6.0.36",
+      "/usr/lib/libudev.so.1.7.15",
+      "/usr/lib/libvulkan.so.1.4.363",
+      "/usr/lib/libvulkan_radeon.so",
+      "/usr/lib/libwayland-client.so.0.26.0",
+      "/usr/lib/libxcb-dri3.so.0.1.0",
+      "/usr/lib/libxcb-keysyms.so.1.0.0",
+      "/usr/lib/libxcb-present.so.0.0.0",
+      "/usr/lib/libxcb-randr.so.0.1.0",
+      "/usr/lib/libxcb-shm.so.0.0.0",
+      "/usr/lib/libxcb-sync.so.1.0.0",
+      "/usr/lib/libxcb-xfixes.so.0.0.0",
+      "/usr/lib/libxcb-xkb.so.1.0.0",
+      "/usr/lib/libxcb.so.1.1.0",
+      "/usr/lib/libxkbcommon-x11.so.0.13.3",
+      "/usr/lib/libxkbcommon.so.0.13.3",
+      "/usr/lib/libxml2.so.16.1.4",
+      "/usr/lib/libxshmfence.so.1.0.0",
+      "/usr/lib/libz.so.1.4",
+      "/usr/lib/libzstd.so.1.6.0",
+      "/usr/lib/locale/en_US.utf8/LC_MESSAGES/SYS_LC_MESSAGES",
+      "/usr/share/fonts/Adwaita/AdwaitaSans-Italic.ttf",
+      "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+      "/usr/share/fonts/gnu-free/FreeSans.otf",
+      "/work/bin/candidate/v2ray-rs",
+      "/work/locale/en_US/LC_MESSAGES/v2ray-rs.mo",
+      "/work/run/gtk-drain/D0-niri/D0-niri-candidate/home/cache/mesa_shader_cache/index",
+      "/work/run/gtk-drain/D0-niri/D0-niri-candidate/home/cache/radv_builtin_shaders/index",
+      "0",
+      "[heap]",
+      "[stack]",
+      "[vdso]",
+      "[vsyscall]",
+      "[vvar]",
+      "[vvar_vclock]"
+    ],
+    "gtk": false,
+    "adwaita": false,
+    "mesa": [
+      "/dev/dri/renderD128",
+      "/usr/lib/libEGL.so.1.1.0",
+      "/usr/lib/libEGL_mesa.so.0.0.0",
+      "/usr/lib/libGLdispatch.so.0.0.0",
+      "/usr/lib/libgallium-26.3.1-arch1.3.so",
+      "/usr/lib/libgbm.so.1.0.0",
+      "/usr/lib/libvulkan.so.1.4.363",
+      "/usr/lib/libvulkan_radeon.so"
+    ]
+  },
+  "gdk_renderer_lines": [],
+  "app": {
+    "pid": "129",
+    "alive_at_t1": "1",
+    "alive_at_t2": "1"
+  },
+  "status": "measured",
+  "reason": "workload counters sampled at both instants",
+  "probe_exit": 0,
+  "started_utc": "2026-12-19T11:52:55Z",
+  "reference_utc": "2026-12-19T11:52:56Z"
+}

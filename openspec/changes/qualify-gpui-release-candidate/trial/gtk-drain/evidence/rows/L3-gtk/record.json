@@ -1,0 +1,133 @@
+{
+  "config": "L3",
+  "rung": "niri",
+  "build": "gtk",
+  "binary": "/work/bin/gtk-keyed/v2ray-rs",
+  "binary_sha256": "8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec",
+  "app_id": "com.github.v2ray-rs.dev",
+  "conditions": {
+    "capture": "0",
+    "capture_fps": "0",
+    "sway_renderer": "pixman",
+    "sway_mode": "",
+    "gsk_renderer": "",
+    "wayland_debug": "0",
+    "gdk_debug": "auto",
+    "sampler": "1",
+    "maps": "1",
+    "gpu_node": "1",
+    "cpu_max": "400000 100000",
+    "nested": "1",
+    "host_wayland_socket": "0",
+    "outer_sway_config": "/dev/null"
+  },
+  "outer_outputs": [
+    {
+      "name": "HEADLESS-1",
+      "width": 1280,
+      "height": 720,
+      "refresh_mhz": 0
+    }
+  ],
+  "workload": {
+    "reference": "first advance of the workload stats file",
+    "t1_s": 10,
+    "t2_s": 70,
+    "sample_t1": {
+      "log_lines": 378,
+      "probe_updates": 190,
+      "elapsed_s": 6.174038,
+      "log_lines_per_s": 61.224,
+      "probe_updates_per_s": 30.774
+    },
+    "sample_t2": {
+      "log_lines": 378,
+      "probe_updates": 190,
+      "elapsed_s": 6.174038,
+      "log_lines_per_s": 61.224,
+      "probe_updates_per_s": 30.774
+    },
+    "log_lines_t1": 378,
+    "log_lines_t2": 378,
+    "probe_updates_t1": 190,
+    "probe_updates_t2": 190
+  },
+  "frame_callbacks": null,
+  "sampler": {
+    "pid": 164,
+    "interval_s": 1.0,
+    "samples": 6,
+    "exited": true,
+    "summary": {
+      "main_tid": 164,
+      "main_cpu_pct_mean": 92.79,
+      "main_cpu_pct_max": 98.96,
+      "process_cpu_pct_mean": 92.79,
+      "process_cpu_pct_max": 98.96,
+      "main_running_fraction": 0.833,
+      "threads_seen": 19,
+      "top_threads": [
+        {
+          "tid": 164,
+          "name": "v2ray-rs",
+          "cpu_pct_mean": 92.79
+        },
+        {
+          "tid": 167,
+          "name": "pool-spawner",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 168,
+          "name": "gmain",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 169,
+          "name": "gdbus",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 170,
+          "name": "workspace-write",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 171,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 172,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        },
+        {
+          "tid": 173,
+          "name": "tokio-rt-worker",
+          "cpu_pct_mean": 0.0
+        }
+      ]
+    }
+  },
+  "capture": null,
+  "maps": {
+    "libraries": [],
+    "gtk": false,
+    "adwaita": false,
+    "mesa": []
+  },
+  "gdk_renderer_lines": [
+    "Unrecognized value \"renderer\". Try GDK_DEBUG=help"
+  ],
+  "app": {
+    "pid": "164",
+    "alive_at_t1": "0",
+    "alive_at_t2": "0"
+  },
+  "status": "measured",
+  "reason": "workload sampled; the app exited before the second sample",
+  "probe_exit": 0,
+  "started_utc": "2026-12-19T12:14:08Z",
+  "reference_utc": "2026-12-19T12:14:11Z"
+}

@@ -1,0 +1,52 @@
+== D0-niri gtk 14:54:45
+exit=0 D0-niri gtk
+{"status":"measured","r":208.335,"p":104.167,"cb":null,"main":18.17,"refresh":null}
+== D0-xvfb gtk 14:56:02
+exit=0 D0-xvfb gtk
+{"status":"measured","r":208.331,"p":104.165,"cb":null,"main":17.65,"refresh":null}
+== D0-sway-pixman gtk 14:57:19
+exit=0 D0-sway-pixman gtk
+{"status":"measured","r":208.336,"p":104.168,"cb":null,"main":22.7,"refresh":null}
+== D0-sway-gpu gtk 14:58:35
+exit=0 D0-sway-gpu gtk
+{"status":"measured","r":208.335,"p":104.167,"cb":null,"main":18.81,"refresh":null}
+== D0-xwayland gtk 14:59:52
+exit=0 D0-xwayland gtk
+{"status":"measured","r":208.333,"p":104.167,"cb":null,"main":17.52,"refresh":null}
+== D1 gtk 15:01:09
+exit=0 D1 gtk
+{"status":"measured","r":208.332,"p":104.166,"cb":null,"main":24.21,"refresh":null}
+== D1-cpus8 gtk 15:02:30
+exit=0 D1-cpus8 gtk
+{"status":"measured","r":208.331,"p":104.166,"cb":null,"main":23.21,"refresh":null}
+== D2-niri gtk 15:03:52
+exit=0 D2-niri gtk
+{"status":"measured","r":208.339,"p":104.17,"cb":42.767,"main":18.13,"refresh":null}
+== D2-sway gtk 15:05:09
+exit=0 D2-sway gtk
+{"status":"measured","r":208.335,"p":104.168,"cb":43.5,"main":19.41,"refresh":null}
+== L1-120 gtk 15:06:26
+exit=0 L1-120 gtk
+{"status":"measured","r":208.335,"p":104.167,"cb":null,"main":29.26,"refresh":null}
+== L1-144 gtk 15:07:42
+exit=0 L1-144 gtk
+{"status":"measured","r":208.333,"p":104.167,"cb":null,"main":31.64,"refresh":null}
+== L2-cairo gtk 15:09:00
+exit=0 L2-cairo gtk
+{"status":"measured","r":208.332,"p":104.166,"cb":null,"main":35.88,"refresh":null}
+== L2-gl gtk 15:10:17
+exit=0 L2-gl gtk
+{"status":"measured","r":208.333,"p":104.166,"cb":null,"main":16.3,"refresh":null}
+== L2-ngl gtk 15:11:33
+exit=0 L2-ngl gtk
+{"status":"measured","r":208.332,"p":104.166,"cb":null,"main":16.56,"refresh":null}
+== L2-vulkan gtk 15:12:50
+exit=0 L2-vulkan gtk
+{"status":"measured","r":208.332,"p":104.166,"cb":null,"main":17.36,"refresh":null}
+== L3 gtk 15:14:07
+exit=0 L3 gtk
+{"status":"measured","r":null,"p":null,"cb":null,"main":92.79,"refresh":null}
+== L4 gtk 15:15:22
+exit=0 L4 gtk
+{"status":"measured","r":208.336,"p":104.168,"cb":null,"main":22.68,"refresh":null}
+ALL-DONE
