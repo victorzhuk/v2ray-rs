@@ -1069,8 +1069,8 @@ if [ -f "$release_workflow" ]; then
     release_block=$(workflow_job_block release)
     needs_line=$(printf '%s\n' "$release_block" | sed -n 's/^ *needs: *//p')
     case "$needs_line" in
-        "[quality, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]") ;;
-        *) fail "release-gating: release needs '$needs_line', expected all six gates" ;;
+        "[quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]") ;;
+        *) fail "release-gating: release needs '$needs_line', expected all seven gates" ;;
     esac
     grep -Fq "if: startsWith(github.ref, 'refs/tags/')" <<<"$release_block" ||
         fail "release-gating: release job is not tag-gated"
