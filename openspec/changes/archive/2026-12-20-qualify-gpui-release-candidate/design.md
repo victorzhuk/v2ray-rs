@@ -9,7 +9,7 @@ At revision `928b56e27940dffdf6f93a953529fc46e8897703` with CI candidate
 `docs/qualification/v0.23.0.json`). On `G15-hard` `niri`, all five GTK baseline runs met
 the 100/50 feed floors, so C1 did not trigger and `niri` passed directly on both absolute
 and relative budgets. The C1 rule remains declared in the spec and harness. Earlier record:
-[requalification](../archive/2026-12-19-requalify-gpui-linux-latency/qualification.md).
+[requalification](../2026-12-19-requalify-gpui-linux-latency/qualification.md).
 
 ## Goals / Non-Goals
 

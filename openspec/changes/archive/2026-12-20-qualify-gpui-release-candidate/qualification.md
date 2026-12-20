@@ -4,14 +4,14 @@
 
 This change diagnoses the GTK feed drain on the nested niri rung, gates publication on a
 qualification report, and qualifies one CI-built candidate on one revision. Earlier records:
-[requalification](../archive/2026-12-19-requalify-gpui-linux-latency/qualification.md) and
-[first attempt](../archive/2026-12-18-qualify-gpui-linux/qualification.md).
+[requalification](../2026-12-19-requalify-gpui-linux-latency/qualification.md) and
+[first attempt](../2026-12-18-qualify-gpui-linux/qualification.md).
 
 ### Current state
 
 Revision `928b56e27940dffdf6f93a953529fc46e8897703`. Candidate
 `3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512` passed all 19 gates
-(`G1` to `G18`, including both `G15` legs). [`docs/qualification/v0.23.0.json`](../../../docs/qualification/v0.23.0.json)
+(`G1` to `G18`, including both `G15` legs). [`docs/qualification/v0.23.0.json`](../../../../docs/qualification/v0.23.0.json)
 reports `certified: true` with `filter: "ALL"`, accepted by `scripts/check-qualification.py`.
 
 The owner chose C1 on 2026-12-19 with a predeclared 90 % main-thread CPU threshold. On the
@@ -47,7 +47,7 @@ branch C. The owner chose C1 on 2026-12-19. The harness keeps C1 enabled.
 - Combined source build SHA-256: `1dae83bfb35667ad29f901677e9c87cce9e5eeba1f71701a1368d85c0cb6a8e1`
 - CI build (Release): run `50492190333` on `ade812a8aaba810e5bca12d3e614e1af57dc595f`, tarball SHA-256 `959df3ffdb0fd9ed9051945258429f8db71e0e82aeffb9a34b65a7e9ca1eeac0`
 - CI quality: run `50493987646` on `928b56e27940dffdf6f93a953529fc46e8897703` (Format, Clippy, Test, Isolated routing acceptance, Advisory audit: all success)
-- Release workflow rehearsal: pending dispatch on `master` after committing `docs/qualification/v0.23.0.json`
+- Release workflow rehearsal: run `50621131814` on `master` at `d7e1cb1214a542675f9b22b98a40107fdef6f82e` (all 12 build, quality, qualification, smoke, and Arch package jobs passed; `Publish release` and `Publish to AUR` skipped)
 
 #### Final matrix
 

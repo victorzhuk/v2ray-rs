@@ -7,5 +7,5 @@
 
 ## 2. Verify release separation
 
-- [ ] 2.1 At promotion, confirm the default build and packages work without GTK tooling or runtime libraries. Reuse the matching revision and package results from `switch-linux-releases-to-gpui` tasks 2.2 and 3.1.
+- [x] 2.1 At promotion, confirm the default build and packages work without GTK tooling or runtime libraries. Reuse the matching revision and package results from `switch-linux-releases-to-gpui` tasks 2.2 and 3.1. *(Verified via certified `928b56e27940` matrix in [qualification](../archive/2026-12-20-qualify-gpui-release-candidate/qualification.md) and GTK-free Release rehearsal `50621131814` at `d7e1cb1214a542675f9b22b98a40107fdef6f82e`: tarball, AppImage, Debian 13/Ubuntu 24.04 smoke, and both Arch packages passed.)*
 - [ ] 2.2 At the next candidate review after the first published GPUI release, repeat package and rollback checks, including installer selection for `V2RAY_RS_VERSION<=0.22.1`. Record blocking regressions and exercise rollback on failure. Keep GTK source support in either case.
