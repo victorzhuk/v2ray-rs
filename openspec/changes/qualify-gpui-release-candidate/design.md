@@ -2,12 +2,14 @@
 
 ## Current decision
 
-Promotion is on hold. The
-[requalification](../archive/2026-12-19-requalify-gpui-linux-latency/qualification.md)
-passed every gate except G15-hard on nested niri. The candidate is within the latency budget
-and the GTK keyed baseline drained below its feed floor, so that attempt left the rung
-unmeasured. The diagnosis selected branch C. The owner chose C1 on 2026-12-19. The rule
-below applies to the final matrix. Promotion stays on hold until that matrix certifies.
+Certified for Release branch rehearsal; publication awaits the owner `v0.23.0` tag push.
+At revision `928b56e27940dffdf6f93a953529fc46e8897703` with CI candidate
+`3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512` (Release run
+`50492190333`), all 19 gates pass (`certified: true`, `filter: "ALL"` in
+`docs/qualification/v0.23.0.json`). On `G15-hard` `niri`, all five GTK baseline runs met
+the 100/50 feed floors, so C1 did not trigger and `niri` passed directly on both absolute
+and relative budgets. The C1 rule remains declared in the spec and harness. Earlier record:
+[requalification](../archive/2026-12-19-requalify-gpui-linux-latency/qualification.md).
 
 ## Goals / Non-Goals
 

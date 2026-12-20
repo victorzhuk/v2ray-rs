@@ -2,8 +2,8 @@
 
 ## 1. Verify the optional GTK frontend
 
-- [ ] 1.1 Verify the documented locked release build on a GTK-capable Linux host. Confirm GTK starts with an isolated profile and GPUI is absent from the selected build.
-- [ ] 1.2 Record the GTK-only check and test results and the all-features Clippy result for the tested revision. The jobs exist in `.github/workflows/ci.yml`. Launch the combined build on a disposable profile and verify only GPUI starts.
+- [x] 1.1 Verify the documented locked release build on a GTK-capable Linux host. Confirm GTK starts with an isolated profile and GPUI is absent from the selected build. *(Verified with `gtk-only` `232be7b44ff1`: `readelf -d` links `libadwaita-1.so.0` and `libgtk-4.so.1`, `cargo tree --locked -e normal` excludes `gpui-kit`, and `launch-check.json` passed on Xvfb with `window_found: true`, `processes: 1`, `gtk_mapped: true`, `exit_status: 0`.)*
+- [x] 1.2 Record the GTK-only check and test results and the all-features Clippy result for the tested revision. The jobs exist in `.github/workflows/ci.yml`. Launch the combined build on a disposable profile and verify only GPUI starts. *(CI run `50493987646` at `928b56e27940` passed all-features Clippy, UI feature matrix, and optional GTK tests. Combined build `1dae83bfb356` passed `launch-check.json` on Xvfb with `window_found: true`, `processes: 1`, `gtk_mapped: false`, `exit_status: 0`.)*
 
 ## 2. Verify release separation
 

@@ -1,0 +1,14 @@
+=== gtk-only (232be7b44ff14653a1443039fcb8bcee6c446177f3c1cbde9b4fe99102baf769) ===
+0x0000000000000001 (NEEDED)             Shared library: [libadwaita-1.so.0]
+0x0000000000000001 (NEEDED)             Shared library: [libgtk-4.so.1]
+=== combined (1dae83bfb35667ad29f901677e9c87cce9e5eeba1f71701a1368d85c0cb6a8e1) ===
+0x0000000000000001 (NEEDED)             Shared library: [libxcb.so.1]
+0x0000000000000001 (NEEDED)             Shared library: [libxkbcommon.so.0]
+0x0000000000000001 (NEEDED)             Shared library: [libxkbcommon-x11.so.0]
+=== gtk-keyed (8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec) ===
+0x0000000000000001 (NEEDED)             Shared library: [libadwaita-1.so.0]
+0x0000000000000001 (NEEDED)             Shared library: [libgtk-4.so.1]
+=== candidate (3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512) ===
+0x0000000000000001 (NEEDED)             Shared library: [libxcb.so.1]
+0x0000000000000001 (NEEDED)             Shared library: [libxkbcommon.so.0]
+0x0000000000000001 (NEEDED)             Shared library: [libxkbcommon-x11.so.0]

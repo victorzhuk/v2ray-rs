@@ -1,0 +1,47 @@
+{
+  "gate": "G18",
+  "item": "compiler (q1.5)",
+  "generated": "2026-12-20T11:38:04+00:00",
+  "candidate_commit": "928b56e27940dffdf6f93a953529fc46e8897703",
+  "toolchain": "1.100.0",
+  "musl_target": "x86_64-unknown-linux-musl",
+  "steps": [
+    {
+      "name": "check",
+      "rc": 0,
+      "timeout_s": 1800
+    },
+    {
+      "name": "test",
+      "rc": 0,
+      "timeout_s": 3600
+    },
+    {
+      "name": "clippy",
+      "rc": 0,
+      "timeout_s": 1800
+    },
+    {
+      "name": "musl",
+      "rc": 0,
+      "timeout_s": 2400
+    }
+  ],
+  "musl_digests": {
+    "v2ray-rs-netctl": "961237ea96af9ed2a5610ed6aff21c82ae6aafc183ec4cb4bafa5b594a170705",
+    "v2ray-rs-run": "32b9980d450b10ac6796405e2f2827f4bbec663ff54f19f1a97b3350511603af",
+    "v2ray-rs-antidpi": "c966fc82f9d9311a17b88990aaefbc4935817a53d7216d26e2b95c9df5fcba65"
+  },
+  "ci_status": {
+    "runs": [
+      {
+        "conclusion": "success",
+        "databaseId": 50493987646,
+        "status": "completed"
+      }
+    ]
+  },
+  "ci_ok": true,
+  "decision": "proceed",
+  "blockers": []
+}

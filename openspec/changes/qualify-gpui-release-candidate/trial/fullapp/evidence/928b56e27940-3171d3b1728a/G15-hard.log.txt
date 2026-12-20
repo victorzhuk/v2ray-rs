@@ -1,0 +1,163 @@
+Device has no primary node
+Device has no primary node
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/selftest-candidate-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/selftest-candidate-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:37:54 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.3' (uid=1000 pid=101 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+fuse: device /dev/fuse not found. Kernel module not loaded?
+error: fuse init failed: Can't mount path /home/qual/.cache/doc
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.468: Document portal fuse mount point unknown: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name :1.6 was not provided by any .service files
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.468: Choosing gtk.portal for org.freedesktop.impl.portal.Lockdown as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:169): Gtk-WARNING **: 10:37:54.484: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.485: Choosing gtk.portal for org.freedesktop.impl.portal.Access as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:179): Gtk-WARNING **: 10:37:54.492: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.504: Failed to create RealtimeKit proxy: Could not connect: No such file or directory
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.504: Choosing gtk.portal for org.freedesktop.impl.portal.Settings as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:187): Gtk-WARNING **: 10:37:54.511: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.512: Failed to create settings proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.512: Not providing Settings portal: No working backend
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.512: Choosing gtk.portal for org.freedesktop.impl.portal.FileChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:192): Gtk-WARNING **: 10:37:54.518: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.519: Failed to create file chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.519: Choosing gtk.portal for org.freedesktop.impl.portal.AppChooser as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:195): Gtk-WARNING **: 10:37:54.524: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.525: Failed to create app chooser proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.525: Choosing gtk.portal for org.freedesktop.impl.portal.Print as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:200): Gtk-WARNING **: 10:37:54.532: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.533: Failed to create print proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.533: Choosing gtk.portal for org.freedesktop.impl.portal.Notification as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:203): Gtk-WARNING **: 10:37:54.538: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.539: Failed to create notification proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.539: Choosing gtk.portal for org.freedesktop.impl.portal.Inhibit as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:206): Gtk-WARNING **: 10:37:54.545: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.546: Failed to create inhibit proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.546: The location portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.546: The camera portal requires an access impl
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.546: Choosing gtk.portal for org.freedesktop.impl.portal.Account as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.7' (uid=1000 pid=101 comm="/work/bin/candidate/v2ray-rs --profile development")
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.a11y.Bus'
+
+(xdg-desktop-portal-gtk:210): Gtk-WARNING **: 10:37:54.553: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.554: Failed to create account proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.554: Choosing gtk.portal for org.freedesktop.impl.portal.Email as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:229): Gtk-WARNING **: 10:37:54.561: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.561: Failed to create email proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.561: Choosing gtk.portal for org.freedesktop.impl.portal.DynamicLauncher as a last-resort fallback
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=150 comm="/usr/lib/xdg-desktop-portal")
+
+(xdg-desktop-portal-gtk:242): Gtk-WARNING **: 10:37:54.567: cannot open display: 
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Activated service 'org.freedesktop.impl.portal.desktop.gtk' failed: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+
+(/usr/lib/xdg-desktop-portal:150): xdg-desktop-portal-WARNING **: 10:37:54.568: Failed to create dynamic_launcher proxy: Error calling StartServiceByName for org.freedesktop.impl.portal.desktop.gtk: Process org.freedesktop.impl.portal.desktop.gtk exited with status 1
+dbus-daemon[8]: [session uid=1000 pid=8 pidfd=5] Successfully activated service 'org.freedesktop.portal.Desktop'
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/selftest-gtk-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/selftest-gtk-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:39:24 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+dbus-daemon[4989]: Activating service name='org.a11y.atspi.Registry' requested by ':1.1' (uid=1000 pid=4965 comm="/work/bin/gtk-keyed/v2ray-rs --profile development")
+dbus-daemon[4989]: Successfully activated service 'org.a11y.atspi.Registry'
+SpiRegistry daemon is running with well-known name - org.a11y.atspi.Registry
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-1-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-1-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:40:59 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-2-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-2-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:42:01 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-3-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-3-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:43:07 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-4-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-4-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:44:09 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-5-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-5-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:45:15 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-6-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-6-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:46:17 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-7-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-7-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:47:23 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-8-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-8-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:48:25 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-9-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-9-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:49:31 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/xwayland/session.UBnTNAsA/run-10-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/xwayland/session.UBnTNAsA/run-10-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:50:33 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+10:51:39 [DONE] Measurements and controls: /work/out/attempts/928b56e27940-3171d3b1728a/latency/xwayland/invocation.vgLFRP0M
+G15-VERDICT {"backend":"xwayland","absolute":true,"zero_lost":true,"relative":"pass","budget":"pass","baseline_saturated":false,"baseline_main_cpu_pct_mean":null,"gate":"pass"}
+Device has no primary node
+Device has no primary node
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/selftest-candidate-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/selftest-candidate-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:51:39 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/selftest-gtk-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/selftest-gtk-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:52:47 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-1-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-1-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:54:02 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-2-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-2-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:55:05 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-3-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-3-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:56:12 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-4-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-4-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:57:15 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-5-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-5-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:58:23 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-6-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-6-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+10:59:26 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-7-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-7-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+11:00:33 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-8-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-8-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+11:01:36 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-9-candidate/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-9-candidate/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+11:02:45 [APP] start: /work/bin/candidate/v2ray-rs --profile development sha256=3171d3b1728ac03e20b00320bdd18d569c355d5293026115c84d7e82c2508512
+fixture: wrote /work/run/latency/niri/session.TNTB11mG/run-10-gtk/home/config/v2ray-rs-dev/settings.toml and /work/run/latency/niri/session.TNTB11mG/run-10-gtk/home/data/v2ray-rs-dev/subscriptions.json (100 sources, 10000 nodes, language=english, appearance=system)
+11:03:48 [APP] start: /work/bin/gtk-keyed/v2ray-rs --profile development sha256=8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec
+11:04:55 [DONE] Measurements and controls: /work/out/attempts/928b56e27940-3171d3b1728a/latency/niri/invocation.4I6wm57S
+G15-VERDICT {"backend":"niri","absolute":true,"zero_lost":true,"relative":"pass","budget":"pass","baseline_saturated":false,"baseline_main_cpu_pct_mean":null,"gate":"pass"}

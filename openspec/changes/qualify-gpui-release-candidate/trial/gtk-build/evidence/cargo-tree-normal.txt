@@ -1,0 +1,29 @@
+=== gtk-only (--no-default-features --features gtk-ui,geodata-fetch) ===
+├── relm4 v0.10.1
+│   ├── gtk4 v0.10.3
+│   │   ├── gtk4-macros v0.10.3 (proc-macro)
+│   │   ├── gtk4-sys v0.10.3
+│   ├── libadwaita v0.8.1
+│   │   ├── gtk4 v0.10.3 (*)
+│   │   ├── libadwaita-sys v0.8.1
+│   │   │   ├── gtk4-sys v0.10.3 (*)
+│   ├── relm4-css v0.10.1
+│   ├── relm4-macros v0.10.1 (proc-macro)
+=== default (gpui-ui,geodata-fetch) ===
+├── gpui-kit v0.13.0
+│   │   ├── gpui-kit-assets v0.13.0
+│   ├── gpui-kit-assets v0.13.0 (*)
+=== combined (--all-features) ===
+├── gpui-kit v0.13.0
+│   │   ├── gpui-kit-assets v0.13.0
+│   ├── gpui-kit-assets v0.13.0 (*)
+├── relm4 v0.10.1
+│   ├── gtk4 v0.10.3
+│   │   ├── gtk4-macros v0.10.3 (proc-macro)
+│   │   ├── gtk4-sys v0.10.3
+│   ├── libadwaita v0.8.1
+│   │   ├── gtk4 v0.10.3 (*)
+│   │   ├── libadwaita-sys v0.8.1
+│   │   │   ├── gtk4-sys v0.10.3 (*)
+│   ├── relm4-css v0.10.1
+│   ├── relm4-macros v0.10.1 (proc-macro)

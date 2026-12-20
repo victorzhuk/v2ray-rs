@@ -1,0 +1,17 @@
+{
+  "backend": "xwayland",
+  "gating": true,
+  "clock": "injector_excluded",
+  "absolute": true,
+  "zero_lost": true,
+  "relative": "pass",
+  "baseline_saturated": false,
+  "baseline_main_cpu_pct_mean": null,
+  "budget": "pass",
+  "pre_injection_median_p95_ms": {
+    "candidate": 37.680403,
+    "gtk": 270.099948
+  },
+  "gate": "pass",
+  "reason": null
+}
