@@ -27,8 +27,10 @@ impl RoutingManager {
     }
 
     pub fn add_rule(&mut self, rule: RoutingRule) -> Result<(), RoutingManagerError> {
-        self.rules.add_validated(rule)?;
-        self.persist()?;
+        let mut next = self.rules.clone();
+        next.add_validated(rule)?;
+        Self::persist(&self.paths, &next)?;
+        self.rules = next;
         Ok(())
     }
 
@@ -37,8 +39,10 @@ impl RoutingManager {
         index: usize,
         rule: RoutingRule,
     ) -> Result<(), RoutingManagerError> {
-        self.rules.add_at(index, rule)?;
-        self.persist()?;
+        let mut next = self.rules.clone();
+        next.add_at(index, rule)?;
+        Self::persist(&self.paths, &next)?;
+        self.rules = next;
         Ok(())
     }
 
@@ -48,31 +52,39 @@ impl RoutingManager {
         match_condition: Option<RuleMatch>,
         action: Option<RuleAction>,
     ) -> Result<bool, RoutingManagerError> {
-        let found = self.rules.edit_rule(id, match_condition, action)?;
+        let mut next = self.rules.clone();
+        let found = next.edit_rule(id, match_condition, action)?;
         if found {
-            self.persist()?;
+            Self::persist(&self.paths, &next)?;
+            self.rules = next;
         }
         Ok(found)
     }
 
     pub fn delete_rule(&mut self, id: &Uuid) -> Result<bool, RoutingManagerError> {
-        let removed = self.rules.remove(id).is_some();
+        let mut next = self.rules.clone();
+        let removed = next.remove(id).is_some();
         if removed {
-            self.persist()?;
+            Self::persist(&self.paths, &next)?;
+            self.rules = next;
         }
         Ok(removed)
     }
 
     pub fn reorder_rule(&mut self, from: usize, to: usize) -> Result<(), RoutingManagerError> {
-        if self.rules.move_rule(from, to) {
-            self.persist()?;
+        let mut next = self.rules.clone();
+        if next.move_rule(from, to) {
+            Self::persist(&self.paths, &next)?;
+            self.rules = next;
         }
         Ok(())
     }
 
     pub fn apply_preset(&mut self, preset: &Preset) -> Result<(), RoutingManagerError> {
-        self.rules.apply_preset(preset)?;
-        self.persist()?;
+        let mut next = self.rules.clone();
+        next.apply_preset(preset)?;
+        Self::persist(&self.paths, &next)?;
+        self.rules = next;
         Ok(())
     }
 
@@ -80,13 +92,13 @@ impl RoutingManager {
         for rule in rules.rules() {
             crate::models::validate_rule_match(&rule.match_condition)?;
         }
+        Self::persist(&self.paths, &rules)?;
         self.rules = rules;
-        self.persist()?;
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), PersistenceError> {
-        persistence::save_routing_rules(&self.paths, &self.rules)
+    fn persist(paths: &AppPaths, rules: &RoutingRuleSet) -> Result<(), PersistenceError> {
+        persistence::save_routing_rules(paths, rules)
     }
 }
 
@@ -125,6 +137,18 @@ mod tests {
         let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
         let loaded = persistence::load_routing_rules(&paths).unwrap();
         assert_eq!(loaded.rules().len(), 1);
+    }
+
+    #[test]
+    fn add_rule_keeps_rules_when_the_write_fails() {
+        let (tmp, mut mgr) = setup();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        crate::persistence::create_dir_with_permissions(&paths.routing_rules_path()).unwrap();
+
+        let result = mgr.add_rule(geoip_rule("RU", RuleAction::Direct));
+
+        assert!(matches!(result, Err(RoutingManagerError::Persistence(_))));
+        assert!(mgr.rules().rules().is_empty());
     }
 
     #[test]
