@@ -96,6 +96,10 @@ fn derived_tun_dns(settings: &AppSettings, first_proxy_tag: &str) -> Value {
         }
     }
 
+    // TUN routes the OS resolver through the tunnel, so an unpinned proxy
+    // hostname must dial its resolver directly.
+    servers.push(bootstrap_server());
+
     let mut doh = json!({
         "tag": DERIVED_DNS_TAG,
         "type": "https",
@@ -196,6 +200,16 @@ fn strategy_str(strategy: DnsStrategy) -> &'static str {
 
 const BOOTSTRAP_RESOLVER_TAG: &str = "sys-dns-bootstrap";
 
+fn bootstrap_server() -> Value {
+    json!({
+        "tag": BOOTSTRAP_RESOLVER_TAG,
+        "type": "https",
+        "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query",
+    })
+}
+
 /// `route.default_domain_resolver` dials its server directly, so a candidate
 /// must be an IP literal whose detour keeps it off the proxy chain: a
 /// proxy-detoured resolver would dial the proxy to resolve the proxy's own
@@ -274,9 +288,15 @@ fn build_outbounds(nodes: &[ProxyNode], settings: &AppSettings) -> Result<Value,
             let mut out = build_outbound(node, &tag)?;
             // Naming the pin as this outbound's own resolver is what keeps the
             // proxy hostname off the resolver that is only reachable through
-            // the proxy.
+            // the proxy. An unpinned hostname under the derived TUN plane can
+            // only dial the direct bootstrap resolver.
             if pinned_by_hosts(settings, node.address()) {
                 out["domain_resolver"] = json!(HOSTS_SERVER_TAG);
+            } else if !settings.dns.enabled
+                && settings.tun.enabled
+                && node.address().parse::<std::net::IpAddr>().is_err()
+            {
+                out["domain_resolver"] = json!(BOOTSTRAP_RESOLVER_TAG);
             }
             Ok(out)
         })
@@ -583,13 +603,7 @@ fn build_dns(
     // `local` server would resolve through the very tunnel it must escape.
     if bootstrap_resolver_selected(settings) {
         if settings.tun.enabled {
-            servers.push(json!({
-                "tag": BOOTSTRAP_RESOLVER_TAG,
-                "type": "https",
-                "server": "1.1.1.1",
-                "server_port": 443,
-                "path": "/dns-query",
-            }));
+            servers.push(bootstrap_server());
         } else {
             servers.push(json!({
                 "tag": BOOTSTRAP_RESOLVER_TAG,
@@ -1552,15 +1566,23 @@ mod tests {
             .unwrap();
 
         let servers = config["dns"]["servers"].as_array().unwrap();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0]["type"], "https");
-        assert_eq!(servers[0]["server"], "1.1.1.1");
-        assert_eq!(servers[0]["detour"], "proxy-0-Test SS");
-        assert_eq!(config["dns"]["final"], servers[0]["tag"]);
-        assert_eq!(
-            config["route"]["default_domain_resolver"],
-            servers[0]["tag"]
-        );
+        assert_eq!(servers.len(), 2);
+        let bootstrap = servers
+            .iter()
+            .find(|s| s["tag"] == BOOTSTRAP_RESOLVER_TAG)
+            .expect("bootstrap resolver missing from derived dns plane");
+        assert_eq!(bootstrap["type"], "https");
+        assert_eq!(bootstrap["server"], "1.1.1.1");
+        assert!(bootstrap.get("detour").is_none());
+        let remote = servers
+            .iter()
+            .find(|s| s["tag"] == DERIVED_DNS_TAG)
+            .expect("derived remote server missing");
+        assert_eq!(remote["type"], "https");
+        assert_eq!(remote["server"], "1.1.1.1");
+        assert_eq!(remote["detour"], "proxy-0-Test SS");
+        assert_eq!(config["dns"]["final"], remote["tag"]);
+        assert_eq!(config["route"]["default_domain_resolver"], remote["tag"]);
 
         let route_rules = config["route"]["rules"].as_array().unwrap();
         assert!(route_rules.iter().any(|r| r["action"] == "hijack-dns"));
@@ -2723,6 +2745,38 @@ mod tests {
     }
 
     #[test]
+    fn derived_tun_dns_pins_unpinned_hostname_dial() {
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.dns.enabled = false;
+
+        let config = SingboxGenerator
+            .generate(&[vless_node()], &[], &settings)
+            .unwrap();
+
+        assert_eq!(
+            config["outbounds"][0]["domain_resolver"],
+            BOOTSTRAP_RESOLVER_TAG
+        );
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let bootstrap = servers
+            .iter()
+            .find(|s| s["tag"] == BOOTSTRAP_RESOLVER_TAG)
+            .expect("bootstrap resolver missing from derived dns plane");
+        assert!(bootstrap.get("detour").is_none());
+
+        settings.dns.hosts = vec![HostOverride {
+            domain: "example.com".into(),
+            ip: "203.0.113.9".into(),
+        }];
+        let config = SingboxGenerator
+            .generate(&[vless_node()], &[], &settings)
+            .unwrap();
+
+        assert_eq!(config["outbounds"][0]["domain_resolver"], "hosts");
+    }
+
+    #[test]
     fn test_derived_tun_dns_carries_disable_cache() {
         let mut settings = default_settings();
         settings.tun.enabled = true;
@@ -2750,9 +2804,9 @@ mod tests {
         let config = generator.generate(&[ss_node()], &[], &settings).unwrap();
 
         let servers = config["dns"]["servers"].as_array().unwrap();
-        assert_eq!(servers.len(), 2);
+        assert_eq!(servers.len(), 3);
         for server in servers {
-            if server["type"] == "hosts" {
+            if server["tag"] == HOSTS_SERVER_TAG || server["tag"] == BOOTSTRAP_RESOLVER_TAG {
                 assert!(server.get("client_subnet").is_none());
             } else {
                 assert_eq!(server["client_subnet"], "203.0.113.1");
@@ -2881,7 +2935,10 @@ mod tests {
             .generate(&[ss_node()], &[], &settings)
             .unwrap();
 
-        assert!(config["outbounds"][0].get("domain_resolver").is_none());
+        assert_eq!(
+            config["outbounds"][0]["domain_resolver"],
+            BOOTSTRAP_RESOLVER_TAG
+        );
     }
 
     /// Without a TUN or DNS section there is no `hosts` server to point at.
