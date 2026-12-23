@@ -649,6 +649,39 @@ fn build_routing(
     })
 }
 
+const DOMAIN_KEYWORD_MATCHER_PREFIXES: &[&str] = &[
+    "full:",
+    "domain:",
+    "regexp:",
+    "regex:",
+    "keyword:",
+    "geosite:",
+    "ext:",
+    "ext-domain:",
+    "ext-ip:",
+];
+
+/// Emit a keyword that looks like a V2Ray matcher prefix as a literal regex,
+/// so it cannot be reinterpreted as a wider matcher.
+fn literal_domain_keyword(keyword: &str) -> String {
+    let lower = keyword.to_ascii_lowercase();
+    if !DOMAIN_KEYWORD_MATCHER_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return keyword.to_string();
+    }
+    let mut literal = String::with_capacity(keyword.len() + "regexp:".len());
+    literal.push_str("regexp:");
+    for c in keyword.chars() {
+        if !c.is_ascii_alphanumeric() {
+            literal.push('\\');
+        }
+        literal.push(c);
+    }
+    literal
+}
+
 fn build_routing_rule(
     rule: &RoutingRule,
     first_proxy_tag: &str,
@@ -678,7 +711,7 @@ fn build_routing_rule(
         }),
         RuleMatch::DomainKeyword { keyword } => json!({
             "type": "field",
-            "domain": [keyword],
+            "domain": [literal_domain_keyword(keyword)],
             "outboundTag": outbound_tag,
         }),
         RuleMatch::DomainFull { domain } => json!({
@@ -908,7 +941,7 @@ fn build_user_dns_servers(
                             super::common::strip_suffix_wildcard(normalize_domain_suffix(suffix))
                         )
                     }
-                    DnsRuleMatch::DomainKeyword { keyword } => keyword.clone(),
+                    DnsRuleMatch::DomainKeyword { keyword } => literal_domain_keyword(keyword),
                     DnsRuleMatch::DomainFull { domain } => format!("full:{domain}"),
                 })
                 .collect();
@@ -932,7 +965,7 @@ fn build_user_dns_servers(
                     "domain:{}",
                     super::common::strip_suffix_wildcard(pattern)
                 )),
-                RuleMatch::DomainKeyword { keyword } => Some(keyword.clone()),
+                RuleMatch::DomainKeyword { keyword } => Some(literal_domain_keyword(keyword)),
                 RuleMatch::DomainFull { domain } => Some(format!("full:{domain}")),
                 _ => None,
             };
@@ -1675,6 +1708,41 @@ mod tests {
 
         let routing_rules = config["routing"]["rules"].as_array().unwrap();
         assert_eq!(routing_rules[0]["domain"][0], "sina");
+    }
+
+    #[test]
+    fn keyword_with_matcher_prefix_stays_literal() {
+        let keyword_rule = |keyword: &str| RoutingRule {
+            id: Uuid::new_v4(),
+            match_condition: RuleMatch::DomainKeyword {
+                keyword: keyword.into(),
+            },
+            action: RuleAction::Proxy,
+            enabled: true,
+            group: None,
+            via_node: None,
+        };
+
+        let config = V2rayGenerator
+            .generate(
+                &[vless_node()],
+                &[keyword_rule("full:example.com")],
+                &default_settings(),
+            )
+            .unwrap();
+        assert_eq!(
+            config["routing"]["rules"][0]["domain"],
+            json!(["regexp:full\\:example\\.com"])
+        );
+
+        let config = V2rayGenerator
+            .generate(
+                &[vless_node()],
+                &[keyword_rule("sina")],
+                &default_settings(),
+            )
+            .unwrap();
+        assert_eq!(config["routing"]["rules"][0]["domain"], json!(["sina"]));
     }
 
     #[test]
