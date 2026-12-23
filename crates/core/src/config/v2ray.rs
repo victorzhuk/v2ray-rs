@@ -104,6 +104,9 @@ pub(crate) fn generate_v2ray_family_config(
     let first_proxy_tag = super::common::outbound_tag(&nodes[0], 0);
     let via_tags = via_outbound_tags(nodes, rules);
     let tun_xray = dns_backend == V2rayFamilyBackend::Xray && settings.tun.enabled;
+    let sniff_protocols = rules
+        .iter()
+        .any(|r| r.enabled && matches!(r.match_condition, RuleMatch::Protocol { .. }));
 
     // Built before routing: whether any server is tagged for direct dispatch
     // decides whether routing needs the rule that carries that tag.
@@ -118,7 +121,7 @@ pub(crate) fn generate_v2ray_family_config(
         "policy": {
             "levels": { "0": { "connIdle": settings.idle_timeout_secs } }
         },
-        "inbounds": build_inbounds(settings, dns_backend),
+        "inbounds": build_inbounds(settings, dns_backend, sniff_protocols),
         "outbounds": build_outbounds(nodes, dns_backend),
         "routing": build_routing(
             rules,
@@ -232,22 +235,35 @@ fn harden_tun_outbounds(config: &mut Value, settings: &AppSettings) {
     }
 }
 
-fn build_inbounds(settings: &AppSettings, backend: V2rayFamilyBackend) -> Value {
-    let mut inbounds = vec![
-        json!({
-            "tag": "socks-in",
-            "protocol": "socks",
-            "listen": settings.listen_address,
-            "port": settings.socks_port,
-            "settings": { "udp": true },
-        }),
-        json!({
-            "tag": "http-in",
-            "protocol": "http",
-            "listen": settings.listen_address,
-            "port": settings.http_port,
-        }),
-    ];
+fn build_inbounds(
+    settings: &AppSettings,
+    backend: V2rayFamilyBackend,
+    sniff_protocols: bool,
+) -> Value {
+    let mut socks = json!({
+        "tag": "socks-in",
+        "protocol": "socks",
+        "listen": settings.listen_address,
+        "port": settings.socks_port,
+        "settings": { "udp": true },
+    });
+    let mut http = json!({
+        "tag": "http-in",
+        "protocol": "http",
+        "listen": settings.listen_address,
+        "port": settings.http_port,
+    });
+    if sniff_protocols {
+        let sniffing = json!({
+            "enabled": true,
+            "destOverride": ["http", "tls", "quic"],
+            "routeOnly": true,
+        });
+        socks["sniffing"] = sniffing.clone();
+        http["sniffing"] = sniffing;
+    }
+
+    let mut inbounds = vec![socks, http];
 
     // Only xray has a native `tun` inbound; v2ray-core has none.
     if backend == V2rayFamilyBackend::Xray && settings.tun.enabled {
@@ -1433,6 +1449,39 @@ mod tests {
             .unwrap();
 
         assert_eq!(config["inbounds"][0]["settings"]["udp"], true);
+    }
+
+    #[test]
+    fn protocol_rule_enables_sniffing_on_socks_and_http() {
+        let rules = vec![RoutingRule {
+            id: Uuid::new_v4(),
+            match_condition: RuleMatch::Protocol {
+                name: "bittorrent".into(),
+            },
+            action: RuleAction::Proxy,
+            enabled: true,
+            group: None,
+            via_node: None,
+        }];
+
+        let config = V2rayGenerator
+            .generate(&[vless_node()], &rules, &default_settings())
+            .unwrap();
+        for inbound in &config["inbounds"].as_array().unwrap()[..2] {
+            assert_eq!(inbound["sniffing"]["enabled"], true);
+            assert_eq!(
+                inbound["sniffing"]["destOverride"],
+                json!(["http", "tls", "quic"])
+            );
+            assert_eq!(inbound["sniffing"]["routeOnly"], true);
+        }
+
+        let config = V2rayGenerator
+            .generate(&[vless_node()], &[], &default_settings())
+            .unwrap();
+        for inbound in &config["inbounds"].as_array().unwrap()[..2] {
+            assert!(inbound.get("sniffing").is_none());
+        }
     }
 
     #[test]
