@@ -511,6 +511,11 @@ fn move_file_best_effort(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
             return Err(e);
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
@@ -624,6 +629,22 @@ mod tests {
 
         assert!(!legacy.exists());
         assert!(paths.generated_dir().join("xray.json").exists());
+    }
+
+    #[test]
+    fn relocation_tightens_moved_file_to_0600() {
+        let (_tmp, paths) = test_paths();
+        let legacy = paths.data_dir().join("generated");
+        create_dir_with_permissions(&legacy).unwrap();
+        let src = legacy.join("xray.json");
+        fs::write(&src, b"{}").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+
+        paths.ensure_dirs().unwrap();
+
+        let dst = paths.generated_dir().join("xray.json");
+        let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

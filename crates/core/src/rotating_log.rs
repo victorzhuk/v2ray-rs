@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -188,11 +188,13 @@ impl RotatingFileWriter {
     }
 
     fn open_file(path: &Path) -> io::Result<fs::File> {
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(path)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
     }
 
     fn report(path: &Path, warned: &mut bool, what: &str, error: io::Error) {
@@ -332,6 +334,19 @@ mod tests {
 
         let file_mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(file_mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn open_tightens_existing_log_to_0600() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("x.log");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _writer = RotatingFileWriter::open(&path, DEFAULT_MAX_BYTES).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
