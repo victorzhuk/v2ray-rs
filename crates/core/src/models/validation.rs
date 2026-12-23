@@ -196,6 +196,14 @@ pub fn validate_tun_interface_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+fn is_ldh_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 pub fn validate_domain_pattern(pattern: &str) -> Result<(), ValidationError> {
     if pattern.is_empty() {
         return Err(ValidationError::InvalidDomainPattern(pattern.to_string()));
@@ -212,10 +220,8 @@ pub fn validate_domain_pattern(pattern: &str) -> Result<(), ValidationError> {
     let wildcard_prefix = pattern.strip_prefix("*.");
     let to_check = wildcard_prefix.unwrap_or(pattern);
 
-    for c in to_check.chars() {
-        if !c.is_alphanumeric() && c != '.' && c != '-' {
-            return Err(ValidationError::InvalidDomainPattern(pattern.to_string()));
-        }
+    if pattern.len() > 253 || !to_check.split('.').all(is_ldh_label) {
+        return Err(ValidationError::InvalidDomainPattern(pattern.to_string()));
     }
 
     if wildcard_prefix.is_some() && pattern.chars().filter(|&c| c == '*').count() > 1 {
@@ -238,11 +244,7 @@ pub fn normalize_domain_suffix(suffix: &str) -> &str {
 pub fn validate_domain_suffix(suffix: &str) -> Result<(), ValidationError> {
     let suffix = normalize_domain_suffix(suffix);
     let rest = suffix.strip_prefix("*.").unwrap_or(suffix);
-    if rest.is_empty()
-        || !rest.split('.').all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-    {
+    if rest.is_empty() || !rest.split('.').all(is_ldh_label) {
         return Err(ValidationError::InvalidDomainSuffix(suffix.to_string()));
     }
     Ok(())
@@ -260,7 +262,7 @@ pub fn validate_domain_full(domain: &str) -> Result<(), ValidationError> {
 /// whitespace, no `*` (wildcard suffixes belong to [`validate_domain_pattern`]
 /// and the `Domain` rule type).
 pub fn validate_domain_keyword(keyword: &str) -> Result<(), ValidationError> {
-    if keyword.is_empty() || keyword.chars().any(char::is_whitespace) {
+    if keyword.is_empty() || keyword.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(ValidationError::InvalidDomainKeyword(keyword.to_string()));
     }
     if keyword.contains('*') {
@@ -309,7 +311,7 @@ pub fn validate_port_spec(spec: &str) -> Result<(), ValidationError> {
     for part in spec.split(',') {
         let valid = match part.split_once('-') {
             Some((start, end)) => match (start.parse::<u16>(), end.parse::<u16>()) {
-                (Ok(start), Ok(end)) => start <= end,
+                (Ok(start), Ok(end)) => start != 0 && start <= end,
                 _ => false,
             },
             None => part.parse::<u16>().is_ok_and(|p| p != 0),
@@ -472,6 +474,35 @@ mod tests {
                 result
             );
         }
+    }
+
+    #[test]
+    fn rejects_empty_and_non_ldh_labels() {
+        let long_label = format!("{}.com", "a".repeat(64));
+        for pattern in [
+            "example..com",
+            "-a.example.com",
+            "a-.example.com",
+            "exämple.com",
+            long_label.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    validate_domain_pattern(pattern),
+                    Err(ValidationError::InvalidDomainPattern(_))
+                ),
+                "pattern={pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn port_range_start_zero_rejected() {
+        assert!(matches!(
+            validate_port_spec("0-1024"),
+            Err(ValidationError::InvalidPortSpec(_))
+        ));
+        assert_eq!(validate_port_spec("1-1024"), Ok(()));
     }
 
     #[test]

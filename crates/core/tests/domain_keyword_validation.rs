@@ -38,6 +38,19 @@ fn wildcard_keyword_is_rejected() {
 }
 
 #[test]
+fn rejects_control_characters() {
+    for keyword in ["ex\x00ample", "a\x1bb"] {
+        assert!(
+            matches!(
+                validate_domain_keyword(keyword),
+                Err(ValidationError::InvalidDomainKeyword(_))
+            ),
+            "keyword={keyword:?}"
+        );
+    }
+}
+
+#[test]
 fn plain_keyword_is_accepted() {
     for keyword in ["sina", "sina.com", ".example"] {
         assert_eq!(
