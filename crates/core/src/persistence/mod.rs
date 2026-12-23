@@ -528,6 +528,13 @@ pub(super) fn read_file(path: &Path) -> Result<String, PersistenceError> {
     })
 }
 
+pub(super) fn write_when_changed(path: &Path, data: &[u8]) -> Result<(), PersistenceError> {
+    if fs::read(path).is_ok_and(|existing| existing == data) {
+        return Ok(());
+    }
+    crate::fs::atomic_write(path, data).map_err(PersistenceError::Io)
+}
+
 pub(super) fn json_uuid(value: &serde_json::Value) -> Option<uuid::Uuid> {
     value
         .as_str()

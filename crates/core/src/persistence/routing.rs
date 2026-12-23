@@ -1,7 +1,6 @@
-use crate::fs::atomic_write;
 use crate::models::RoutingRuleSet;
 
-use super::{AppPaths, PersistenceError, read_file};
+use super::{AppPaths, PersistenceError, read_file, write_when_changed};
 
 pub fn save_routing_rules(
     paths: &AppPaths,
@@ -9,7 +8,7 @@ pub fn save_routing_rules(
 ) -> Result<(), PersistenceError> {
     paths.ensure_dirs()?;
     let json = serde_json::to_string_pretty(rules)?;
-    atomic_write(&paths.routing_rules_path(), json.as_bytes()).map_err(PersistenceError::Io)
+    write_when_changed(&paths.routing_rules_path(), json.as_bytes())
 }
 
 pub fn load_routing_rules(paths: &AppPaths) -> Result<RoutingRuleSet, PersistenceError> {
@@ -62,6 +61,34 @@ mod tests {
             rules.rules()[0].match_condition,
             loaded.rules()[0].match_condition
         );
+    }
+
+    #[test]
+    fn save_routing_rules_skips_an_unchanged_set() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_tmp, paths) = super::super::test_paths();
+        let mut rules = RoutingRuleSet::new();
+        rules
+            .add_validated(RoutingRule {
+                id: Uuid::new_v4(),
+                match_condition: RuleMatch::GeoIp {
+                    country_code: "RU".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            })
+            .unwrap();
+        let path = paths.routing_rules_path();
+
+        save_routing_rules(&paths, &rules).unwrap();
+        let first = std::fs::metadata(&path).unwrap().ino();
+        save_routing_rules(&paths, &rules).unwrap();
+        let second = std::fs::metadata(&path).unwrap().ino();
+
+        assert_eq!(first, second);
     }
 
     #[test]

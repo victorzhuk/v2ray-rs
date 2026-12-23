@@ -11,8 +11,16 @@ pub fn save_latency_snapshot(
     snapshot: &LatencySnapshot,
 ) -> Result<(), PersistenceError> {
     paths.ensure_dirs()?;
+    let path = paths.latency_snapshot_path();
+    if std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<LatencySnapshot>(&contents).ok())
+        .is_some_and(|existing| existing == *snapshot)
+    {
+        return Ok(());
+    }
     let json = serde_json::to_string_pretty(snapshot)?;
-    atomic_write(&paths.latency_snapshot_path(), json.as_bytes()).map_err(PersistenceError::Io)
+    atomic_write(&path, json.as_bytes()).map_err(PersistenceError::Io)
 }
 
 pub fn load_latency_snapshot(paths: &AppPaths) -> Result<LatencySnapshot, PersistenceError> {
@@ -337,6 +345,26 @@ mod tests {
         let sample = snapshot.get(node_ref).unwrap();
         assert_eq!(sample.latency_ms, Some(77));
         assert_eq!(sample.real_delay_ms, None);
+    }
+
+    #[test]
+    fn save_latency_snapshot_skips_an_unchanged_snapshot() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_tmp, paths) = super::super::test_paths();
+        let node_ref = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::new_v4(),
+        };
+        let mut snapshot = crate::resolve::LatencySnapshot::new();
+        snapshot.upsert(node_ref, 42, chrono::Utc::now());
+        let path = paths.latency_snapshot_path();
+
+        save_latency_snapshot(&paths, &snapshot).unwrap();
+        let first = fs::metadata(&path).unwrap().ino();
+        save_latency_snapshot(&paths, &snapshot).unwrap();
+        let second = fs::metadata(&path).unwrap().ino();
+
+        assert_eq!(first, second);
     }
 
     #[test]
