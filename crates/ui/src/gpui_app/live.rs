@@ -239,7 +239,8 @@ impl LiveRuntime {
         match generator.generate(&node_set, &rules, settings) {
             Ok(json_val) => {
                 let raw = format!("{json_val:#}");
-                shell.config_preview_redacted = redact_json(&raw).unwrap_or_else(|| raw.clone());
+                shell.config_preview_redacted =
+                    redact_json(&raw).unwrap_or_else(|| "********".to_string());
                 shell.config_preview_json = raw;
             }
             Err(err) => {

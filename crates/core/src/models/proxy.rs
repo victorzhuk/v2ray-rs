@@ -526,7 +526,7 @@ pub enum TransportSettings {
     Xhttp(XhttpSettings),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct WsSettings {
     #[serde(default)]
     pub path: String,
@@ -534,6 +534,16 @@ pub struct WsSettings {
     pub host: Option<String>,
     #[serde(default)]
     pub headers: std::collections::HashMap<String, String>,
+}
+
+impl std::fmt::Debug for WsSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsSettings")
+            .field("path", &self.path)
+            .field("host", &self.host)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -565,7 +575,7 @@ fn default_xhttp_mode() -> String {
     "auto".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TlsSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
@@ -583,6 +593,21 @@ pub struct TlsSettings {
     pub short_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spider_x: Option<String>,
+}
+
+impl std::fmt::Debug for TlsSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsSettings")
+            .field("server_name", &self.server_name)
+            .field("alpn", &self.alpn)
+            .field("verify", &self.verify)
+            .field("fingerprint", &self.fingerprint)
+            .field("reality", &self.reality)
+            .field("public_key", &self.public_key)
+            .field("short_id", &self.short_id.as_ref().map(|_| "***"))
+            .field("spider_x", &self.spider_x)
+            .finish()
+    }
 }
 
 impl Default for TlsSettings {
@@ -855,6 +880,80 @@ mod tests {
             !debug.contains("123e4567-e89b-12d3-a456-426614174000"),
             "uuid leaked: {debug}"
         );
+    }
+
+    #[test]
+    fn debug_hides_header_values_and_short_id() {
+        use std::collections::HashMap;
+
+        let ws = |secret: &str| {
+            TransportSettings::Ws(WsSettings {
+                path: "/ws".into(),
+                host: Some("example.com".into()),
+                headers: HashMap::from([("X-Auth".to_string(), secret.to_string())]),
+            })
+        };
+        let tls = |server_name: &str| {
+            Some(TlsSettings {
+                server_name: Some(server_name.into()),
+                short_id: Some("ab12".into()),
+                ..Default::default()
+            })
+        };
+        let nodes = [
+            ProxyNode::Vless(VlessConfig {
+                address: "vless.example.com".into(),
+                port: 443,
+                uuid: "vless-secret".into(),
+                encryption: Some("none".into()),
+                flow: None,
+                transport: ws("header-secret"),
+                tls: tls("vless.example.com"),
+                remark: None,
+            }),
+            ProxyNode::Vmess(VmessConfig {
+                address: "vmess.example.com".into(),
+                port: 443,
+                uuid: "vmess-secret".into(),
+                alter_id: 0,
+                security: "auto".into(),
+                transport: ws("header-secret"),
+                tls: tls("vmess.example.com"),
+                remark: None,
+            }),
+            ProxyNode::Shadowsocks(ShadowsocksConfig {
+                address: "ss.example.com".into(),
+                port: 8388,
+                method: "aes-256-gcm".into(),
+                password: "ss-secret".into(),
+                remark: None,
+            }),
+            ProxyNode::Trojan(TrojanConfig {
+                address: "trojan.example.com".into(),
+                port: 443,
+                password: "trojan-secret".into(),
+                transport: ws("header-secret"),
+                tls: tls("trojan.example.com"),
+                remark: None,
+            }),
+        ];
+
+        for node in &nodes {
+            let debug = format!("{node:?}");
+            for secret in [
+                "vless-secret",
+                "vmess-secret",
+                "ss-secret",
+                "trojan-secret",
+                "header-secret",
+                "ab12",
+            ] {
+                assert!(!debug.contains(secret), "secret {secret} leaked: {debug}");
+            }
+            if !matches!(node, ProxyNode::Shadowsocks(_)) {
+                assert!(debug.contains("X-Auth"), "header key missing: {debug}");
+            }
+        }
     }
 
     #[test]

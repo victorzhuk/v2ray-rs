@@ -2,14 +2,17 @@ use serde_json::Value;
 
 const REDACTED: &str = "********";
 
-const SENSITIVE_KEYS: &[&str] = &["id", "uuid", "password", "short_id", "shortId"];
+const SENSITIVE_KEYS: &[&str] = &[
+    "id", "uuid", "password", "short_id", "shortid", "secret", "token", "api_key", "auth",
+];
 
-const SENSITIVE_HEADERS: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
+const SAFE_HEADERS: &[&str] = &[
+    "host",
+    "user-agent",
+    "content-type",
+    "accept",
+    "accept-encoding",
+    "connection",
 ];
 
 pub fn redact_json(raw: &str) -> Option<String> {
@@ -23,9 +26,10 @@ fn redact_value(value: Value) -> Value {
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(key, child)| {
-                    if SENSITIVE_KEYS.contains(&key.as_str()) {
+                    let normalized = key.to_ascii_lowercase();
+                    if SENSITIVE_KEYS.contains(&normalized.as_str()) {
                         (key, Value::String(REDACTED.to_owned()))
-                    } else if key == "headers" {
+                    } else if normalized == "headers" {
                         (key, redact_headers(child))
                     } else if matches!(key.as_str(), "server" | "address") {
                         (key, redact_dns_address(child))
@@ -47,10 +51,10 @@ fn redact_headers(value: Value) -> Value {
     Value::Object(
         map.into_iter()
             .map(|(key, child)| {
-                if SENSITIVE_HEADERS.contains(&key.to_ascii_lowercase().as_str()) {
-                    (key, Value::String(REDACTED.to_owned()))
-                } else {
+                if SAFE_HEADERS.contains(&key.to_ascii_lowercase().as_str()) {
                     (key, child)
+                } else {
+                    (key, Value::String(REDACTED.to_owned()))
                 }
             })
             .collect(),
@@ -66,16 +70,29 @@ fn redact_dns_address(value: Value) -> Value {
     let Ok(url) = url::Url::parse(&address) else {
         return Value::String(address);
     };
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
     if !matches!(url.scheme(), "https" | "h3") {
-        return Value::String(address);
+        if !has_userinfo {
+            return Value::String(address);
+        }
+        let mut masked = url.clone();
+        masked.set_username("").ok();
+        masked.set_password(None).ok();
+        return Value::String(masked.to_string());
     }
     let default_path = matches!(url.path(), "" | "/" | "/dns-query");
-    if default_path && url.query().is_none() {
+    if default_path && url.query().is_none() && !has_userinfo {
         return Value::String(address);
     }
     let mut masked = url.clone();
-    masked.set_path(&format!("/{REDACTED}"));
-    masked.set_query(None);
+    masked.set_username("").ok();
+    masked.set_password(None).ok();
+    if !default_path {
+        masked.set_path(&format!("/{REDACTED}"));
+    }
+    if url.query().is_some() {
+        masked.set_query(None);
+    }
     Value::String(masked.to_string())
 }
 
@@ -229,6 +246,41 @@ mod tests {
         assert!(out.contains("https://dns.example.org/dns-query"));
         assert!(out.contains("1.1.1.1"));
         assert!(out.contains("keep-public-key"));
+    }
+
+    #[test]
+    fn redacts_mixed_case_and_new_keys() {
+        let raw = r#"{"Secret":"s","API_KEY":"k","auth":"a","Id":"u"}"#;
+        let out = redact_json(raw).unwrap();
+        for secret in ["\"s\"", "\"k\"", "\"a\"", "\"u\""] {
+            assert!(!out.contains(secret), "secret kept: {secret}");
+        }
+        assert_eq!(out.matches(REDACTED).count(), 4, "{out}");
+    }
+
+    #[test]
+    fn redacts_headers_outside_allowlist() {
+        let raw = r#"{"headers":{"Host":"h","X-Custom":"v"}}"#;
+        let out = redact_json(raw).unwrap();
+        assert!(out.contains("\"Host\": \"h\""), "{out}");
+        assert!(!out.contains("\"v\""), "{out}");
+        assert!(out.contains(REDACTED), "{out}");
+    }
+
+    #[test]
+    fn redacts_headers_under_any_key_casing() {
+        let raw = r#"{"Headers":{"Host":"h","X-Custom":"v"}}"#;
+        let out = redact_json(raw).unwrap();
+        assert!(out.contains("\"Host\": \"h\""), "{out}");
+        assert!(!out.contains("\"v\""), "{out}");
+    }
+
+    #[test]
+    fn strips_doh_userinfo() {
+        let raw = r#"{"address":"https://u:p@doh.example/dns-query"}"#;
+        let out = redact_json(raw).unwrap();
+        assert!(out.contains("https://doh.example/dns-query"), "{out}");
+        assert!(!out.contains("u:p"), "{out}");
     }
 
     #[test]
