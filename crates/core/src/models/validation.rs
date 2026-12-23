@@ -331,7 +331,7 @@ pub fn validate_geosite_category(category: &str) -> Result<(), ValidationError> 
     }
 
     for c in category.chars() {
-        if !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '-' && c != '.' && c != '!' {
+        if !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != '-' && c != '_' && c != '!' {
             return Err(ValidationError::InvalidGeoSiteCategory(
                 category.to_string(),
             ));
@@ -521,7 +521,8 @@ mod tests {
             ("GOOGLE", false),
             ("", false),
             ("category with spaces", false),
-            ("category_underscore", false),
+            ("category_underscore", true),
+            ("category.dot", false),
         ];
 
         for (category, expected_valid) in tests {

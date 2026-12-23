@@ -69,8 +69,9 @@ pub(crate) fn validate_rule_set(head: &[u8]) -> Result<(), GeodataError> {
 }
 
 /// Rule-set tags become both cache filenames and URL path segments. Accept
-/// `[a-z0-9][a-z0-9_-]*` after ASCII lowercasing, and return that canonical
-/// form so path and URL never disagree.
+/// `[a-z0-9][a-z0-9_!-]*` after ASCII lowercasing, and return that canonical
+/// form so path and URL never disagree. `.` and `/` stay rejected so a tag
+/// cannot escape the cache directory or the URL prefix.
 pub fn canonical_rule_set_tag(full_tag: &str) -> Option<String> {
     if !full_tag.is_ascii() {
         return None;
@@ -82,7 +83,7 @@ pub fn canonical_rule_set_tag(full_tag: &str) -> Option<String> {
         return None;
     }
     chars
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '!')
         .then_some(canonical)
 }
 

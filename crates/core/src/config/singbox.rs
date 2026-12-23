@@ -7,9 +7,10 @@ use crate::config::{ConfigError, ConfigGenerator, ResolvedNodeSet, common::strip
 use crate::geodata::canonical_rule_set_tag;
 use crate::models::{
     AUTO_SPLIT_DOMESTIC_TAG, AUTO_SPLIT_REMOTE_TAG, AppSettings, BackendType, ConnectionNodeRef,
-    DnsHijackMode, DnsProtocol, DnsRuleMatch, DnsStrategy, GrpcSettings, H2Settings, HostOverride,
-    ProxyNode, RoutingRule, RuleAction, RuleMatch, ShadowsocksConfig, TransportSettings,
-    TrojanConfig, TunConfig, VlessConfig, VmessConfig, WsSettings, normalize_domain_suffix,
+    DnsHijackMode, DnsProtocol, DnsRuleMatch, DnsStrategy, DnsValidationError, GrpcSettings,
+    H2Settings, HostOverride, ProxyNode, RoutingRule, RuleAction, RuleMatch, ShadowsocksConfig,
+    TransportSettings, TrojanConfig, TunConfig, ValidationError, VlessConfig, VmessConfig,
+    WsSettings, normalize_domain_suffix,
 };
 
 const GEOIP_RULESET_URL: &str = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set";
@@ -49,15 +50,16 @@ fn assemble(
 ) -> Result<Value, ConfigError> {
     let first_proxy_tag = super::common::outbound_tag(&nodes[0], 0);
     let via_tags = super::v2ray::via_outbound_tags(nodes, rules);
+    let route = build_route(rules, &first_proxy_tag, &via_tags, settings)?;
     let mut config = json!({
         "log": { "level": settings.logging.backend_level.singbox_level() },
         "inbounds": build_inbounds(settings),
         "outbounds": build_outbounds(nodes, settings)?,
-        "route": build_route(rules, &first_proxy_tag, &via_tags, settings),
+        "route": route,
     });
 
     if settings.dns.enabled {
-        config["dns"] = build_dns(rules, settings, &first_proxy_tag);
+        config["dns"] = build_dns(rules, settings, &first_proxy_tag)?;
         if let Some(resolver) = default_domain_resolver_tag(settings) {
             config["route"]["default_domain_resolver"] = json!(resolver);
         }
@@ -474,7 +476,11 @@ fn apply_tls(out: &mut Value, tls: Option<&crate::models::TlsSettings>) {
     out["tls"] = tls_obj;
 }
 
-fn build_dns(rules: &[RoutingRule], settings: &AppSettings, first_proxy_tag: &str) -> Value {
+fn build_dns(
+    rules: &[RoutingRule],
+    settings: &AppSettings,
+    first_proxy_tag: &str,
+) -> Result<Value, ConfigError> {
     let plan = ResolvedDnsPlan::resolve(settings, BackendType::SingBox, &[]);
     plan.warn_compat();
     let mut dns_config = json!({});
@@ -616,31 +622,35 @@ fn build_dns(rules: &[RoutingRule], settings: &AppSettings, first_proxy_tag: &st
     }
 
     let mut dns_rules: Vec<Value> = if settings.dns.use_custom_rules {
-        let custom: Vec<Value> = settings
-            .dns
-            .rules
-            .iter()
-            .filter_map(|rule| match &rule.match_condition {
-                DnsRuleMatch::GeoSite { category } => dns_geosite_tag(category).map(|tag| {
+        let mut custom: Vec<Value> = Vec::with_capacity(settings.dns.rules.len());
+        for rule in &settings.dns.rules {
+            let value = match &rule.match_condition {
+                DnsRuleMatch::GeoSite { category } => {
+                    let Some(tag) = dns_geosite_tag(category) else {
+                        return Err(ConfigError::InvalidDns(
+                            DnsValidationError::InvalidRuleMatch(format!("geosite:{category}")),
+                        ));
+                    };
                     json!({
                         "rule_set": [tag],
                         "server": rule.server_tag,
                     })
-                }),
-                DnsRuleMatch::DomainSuffix { suffix } => Some(json!({
+                }
+                DnsRuleMatch::DomainSuffix { suffix } => json!({
                     "domain_suffix": [strip_suffix_wildcard(normalize_domain_suffix(suffix))],
                     "server": rule.server_tag,
-                })),
-                DnsRuleMatch::DomainKeyword { keyword } => Some(json!({
+                }),
+                DnsRuleMatch::DomainKeyword { keyword } => json!({
                     "domain_keyword": [keyword],
                     "server": rule.server_tag,
-                })),
-                DnsRuleMatch::DomainFull { domain } => Some(json!({
+                }),
+                DnsRuleMatch::DomainFull { domain } => json!({
                     "domain": [domain],
                     "server": rule.server_tag,
-                })),
-            })
-            .collect();
+                }),
+            };
+            custom.push(value);
+        }
         let mut all = tun_exclusion_rules;
         all.extend(custom);
         all
@@ -658,7 +668,9 @@ fn build_dns(rules: &[RoutingRule], settings: &AppSettings, first_proxy_tag: &st
             match &rule.match_condition {
                 RuleMatch::GeoSite { category } => {
                     let Some(tag) = dns_geosite_tag(category) else {
-                        continue;
+                        return Err(ConfigError::InvalidRule(
+                            ValidationError::InvalidGeoSiteCategory(category.clone()),
+                        ));
                     };
                     match rule.action {
                         RuleAction::Proxy => remote_geosite.push(tag),
@@ -767,7 +779,7 @@ fn build_dns(rules: &[RoutingRule], settings: &AppSettings, first_proxy_tag: &st
         dns_config["disable_cache"] = json!(true);
     }
 
-    dns_config
+    Ok(dns_config)
 }
 
 fn dns_geosite_tag(category: &str) -> Option<String> {
@@ -789,7 +801,7 @@ fn build_route(
     first_proxy_tag: &str,
     via_tags: &[(ConnectionNodeRef, String)],
     settings: &AppSettings,
-) -> Value {
+) -> Result<Value, ConfigError> {
     let enabled: Vec<&RoutingRule> = rules.iter().filter(|r| r.enabled).collect();
 
     let mut route_rules: Vec<Value> = Vec::new();
@@ -833,7 +845,7 @@ fn build_route(
     }
 
     if enabled.is_empty() && route_rules.is_empty() && !dns_needs_rule_sets(settings) {
-        return json!({ "rules": [] });
+        return Ok(json!({ "rules": [] }));
     }
 
     let mut geoip_tags = BTreeSet::new();
@@ -846,15 +858,17 @@ fn build_route(
             RuleMatch::GeoIp { country_code } if country_code.eq_ignore_ascii_case("private") => {}
             RuleMatch::GeoIp { country_code } => {
                 if canonical_rule_set_tag(&format!("geoip-{country_code}")).is_none() {
-                    log::warn!("skipping rule-set with invalid tag: geoip-{country_code}");
-                    continue;
+                    return Err(ConfigError::InvalidRule(
+                        ValidationError::InvalidCountryCode(country_code.clone()),
+                    ));
                 }
                 geoip_tags.insert(country_code.to_lowercase());
             }
             RuleMatch::GeoSite { category } => {
                 if canonical_rule_set_tag(&format!("geosite-{category}")).is_none() {
-                    log::warn!("skipping rule-set with invalid tag: geosite-{category}");
-                    continue;
+                    return Err(ConfigError::InvalidRule(
+                        ValidationError::InvalidGeoSiteCategory(category.clone()),
+                    ));
                 }
                 geosite_tags.insert(category.to_lowercase());
             }
@@ -865,14 +879,12 @@ fn build_route(
     if settings.dns.enabled && settings.dns.use_custom_rules {
         for rule in &settings.dns.rules {
             if let DnsRuleMatch::GeoSite { category } = &rule.match_condition {
-                match dns_geosite_tag(category) {
-                    Some(_) => {
-                        geosite_tags.insert(category.to_lowercase());
-                    }
-                    None => {
-                        log::warn!("skipping rule-set with invalid tag: geosite-{category}");
-                    }
+                if dns_geosite_tag(category).is_none() {
+                    return Err(ConfigError::InvalidDns(
+                        DnsValidationError::InvalidRuleMatch(format!("geosite:{category}")),
+                    ));
                 }
+                geosite_tags.insert(category.to_lowercase());
             }
         }
     }
@@ -909,18 +921,17 @@ fn build_route(
 
     let user_rules: Vec<Value> = enabled
         .iter()
-        .filter(|rule| rule_set_tags_are_valid(rule))
         .map(|r| build_route_rule(r, first_proxy_tag, via_tags))
         .collect();
     route_rules.extend(user_rules);
 
     if rule_sets.is_empty() {
-        json!({ "rules": route_rules })
+        Ok(json!({ "rules": route_rules }))
     } else {
-        json!({
+        Ok(json!({
             "rule_set": rule_sets,
             "rules": route_rules,
-        })
+        }))
     }
 }
 
@@ -1042,21 +1053,6 @@ fn stripped_domains(domains: &[String]) -> Vec<String> {
         .iter()
         .map(|d| super::common::strip_suffix_wildcard(d).to_string())
         .collect()
-}
-
-/// Tags that become rule-set references must also be safe as cache filenames
-/// and URL segments; invalid ones are dropped with their routing rule.
-fn rule_set_tags_are_valid(rule: &RoutingRule) -> bool {
-    match &rule.match_condition {
-        RuleMatch::GeoIp { country_code } if country_code.eq_ignore_ascii_case("private") => true,
-        RuleMatch::GeoIp { country_code } => {
-            canonical_rule_set_tag(&format!("geoip-{country_code}")).is_some()
-        }
-        RuleMatch::GeoSite { category } => {
-            canonical_rule_set_tag(&format!("geosite-{category}")).is_some()
-        }
-        _ => true,
-    }
 }
 
 fn build_route_rule(
@@ -1824,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn test_singbox_skips_rule_sets_with_invalid_tags() {
+    fn test_singbox_rejects_rule_sets_with_invalid_tags() {
         let generator = SingboxGenerator;
         let rules = vec![RoutingRule {
             id: uuid::Uuid::new_v4(),
@@ -1837,13 +1833,49 @@ mod tests {
             via_node: None,
         }];
 
-        let config = generator
+        let result = generator.generate(&[ss_node()], &rules, &default_settings());
+
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidRule(
+                ValidationError::InvalidGeoSiteCategory(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn singbox_keeps_bang_geosite_rules() {
+        let rules = vec![RoutingRule {
+            id: uuid::Uuid::new_v4(),
+            match_condition: RuleMatch::GeoSite {
+                category: "category-ai-!cn".into(),
+            },
+            action: RuleAction::Proxy,
+            enabled: true,
+            group: None,
+            via_node: None,
+        }];
+
+        let config = SingboxGenerator
             .generate(&[ss_node()], &rules, &default_settings())
             .unwrap();
 
+        let rule_sets = config["route"]["rule_set"].as_array().unwrap();
+        assert!(
+            rule_sets
+                .iter()
+                .any(|r| r["tag"] == "geosite-category-ai-!cn"),
+            "bang geosite tag missing from rule_set: {rule_sets:?}"
+        );
         let route_rules = config["route"]["rules"].as_array().unwrap();
-        assert!(route_rules.is_empty(), "{route_rules:?}");
-        assert_eq!(config["route"]["rule_set"].as_array().map(Vec::len), None);
+        assert!(
+            route_rules.iter().any(|r| {
+                r["rule_set"]
+                    .as_array()
+                    .is_some_and(|tags| tags.iter().any(|t| t == "geosite-category-ai-!cn"))
+            }),
+            "routing rule lost its bang geosite reference: {route_rules:?}"
+        );
     }
 
     #[test]
