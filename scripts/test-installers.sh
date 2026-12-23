@@ -159,12 +159,17 @@ seed_prefix() {
     printf 'existing install\n' >"$1/bin/v2ray-rs"
 }
 
-assert_untouched() {
+assert_prefix_untouched() {
     local prefix=$1 name=$2
     [ "$(cat "$prefix/bin/v2ray-rs" 2>/dev/null)" = "existing install" ] ||
         fail "$name: the existing installation was modified"
     [ -z "$(find "$prefix" -mindepth 1 ! -path "$prefix/bin" ! -path "$prefix/bin/v2ray-rs" -print -quit)" ] ||
         fail "$name: files appeared under the prefix"
+}
+
+assert_untouched() {
+    local prefix=$1 name=$2
+    assert_prefix_untouched "$prefix" "$name"
     [ ! -s "$marker" ] || fail "$name: the downloaded payload was executed"
 }
 
@@ -552,6 +557,59 @@ else
         fail "appimage-verifier-fails: the failing verifier was not reported"
     assert_untouched "$work/p-app-vfail" "appimage-verifier-fails"
     pass "appimage-verifier-fails"
+fi
+
+# A payload whose --help fails must be rejected before the first prefix write,
+# even though staging executes the image.
+selfcheck_fail="$work/appimage-selfcheck-fail"
+mkdir -p "$selfcheck_fail"
+sed '/^  --appimage-extract)/i\  --help) exit 1 ;;' "$appimage" \
+    >"$selfcheck_fail/v2ray-rs-x86_64.AppImage"
+chmod 0755 "$selfcheck_fail/v2ray-rs-x86_64.AppImage"
+printf '%s  v2ray-rs-x86_64.AppImage\n' \
+    "$(sha256sum -b "$selfcheck_fail/v2ray-rs-x86_64.AppImage" | awk '{print $1}')" \
+    >"$selfcheck_fail/v2ray-rs-x86_64.AppImage.sha256"
+
+seed_prefix "$work/p-app-selfcheck"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-app-selfcheck" \
+    V2RAY_RS_DOWNLOAD_URL="file://$selfcheck_fail/v2ray-rs-x86_64.AppImage" \
+    V2RAY_RS_NO_MODIFY_PATH=1 \
+    sh "$appimage_installer" >"$work/app-selfcheck.log" 2>&1; then
+    fail "appimage-selfcheck-fails-before-install: installer exited successfully"
+else
+    grep -q "self check failed" "$work/app-selfcheck.log" ||
+        fail "appimage-selfcheck-fails-before-install: failure reason missing"
+    assert_prefix_untouched "$work/p-app-selfcheck" "appimage-selfcheck-fails-before-install"
+    pass "appimage-selfcheck-fails-before-install"
+fi
+
+# An image whose desktop extraction fails must be rejected before installation.
+extract_fail="$work/appimage-extract-fail"
+mkdir -p "$extract_fail"
+cat >"$extract_fail/v2ray-rs-x86_64.AppImage" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$marker"
+case "\$1" in
+  --appimage-extract) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$extract_fail/v2ray-rs-x86_64.AppImage"
+printf '%s  v2ray-rs-x86_64.AppImage\n' \
+    "$(sha256sum -b "$extract_fail/v2ray-rs-x86_64.AppImage" | awk '{print $1}')" \
+    >"$extract_fail/v2ray-rs-x86_64.AppImage.sha256"
+
+seed_prefix "$work/p-app-extract"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-app-extract" \
+    V2RAY_RS_DOWNLOAD_URL="file://$extract_fail/v2ray-rs-x86_64.AppImage" \
+    V2RAY_RS_NO_MODIFY_PATH=1 \
+    sh "$appimage_installer" >"$work/app-extract.log" 2>&1; then
+    fail "appimage-extract-fails-before-install: installer exited successfully"
+else
+    grep -q "could not extract the desktop entry from the AppImage" "$work/app-extract.log" ||
+        fail "appimage-extract-fails-before-install: failure reason missing"
+    assert_prefix_untouched "$work/p-app-extract" "appimage-extract-fails-before-install"
+    pass "appimage-extract-fails-before-install"
 fi
 
 expect_success "appimage-sidecar-install" "$appimage_installer" "$work/p-app-sidecar" \

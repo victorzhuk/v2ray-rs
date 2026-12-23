@@ -143,12 +143,12 @@ main() {
     # --appimage-extract executes the image; downloaders do not preserve +x.
     ensure chmod 755 "$_file"
 
+    stage_desktop_files "$_file"
+    self_check "$_file"
     install_appimage "$_file"
     install_desktop_files "$_file"
     install_license
     rm -rf "$_dir"
-
-    self_check
 
     refresh_desktop_caches
     [ "$NO_MODIFY_PATH" = 1 ] || setup_path
@@ -310,8 +310,8 @@ install_appimage() {
 # $PATH -- it is not, from a desktop launcher. Rewrite exactly the Exec= line
 # (and drop TryExec=) and leave every other line untouched. Re-extracted and
 # rewritten on every install so a version bump cannot leave a stale Exec.
-install_desktop_files() {
-    local _appimage="$1" _sq _desktop _png _icon
+stage_desktop_files() {
+    local _appimage="$1" _sq _desktop
     _sq="$_appimage.exdir/squashfs-root"
     mkdir -p "$_appimage.exdir"
 
@@ -325,6 +325,12 @@ install_desktop_files() {
     [ -f "$_desktop" ] || err "AppImage is missing usr/share/applications/$DESKTOP_FILE"
     ensure sed -e "s|^Exec=.*|Exec=$PREFIX/bin/v2ray-rs.AppImage %U|" \
         -e "/^TryExec=/d" "$_desktop" >"$_dir/$DESKTOP_FILE"
+}
+
+# Installs the desktop entry and icons staged from the AppImage.
+install_desktop_files() {
+    local _appimage="$1" _sq _png _icon
+    _sq="$_appimage.exdir/squashfs-root"
     ensure install -Dm644 "$_dir/$DESKTOP_FILE" "$PREFIX/share/applications/$DESKTOP_FILE"
     say "  share/applications/$DESKTOP_FILE (Exec rewritten)"
 
@@ -359,19 +365,20 @@ install_license() {
     fi
 }
 
-# Runs the installed AppImage once: a broken download or an unusable runtime
-# fails here instead of on first launch.
+# Runs the staged AppImage once: a broken download or an unusable runtime
+# fails here instead of on first launch, before the prefix changes.
 self_check() {
-    local _bin="$PREFIX/bin/v2ray-rs.AppImage"
-    if "$_bin" --help >/dev/null 2>&1; then
-        say "self check ok ($_bin --help)"
+    local _image="$1"
+    local _installed="$PREFIX/bin/v2ray-rs.AppImage"
+    if "$_image" --help >/dev/null 2>&1; then
+        say "self check ok ($_installed --help)"
         return 0
     fi
-    if APPIMAGE_EXTRACT_AND_RUN=1 "$_bin" --help >/dev/null 2>&1; then
+    if APPIMAGE_EXTRACT_AND_RUN=1 "$_image" --help >/dev/null 2>&1; then
         say "self check ok under APPIMAGE_EXTRACT_AND_RUN=1 (FUSE unavailable)"
         return 0
     fi
-    err "self check failed: $_bin --help did not succeed"
+    err "self check failed: $_installed --help did not succeed"
 }
 
 uninstall() {
