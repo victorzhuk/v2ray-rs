@@ -106,7 +106,8 @@ const MAX_PROBE_OUTPUT: usize = 256 * 1024;
 
 fn drain_output(
     mut reader: impl std::io::Read + Send + 'static,
-) -> std::thread::JoinHandle<Vec<u8>> {
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut collected = Vec::new();
         let mut buf = [0u8; 8192];
@@ -121,8 +122,24 @@ fn drain_output(
                 Err(_) => break,
             }
         }
-        collected
-    })
+        let _ = tx.send(collected);
+    });
+    rx
+}
+
+fn join_drain(
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(collected) => Ok(collected),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "version probe timed out",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    }
 }
 
 /// Runs a command to completion, killing and reaping it if it exceeds
@@ -155,8 +172,14 @@ fn run_with_probe_timeout(command: &mut Command) -> std::io::Result<std::process
     }
 
     let status = child.wait()?;
-    let stdout = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stdout = stdout
+        .map(|rx| join_drain(rx, deadline))
+        .transpose()?
+        .unwrap_or_default();
+    let stderr = stderr
+        .map(|rx| join_drain(rx, deadline))
+        .transpose()?
+        .unwrap_or_default();
 
     if timed_out {
         return Err(std::io::Error::new(
@@ -389,6 +412,19 @@ pub fn all_install_guidance() -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn join_drain_times_out_on_an_open_pipe() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let rx = drain_output(reader);
+
+        let result = join_drain(rx, Instant::now() + Duration::from_millis(50));
+
+        let err = result.expect_err("an open pipe must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(writer);
+    }
 
     #[test]
     fn test_probe_drains_large_stdout_and_stderr_without_deadlock() {
