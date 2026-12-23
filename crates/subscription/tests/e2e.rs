@@ -16,7 +16,7 @@ fn test_subscription_full_lifecycle() {
     let tmp = TempDir::new().unwrap();
     let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
 
-    let vmess_json = r#"{"add":"vmess.test.com","port":"443","id":"test-uuid","ps":"VMess Node"}"#;
+    let vmess_json = r#"{"add":"vmess.test.com","port":"443","id":"123e4567-e89b-12d3-a456-426614174000","ps":"VMess Node"}"#;
     let vmess_uri = format!("vmess://{}", STANDARD.encode(vmess_json));
 
     let vless_uri = "vless://550e8400-e29b-41d4-a716-446655440000@vless.test.com:443#VLESS%20Node";
@@ -72,7 +72,8 @@ fn test_subscription_full_lifecycle() {
     assert_eq!(updated_sub.nodes.len(), 4);
     assert!(updated_sub.nodes.iter().all(|n| n.enabled));
 
-    let vless_uri2 = "vless://new-uuid@vless2.test.com:8443#New%20VLESS";
+    let vless_uri2 =
+        "vless://550e8400-e29b-41d4-a716-446655440001@vless2.test.com:8443#New%20VLESS";
     let new_subscription_content = format!("{}\n{}\n{}", vless_uri, ss_uri, vless_uri2);
     let new_encoded = STANDARD.encode(&new_subscription_content);
 

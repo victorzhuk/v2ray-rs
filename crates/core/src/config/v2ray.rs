@@ -1793,7 +1793,7 @@ mod tests {
         let node = ProxyNode::Vless(VlessConfig {
             address: "grpc.example.com".into(),
             port: 443,
-            uuid: "test-uuid".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440004".into(),
             encryption: None,
             flow: None,
             transport: TransportSettings::Grpc(GrpcSettings {
@@ -1820,7 +1820,7 @@ mod tests {
         let node = ProxyNode::Vless(VlessConfig {
             address: "h2.example.com".into(),
             port: 443,
-            uuid: "test-uuid".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440005".into(),
             encryption: None,
             flow: None,
             transport: TransportSettings::H2(H2Settings {
@@ -1859,7 +1859,7 @@ mod tests {
         ProxyNode::Vless(VlessConfig {
             address: "reality.example.com".into(),
             port: 443,
-            uuid: "test-uuid-reality".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440003".into(),
             encryption: None,
             flow: None,
             transport: TransportSettings::Tcp,
@@ -1922,7 +1922,7 @@ mod tests {
         ProxyNode::Vless(VlessConfig {
             address: "ws.example.com".into(),
             port: 443,
-            uuid: "test-uuid-ws".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440006".into(),
             encryption: Some("none".into()),
             flow: None,
             transport: TransportSettings::Ws(WsSettings {

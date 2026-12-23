@@ -33,7 +33,7 @@ fn serve_subscription_once() -> (String, Arc<AtomicUsize>) {
         };
         let mut buf = [0u8; 4096];
         let _ = stream.read(&mut buf);
-        let body = "vless://fixture-uuid@node.example.com:443#Loopback\r\n";
+        let body = "vless://550e8400-e29b-41d4-a716-446655440000@node.example.com:443#Loopback\r\n";
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()

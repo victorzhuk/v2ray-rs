@@ -155,6 +155,7 @@ impl SingboxProbeGenerator {
         let built: Vec<(usize, Value)> = nodes
             .iter()
             .enumerate()
+            .filter(|(_, node)| node.node.validate().is_ok())
             .filter_map(|(i, node)| {
                 crate::config::singbox::build_singbox_outbound(&node.node, &probe_tag(i))
                     .ok()
@@ -240,6 +241,7 @@ impl ProbeConfigGenerator for XrayProbeGenerator {
     ) -> Value {
         let emittable = |i: usize| {
             !nodes[i].node.tls_verify_disabled()
+                && nodes[i].node.validate().is_ok()
                 && !crate::config::xray::uses_legacy_h2(&nodes[i].node)
         };
         let outbounds: Vec<Value> = nodes
@@ -346,7 +348,9 @@ impl ProbeConfigGenerator for V2rayProbeGenerator {
         let outbounds: Vec<Value> = nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| crate::config::v2ray::v2ray_supports(&node.node))
+            .filter(|(_, node)| {
+                node.node.validate().is_ok() && crate::config::v2ray::v2ray_supports(&node.node)
+            })
             .map(|(i, node)| {
                 crate::config::v2ray::build_family_outbound(
                     &node.node,
@@ -357,9 +361,9 @@ impl ProbeConfigGenerator for V2rayProbeGenerator {
             .collect();
 
         let (egress_inbounds, egress_rules) = egress_inbounds_and_rules(nodes, egress_ports, |i| {
-            nodes
-                .get(i)
-                .is_some_and(|n| crate::config::v2ray::v2ray_supports(&n.node))
+            nodes.get(i).is_some_and(|n| {
+                n.node.validate().is_ok() && crate::config::v2ray::v2ray_supports(&n.node)
+            })
         });
 
         let mut inbounds = vec![json!({
@@ -409,7 +413,7 @@ mod tests {
     use crate::models::ProxyNode;
     use crate::models::{
         H2Settings, ShadowsocksConfig, SubscriptionNode, TlsSettings, TransportSettings,
-        TrojanConfig, VlessConfig, VmessConfig,
+        TrojanConfig, VlessConfig, VmessConfig, WsSettings,
     };
 
     fn mixed_nodes() -> Vec<SubscriptionNode> {
@@ -417,7 +421,7 @@ mod tests {
             SubscriptionNode::new(ProxyNode::Vless(VlessConfig {
                 address: "vless.example.com".into(),
                 port: 443,
-                uuid: "uuid-1".into(),
+                uuid: "550e8400-e29b-41d4-a716-446655440001".into(),
                 encryption: None,
                 flow: Some("xtls-rprx-vision".into()),
                 transport: TransportSettings::Tcp,
@@ -430,7 +434,7 @@ mod tests {
             SubscriptionNode::new(ProxyNode::Vmess(VmessConfig {
                 address: "vmess.example.com".into(),
                 port: 443,
-                uuid: "uuid-2".into(),
+                uuid: "123e4567-e89b-12d3-a456-426614174001".into(),
                 alter_id: 0,
                 security: "auto".into(),
                 transport: TransportSettings::Tcp,
@@ -642,6 +646,42 @@ mod tests {
     }
 
     #[test]
+    fn xray_probe_skips_invalid_nodes() {
+        let node = SubscriptionNode::new(ProxyNode::Vless(VlessConfig {
+            address: "bad.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: None,
+            flow: None,
+            transport: TransportSettings::Ws(WsSettings {
+                path: "/ws".into(),
+                host: Some("a\r\nb".into()),
+                headers: Default::default(),
+            }),
+            tls: None,
+            remark: None,
+        }));
+        let refs = vec![&node];
+
+        let config = XrayProbeGenerator.generate(
+            &refs,
+            19_099,
+            "https://cp.cloudflare.com/generate_204",
+            4000,
+            &[41_003],
+        );
+
+        assert!(
+            egress_inbound_ports(&config).is_empty(),
+            "invalid node keeps no egress inbound"
+        );
+        assert!(
+            config["outbounds"].as_array().unwrap().is_empty(),
+            "invalid node emits no outbound"
+        );
+    }
+
+    #[test]
     fn xray_probe_config_has_http_method() {
         let nodes = mixed_nodes();
         let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
@@ -708,7 +748,7 @@ mod tests {
         let reality = SubscriptionNode::new(ProxyNode::Vless(VlessConfig {
             address: "reality.example.com".into(),
             port: 443,
-            uuid: "uuid-r".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440002".into(),
             encryption: None,
             flow: None,
             transport: TransportSettings::Tcp,

@@ -231,7 +231,7 @@ mod tests {
         ProxyNode::Vless(VlessConfig {
             address: "xray.example.com".into(),
             port: 443,
-            uuid: "test-uuid-xtls".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440007".into(),
             encryption: Some("none".into()),
             flow: Some("xtls-rprx-vision".into()),
             transport: TransportSettings::Tcp,
@@ -248,7 +248,7 @@ mod tests {
         ProxyNode::Vless(VlessConfig {
             address: "ws.example.com".into(),
             port: 443,
-            uuid: "test-uuid-ws".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440008".into(),
             encryption: Some("none".into()),
             flow: None,
             transport: TransportSettings::Ws(WsSettings {
@@ -427,7 +427,7 @@ mod tests {
         ProxyNode::Vless(VlessConfig {
             address: "plain.example.com".into(),
             port: 443,
-            uuid: "test-uuid-plain".into(),
+            uuid: "550e8400-e29b-41d4-a716-446655440009".into(),
             encryption: Some("none".into()),
             flow: None,
             transport: TransportSettings::Ws(WsSettings {

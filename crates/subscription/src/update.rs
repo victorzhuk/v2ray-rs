@@ -574,7 +574,11 @@ mod tests {
     async fn test_update_subscription_uri_list_leaves_profile_none() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("subscription.txt");
-        std::fs::write(&file_path, "vless://uuid@a.com:443#A").unwrap();
+        std::fs::write(
+            &file_path,
+            "vless://550e8400-e29b-41d4-a716-446655440000@a.com:443#A",
+        )
+        .unwrap();
 
         let mut subscription =
             Subscription::new_from_file("Test", file_path.to_string_lossy().into_owned());
@@ -592,7 +596,7 @@ mod tests {
     async fn test_update_subscription_reports_partial_parse_failures() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("subscription.txt");
-        let content = "vless://uuid@a.com:443#A\ninvalid://uri\nvless://uuid@b.com:443#B";
+        let content = "vless://550e8400-e29b-41d4-a716-446655440000@a.com:443#A\ninvalid://uri\nvless://550e8400-e29b-41d4-a716-446655440001@b.com:443#B";
         std::fs::write(&file_path, content).unwrap();
 
         let mut subscription =

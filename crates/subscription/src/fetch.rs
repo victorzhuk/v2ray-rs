@@ -495,8 +495,7 @@ mod tests {
         use crate::parser::parse_subscription_uris;
         use v2ray_rs_core::models::ProxyNode;
 
-        let vmess_json =
-            r#"{"add":"vmess.example.com","port":"443","id":"vmess-uuid","ps":"VMess Node"}"#;
+        let vmess_json = r#"{"add":"vmess.example.com","port":"443","id":"123e4567-e89b-12d3-a456-426614174000","ps":"VMess Node"}"#;
         let vmess_uri = format!(
             "vmess://{}",
             base64::engine::general_purpose::STANDARD.encode(vmess_json)
@@ -507,7 +506,7 @@ mod tests {
         let ss_uri = format!("ss://{}@ss.example.com:8388#SS%20Node", ss_userinfo);
 
         let content = format!(
-            "{}\n{}\nvless://uuid@vless.example.com:443#VLESS%20Node\ntrojan://pass@trojan.example.com:443#Trojan%20Node",
+            "{}\n{}\nvless://550e8400-e29b-41d4-a716-446655440000@vless.example.com:443#VLESS%20Node\ntrojan://pass@trojan.example.com:443#Trojan%20Node",
             vmess_uri, ss_uri
         );
 

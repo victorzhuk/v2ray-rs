@@ -801,8 +801,9 @@ mod tests {
     #[test]
     fn test_allow_insecure_uri_does_not_block_valid_uris() {
         let uris = vec![
-            "vless://uuid@host:443?security=tls&allowInsecure=1".to_string(),
-            "vless://uuid@host:443".to_string(),
+            "vless://550e8400-e29b-41d4-a716-446655440000@host:443?security=tls&allowInsecure=1"
+                .to_string(),
+            "vless://550e8400-e29b-41d4-a716-446655440000@host:443".to_string(),
         ];
         let result = parse_subscription_uris(&uris);
         assert_eq!(result.nodes.len(), 1);
@@ -830,7 +831,10 @@ mod tests {
 
     #[test]
     fn test_parse_vless_ipv6_stores_bare_literal() {
-        let node = parse_uri("vless://uuid@[2001:db8::1]:443?security=tls#v6").unwrap();
+        let node = parse_uri(
+            "vless://550e8400-e29b-41d4-a716-446655440000@[2001:db8::1]:443?security=tls#v6",
+        )
+        .unwrap();
         assert_eq!(node.address(), "2001:db8::1");
         assert!(node.validate().is_ok());
     }
@@ -906,14 +910,15 @@ mod tests {
 
     #[test]
     fn test_parse_subscription_uris_partial_success() {
-        let vmess_json = r#"{"add":"example.com","port":"443","id":"uuid"}"#;
+        let vmess_json =
+            r#"{"add":"example.com","port":"443","id":"550e8400-e29b-41d4-a716-446655440000"}"#;
         let vmess_uri = format!(
             "vmess://{}",
             base64::engine::general_purpose::STANDARD.encode(vmess_json)
         );
 
         let uris = vec![
-            "vless://uuid@host:443".to_string(),
+            "vless://550e8400-e29b-41d4-a716-446655440000@host:443".to_string(),
             vmess_uri,
             "http://invalid".to_string(),
             "ss://malformed".to_string(),

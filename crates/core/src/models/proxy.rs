@@ -60,27 +60,114 @@ impl ProxyNode {
     }
 
     pub fn validate(&self) -> Result<(), ProxyNodeValidationError> {
-        validate_common(self.protocol_name(), self.address(), self.port())?;
+        let protocol = self.protocol_name();
+        validate_common(protocol, self.address(), self.port())?;
 
         match self {
             Self::Vless(c) => {
-                require_non_empty("vless", "uuid", &c.uuid)?;
+                require_non_empty(protocol, "uuid", &c.uuid)?;
             }
             Self::Vmess(c) => {
-                require_non_empty("vmess", "uuid", &c.uuid)?;
-                require_non_empty("vmess", "security", &c.security)?;
+                require_non_empty(protocol, "uuid", &c.uuid)?;
+                require_non_empty(protocol, "security", &c.security)?;
             }
             Self::Shadowsocks(c) => {
-                require_non_empty("shadowsocks", "method", &c.method)?;
-                require_non_empty("shadowsocks", "password", &c.password)?;
+                require_non_empty(protocol, "method", &c.method)?;
+                require_non_empty(protocol, "password", &c.password)?;
             }
             Self::Trojan(c) => {
-                require_non_empty("trojan", "password", &c.password)?;
+                require_non_empty(protocol, "password", &c.password)?;
+            }
+        }
+
+        if let Some(tls) = self.tls().filter(|tls| tls.reality) {
+            require_non_empty(
+                protocol,
+                "tls.public_key",
+                tls.public_key.as_deref().unwrap_or(""),
+            )?;
+        }
+
+        self.validate_control_chars()?;
+        validate_address(protocol, self.address())?;
+        match self {
+            Self::Vless(c) => validate_uuid(protocol, &c.uuid)?,
+            Self::Vmess(c) => validate_uuid(protocol, &c.uuid)?,
+            Self::Shadowsocks(_) | Self::Trojan(_) => {}
+        }
+        if let Some(transport) = self.transport() {
+            validate_transport_mode(protocol, transport)?;
+        }
+        if let Some(tls) = self.tls() {
+            validate_tls(protocol, tls)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_control_chars(&self) -> Result<(), ProxyNodeValidationError> {
+        let protocol = self.protocol_name();
+        match self {
+            Self::Vless(c) => {
+                reject_control_chars(protocol, "address", &c.address)?;
+                reject_control_chars(protocol, "uuid", &c.uuid)?;
+                if let Some(encryption) = c.encryption.as_deref() {
+                    reject_control_chars(protocol, "encryption", encryption)?;
+                }
+                if let Some(flow) = c.flow.as_deref() {
+                    reject_control_chars(protocol, "flow", flow)?;
+                }
+                if let Some(remark) = c.remark.as_deref() {
+                    reject_control_chars(protocol, "remark", remark)?;
+                }
+                validate_transport_controls(protocol, &c.transport)?;
+            }
+            Self::Vmess(c) => {
+                reject_control_chars(protocol, "address", &c.address)?;
+                reject_control_chars(protocol, "uuid", &c.uuid)?;
+                reject_control_chars(protocol, "security", &c.security)?;
+                if let Some(remark) = c.remark.as_deref() {
+                    reject_control_chars(protocol, "remark", remark)?;
+                }
+                validate_transport_controls(protocol, &c.transport)?;
+            }
+            Self::Shadowsocks(c) => {
+                reject_control_chars(protocol, "address", &c.address)?;
+                reject_control_chars(protocol, "method", &c.method)?;
+                reject_control_chars(protocol, "password", &c.password)?;
+                if let Some(remark) = c.remark.as_deref() {
+                    reject_control_chars(protocol, "remark", remark)?;
+                }
+            }
+            Self::Trojan(c) => {
+                reject_control_chars(protocol, "address", &c.address)?;
+                reject_control_chars(protocol, "password", &c.password)?;
+                if let Some(remark) = c.remark.as_deref() {
+                    reject_control_chars(protocol, "remark", remark)?;
+                }
+                validate_transport_controls(protocol, &c.transport)?;
             }
         }
 
         if let Some(tls) = self.tls() {
-            validate_tls(self.protocol_name(), tls)?;
+            if let Some(server_name) = tls.server_name.as_deref() {
+                reject_control_chars(protocol, "tls.server_name", server_name)?;
+            }
+            for alpn in &tls.alpn {
+                reject_control_chars(protocol, "tls.alpn", alpn)?;
+            }
+            if let Some(fingerprint) = tls.fingerprint.as_deref() {
+                reject_control_chars(protocol, "tls.fingerprint", fingerprint)?;
+            }
+            if let Some(public_key) = tls.public_key.as_deref() {
+                reject_control_chars(protocol, "tls.public_key", public_key)?;
+            }
+            if let Some(short_id) = tls.short_id.as_deref() {
+                reject_control_chars(protocol, "tls.short_id", short_id)?;
+            }
+            if let Some(spider_x) = tls.spider_x.as_deref() {
+                reject_control_chars(protocol, "tls.spider_x", spider_x)?;
+            }
         }
 
         Ok(())
@@ -92,6 +179,15 @@ impl ProxyNode {
             Self::Vmess(c) => c.tls.as_ref(),
             Self::Shadowsocks(_) => None,
             Self::Trojan(c) => c.tls.as_ref(),
+        }
+    }
+
+    fn transport(&self) -> Option<&TransportSettings> {
+        match self {
+            Self::Vless(c) => Some(&c.transport),
+            Self::Vmess(c) => Some(&c.transport),
+            Self::Shadowsocks(_) => None,
+            Self::Trojan(c) => Some(&c.transport),
         }
     }
 }
@@ -114,13 +210,158 @@ fn validate_common(
     Ok(())
 }
 
-fn validate_tls(protocol: &'static str, tls: &TlsSettings) -> Result<(), ProxyNodeValidationError> {
-    if tls.reality {
-        require_non_empty(
+fn validate_address(protocol: &'static str, address: &str) -> Result<(), ProxyNodeValidationError> {
+    let forbidden = address
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '=' | '@' | ',' | '\\'));
+    if address.len() > 253 || forbidden {
+        return Err(ProxyNodeValidationError::InvalidValue {
             protocol,
-            "tls.public_key",
-            tls.public_key.as_deref().unwrap_or(""),
-        )?;
+            field: "address",
+            reason: "invalid address",
+        });
+    }
+    Ok(())
+}
+
+fn validate_uuid(protocol: &'static str, value: &str) -> Result<(), ProxyNodeValidationError> {
+    let bytes = value.as_bytes();
+    let valid = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    if !valid {
+        return Err(ProxyNodeValidationError::InvalidValue {
+            protocol,
+            field: "uuid",
+            reason: "must be a UUID",
+        });
+    }
+    Ok(())
+}
+
+fn validate_transport_controls(
+    protocol: &'static str,
+    transport: &TransportSettings,
+) -> Result<(), ProxyNodeValidationError> {
+    match transport {
+        TransportSettings::Tcp => {}
+        TransportSettings::Ws(ws) => {
+            reject_control_chars(protocol, "ws.path", &ws.path)?;
+            if let Some(host) = ws.host.as_deref() {
+                reject_control_chars(protocol, "ws.host", host)?;
+            }
+            for (key, value) in &ws.headers {
+                reject_control_chars(protocol, "ws.headers", key)?;
+                reject_control_chars(protocol, "ws.headers", value)?;
+            }
+        }
+        TransportSettings::Grpc(grpc) => {
+            reject_control_chars(protocol, "grpc.service_name", &grpc.service_name)?;
+        }
+        TransportSettings::H2(h2) => {
+            for host in &h2.host {
+                reject_control_chars(protocol, "h2.host", host)?;
+            }
+            reject_control_chars(protocol, "h2.path", &h2.path)?;
+        }
+        TransportSettings::Xhttp(xhttp) => {
+            reject_control_chars(protocol, "xhttp.path", &xhttp.path)?;
+            if let Some(host) = xhttp.host.as_deref() {
+                reject_control_chars(protocol, "xhttp.host", host)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_transport_mode(
+    protocol: &'static str,
+    transport: &TransportSettings,
+) -> Result<(), ProxyNodeValidationError> {
+    if let TransportSettings::Xhttp(xhttp) = transport
+        && !matches!(
+            xhttp.mode.as_str(),
+            "auto" | "packet-up" | "stream-up" | "stream-one"
+        )
+    {
+        return Err(ProxyNodeValidationError::InvalidValue {
+            protocol,
+            field: "xhttp.mode",
+            reason: "unknown mode",
+        });
+    }
+    Ok(())
+}
+
+fn validate_tls(protocol: &'static str, tls: &TlsSettings) -> Result<(), ProxyNodeValidationError> {
+    for token in &tls.alpn {
+        if token.is_empty()
+            || token.len() > 255
+            || !token.is_ascii()
+            || token.chars().any(char::is_whitespace)
+        {
+            return Err(ProxyNodeValidationError::InvalidValue {
+                protocol,
+                field: "tls.alpn",
+                reason: "invalid ALPN",
+            });
+        }
+    }
+    if let Some(fingerprint) = tls.fingerprint.as_deref() {
+        const KNOWN: [&str; 10] = [
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "360",
+            "qq",
+            "random",
+            "randomized",
+        ];
+        if !KNOWN
+            .iter()
+            .any(|known| fingerprint.eq_ignore_ascii_case(known))
+        {
+            return Err(ProxyNodeValidationError::InvalidValue {
+                protocol,
+                field: "tls.fingerprint",
+                reason: "unknown fingerprint",
+            });
+        }
+    }
+    if let Some(short_id) = tls.short_id.as_deref()
+        && !short_id.is_empty()
+        && (short_id.len() > 16
+            || !short_id.len().is_multiple_of(2)
+            || !short_id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(ProxyNodeValidationError::InvalidValue {
+            protocol,
+            field: "tls.short_id",
+            reason: "invalid short_id",
+        });
+    }
+    Ok(())
+}
+
+fn reject_control_chars(
+    protocol: &'static str,
+    field: &'static str,
+    value: &str,
+) -> Result<(), ProxyNodeValidationError> {
+    if value.chars().any(char::is_control) {
+        return Err(ProxyNodeValidationError::InvalidValue {
+            protocol,
+            field,
+            reason: "control character",
+        });
     }
     Ok(())
 }
@@ -150,6 +391,12 @@ pub enum ProxyNodeValidationError {
     },
     #[error("{protocol} node address must be a bare host, not a bracketed IPv6 literal")]
     BracketedAddress { protocol: &'static str },
+    #[error("invalid {field} for {protocol} node: {reason}")]
+    InvalidValue {
+        protocol: &'static str,
+        field: &'static str,
+        reason: &'static str,
+    },
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -608,6 +855,138 @@ mod tests {
             !debug.contains("123e4567-e89b-12d3-a456-426614174000"),
             "uuid leaked: {debug}"
         );
+    }
+
+    #[test]
+    fn validate_rejects_backend_breaking_values() {
+        type Mutation = Box<dyn Fn(&mut ProxyNode)>;
+        let long_address = format!("{}.example.com", "a".repeat(245));
+        let long_alpn = "a".repeat(256);
+        let cases: Vec<(&str, Mutation, &str)> = vec![
+            (
+                "ws.host control",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.transport = TransportSettings::Ws(WsSettings {
+                            path: "/ws".into(),
+                            host: Some("a\r\nb".into()),
+                            headers: Default::default(),
+                        });
+                    }
+                }),
+                "control character",
+            ),
+            (
+                "address control",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.address = "a\0b".into();
+                    }
+                }),
+                "control character",
+            ),
+            (
+                "address forbidden char",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.address = "a/b.example.com".into();
+                    }
+                }),
+                "invalid address",
+            ),
+            (
+                "address too long",
+                Box::new({
+                    let value = long_address;
+                    move |node| {
+                        if let ProxyNode::Vless(cfg) = node {
+                            cfg.address = value.clone();
+                        }
+                    }
+                }),
+                "invalid address",
+            ),
+            (
+                "uuid shape",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.uuid = "not-a-uuid".into();
+                    }
+                }),
+                "must be a UUID",
+            ),
+            (
+                "alpn empty",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.tls.as_mut().unwrap().alpn = vec![String::new()];
+                    }
+                }),
+                "invalid ALPN",
+            ),
+            (
+                "alpn too long",
+                Box::new({
+                    let value = long_alpn;
+                    move |node| {
+                        if let ProxyNode::Vless(cfg) = node {
+                            cfg.tls.as_mut().unwrap().alpn = vec![value.clone()];
+                        }
+                    }
+                }),
+                "invalid ALPN",
+            ),
+            (
+                "xhttp mode",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.transport = TransportSettings::Xhttp(XhttpSettings {
+                            path: "/x".into(),
+                            host: None,
+                            mode: "magic".into(),
+                        });
+                    }
+                }),
+                "unknown mode",
+            ),
+            (
+                "fingerprint",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.tls.as_mut().unwrap().fingerprint = Some("netscape".into());
+                    }
+                }),
+                "unknown fingerprint",
+            ),
+            (
+                "short_id",
+                Box::new(|node| {
+                    if let ProxyNode::Vless(cfg) = node {
+                        cfg.tls.as_mut().unwrap().short_id = Some("abc".into());
+                    }
+                }),
+                "invalid short_id",
+            ),
+        ];
+
+        for (label, mutate, reason) in cases {
+            let mut node = sample_vless();
+            mutate(&mut node);
+            assert!(
+                matches!(
+                    node.validate(),
+                    Err(ProxyNodeValidationError::InvalidValue { reason: got, .. }) if got == reason
+                ),
+                "case={label} result={:?}",
+                node.validate()
+            );
+        }
+
+        let mut node = sample_vless();
+        if let ProxyNode::Vless(cfg) = &mut node {
+            cfg.tls.as_mut().unwrap().short_id = Some(String::new());
+        }
+        assert!(node.validate().is_ok());
     }
 
     #[test]

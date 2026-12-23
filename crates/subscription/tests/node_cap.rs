@@ -16,7 +16,7 @@ fn install_crypto_provider() {
 
 fn write_uri_list(dir: &std::path::Path, name: &str, count: usize) -> String {
     let body: String = (0..count)
-        .map(|i| format!("vless://uuid{i}@node{i}.example.com:443#N{i}\n"))
+        .map(|i| format!("vless://550e8400-e29b-41d4-a716-{i:012}@node{i}.example.com:443#N{i}\n"))
         .collect();
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
@@ -32,7 +32,7 @@ fn bundle_element(i: usize) -> serde_json::Value {
                 "vnext": [{
                     "address": format!("node{i}.example.com"),
                     "port": 443,
-                    "users": [{"id": "fixture-uuid", "encryption": "none"}]
+                    "users": [{"id": format!("550e8400-e29b-41d4-a716-{i:012}"), "encryption": "none"}]
                 }]
             }
         }]
