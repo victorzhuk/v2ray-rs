@@ -40,8 +40,7 @@ if [ "$print_version" -eq 1 ]; then
 fi
 
 status=0
-pkgbuilds="$repo/pkg/archlinux/PKGBUILD $repo/pkg/archlinux/bin/PKGBUILD"
-for pkgbuild in $pkgbuilds; do
+for pkgbuild in "$repo/pkg/archlinux/PKGBUILD" "$repo/pkg/archlinux/bin/PKGBUILD"; do
     pkgver=$(sed -n 's/^pkgver=\(.*\)$/\1/p' "$pkgbuild" | head -1 | tr -d '\r')
     case $pkgver in
         '"'*'"')

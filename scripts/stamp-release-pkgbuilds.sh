@@ -24,14 +24,18 @@ assert_digest() {
         die "$2 digest is not 64 lowercase hex characters"
 }
 
-stamp() {
+validate_recipe() {
     _file=$1
-    _digest=$2
     [ -f "$_file" ] || die "missing recipe: $_file"
     [ "$(grep -c '^[[:space:]]*sha256sums=' "$_file")" -eq 1 ] ||
         die "$_file must contain exactly one sha256sums= assignment"
     grep -Fxq "sha256sums=('SKIP')" "$_file" ||
         die "$_file has no sha256sums=('SKIP') placeholder"
+}
+
+stamp() {
+    _file=$1
+    _digest=$2
     _tmp=$(mktemp "${TMPDIR:-/tmp}/v2ray-rs-stamp.XXXXXX") ||
         die "failed to create a temporary file"
     cleanup_files="$cleanup_files $_tmp"
@@ -66,7 +70,8 @@ assert_digest "$tar_digest" "$tarball"
 [ "$tar_digest" = "$bin_digest" ] ||
     die "$(basename "$tarball") does not match $sidecar"
 
-stamp "$assets/PKGBUILD-bin" "$bin_digest"
+validate_recipe "$assets/PKGBUILD-bin"
+validate_recipe "$assets/PKGBUILD"
 
 archive_url="https://github.com/${GITHUB_REPOSITORY}/archive/${GITHUB_REF_NAME}.tar.gz"
 archive=$(mktemp "${TMPDIR:-/tmp}/v2ray-rs-source.XXXXXX.tar.gz")
@@ -75,4 +80,5 @@ curl --fail --location --retry 3 --max-time 120 "$archive_url" -o "$archive" ||
     die "failed to fetch $archive_url"
 src_digest=$(sha256sum -b "$archive" | awk '{print $1}')
 assert_digest "$src_digest" "$archive_url"
+stamp "$assets/PKGBUILD-bin" "$bin_digest"
 stamp "$assets/PKGBUILD" "$src_digest"

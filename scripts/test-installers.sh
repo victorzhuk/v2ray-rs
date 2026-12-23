@@ -805,6 +805,17 @@ else
     fail "pkgbuild-version-padded-header: a whitespace-padded table header was rejected"
 fi
 
+parity_space="$work/parity space"
+mkdir -p "$parity_space/pkg/archlinux/bin"
+cp "$repo/Cargo.toml" "$parity_space/Cargo.toml"
+cp "$repo/pkg/archlinux/PKGBUILD" "$parity_space/pkg/archlinux/PKGBUILD"
+cp "$repo/pkg/archlinux/bin/PKGBUILD" "$parity_space/pkg/archlinux/bin/PKGBUILD"
+if sh "$repo/scripts/check-pkgbuild-version.sh" "$parity_space"; then
+    pass "parity-space-in-root"
+else
+    fail "parity-space-in-root: a repository root containing a space was rejected"
+fi
+
 note "release PKGBUILD checksum stamping"
 src_archive="$work/src-archive-1.2.3.tar.gz"
 printf 'fixture source archive\n' >"$src_archive"
@@ -893,6 +904,25 @@ else
     grep -q 'SKIP' "$stamp_stale/PKGBUILD" ||
         fail "pkgbuild-stamp-stale: files were modified before validation"
     pass "pkgbuild-stamp-stale"
+fi
+
+stamp_bad_src="$work/stamp-bad-src"
+mkdir -p "$stamp_bad_src"
+sed "/^sha256sums=('SKIP')/d" "$repo/pkg/archlinux/PKGBUILD" \
+    >"$stamp_bad_src/PKGBUILD"
+cp "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_bad_src/PKGBUILD-bin"
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$tarball_sha" \
+    >"$stamp_bad_src/v2ray-rs-x86_64-linux.tar.gz.sha256"
+cp "$tarball" "$stamp_bad_src/v2ray-rs-x86_64-linux.tar.gz"
+if env GITHUB_REPOSITORY=victorzhuk/v2ray-rs GITHUB_REF_NAME=v1.2.3 \
+    PATH="$stampbin:$PATH" TMPDIR="$work" \
+    sh "$repo/scripts/stamp-release-pkgbuilds.sh" "$stamp_bad_src" \
+    >"$work/stamp-bad-src.log" 2>&1; then
+    fail "stamp-bad-source-recipe-leaves-bin-untouched: a source recipe without SKIP was accepted"
+else
+    cmp -s "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_bad_src/PKGBUILD-bin" ||
+        fail "stamp-bad-source-recipe-leaves-bin-untouched: PKGBUILD-bin was stamped before PKGBUILD validation"
+    pass "stamp-bad-source-recipe-leaves-bin-untouched"
 fi
 
 stamp_tar_mismatch="$work/stamp-tar-mismatch"
