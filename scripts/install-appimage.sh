@@ -113,6 +113,8 @@ ensure() { "$@" || err "command failed: $*"; }
 
 main() {
     parse_args "$@"
+    V2RAY_RS_VERSION=${V2RAY_RS_VERSION:-}
+    V2RAY_RS_VERSION=${V2RAY_RS_VERSION#v}
 
     if [ "$DO_UNINSTALL" = 1 ]; then
         uninstall
@@ -164,7 +166,7 @@ parse_args() {
             --uninstall) DO_UNINSTALL=1 ;;
             --version)
                 [ $# -ge 2 ] || err "--version requires an argument"
-                V2RAY_RS_VERSION=${2#v}
+                V2RAY_RS_VERSION=$2
                 shift
                 ;;
             -h | --help) usage; exit 0 ;;

@@ -691,6 +691,26 @@ else
     fail "appimage-alternate-version: installer failed: $(tail -n 3 "$work/app-alt.log" | tr '\n' ' ')"
 fi
 
+# A tagged version keeps the baked digest and one v in the release URL.
+: >"$work/curl-log"
+if env V2RAY_RS_VERSION=v1.2.3 HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-app-vprefix" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$fakebin:$PATH" \
+    CURL_LOG="$work/curl-log" FIXTURE_APPIMAGE="$appimage" \
+    FIXTURE_APPIMAGE_SHA="$appimage.sha256" \
+    sh "$pinned_app" -v >"$work/app-vprefix.log" 2>&1; then
+    [ -x "$work/p-app-vprefix/bin/v2ray-rs.AppImage" ] ||
+        fail "appimage-version-v-prefix-uses-baked-digest: AppImage missing"
+    grep -q "download/v1.2.3/" "$work/curl-log" ||
+        fail "appimage-version-v-prefix-uses-baked-digest: wrong release URL"
+    grep -q "vv1.2.3" "$work/curl-log" &&
+        fail "appimage-version-v-prefix-uses-baked-digest: release URL doubled the v"
+    grep -q "pinned in this installer" "$work/app-vprefix.log" ||
+        fail "appimage-version-v-prefix-uses-baked-digest: baked digest was not used"
+    pass "appimage-version-v-prefix-uses-baked-digest"
+else
+    fail "appimage-version-v-prefix-uses-baked-digest: installer failed: $(tail -n 3 "$work/app-vprefix.log" | tr '\n' ' ')"
+fi
+
 # A stub getent fails the group probe, so the TUN instructions branch runs
 # deterministically even on hosts where the v2ray-rs group already exists.
 tunbin="$work/tunbin"
@@ -1121,6 +1141,42 @@ if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-promo-gtk-ok" \
     pass "tar-promotion-override-gtk-ok"
 else
     fail "tar-promotion-override-gtk-ok: installer failed: $(tail -n 3 "$work/tar-promo-gtk-ok.log" | tr '\n' ' ')"
+fi
+
+# A tagged version selects the GPUI check instead of falling into GTK.
+seed_prefix "$work/p-tar-vprefix-miss"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-vprefix-miss" \
+    V2RAY_RS_VERSION=v0.23.0 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gpui_miss" \
+    sh "$tar_installer" >"$work/tar-vprefix-miss.log" 2>&1; then
+    fail "tar-version-v-prefix-selects-gpui-check: installer succeeded without GPUI runtime libs"
+else
+    grep -q "libxcb.so.1" "$work/tar-vprefix-miss.log" ||
+        fail "tar-version-v-prefix-selects-gpui-check: missing libxcb.so.1 not reported"
+    assert_untouched "$work/p-tar-vprefix-miss" "tar-version-v-prefix-selects-gpui-check"
+    pass "tar-version-v-prefix-selects-gpui-check"
+fi
+
+# A host with pkg-config but no GTK development metadata falls back to ldconfig.
+rt_gtk_nopc="$work/rt-gtk-nopc"
+cp -R "$rt_gtk_ok" "$rt_gtk_nopc"
+cat >"$rt_gtk_nopc/pkg-config" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 0755 "$rt_gtk_nopc/pkg-config"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gtk-nopc" \
+    V2RAY_RS_VERSION=0.22.1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gtk_nopc" \
+    sh "$tar_installer" >"$work/tar-gtk-nopc.log" 2>&1; then
+    [ -x "$work/p-tar-gtk-nopc/bin/v2ray-rs" ] ||
+        fail "tar-gtk-runtime-without-dev-metadata: binary missing"
+    pass "tar-gtk-runtime-without-dev-metadata"
+else
+    fail "tar-gtk-runtime-without-dev-metadata: installer failed: $(tail -n 3 "$work/tar-gtk-nopc.log" | tr '\n' ' ')"
 fi
 
 # --- release workflow publication gating -------------------------------------

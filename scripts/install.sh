@@ -113,6 +113,8 @@ ensure() { "$@" || err "command failed: $*"; }
 
 main() {
     parse_args "$@"
+    V2RAY_RS_VERSION=${V2RAY_RS_VERSION:-}
+    V2RAY_RS_VERSION=${V2RAY_RS_VERSION#v}
 
     if [ "$DO_UNINSTALL" = 1 ]; then
         uninstall
@@ -229,11 +231,11 @@ check_runtime_deps() {
 
     local _missing=""
 
-    if check_cmd pkg-config; then
+    if check_cmd pkg-config && pkg-config --exists gtk4 libadwaita-1 2>/dev/null; then
         pkg-config --atleast-version="$GTK_MIN" gtk4 2>/dev/null || _missing="$_missing gtk4>=$GTK_MIN"
         pkg-config --atleast-version="$ADW_MIN" libadwaita-1 2>/dev/null || _missing="$_missing libadwaita>=$ADW_MIN"
     elif check_cmd ldconfig; then
-        # Without pkg-config only presence is checkable, not the version.
+        # Without development metadata only presence is checkable, not the version.
         ldconfig -p 2>/dev/null | grep -q 'libgtk-4\.so' || _missing="$_missing gtk4"
         ldconfig -p 2>/dev/null | grep -q 'libadwaita-1\.so' || _missing="$_missing libadwaita"
     else
