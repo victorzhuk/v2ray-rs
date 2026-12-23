@@ -1085,6 +1085,20 @@ if [ -f "$release_workflow" ]; then
     if grep -q 'gpui-candidate' "$release_workflow"; then
         fail "release-gating: gpui-candidate jobs remain in release.yml"
     fi
+    aur_workflow="$repo/.github/workflows/aur-publish.yml"
+    if [ -f "$aur_workflow" ]; then
+        aur_triggers=$(awk '
+            /^on:/ { in_on = 1; next }
+            in_on && /^[^ ]/ { exit }
+            in_on && /^  [A-Za-z_-]+:/ { sub(/:$/, "", $1); print $1 }
+        ' "$aur_workflow" | tr '\n' ' ')
+        aur_triggers=${aur_triggers% }
+        if [ "$aur_triggers" != "workflow_call" ]; then
+            fail "release-gating: the AUR workflow must only be callable, got: $aur_triggers"
+        fi
+    else
+        fail "release-gating: .github/workflows/aur-publish.yml is missing"
+    fi
     pass "release-gating"
 else
     fail "release-gating: .github/workflows/release.yml is missing"
