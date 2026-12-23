@@ -46,7 +46,7 @@ impl Subscription {
             source: SubscriptionSource::Url { url: url.into() },
             nodes: Vec::new(),
             last_updated: None,
-            auto_update_interval_secs: Some(86400),
+            auto_update_interval_secs: None,
             enabled: true,
             imported_profile: None,
             use_imported_profile: false,
@@ -188,6 +188,12 @@ mod tests {
     fn new_from_file_defaults_use_imported_profile_true() {
         let sub = Subscription::new_from_file("Test", "/tmp/bundle.json");
         assert!(sub.use_imported_profile);
+    }
+
+    #[test]
+    fn new_url_subscription_inherits_the_global_interval() {
+        let sub = Subscription::new_from_url("A", "https://example.com");
+        assert_eq!(sub.auto_update_interval_secs, None);
     }
 
     #[test]

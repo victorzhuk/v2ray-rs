@@ -12,6 +12,14 @@ pub fn save_subscriptions(
     paths: &AppPaths,
     subscriptions: &[Subscription],
 ) -> Result<(), PersistenceError> {
+    for sub in subscriptions {
+        if sub.auto_update_interval_secs == Some(0) {
+            return Err(PersistenceError::InvalidSettings(format!(
+                "subscription '{}' has auto_update_interval_secs = 0; use a positive interval or omit it to inherit the global interval",
+                sub.name
+            )));
+        }
+    }
     paths.ensure_dirs()?;
     let json = serde_json::to_string_pretty(subscriptions)?;
     atomic_write(&paths.subscriptions_path(), json.as_bytes()).map_err(PersistenceError::Io)
@@ -26,11 +34,25 @@ pub fn load_subscriptions(paths: &AppPaths) -> Result<Vec<Subscription>, Persist
     let mut raw: JsonValue = serde_json::from_str(&contents)?;
     let migrated = migrate_subscription_node_ids(&mut raw);
     let mut subs: Vec<Subscription> = serde_json::from_value(raw)?;
-    let healed = heal_dns_suffixes(&mut subs);
-    if migrated || healed {
+    let dns_suffixes_healed = heal_dns_suffixes(&mut subs);
+    let intervals_healed = heal_zero_intervals(&mut subs);
+    if migrated || dns_suffixes_healed || intervals_healed {
         save_subscriptions(paths, &subs)?;
     }
     Ok(subs)
+}
+
+/// Clears a stored zero auto-update interval so the subscription inherits the
+/// global interval; returns whether anything changed.
+fn heal_zero_intervals(subs: &mut [Subscription]) -> bool {
+    let mut healed = false;
+    for sub in subs {
+        if sub.auto_update_interval_secs == Some(0) {
+            sub.auto_update_interval_secs = None;
+            healed = true;
+        }
+    }
+    healed
 }
 
 /// Rewrites sing-box leading-dot DNS suffixes (`.ru`) stored before the
@@ -173,6 +195,45 @@ mod tests {
 
         assert_eq!(subs.len(), loaded.len());
         assert_eq!(subs[0].name, loaded[0].name);
+    }
+
+    #[test]
+    fn save_subscriptions_rejects_zero_interval() {
+        let (_tmp, paths) = super::super::test_paths();
+        let mut sub = Subscription::new_from_url("Zero", "https://example.com/sub");
+        sub.auto_update_interval_secs = Some(0);
+
+        let result = save_subscriptions(&paths, &[sub]);
+
+        assert!(matches!(result, Err(PersistenceError::InvalidSettings(_))));
+        assert!(!paths.subscriptions_path().exists());
+    }
+
+    #[test]
+    fn load_subscriptions_heals_zero_interval() {
+        let (_tmp, paths) = super::super::test_paths();
+        let raw = serde_json::json!([
+            {
+                "id": Uuid::new_v4(),
+                "name": "Zero",
+                "source": { "type": "url", "url": "https://example.com/sub" },
+                "nodes": [],
+                "last_updated": null,
+                "auto_update_interval_secs": 0,
+                "enabled": true
+            }
+        ]);
+        paths.ensure_dirs().unwrap();
+        fs::write(
+            paths.subscriptions_path(),
+            serde_json::to_string_pretty(&raw).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_subscriptions(&paths).unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].auto_update_interval_secs, None);
     }
 
     #[test]
