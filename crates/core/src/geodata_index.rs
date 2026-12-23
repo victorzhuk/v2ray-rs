@@ -135,7 +135,7 @@ impl GeodataIndexManager {
     }
 }
 
-fn parse_v2ray_geoip_dat(path: &Path) -> Result<Vec<String>, GeodataIndexError> {
+pub(crate) fn parse_v2ray_geoip_dat(path: &Path) -> Result<Vec<String>, GeodataIndexError> {
     let bytes = std::fs::read(path)?;
     let list = v2ray_geoip::GeoIpList::decode(bytes.as_slice())
         .map_err(|e: prost::DecodeError| GeodataIndexError::ProtoDecode(e.to_string()))?;
@@ -146,7 +146,7 @@ fn parse_v2ray_geoip_dat(path: &Path) -> Result<Vec<String>, GeodataIndexError> 
     Ok(sorted)
 }
 
-fn parse_v2ray_geosite_dat(path: &Path) -> Result<Vec<String>, GeodataIndexError> {
+pub(crate) fn parse_v2ray_geosite_dat(path: &Path) -> Result<Vec<String>, GeodataIndexError> {
     let bytes = std::fs::read(path)?;
     let list = v2ray_geosite::GeoSiteList::decode(bytes.as_slice())
         .map_err(|e: prost::DecodeError| GeodataIndexError::ProtoDecode(e.to_string()))?;
@@ -185,11 +185,11 @@ fn enumerate_singbox_rule_sets(
     Ok((geoip_tags, geosite_tags))
 }
 
-mod v2ray_geoip {
+pub(crate) mod v2ray_geoip {
     include!(concat!(env!("OUT_DIR"), "/v2ray_geoip.rs"));
 }
 
-mod v2ray_geosite {
+pub(crate) mod v2ray_geosite {
     include!(concat!(env!("OUT_DIR"), "/v2ray_geosite.rs"));
 }
 
