@@ -55,6 +55,18 @@ pub enum PersistenceError {
     InvalidSettings(String),
     #[error("invalid override path for {field}: {path} — must be an absolute path")]
     InvalidOverridePath { field: String, path: PathBuf },
+    #[error("invalid override path for {field}: {path} — must not be the filesystem root")]
+    OverridePathIsRoot { field: String, path: PathBuf },
+    #[error("invalid override path for {field}: {path} — exists and is not a directory")]
+    OverridePathNotDirectory { field: String, path: PathBuf },
+    #[error(
+        "override directories for {first} and {second} collide at {path} — each must be distinct"
+    )]
+    OverridePathCollision {
+        first: String,
+        second: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -145,32 +157,51 @@ impl AppPaths {
 
         if let Some(ref config_dir) = overrides.config_dir {
             let expanded = expand_home(config_dir)?;
-            validate_absolute_path("config_dir", &expanded)?;
+            validate_override_path("config_dir", &expanded)?;
             paths.config_dir = expanded;
         }
 
         if let Some(ref data_dir) = overrides.data_dir {
             let expanded = expand_home(data_dir)?;
-            validate_absolute_path("data_dir", &expanded)?;
+            validate_override_path("data_dir", &expanded)?;
             paths.data_dir = expanded;
         }
 
         if let Some(ref cache_dir) = overrides.cache_dir {
             let expanded = expand_home(cache_dir)?;
-            validate_absolute_path("cache_dir", &expanded)?;
+            validate_override_path("cache_dir", &expanded)?;
             paths.cache_dir = expanded;
         }
 
         if let Some(ref runtime_dir) = overrides.runtime_dir {
             let expanded = expand_home(runtime_dir)?;
-            validate_absolute_path("runtime_dir", &expanded)?;
+            validate_override_path("runtime_dir", &expanded)?;
             paths.runtime_dir = expanded;
         }
 
         if let Some(ref state_dir) = overrides.state_dir {
             let expanded = expand_home(state_dir)?;
-            validate_absolute_path("state_dir", &expanded)?;
+            validate_override_path("state_dir", &expanded)?;
             paths.state_dir = expanded;
+        }
+
+        let dirs = [
+            ("config_dir", paths.config_dir.as_path()),
+            ("data_dir", paths.data_dir.as_path()),
+            ("cache_dir", paths.cache_dir.as_path()),
+            ("runtime_dir", paths.runtime_dir.as_path()),
+            ("state_dir", paths.state_dir.as_path()),
+        ];
+        for (i, (first, first_path)) in dirs.iter().enumerate() {
+            for (second, second_path) in &dirs[i + 1..] {
+                if first_path == second_path {
+                    return Err(PersistenceError::OverridePathCollision {
+                        first: (*first).to_string(),
+                        second: (*second).to_string(),
+                        path: first_path.to_path_buf(),
+                    });
+                }
+            }
         }
 
         Ok(paths)
@@ -367,9 +398,32 @@ fn expand_home(path: &Path) -> Result<PathBuf, PersistenceError> {
     Ok(path.to_path_buf())
 }
 
-fn validate_absolute_path(field: &str, path: &Path) -> Result<(), PersistenceError> {
+fn validate_override_path(field: &str, path: &Path) -> Result<(), PersistenceError> {
+    use std::os::unix::ffi::OsStrExt;
+
     if !path.is_absolute() {
         return Err(PersistenceError::InvalidOverridePath {
+            field: field.to_string(),
+            path: path.to_path_buf(),
+        });
+    }
+
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(PersistenceError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("override path for {field} contains a NUL byte"),
+        )));
+    }
+
+    if path.parent().is_none() {
+        return Err(PersistenceError::OverridePathIsRoot {
+            field: field.to_string(),
+            path: path.to_path_buf(),
+        });
+    }
+
+    if path.exists() && !path.is_dir() {
+        return Err(PersistenceError::OverridePathNotDirectory {
             field: field.to_string(),
             path: path.to_path_buf(),
         });
@@ -400,6 +454,15 @@ fn is_dir_empty(dir: &Path) -> bool {
 /// not kept.
 fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
     if !legacy_dir.exists() {
+        return;
+    }
+
+    if legacy_dir == new_dir || new_dir.starts_with(legacy_dir) || legacy_dir.starts_with(new_dir) {
+        log::warn!(
+            "skipping {what} relocation: {:?} and {:?} overlap",
+            legacy_dir,
+            new_dir
+        );
         return;
     }
 
@@ -441,7 +504,8 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
 fn move_file_best_effort(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     if let Err(e) = fs::rename(src, dst) {
         if e.kind() == std::io::ErrorKind::CrossesDevices {
-            fs::copy(src, dst)?;
+            let contents = fs::read(src)?;
+            crate::fs::atomic_write(dst, &contents)?;
             fs::remove_file(src)?;
         } else {
             return Err(e);
@@ -785,6 +849,83 @@ mod tests {
     }
 
     #[test]
+    fn with_overrides_rejects_colliding_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("same");
+        let overrides = PathOverrides {
+            config_dir: None,
+            data_dir: Some(dir.clone()),
+            cache_dir: None,
+            runtime_dir: Some(dir.clone()),
+            state_dir: None,
+            install_icons: None,
+        };
+
+        let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+        assert!(matches!(
+            &err,
+            PersistenceError::OverridePathCollision { first, second, path }
+                if first == "data_dir" && second == "runtime_dir" && path == &dir
+        ));
+    }
+
+    #[test]
+    fn with_overrides_rejects_root_and_file_targets() {
+        let overrides = PathOverrides {
+            config_dir: Some(PathBuf::from("/")),
+            data_dir: None,
+            cache_dir: None,
+            runtime_dir: None,
+            state_dir: None,
+            install_icons: None,
+        };
+        let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+        assert!(matches!(err, PersistenceError::OverridePathIsRoot { .. }));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("regular");
+        fs::write(&file, b"x").unwrap();
+        let overrides = PathOverrides {
+            config_dir: None,
+            data_dir: Some(file),
+            cache_dir: None,
+            runtime_dir: None,
+            state_dir: None,
+            install_icons: None,
+        };
+        let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+        assert!(matches!(
+            err,
+            PersistenceError::OverridePathNotDirectory { .. }
+        ));
+    }
+
+    #[test]
+    fn relocate_legacy_dir_keeps_files_when_paths_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("gen");
+        create_dir_with_permissions(&dir).unwrap();
+        fs::write(dir.join("xray.json"), b"{}").unwrap();
+
+        relocate_legacy_dir(&dir, &dir, "generated config");
+
+        assert!(dir.join("xray.json").exists());
+    }
+
+    #[test]
+    fn relocate_legacy_dir_skips_overlapping_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let legacy = tmp.path().join("gen");
+        create_dir_with_permissions(&legacy).unwrap();
+        fs::write(legacy.join("xray.json"), b"{}").unwrap();
+        let new_dir = legacy.join("sub").join("gen");
+
+        relocate_legacy_dir(&legacy, &new_dir, "generated config");
+
+        assert!(legacy.join("xray.json").exists());
+    }
+
+    #[test]
     fn test_with_overrides_no_overrides() {
         let overrides = PathOverrides::default();
 
@@ -835,22 +976,22 @@ mod tests {
 
     #[test]
     fn test_validate_absolute_path_valid() {
-        let result = validate_absolute_path("config_dir", Path::new("/absolute/path"));
+        let result = validate_override_path("config_dir", Path::new("/absolute/path"));
         assert!(result.is_ok());
 
-        let result = validate_absolute_path("data_dir", Path::new("/another/path"));
+        let result = validate_override_path("data_dir", Path::new("/another/path"));
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_validate_absolute_path_invalid() {
-        let result = validate_absolute_path("config_dir", Path::new("relative/path"));
+        let result = validate_override_path("config_dir", Path::new("relative/path"));
         assert!(result.is_err());
 
-        let result = validate_absolute_path("data_dir", Path::new("./another/relative"));
+        let result = validate_override_path("data_dir", Path::new("./another/relative"));
         assert!(result.is_err());
 
-        let result = validate_absolute_path("cache_dir", Path::new("../parent"));
+        let result = validate_override_path("cache_dir", Path::new("../parent"));
         assert!(result.is_err());
     }
 
