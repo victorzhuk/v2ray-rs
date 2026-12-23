@@ -166,7 +166,13 @@ pub fn write<B: Serialize>(path: &Path, session: &Session<B>) -> io::Result<()> 
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
-    File::open(parent)?.sync_all()
+    if let Err(e) = File::open(parent).and_then(|dir| dir.sync_all()) {
+        eprintln!(
+            "{}: replaced, but the directory sync failed: {e}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -191,6 +197,23 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read::<String>(&path).is_err());
         assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn write_returns_ok_when_parent_dir_is_not_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        let session = Session {
+            backend: "xray",
+            iface: "tun0".to_owned(),
+            ownership: Some(Ownership::new().unwrap()),
+        };
+        let original_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = write(&path, &session);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(original_mode))
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

@@ -69,21 +69,44 @@ pub fn save_preset(paths: &AppPaths, preset: &Preset) -> Result<(), PersistenceE
         Some(existing) => existing,
         None => reserve_destination(&dir, &preset.name)?,
     };
+    write_preset(&destination, preset)?;
     // Older builds could leave several files holding the same name; keep save
-    // symmetric with delete by removing every shadow copy before writing the
+    // symmetric with delete by removing every shadow copy after writing the
     // canonical destination. Corrupt files and other names stay untouched.
-    for entry in fs::read_dir(&dir)? {
-        let candidate = entry?.path();
-        if candidate == destination {
-            continue;
+    match fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let candidate = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(e) => {
+                        log::warn!("failed to list preset directory {}: {e}", dir.display());
+                        continue;
+                    }
+                };
+                if candidate == destination {
+                    continue;
+                }
+                let duplicate = candidate.extension().is_some_and(|ext| ext == "json")
+                    && stored_preset_name(&candidate)
+                        .is_some_and(|existing| existing == preset.name);
+                if !duplicate {
+                    continue;
+                }
+                match fs::remove_file(&candidate) {
+                    Ok(()) => {}
+                    Err(e) => log::warn!(
+                        "failed to remove duplicate preset file {}: {e}",
+                        candidate.display()
+                    ),
+                }
+            }
         }
-        if candidate.extension().is_some_and(|ext| ext == "json")
-            && stored_preset_name(&candidate).is_some_and(|existing| existing == preset.name)
-        {
-            fs::remove_file(&candidate)?;
-        }
+        Err(e) => log::warn!(
+            "failed to enumerate preset directory {}: {e}",
+            dir.display()
+        ),
     }
-    write_preset(&destination, preset)
+    Ok(())
 }
 
 fn write_preset(path: &std::path::Path, preset: &Preset) -> Result<(), PersistenceError> {
