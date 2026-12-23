@@ -473,6 +473,9 @@ impl DnsConfig {
                     server.address.clone(),
                 ));
             }
+            if server.port == Some(0) {
+                return Err(DnsValidationError::InvalidServerPort(server.tag.clone()));
+            }
             if !tags.insert(&server.tag) {
                 return Err(DnsValidationError::DuplicateServerTag(server.tag.clone()));
             }
@@ -556,7 +559,7 @@ impl DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DnsValidationError {
     #[error("dns enabled but no servers configured")]
     NoServers,
@@ -566,8 +569,10 @@ pub enum DnsValidationError {
     EmptyServerTag,
     #[error("DNS server tag is reserved for generated entries: {0}")]
     ReservedServerTag(String),
-    #[error("invalid DNS server address: {0}")]
+    #[error("invalid DNS server address")]
     InvalidServerAddress(String),
+    #[error("invalid DNS server port 0 for server: {0}")]
+    InvalidServerPort(String),
     #[error("invalid DNS rule matcher: {0}")]
     InvalidRuleMatch(String),
     #[error("invalid DNS host override: {0}")]
@@ -1183,6 +1188,26 @@ server_tag = "google"
             result.unwrap_err(),
             DnsValidationError::DuplicateServerTag(_)
         ));
+    }
+
+    #[test]
+    fn validate_rejects_zero_port() {
+        let cfg = DnsConfig {
+            enabled: true,
+            servers: vec![DnsServerConfig {
+                tag: "remote".to_string(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".to_string(),
+                port: Some(0),
+                detour: None,
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            DnsValidationError::InvalidServerPort("remote".to_string())
+        );
     }
 
     #[test]
