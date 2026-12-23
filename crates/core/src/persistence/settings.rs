@@ -34,11 +34,17 @@ pub fn load_settings(paths: &AppPaths) -> Result<AppSettings, PersistenceError> 
         Ok(raw) => raw,
         Err(e) => return Err(PersistenceError::CorruptConfig(e.to_string())),
     };
-    let node_ids = load_subscription_node_map(paths);
+    let (node_ids, map_loaded) = match load_subscription_node_map(paths) {
+        Ok(map) => (map, true),
+        Err(e) => {
+            log::warn!("failed to load subscriptions: {e}; keeping legacy node references on disk");
+            (SubscriptionNodeMap::new(), false)
+        }
+    };
     let migrated = migrate_settings_legacy_refs(&mut raw, &node_ids);
     match raw.try_into() {
         Ok(settings) => {
-            if migrated {
+            if migrated && map_loaded {
                 if let Err(e) = validate_for_save(&settings) {
                     log::warn!("{e}; keeping the settings file unchanged");
                 } else {
@@ -91,21 +97,21 @@ pub fn load_settings_or_default(paths: &AppPaths) -> AppSettings {
 
 pub(super) type SubscriptionNodeMap = HashMap<(Uuid, usize), Uuid>;
 
-pub(super) fn load_subscription_node_map(paths: &AppPaths) -> SubscriptionNodeMap {
-    super::load_subscriptions(paths)
-        .map(|subscriptions| {
-            subscriptions
-                .into_iter()
-                .flat_map(|subscription| {
-                    subscription
-                        .nodes
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(idx, node)| ((subscription.id, idx), node.id))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+pub(super) fn load_subscription_node_map(
+    paths: &AppPaths,
+) -> Result<SubscriptionNodeMap, PersistenceError> {
+    super::load_subscriptions(paths).map(|subscriptions| {
+        subscriptions
+            .into_iter()
+            .flat_map(|subscription| {
+                subscription
+                    .nodes
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(idx, node)| ((subscription.id, idx), node.id))
+            })
+            .collect()
+    })
 }
 
 fn migrate_settings_legacy_refs(raw: &mut TomlValue, node_ids: &SubscriptionNodeMap) -> bool {
@@ -545,6 +551,21 @@ address = "1.1.1.1"
 
         assert_eq!(load_settings_language(&paths).unwrap(), Language::English);
         assert_eq!(fs::read_to_string(paths.settings_path()).unwrap(), legacy);
+    }
+
+    #[test]
+    fn load_settings_keeps_legacy_last_success_when_subscriptions_are_unreadable() {
+        let (_tmp, paths) = super::super::test_paths();
+        let subscription = migration_subscription();
+        let original = legacy_settings_toml(&subscription, "");
+        paths.ensure_dirs().unwrap();
+        fs::write(paths.settings_path(), &original).unwrap();
+        fs::write(paths.subscriptions_path(), "{ not json").unwrap();
+
+        let loaded = load_settings(&paths).unwrap();
+
+        assert!(loaded.last_success.is_none());
+        assert_eq!(fs::read_to_string(paths.settings_path()).unwrap(), original);
     }
 
     #[test]

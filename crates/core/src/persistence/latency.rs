@@ -22,10 +22,16 @@ pub fn load_latency_snapshot(paths: &AppPaths) -> Result<LatencySnapshot, Persis
     }
     let contents = read_file(&path)?;
     let mut raw: JsonValue = serde_json::from_str(&contents)?;
-    let node_ids = load_subscription_node_map(paths);
+    let (node_ids, map_loaded) = match load_subscription_node_map(paths) {
+        Ok(map) => (map, true),
+        Err(e) => {
+            log::warn!("failed to load subscriptions: {e}; keeping legacy node references on disk");
+            (SubscriptionNodeMap::new(), false)
+        }
+    };
     let migrated = migrate_latency_snapshot_legacy_refs(&mut raw, &node_ids);
     let snapshot: LatencySnapshot = serde_json::from_value(raw)?;
-    if migrated {
+    if migrated && map_loaded {
         save_latency_snapshot(paths, &snapshot)?;
     }
     Ok(snapshot)
@@ -277,6 +283,34 @@ mod tests {
             node_id: manual_node_id,
         };
         assert!(snapshot.get(manual_ref).is_some());
+    }
+
+    #[test]
+    fn load_latency_snapshot_keeps_legacy_samples_when_subscriptions_are_unreadable() {
+        let (_tmp, paths) = super::super::test_paths();
+        let subscription_id = uuid::Uuid::new_v4();
+        let raw = serde_json::json!({
+            "samples": [{
+                "subscription_id": subscription_id,
+                "node_index": 0,
+                "sample": {
+                    "latency_ms": 42,
+                    "measured_at": "2025-01-01T00:00:00Z"
+                }
+            }]
+        });
+        let original = serde_json::to_string_pretty(&raw).unwrap();
+        paths.ensure_dirs().unwrap();
+        fs::write(paths.latency_snapshot_path(), &original).unwrap();
+        fs::write(paths.subscriptions_path(), "{ not json").unwrap();
+
+        let snapshot = load_latency_snapshot(&paths).unwrap();
+
+        assert!(snapshot.is_empty());
+        assert_eq!(
+            fs::read_to_string(paths.latency_snapshot_path()).unwrap(),
+            original
+        );
     }
 
     #[test]
