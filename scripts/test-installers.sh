@@ -1237,6 +1237,16 @@ if [ -f "$release_workflow" ]; then
     arch_block=$(workflow_job_block arch-packages)
     grep -Fq "needs: tarball" <<<"$arch_block" ||
         fail "release-gating: arch-packages does not need tarball"
+    appimage_block=$(workflow_job_block appimage-smoke)
+    grep -Fq 'sh install-appimage.sh' <<<"$appimage_block" ||
+        fail "release-gating: appimage-smoke does not install through install-appimage.sh"
+    grep -Fq -- '--bin "$prefix/bin/v2ray-rs.AppImage" --backend wayland' <<<"$appimage_block" ||
+        fail "release-gating: appimage-smoke does not smoke the installed AppImage on wayland"
+    arch_smokes=$(printf '%s\n' "$arch_block" |
+        grep -Fc 'smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11' || true)
+    if [ "$arch_smokes" -ne 2 ]; then
+        fail "release-gating: arch-packages must smoke both installed packages on x11, got $arch_smokes"
+    fi
     if grep -q 'gpui-candidate' "$release_workflow"; then
         fail "release-gating: gpui-candidate jobs remain in release.yml"
     fi

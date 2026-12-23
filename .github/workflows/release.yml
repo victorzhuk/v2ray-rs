@@ -362,7 +362,7 @@ jobs:
             ca-certificates file binutils locales dbus \
             libxcb1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 \
             libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri \
-            libfuse2t64 fuse3 xvfb xauth x11-utils xdotool imagemagick weston python3
+            libfuse2t64 fuse3 xvfb xauth x11-utils xdotool imagemagick weston python3 curl
           locale-gen ru_RU.UTF-8 en_US.UTF-8
       - uses: actions/download-artifact@v4
         with:
@@ -389,10 +389,14 @@ jobs:
             echo "::error::extracted AppImage contains GTK or libadwaita"
             exit 1
           fi
+          prefix="$PWD/installed-prefix"
+          V2RAY_RS_INSTALL_DIR="$prefix" V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-x86_64.AppImage" V2RAY_RS_NO_MODIFY_PATH=1 sh install-appimage.sh
+          test -x "$prefix/bin/v2ray-rs.AppImage"
+          grep -Fxq "Exec=\"$prefix/bin/v2ray-rs.AppImage\" %U" "$prefix/share/applications/com.github.v2ray-rs.desktop"
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
-            --bin "$extract_dir/squashfs-root/AppRun" --backend x11 --locale ru_RU.UTF-8
+            --bin "$prefix/bin/v2ray-rs.AppImage" --backend x11 --locale ru_RU.UTF-8
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
-            --bin "$extract_dir/squashfs-root/AppRun" --backend wayland --locale ru_RU.UTF-8
+            --bin "$prefix/bin/v2ray-rs.AppImage" --backend wayland --locale ru_RU.UTF-8
 
   arch-packages:
     name: Arch packages (source + binary, no GTK)
@@ -403,7 +407,10 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm base-devel pkgconf protobuf gettext git \
-            libxcb libxkbcommon libxkbcommon-x11 fontconfig dbus libcap binutils
+            libxcb libxkbcommon libxkbcommon-x11 fontconfig dbus libcap binutils \
+            xorg-server-xvfb xorg-xauth xorg-xwininfo xdotool imagemagick mesa vulkan-swrast
+          pacman -S --noconfirm glibc-locales
+          locale -a | grep -qi '^ru_RU.utf8$' || { echo '::error::ru_RU.UTF-8 locale is unavailable'; locale -a; exit 1; }
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
@@ -454,7 +461,7 @@ jobs:
             printf '%s\n' "$readelf_out"
             exit 1
           fi
-          /usr/bin/v2ray-rs --help >/dev/null
+          timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11 --locale ru_RU.UTF-8
           pacman -Rns --noconfirm v2ray-rs
 
           pacman -U --noconfirm "$work/bin/v2ray-rs-bin-${version}-"*.pkg.tar.zst
@@ -467,7 +474,7 @@ jobs:
             printf '%s\n' "$readelf_out"
             exit 1
           fi
-          /usr/bin/v2ray-rs --help >/dev/null
+          timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11 --locale ru_RU.UTF-8
           pacman -Rns --noconfirm v2ray-rs-bin
 
   release:
