@@ -122,6 +122,19 @@ impl ResolvedDnsPlan {
             .or_else(|| self.servers.first())
     }
 
+    pub fn split_horizon_index(&self) -> Option<usize> {
+        if self.servers.is_empty() {
+            None
+        } else {
+            Some(
+                self.servers
+                    .iter()
+                    .position(|server| server.detours_direct())
+                    .unwrap_or(0),
+            )
+        }
+    }
+
     /// xray and v2ray only accept resolver domains through `full:` entries.
     pub fn full_bootstrap_domains(&self) -> Vec<String> {
         self.bootstrap_domains
@@ -191,6 +204,25 @@ mod tests {
             port: None,
             detour: None,
         }
+    }
+
+    #[test]
+    fn split_horizon_index_prefers_direct_server() {
+        let mut settings = AppSettings::default();
+        let mut direct = server("direct", DnsProtocol::Udp, "192.0.2.53");
+        direct.detour = Some("direct".into());
+        settings.dns.servers = vec![server("proxy", DnsProtocol::Doh, "1.1.1.1"), direct];
+
+        let plan = ResolvedDnsPlan::resolve(&settings, BackendType::SingBox, &[]);
+        assert_eq!(plan.split_horizon_index(), Some(1));
+
+        settings.dns.servers.truncate(1);
+        let plan = ResolvedDnsPlan::resolve(&settings, BackendType::SingBox, &[]);
+        assert_eq!(plan.split_horizon_index(), Some(0));
+
+        settings.dns.servers.clear();
+        let plan = ResolvedDnsPlan::resolve(&settings, BackendType::SingBox, &[]);
+        assert_eq!(plan.split_horizon_index(), None);
     }
 
     #[test]

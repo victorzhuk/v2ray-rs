@@ -983,24 +983,12 @@ fn attach_exclude_domains(
         .iter()
         .map(|d| format!("domain:{}", super::common::strip_suffix_wildcard(d)))
         .collect();
-    let Some(target) = plan.split_horizon_server() else {
+    let Some(index) = plan.split_horizon_index() else {
         servers.push(json!({
             "address": "localhost",
             "domains": &exclude_domains,
             "skipFallback": true,
         }));
-        return;
-    };
-    let (target_addr, target_port) = target.v2ray_endpoint();
-
-    let Some(index) = servers.iter().position(|s| {
-        s.as_str().map(|a| a == target_addr).unwrap_or_else(|| {
-            s.get("address")
-                .and_then(|a| a.as_str())
-                .map(|a| a == target_addr)
-                .unwrap_or(false)
-        })
-    }) else {
         return;
     };
 
@@ -1015,10 +1003,6 @@ fn attach_exclude_domains(
     let mut dedicated = servers[index].clone();
     if dedicated.is_string() {
         dedicated = json!({ "address": dedicated });
-    }
-    dedicated["address"] = json!(target_addr);
-    if let Some(port) = target_port {
-        dedicated["port"] = json!(port);
     }
     dedicated["domains"] = json!(&exclude_domains);
     dedicated["skipFallback"] = json!(true);
@@ -2707,6 +2691,48 @@ mod tests {
         assert_eq!(dedicated["address"], "1.1.1.1");
         assert_eq!(dedicated["skipFallback"], true);
         assert_eq!(dedicated["tag"], DNS_DIRECT_TAG);
+    }
+
+    #[test]
+    fn xray_excluded_scope_targets_the_direct_server() {
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.dns.enabled = true;
+        settings.tun.exclude_domains = vec!["corp.example.com".to_string()];
+        settings.dns.servers = vec![
+            DnsServerConfig {
+                tag: "a".into(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".into(),
+                port: None,
+                detour: None,
+            },
+            DnsServerConfig {
+                tag: "b".into(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".into(),
+                port: None,
+                detour: Some("direct".into()),
+            },
+        ];
+
+        let config =
+            generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::Xray);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let selected = servers
+            .iter()
+            .position(|s| s["tag"] == DNS_DIRECT_TAG && s.get("domains").is_none())
+            .expect("the direct-detoured server entry not found");
+        let dedicated = servers
+            .iter()
+            .position(|s| {
+                s["domains"]
+                    .as_array()
+                    .is_some_and(|d| d == &[json!("domain:corp.example.com")])
+            })
+            .expect("no server answers the excluded domain");
+        assert_eq!(servers[dedicated]["tag"], DNS_DIRECT_TAG);
+        assert_eq!(dedicated, selected + 1);
     }
 
     #[test]

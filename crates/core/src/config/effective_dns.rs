@@ -358,26 +358,7 @@ fn user_dns_entries(
             .iter()
             .map(|d| format!("domain:{}", strip_suffix_wildcard(d)))
             .collect();
-        let target = plan.split_horizon_server();
-        let target_entry = target.map(|server| {
-            let transport = server.protocol;
-            let address = if backend == BackendType::SingBox {
-                server.address.clone()
-            } else {
-                server.transport_address()
-            };
-            let path = if server.detours_direct() {
-                DnsPath::Direct
-            } else {
-                DnsPath::Proxy
-            };
-            (address, transport, path)
-        });
-        let target_addr = target_entry.as_ref().map(|(address, _, _)| address.clone());
-        match entries
-            .iter()
-            .position(|e| Some(&e.address) == target_addr.as_ref())
-        {
+        match plan.split_horizon_index() {
             Some(index) => match &mut entries[index].scope {
                 DnsScope::Domains(domains) => domains.extend(exclude),
                 DnsScope::All => {
@@ -391,22 +372,13 @@ fn user_dns_entries(
                     entries.insert(index + 1, dedicated);
                 }
             },
-            None => match target_entry {
-                Some((address, protocol, path)) => entries.push(entry(
-                    address,
-                    Some(protocol),
-                    path,
-                    DnsSource::User,
-                    DnsScope::Domains(exclude),
-                )),
-                None => entries.push(entry(
-                    "localhost",
-                    None,
-                    DnsPath::System,
-                    DnsSource::User,
-                    DnsScope::Domains(exclude),
-                )),
-            },
+            None => entries.push(entry(
+                "localhost",
+                None,
+                DnsPath::System,
+                DnsSource::User,
+                DnsScope::Domains(exclude),
+            )),
         }
     }
 
