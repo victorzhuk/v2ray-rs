@@ -10,6 +10,8 @@ use chrono::{Local, Utc};
 
 use crate::persistence::{PersistenceError, create_dir_with_permissions};
 
+pub use crate::log_buffer::MAX_RECORD_BYTES;
+
 /// Rotation threshold: 5 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -91,6 +93,7 @@ impl RotatingFileWriter {
     /// `<rfc3339> [<stream>] <content>\n`; an empty `stream` omits the tag.
     pub fn append_line(&self, stream: &str, content: &str) {
         let timestamp = Utc::now().to_rfc3339();
+        let content = crate::log_buffer::sanitize_record(content);
         let line = if stream.is_empty() {
             format!("{timestamp} {content}\n")
         } else {
@@ -258,6 +261,25 @@ mod tests {
         assert_eq!(format_utc_offset(-19800), "-05:30");
         assert_eq!(format_utc_offset(20700), "+05:45");
         assert_eq!(format_utc_offset(-59), "-00:00");
+    }
+
+    #[test]
+    fn append_line_flattens_and_caps_a_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("x.log");
+        let writer = RotatingFileWriter::open(&path, DEFAULT_MAX_BYTES).unwrap();
+        let content = format!("a\r\nb{}", "x".repeat(40_000));
+
+        writer.append_line("stdout", &content);
+
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(written.matches('\n').count(), 1, "{written:?}");
+        assert!(!written.contains('\r'));
+        assert!(
+            written.len() <= 35 + 1 + 6 + 1 + 16 * 1024 + 1,
+            "record was not capped: {} bytes",
+            written.len()
+        );
     }
 
     #[test]

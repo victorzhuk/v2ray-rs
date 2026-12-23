@@ -1,4 +1,29 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
+
+pub const MAX_RECORD_BYTES: usize = 16 * 1024;
+
+pub(crate) fn sanitize_record(content: &str) -> Cow<'_, str> {
+    let flattened = if content.contains('\r') || content.contains('\n') {
+        Cow::Owned(content.replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(content)
+    };
+    if flattened.len() <= MAX_RECORD_BYTES {
+        return flattened;
+    }
+    let mut cut = MAX_RECORD_BYTES;
+    while !flattened.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    match flattened {
+        Cow::Borrowed(content) => Cow::Borrowed(&content[..cut]),
+        Cow::Owned(mut content) => {
+            content.truncate(cut);
+            Cow::Owned(content)
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogSource {
@@ -47,7 +72,14 @@ impl LogBuffer {
         }
     }
 
-    pub fn push(&mut self, line: LogLine) {
+    pub fn push(&mut self, mut line: LogLine) {
+        let sanitized = match sanitize_record(&line.content) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(content) => Some(content),
+        };
+        if let Some(content) = sanitized {
+            line.content = content;
+        }
         if self.lines.len() >= self.capacity {
             self.lines.pop_front();
         }
@@ -89,6 +121,21 @@ impl Default for LogBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_flattens_and_caps_a_record() {
+        let mut buffer = LogBuffer::new();
+        let content = format!("a\r\nb{}", "x".repeat(40_000));
+
+        buffer.push(LogLine::stdout(content));
+
+        let lines = buffer.last_n(1);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].content.contains('\n'));
+        assert!(!lines[0].content.contains('\r'));
+        assert!(lines[0].content.starts_with("a  b"));
+        assert!(lines[0].content.len() <= 16 * 1024);
+    }
 
     #[test]
     fn empty_buffer() {
