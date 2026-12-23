@@ -50,6 +50,25 @@ impl ConfigGenerator for V2rayGenerator {
         if let Some(err) = nodes.iter().find_map(v2ray_refusal) {
             return Err(err);
         }
+        let ignored_fingerprints: Vec<&str> = nodes
+            .iter()
+            .filter_map(|node| {
+                let tls = match node {
+                    ProxyNode::Vless(c) => c.tls.as_ref(),
+                    ProxyNode::Vmess(c) => c.tls.as_ref(),
+                    ProxyNode::Trojan(c) => c.tls.as_ref(),
+                    ProxyNode::Shadowsocks(_) => None,
+                };
+                tls.and_then(|t| t.fingerprint.as_deref())
+                    .map(|_| node.remark().unwrap_or_else(|| node.address()))
+            })
+            .collect();
+        if !ignored_fingerprints.is_empty() {
+            log::warn!(
+                "v2ray ignores the TLS fingerprint for node(s): {}",
+                ignored_fingerprints.join(", ")
+            );
+        }
         Ok(generate_v2ray_family_config(
             &nodes,
             rules,
@@ -473,7 +492,9 @@ fn apply_stream_settings(
             if backend == V2rayFamilyBackend::V2ray {
                 tls_obj["allowInsecure"] = json!(!tls_cfg.verify);
             }
-            if let Some(fp) = &tls_cfg.fingerprint {
+            if backend == V2rayFamilyBackend::Xray
+                && let Some(fp) = &tls_cfg.fingerprint
+            {
                 tls_obj["fingerprint"] = json!(fp);
             }
             stream["tlsSettings"] = tls_obj;
@@ -1124,6 +1145,30 @@ mod tests {
 
         let tls = &config["outbounds"][0]["streamSettings"]["tlsSettings"];
         assert_eq!(tls["allowInsecure"], true);
+    }
+
+    #[test]
+    fn v2ray_omits_ignored_tls_fingerprint() {
+        let ProxyNode::Vless(mut c) = vless_node() else {
+            unreachable!()
+        };
+        c.tls.as_mut().unwrap().fingerprint = Some("chrome".into());
+        let node = ProxyNode::Vless(c);
+        let settings = default_settings();
+
+        let v2ray = V2rayGenerator
+            .generate(std::slice::from_ref(&node), &[], &settings)
+            .unwrap();
+        let tls = &v2ray["outbounds"][0]["streamSettings"]["tlsSettings"];
+        assert!(tls.get("fingerprint").is_none(), "{tls:?}");
+
+        let xray = crate::config::XrayGenerator
+            .generate(std::slice::from_ref(&node), &[], &settings)
+            .unwrap();
+        assert_eq!(
+            xray["outbounds"][0]["streamSettings"]["tlsSettings"]["fingerprint"],
+            "chrome"
+        );
     }
 
     #[test]
