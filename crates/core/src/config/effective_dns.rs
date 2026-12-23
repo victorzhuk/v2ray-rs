@@ -332,7 +332,7 @@ fn user_dns_entries(
             .find(|(tag, _)| *tag == server.tag)
             .map(|(_, scope)| scope.clone())
             .unwrap_or(DnsScope::All);
-        let path = if tun_xray && server.detours_direct() {
+        let path = if server.detours_direct() {
             DnsPath::Direct
         } else if tun_xray {
             DnsPath::Proxy

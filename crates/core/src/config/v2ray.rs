@@ -560,17 +560,18 @@ fn build_routing(
 
     let mut routing_rules: Vec<Value> = Vec::new();
 
+    if has_direct_dns {
+        routing_rules.push(json!({
+            "type": "field",
+            "inboundTag": [DNS_DIRECT_TAG],
+            "outboundTag": "direct",
+        }));
+    }
+
     if backend == V2rayFamilyBackend::Xray && settings.tun.enabled {
-        // First of all: the port-53 hijack below carries no inboundTag, so it
-        // would swallow a direct plain-UDP resolver's own query and feed it
-        // back into the resolver that issued it.
-        if has_direct_dns {
-            routing_rules.push(json!({
-                "type": "field",
-                "inboundTag": [DNS_DIRECT_TAG],
-                "outboundTag": "direct",
-            }));
-        }
+        // The port-53 hijack below carries no inboundTag, so it would swallow
+        // a direct plain-UDP resolver's own query and feed it back into the
+        // resolver that issued it.
         routing_rules.push(json!({
             "type": "field",
             "inboundTag": [DNS_INTERNAL_TAG],
@@ -715,7 +716,7 @@ fn build_dns_for_backend(
     let mut dns_config = json!({});
 
     let mut servers = if settings.dns.enabled {
-        build_user_dns_servers(rules, settings, &plan, backend, tun_xray)
+        build_user_dns_servers(rules, settings, &plan, backend)
     } else {
         // TUN must never lean on the OS resolver: sniffing destOverride wipes
         // the original IP and IPIfNonMatch feeds geoip rules, so poisoned ISP
@@ -839,10 +840,10 @@ fn hosts_for_strategy(settings: &AppSettings) -> Option<Value> {
     (!hosts.is_empty()).then_some(Value::Object(hosts))
 }
 
-/// xray has no per-server detour field. Only "direct" is expressible, and only
-/// under TUN, where a routing rule can act on the server's tag.
-fn direct_detour(server: &ResolvedDnsServer, tun_xray: bool) -> bool {
-    tun_xray && server.detours_direct()
+/// xray and v2ray have no per-server detour field. A tagged server labels its
+/// own queries, which a routing rule can match by `inboundTag`.
+fn direct_detour(server: &ResolvedDnsServer) -> bool {
+    server.detours_direct()
 }
 
 fn dns_server_entry(
@@ -873,7 +874,6 @@ fn build_user_dns_servers(
     settings: &AppSettings,
     plan: &ResolvedDnsPlan,
     backend: V2rayFamilyBackend,
-    tun_xray: bool,
 ) -> Vec<Value> {
     let mut servers: Vec<Value> = Vec::new();
 
@@ -902,7 +902,7 @@ fn build_user_dns_servers(
                 address,
                 port,
                 (!domains.is_empty()).then_some(domains),
-                direct_detour(server, tun_xray),
+                direct_detour(server),
             ));
         }
     } else {
@@ -953,7 +953,7 @@ fn build_user_dns_servers(
                 address,
                 port,
                 domains,
-                direct_detour(server, tun_xray),
+                direct_detour(server),
             ));
         }
     }
@@ -2697,6 +2697,36 @@ mod tests {
     }
 
     #[test]
+    fn v2ray_direct_dns_detour_applies_without_tun() {
+        let mut settings = default_settings();
+        settings.dns.enabled = true;
+        settings.dns.servers = vec![DnsServerConfig {
+            tag: "domestic".into(),
+            protocol: DnsProtocol::Udp,
+            address: "223.5.5.5".into(),
+            port: None,
+            detour: Some("direct".into()),
+        }];
+
+        let config =
+            generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::V2ray);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let domestic = servers
+            .iter()
+            .find(|s| s.as_str() == Some("223.5.5.5") || s["address"] == "223.5.5.5")
+            .expect("the direct-detoured resolver not found");
+        assert_eq!(domestic["tag"], DNS_DIRECT_TAG);
+        assert_eq!(
+            config["routing"]["rules"][0],
+            json!({
+                "type": "field",
+                "inboundTag": [DNS_DIRECT_TAG],
+                "outboundTag": "direct",
+            })
+        );
+    }
+
+    #[test]
     fn xray_excluded_domains_get_direct_scope_without_direct_resolver() {
         let mut settings = default_settings();
         settings.tun.enabled = true;
@@ -3176,7 +3206,7 @@ mod tests {
     }
 
     #[test]
-    fn test_detour_is_not_expressed_without_tun() {
+    fn test_detour_is_expressed_without_tun() {
         let mut settings = default_settings();
         settings.dns.enabled = true;
         settings.dns.servers = vec![DnsServerConfig {
@@ -3190,11 +3220,12 @@ mod tests {
         let config =
             generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::Xray);
 
-        assert!(dns_server_with_tag(&config, "dns-direct").is_none());
+        assert!(dns_server_with_tag(&config, "dns-direct").is_some());
+        assert!(rule_index_with_inbound_tag(&config, "dns-direct").is_some());
     }
 
     #[test]
-    fn test_v2ray_backend_gets_no_bootstrap_or_direct_tag() {
+    fn test_v2ray_backend_gets_direct_tag_without_bootstrap() {
         let mut settings = default_settings();
         settings.tun.enabled = true;
         settings.dns.enabled = true;
@@ -3209,8 +3240,17 @@ mod tests {
         let config =
             generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::V2ray);
 
-        assert!(dns_server_with_tag(&config, "dns-direct").is_none());
-        assert!(rule_index_with_inbound_tag(&config, "dns-direct").is_none());
+        assert!(dns_server_with_tag(&config, "dns-direct").is_some());
+        assert!(rule_index_with_inbound_tag(&config, "dns-direct").is_some());
+        assert!(
+            !config["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["domains"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&json!("full:ss.example.com"))))
+        );
     }
 
     #[test]
