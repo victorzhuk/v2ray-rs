@@ -306,12 +306,19 @@ install_appimage() {
     say "  bin/v2ray-rs.AppImage"
 }
 
+exec_argument() {
+    local _escaped
+    _escaped=$(printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g') ||
+        return 1
+    printf '"%s"\n' "$_escaped"
+}
+
 # linuxdeploy bakes Exec=v2ray-rs, which only resolves when $PREFIX/bin is on
 # $PATH -- it is not, from a desktop launcher. Rewrite exactly the Exec= line
 # (and drop TryExec=) and leave every other line untouched. Re-extracted and
 # rewritten on every install so a version bump cannot leave a stale Exec.
 stage_desktop_files() {
-    local _appimage="$1" _sq _desktop
+    local _appimage="$1" _sq _desktop _line _exec
     _sq="$_appimage.exdir/squashfs-root"
     mkdir -p "$_appimage.exdir"
 
@@ -323,8 +330,17 @@ stage_desktop_files() {
 
     _desktop="$_sq/usr/share/applications/$DESKTOP_FILE"
     [ -f "$_desktop" ] || err "AppImage is missing usr/share/applications/$DESKTOP_FILE"
-    ensure sed -e "s|^Exec=.*|Exec=$PREFIX/bin/v2ray-rs.AppImage %U|" \
-        -e "/^TryExec=/d" "$_desktop" >"$_dir/$DESKTOP_FILE"
+    _exec=$(exec_argument "$PREFIX/bin/v2ray-rs.AppImage") ||
+        err "could not encode the launcher path"
+    {
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            case $_line in
+                Exec=*) printf 'Exec=%s %%U\n' "$_exec" ;;
+                TryExec=*) ;;
+                *) printf '%s\n' "$_line" ;;
+            esac
+        done <"$_desktop"
+    } >"$_dir/$DESKTOP_FILE" || err "could not rewrite the desktop entry from the AppImage"
 }
 
 # Installs the desktop entry and icons staged from the AppImage.

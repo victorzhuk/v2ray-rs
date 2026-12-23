@@ -616,9 +616,20 @@ expect_success "appimage-sidecar-install" "$appimage_installer" "$work/p-app-sid
     "file://$fixtures/v2ray-rs-x86_64.AppImage"
 [ -x "$work/p-app-sidecar/bin/v2ray-rs.AppImage" ] ||
     fail "appimage-sidecar-install: AppImage missing"
-grep -q "Exec=$work/p-app-sidecar/bin/v2ray-rs.AppImage" \
+grep -Fxq "Exec=\"$work/p-app-sidecar/bin/v2ray-rs.AppImage\" %U" \
     "$work/p-app-sidecar/share/applications/com.github.v2ray-rs.desktop" ||
     fail "appimage-sidecar-install: desktop Exec was not rewritten"
+
+# A prefix with spaces and sed metacharacters must survive launcher encoding.
+if run_installer "$appimage_installer" "$work/pre fix&|co" \
+    "file://$fixtures/v2ray-rs-x86_64.AppImage" >"$work/app-special-prefix.log" 2>&1; then
+    grep -Fxq "Exec=\"$work/pre fix&|co/bin/v2ray-rs.AppImage\" %U" \
+        "$work/pre fix&|co/share/applications/com.github.v2ray-rs.desktop" ||
+        fail "appimage-launcher-special-prefix: desktop Exec was not quoted"
+    pass "appimage-launcher-special-prefix"
+else
+    fail "appimage-launcher-special-prefix: installer failed: $(tail -n 3 "$work/app-special-prefix.log" | tr '\n' ' ')"
+fi
 
 note "AppImage uninstaller"
 p_app_uninstall="$work/p-app-uninstall"
