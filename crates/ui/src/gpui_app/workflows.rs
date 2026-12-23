@@ -977,7 +977,9 @@ impl PreferencesWorkflow {
             .into_iter()
             .find(|p| p.name == preset_name)
             .ok_or_else(|| format!("unknown preset: {preset_name}"))?;
-        self.routing.apply_preset(&preset);
+        self.routing
+            .apply_preset(&preset)
+            .map_err(|err| err.to_string())?;
         self.routing_changed();
         Ok(())
     }
@@ -1898,7 +1900,7 @@ mod tests {
     fn routing_pref(rules: Vec<RoutingRule>) -> PreferencesWorkflow {
         let mut set = RoutingRuleSet::new();
         for rule in rules {
-            set.add(rule);
+            set.add_validated(rule).unwrap();
         }
         PreferencesWorkflow::open(AppSettings::default(), set, 1)
     }

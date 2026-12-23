@@ -71,7 +71,7 @@ impl RoutingManager {
     }
 
     pub fn apply_preset(&mut self, preset: &Preset) -> Result<(), RoutingManagerError> {
-        self.rules.apply_preset(preset);
+        self.rules.apply_preset(preset)?;
         self.persist()?;
         Ok(())
     }

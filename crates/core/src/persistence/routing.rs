@@ -19,6 +19,15 @@ pub fn load_routing_rules(paths: &AppPaths) -> Result<RoutingRuleSet, Persistenc
     }
     let contents = read_file(&path)?;
     let rules: RoutingRuleSet = serde_json::from_str(&contents)?;
+    let mut seen = std::collections::HashSet::new();
+    for rule in rules.rules() {
+        if !seen.insert(rule.id) {
+            return Err(PersistenceError::CorruptConfig(format!(
+                "duplicate routing rule id {}",
+                rule.id
+            )));
+        }
+    }
     Ok(rules)
 }
 
@@ -32,16 +41,18 @@ mod tests {
     fn test_routing_rules_save_load_roundtrip() {
         let (_tmp, paths) = super::super::test_paths();
         let mut rules = RoutingRuleSet::new();
-        rules.add(RoutingRule {
-            id: Uuid::new_v4(),
-            match_condition: RuleMatch::GeoIp {
-                country_code: "RU".into(),
-            },
-            action: RuleAction::Direct,
-            enabled: true,
-            group: None,
-            via_node: None,
-        });
+        rules
+            .add_validated(RoutingRule {
+                id: Uuid::new_v4(),
+                match_condition: RuleMatch::GeoIp {
+                    country_code: "RU".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            })
+            .unwrap();
 
         save_routing_rules(&paths, &rules).unwrap();
         let loaded = load_routing_rules(&paths).unwrap();
@@ -59,5 +70,36 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let loaded = load_routing_rules(&paths).unwrap();
         assert!(loaded.rules().is_empty());
+    }
+
+    #[test]
+    fn load_routing_rules_rejects_duplicate_ids() {
+        let (_tmp, paths) = super::super::test_paths();
+        paths.ensure_dirs().unwrap();
+        let id = Uuid::new_v4();
+        let raw = serde_json::json!({
+            "rules": [
+                {
+                    "id": id,
+                    "match_condition": { "type": "geo_ip", "country_code": "RU" },
+                    "action": "direct",
+                    "enabled": true
+                },
+                {
+                    "id": id,
+                    "match_condition": { "type": "geo_ip", "country_code": "US" },
+                    "action": "proxy",
+                    "enabled": true
+                }
+            ]
+        });
+        std::fs::write(
+            paths.routing_rules_path(),
+            serde_json::to_string_pretty(&raw).unwrap(),
+        )
+        .unwrap();
+
+        let result = load_routing_rules(&paths);
+        assert!(matches!(result, Err(PersistenceError::CorruptConfig(_))));
     }
 }

@@ -2525,7 +2525,17 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 .ghost()
                                                 .label(name.clone())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.state.routing_rules.apply_preset(&preset);
+                                                    if let Err(err) = this
+                                                        .state
+                                                        .routing_rules
+                                                        .apply_preset(&preset)
+                                                    {
+                                                        this.state.preferences_error =
+                                                            Some(err.to_string());
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    this.state.preferences_error = None;
                                                     this.state.preferences_feedback = Some(
                                                         format!("{}: {name}", tr("Applied preset")),
                                                     );
@@ -2588,7 +2598,17 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 .xsmall()
                                                 .label(apply_name.clone())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.state.routing_rules.apply_preset(&preset);
+                                                    if let Err(err) = this
+                                                        .state
+                                                        .routing_rules
+                                                        .apply_preset(&preset)
+                                                    {
+                                                        this.state.preferences_error =
+                                                            Some(err.to_string());
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    this.state.preferences_error = None;
                                                     this.state.preferences_feedback =
                                                         Some(format!(
                                                             "{}: {apply_name}",

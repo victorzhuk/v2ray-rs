@@ -52,8 +52,8 @@ impl RoutingRuleSet {
         Self { rules: Vec::new() }
     }
 
-    pub fn add(&mut self, rule: RoutingRule) {
-        self.rules.push(rule);
+    fn has_rule_id(&self, id: &Uuid) -> bool {
+        self.rules.iter().any(|rule| rule.id == *id)
     }
 
     pub fn remove(&mut self, id: &Uuid) -> Option<RoutingRule> {
@@ -200,20 +200,40 @@ impl RoutingRuleSet {
         self.rules.iter().filter(|r| r.enabled)
     }
 
-    pub fn apply_preset(&mut self, preset: &crate::models::presets::Preset) {
+    pub fn apply_preset(
+        &mut self,
+        preset: &crate::models::presets::Preset,
+    ) -> Result<(), ValidationError> {
+        let mut pending = Vec::new();
         for rule in preset.rules() {
+            validate_rule_match(&rule.match_condition)?;
             let already_exists = self
                 .rules
                 .iter()
+                .chain(pending.iter())
                 .any(|r| r.match_condition == rule.match_condition);
-            if !already_exists {
-                self.rules.push(rule);
+            if already_exists {
+                continue;
             }
+            let id_taken = self
+                .rules
+                .iter()
+                .chain(pending.iter())
+                .any(|r| r.id == rule.id);
+            if id_taken {
+                return Err(ValidationError::DuplicateRuleId(rule.id));
+            }
+            pending.push(rule);
         }
+        self.rules.extend(pending);
+        Ok(())
     }
 
     pub fn add_validated(&mut self, rule: RoutingRule) -> Result<(), ValidationError> {
         validate_rule_match(&rule.match_condition)?;
+        if self.has_rule_id(&rule.id) {
+            return Err(ValidationError::DuplicateRuleId(rule.id));
+        }
         self.rules.push(rule);
         Ok(())
     }
@@ -222,6 +242,9 @@ impl RoutingRuleSet {
         validate_rule_match(&rule.match_condition)?;
         if index > self.rules.len() {
             return Err(ValidationError::IndexOutOfBounds(index));
+        }
+        if self.has_rule_id(&rule.id) {
+            return Err(ValidationError::DuplicateRuleId(rule.id));
         }
         self.rules.insert(index, rule);
         Ok(())
@@ -279,9 +302,9 @@ mod tests {
         let r2 = make_rule("US", RuleAction::Proxy);
         let r3 = make_rule("CN", RuleAction::Block);
 
-        set.add(r1.clone());
-        set.add(r2.clone());
-        set.add(r3.clone());
+        set.add_validated(r1.clone()).unwrap();
+        set.add_validated(r2.clone()).unwrap();
+        set.add_validated(r3.clone()).unwrap();
 
         assert_eq!(set.rules().len(), 3);
         assert_eq!(set.rules()[0].match_condition, r1.match_condition);
@@ -296,9 +319,9 @@ mod tests {
         let r3 = make_rule("CN", RuleAction::Block);
 
         let r3_match = r3.match_condition.clone();
-        set.add(r1);
-        set.add(r2);
-        set.add(r3);
+        set.add_validated(r1).unwrap();
+        set.add_validated(r2).unwrap();
+        set.add_validated(r3).unwrap();
 
         set.move_rule(2, 0);
         assert_eq!(set.rules()[0].match_condition, r3_match);
@@ -309,7 +332,7 @@ mod tests {
         let mut set = RoutingRuleSet::new();
         let r1 = make_rule("RU", RuleAction::Direct);
         let id = r1.id;
-        set.add(r1);
+        set.add_validated(r1).unwrap();
         assert_eq!(set.rules().len(), 1);
 
         let removed = set.remove(&id);
@@ -324,8 +347,8 @@ mod tests {
         r1.enabled = false;
         let r2 = make_rule("US", RuleAction::Proxy);
 
-        set.add(r1);
-        set.add(r2);
+        set.add_validated(r1).unwrap();
+        set.add_validated(r2).unwrap();
 
         let enabled: Vec<_> = set.enabled_rules().collect();
         assert_eq!(enabled.len(), 1);
@@ -527,8 +550,8 @@ mod tests {
         let mut set = RoutingRuleSet::new();
         let r1 = make_rule("US", RuleAction::Proxy);
         let r2 = make_rule("CN", RuleAction::Direct);
-        set.add(r1.clone());
-        set.add(r2.clone());
+        set.add_validated(r1.clone()).unwrap();
+        set.add_validated(r2.clone()).unwrap();
 
         let r_middle = RoutingRule {
             id: Uuid::new_v4(),
@@ -573,7 +596,7 @@ mod tests {
         let mut set = RoutingRuleSet::new();
         let rule = make_rule("US", RuleAction::Proxy);
         let id = rule.id;
-        set.add(rule);
+        set.add_validated(rule).unwrap();
 
         let new_match = RuleMatch::Domain {
             pattern: "example.com".to_string(),
@@ -592,7 +615,7 @@ mod tests {
         let rule = make_rule("US", RuleAction::Proxy);
         let id = rule.id;
         let original_match = rule.match_condition.clone();
-        set.add(rule);
+        set.add_validated(rule).unwrap();
 
         let result = set.edit_rule(&id, None, Some(RuleAction::Block));
         assert!(result.is_ok());
@@ -606,7 +629,7 @@ mod tests {
         let mut set = RoutingRuleSet::new();
         let rule = make_rule("US", RuleAction::Proxy);
         let id = rule.id;
-        set.add(rule);
+        set.add_validated(rule).unwrap();
 
         let new_match = RuleMatch::GeoSite {
             category: "google".to_string(),
@@ -623,7 +646,7 @@ mod tests {
     fn test_edit_rule_not_found() {
         let mut set = RoutingRuleSet::new();
         let rule = make_rule("US", RuleAction::Proxy);
-        set.add(rule);
+        set.add_validated(rule).unwrap();
 
         let random_id = Uuid::new_v4();
         let result = set.edit_rule(&random_id, None, Some(RuleAction::Block));
@@ -636,7 +659,7 @@ mod tests {
         let mut set = RoutingRuleSet::new();
         let rule = make_rule("US", RuleAction::Proxy);
         let id = rule.id;
-        set.add(rule);
+        set.add_validated(rule).unwrap();
 
         let invalid_match = RuleMatch::Domain {
             pattern: ".invalid".to_string(),
@@ -700,10 +723,10 @@ mod tests {
         let b1 = grouped_rule("US", Some("B"));
         let a2 = grouped_rule("DE", Some("A"));
         let custom = grouped_rule("CN", None);
-        set.add(a1.clone());
-        set.add(b1.clone());
-        set.add(a2.clone());
-        set.add(custom.clone());
+        set.add_validated(a1.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
+        set.add_validated(a2.clone()).unwrap();
+        set.add_validated(custom.clone()).unwrap();
 
         assert_eq!(
             set.runs(),
@@ -719,9 +742,9 @@ mod tests {
         let a1 = grouped_rule("RU", Some("A"));
         let b1 = grouped_rule("US", Some("B"));
         let a2 = grouped_rule("DE", Some("A"));
-        set.add(a1.clone());
-        set.add(b1.clone());
-        set.add(a2.clone());
+        set.add_validated(a1.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
+        set.add_validated(a2.clone()).unwrap();
 
         assert!(set.move_run(&[a1.id], &[b1.id], false));
         assert_eq!(
@@ -738,9 +761,9 @@ mod tests {
         let a1 = grouped_rule("RU", Some("A"));
         let a2 = grouped_rule("DE", Some("A"));
         let b1 = grouped_rule("US", Some("B"));
-        set.add(a1.clone());
-        set.add(a2.clone());
-        set.add(b1.clone());
+        set.add_validated(a1.clone()).unwrap();
+        set.add_validated(a2.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
         let before = set.rules().to_vec();
 
         assert!(!set.move_run(&[a1.id], &[b1.id], true));
@@ -761,10 +784,10 @@ mod tests {
         let b1 = grouped_rule("US", Some("B"));
         let mut duplicate = grouped_rule("FR", Some("A"));
         duplicate.id = x.id;
-        set.add(x.clone());
-        set.add(y.clone());
-        set.add(b1.clone());
-        set.add(duplicate);
+        set.add_validated(x.clone()).unwrap();
+        set.add_validated(y.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
+        set.rules.push(duplicate);
         let before = set.rules().to_vec();
 
         assert!(!set.move_run(&[x.id], &[b1.id], true));
@@ -778,10 +801,10 @@ mod tests {
         let a2 = grouped_rule("DE", Some("A"));
         let a3 = grouped_rule("FR", Some("A"));
         let b1 = grouped_rule("US", Some("B"));
-        set.add(a1.clone());
-        set.add(a2.clone());
-        set.add(a3.clone());
-        set.add(b1.clone());
+        set.add_validated(a1.clone()).unwrap();
+        set.add_validated(a2.clone()).unwrap();
+        set.add_validated(a3.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
         let run = vec![a1.id, a2.id, a3.id];
 
         assert!(set.move_row_within_run(&a3.id, &run, &a1.id, true));
@@ -813,9 +836,9 @@ mod tests {
         let a1 = grouped_rule("RU", Some("A"));
         let b1 = grouped_rule("US", Some("B"));
         let a2 = grouped_rule("DE", Some("A"));
-        set.add(a1.clone());
-        set.add(b1.clone());
-        set.add(a2.clone());
+        set.add_validated(a1.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
+        set.add_validated(a2.clone()).unwrap();
         let before = set.rules().to_vec();
 
         assert!(!set.move_row_within_run(&a1.id, &[a1.id], &a2.id, true));
@@ -839,10 +862,10 @@ mod tests {
         let a2 = grouped_rule("DE", Some("A"));
         let mut custom = grouped_rule("CN", None);
         custom.action = RuleAction::Direct;
-        set.add(a1.clone());
-        set.add(b1.clone());
-        set.add(a2.clone());
-        set.add(custom.clone());
+        set.add_validated(a1.clone()).unwrap();
+        set.add_validated(b1.clone()).unwrap();
+        set.add_validated(a2.clone()).unwrap();
+        set.add_validated(custom.clone()).unwrap();
 
         assert_eq!(set.group_rule_count("A"), 2);
         assert_eq!(set.group_rule_count("B"), 1);
@@ -855,5 +878,58 @@ mod tests {
         assert_eq!(set.rules()[0].group, b1.group);
         assert_eq!(set.rules()[1].group, None);
         assert_eq!(set.rules()[1].action, RuleAction::Direct);
+    }
+
+    #[test]
+    fn add_validated_rejects_duplicate_rule_id() {
+        let mut set = RoutingRuleSet::new();
+        let rule = make_rule("RU", RuleAction::Direct);
+        let id = rule.id;
+        set.add_validated(rule).unwrap();
+
+        let mut duplicate = make_rule("US", RuleAction::Proxy);
+        duplicate.id = id;
+        assert_eq!(
+            set.add_validated(duplicate),
+            Err(ValidationError::DuplicateRuleId(id))
+        );
+        assert_eq!(set.rules().len(), 1);
+    }
+
+    #[test]
+    fn add_at_rejects_duplicate_rule_id() {
+        let mut set = RoutingRuleSet::new();
+        let rule = make_rule("RU", RuleAction::Direct);
+        let id = rule.id;
+        set.add_validated(rule).unwrap();
+
+        let mut duplicate = make_rule("US", RuleAction::Proxy);
+        duplicate.id = id;
+        assert_eq!(
+            set.add_at(0, duplicate),
+            Err(ValidationError::DuplicateRuleId(id))
+        );
+        assert_eq!(set.rules().len(), 1);
+    }
+
+    #[test]
+    fn apply_preset_rejects_invalid_rule_before_any_mutation() {
+        use super::super::presets::Preset;
+
+        let preset = Preset::from_rules(
+            "Broken",
+            "one valid and one invalid rule",
+            &[
+                make_rule("RU", RuleAction::Direct),
+                make_rule("!!", RuleAction::Direct),
+            ],
+        );
+        let mut set = RoutingRuleSet::new();
+        let result = set.apply_preset(&preset);
+        assert_eq!(
+            result,
+            Err(ValidationError::InvalidCountryCode("!!".into()))
+        );
+        assert!(set.rules().is_empty());
     }
 }

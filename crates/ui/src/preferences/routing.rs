@@ -954,8 +954,8 @@ fn show_routing_rule_dialog(existing: Option<RoutingRule>, ctx: &RenderCtx) {
             let existing_idx = rs.rules().iter().position(|r| r.id == rule.id);
             if let Some(idx) = existing_idx {
                 rs.rules_mut()[idx] = rule;
-            } else {
-                rs.add(rule);
+            } else if let Err(e) = rs.add_validated(rule) {
+                log::error!("add routing rule: {e}");
             }
         }
         emit_routing_change(&ctx);
@@ -992,7 +992,10 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
         let ctx = ctx.clone();
         let p = preset.clone();
         apply_btn.connect_clicked(move |_| {
-            ctx.draft.borrow_mut().apply_preset(&p);
+            if let Err(e) = ctx.draft.borrow_mut().apply_preset(&p) {
+                log::error!("apply preset: {e}");
+                return;
+            }
             emit_routing_change(&ctx);
             render_routing_rules(&ctx);
         });
@@ -1017,7 +1020,10 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
             let ctx = ctx.clone();
             let p = preset.clone();
             apply_btn.connect_clicked(move |_| {
-                ctx.draft.borrow_mut().apply_preset(&p);
+                if let Err(e) = ctx.draft.borrow_mut().apply_preset(&p) {
+                    log::error!("apply preset: {e}");
+                    return;
+                }
                 emit_routing_change(&ctx);
                 render_routing_rules(&ctx);
             });

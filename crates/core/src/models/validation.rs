@@ -2,6 +2,7 @@ use super::tun::MAX_EXCLUDE_ROUTES;
 use super::{DnsRuleMatch, RuleMatch};
 use ipnet::IpNet;
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum ValidationError {
@@ -33,6 +34,8 @@ pub enum ValidationError {
     InvalidNetworkSpec(String),
     #[error("index out of bounds: {0}")]
     IndexOutOfBounds(usize),
+    #[error("duplicate routing rule id: {0}")]
+    DuplicateRuleId(Uuid),
     #[error("invalid listen address: {0}")]
     InvalidListenAddress(String),
     #[error("proxy port must be between 1 and 65535: {0}")]

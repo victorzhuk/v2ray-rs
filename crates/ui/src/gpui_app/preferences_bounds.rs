@@ -2080,16 +2080,19 @@ fn routing_last_card_focus_reveals(cx: &mut TestAppContext) {
     let mut state = fixture_state(PreferencesSection::Routing);
     let last_id = Uuid::from_u128(0x1000 + 11);
     for idx in 0..12u128 {
-        state.routing_rules.add(RoutingRule {
-            id: Uuid::from_u128(0x1000 + idx),
-            match_condition: RuleMatch::Domain {
-                pattern: format!("rule{idx}.example"),
-            },
-            action: RuleAction::Direct,
-            enabled: true,
-            group: None,
-            via_node: None,
-        });
+        state
+            .routing_rules
+            .add_validated(RoutingRule {
+                id: Uuid::from_u128(0x1000 + idx),
+                match_condition: RuleMatch::Domain {
+                    pattern: format!("rule{idx}.example"),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            })
+            .unwrap();
     }
     with_scroll_scene(cx, state, |window, view, cx| {
         focus_tracked_control(

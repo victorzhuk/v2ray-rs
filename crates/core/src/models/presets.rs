@@ -432,10 +432,10 @@ mod tests {
         let preset = &presets[0];
         let rule_count = preset.rules().len();
 
-        rule_set.apply_preset(preset);
+        rule_set.apply_preset(preset).unwrap();
         assert_eq!(rule_set.rules().len(), rule_count);
 
-        rule_set.apply_preset(preset);
+        rule_set.apply_preset(preset).unwrap();
         assert_eq!(
             rule_set.rules().len(),
             rule_count,

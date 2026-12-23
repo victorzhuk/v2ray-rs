@@ -7,7 +7,7 @@ use v2ray_rs_core::profile::AppProfile;
 
 fn wildcard_set() -> RoutingRuleSet {
     let mut set = RoutingRuleSet::new();
-    set.add(RoutingRule {
+    set.add_validated(RoutingRule {
         id: Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
         match_condition: RuleMatch::DomainKeyword {
             keyword: "*.ru".into(),
@@ -16,7 +16,8 @@ fn wildcard_set() -> RoutingRuleSet {
         enabled: true,
         group: None,
         via_node: None,
-    });
+    })
+    .unwrap();
     set
 }
 
