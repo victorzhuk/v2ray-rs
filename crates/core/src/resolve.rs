@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rand::seq::SliceRandom;
@@ -22,7 +22,24 @@ pub fn resolve_via_nodes(
     subscriptions: &[Subscription],
     manual_nodes: &[ManualNode],
 ) -> Vec<ProxyNode> {
-    let mut resolved: Vec<ConnectionNodeRef> = Vec::new();
+    let mut nodes_by_ref: HashMap<ConnectionNodeRef, &ProxyNode> = HashMap::new();
+    for sub in subscriptions.iter().filter(|s| s.enabled) {
+        for node in sub.nodes.iter().filter(|n| n.enabled) {
+            nodes_by_ref
+                .entry(ConnectionNodeRef::Subscription {
+                    subscription_id: sub.id,
+                    node_id: node.id,
+                })
+                .or_insert(&node.node);
+        }
+    }
+    for manual in manual_nodes.iter().filter(|n| n.enabled) {
+        nodes_by_ref
+            .entry(ConnectionNodeRef::Manual { node_id: manual.id })
+            .or_insert(&manual.node);
+    }
+
+    let mut resolved = HashSet::new();
     let mut nodes = Vec::new();
 
     for rule in rules.iter().filter(|r| r.enabled) {
@@ -32,9 +49,9 @@ pub fn resolve_via_nodes(
         if resolved.contains(&node_ref) {
             continue;
         }
-        if let Some(node) = via_node(node_ref, subscriptions, manual_nodes) {
-            resolved.push(node_ref);
-            nodes.push(node);
+        if let Some(node) = nodes_by_ref.get(&node_ref) {
+            resolved.insert(node_ref);
+            nodes.push((*node).clone());
         }
     }
 
@@ -47,30 +64,6 @@ pub fn resolve_via_nodes(
     }
 
     nodes
-}
-
-fn via_node(
-    node_ref: ConnectionNodeRef,
-    subscriptions: &[Subscription],
-    manual_nodes: &[ManualNode],
-) -> Option<ProxyNode> {
-    match node_ref {
-        ConnectionNodeRef::Subscription {
-            subscription_id,
-            node_id,
-        } => {
-            let sub = subscriptions.iter().find(|s| s.id == subscription_id)?;
-            if !sub.enabled {
-                return None;
-            }
-            let node = sub.nodes.iter().find(|n| n.id == node_id)?;
-            node.enabled.then(|| node.node.clone())
-        }
-        ConnectionNodeRef::Manual { node_id } => {
-            let manual = manual_nodes.iter().find(|n| n.id == node_id)?;
-            manual.enabled.then(|| manual.node.clone())
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +326,26 @@ pub fn resolve_candidate(
     }
 }
 
+struct CandidateRef<'a> {
+    node_ref: ConnectionNodeRef,
+    source_name: &'a str,
+    node: &'a ProxyNode,
+    latency_ms: Option<u64>,
+    real_delay_ms: Option<u64>,
+}
+
+impl CandidateRef<'_> {
+    fn into_candidate(self) -> ConnectionCandidate {
+        ConnectionCandidate {
+            node_ref: self.node_ref,
+            source_name: self.source_name.to_string(),
+            node: self.node.clone(),
+            latency_ms: self.latency_ms,
+            real_delay_ms: self.real_delay_ms,
+        }
+    }
+}
+
 pub struct ConnectionPlanner {
     strategy: AutoResolveStrategy,
     last_success: Option<LastSuccessMetadata>,
@@ -445,6 +458,101 @@ impl ConnectionPlanner {
                 } else {
                     candidates
                 }
+            }
+        }
+    }
+
+    fn candidate_refs<'a>(
+        &'a self,
+        subscriptions: &'a [Subscription],
+        manual_nodes: &'a [ManualNode],
+    ) -> impl Iterator<Item = CandidateRef<'a>> + 'a {
+        let subs = subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .flat_map(move |sub| {
+                sub.nodes.iter().filter(|n| n.enabled).map(move |node| {
+                    let node_ref = ConnectionNodeRef::Subscription {
+                        subscription_id: sub.id,
+                        node_id: node.id,
+                    };
+                    let sample = self.latency_snapshot.get(node_ref);
+                    CandidateRef {
+                        node_ref,
+                        source_name: sub.name.as_str(),
+                        node: &node.node,
+                        latency_ms: sample
+                            .and_then(|sample| sample.latency_ms)
+                            .or(node.last_latency_ms),
+                        real_delay_ms: sample
+                            .and_then(|sample| sample.real_delay_ms)
+                            .or(node.last_real_delay_ms),
+                    }
+                })
+            });
+        let manuals = manual_nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(move |manual| {
+                let node_ref = ConnectionNodeRef::Manual { node_id: manual.id };
+                let sample = self.latency_snapshot.get(node_ref);
+                CandidateRef {
+                    node_ref,
+                    source_name: "Manual",
+                    node: &manual.node,
+                    latency_ms: sample.and_then(|sample| sample.latency_ms),
+                    real_delay_ms: sample.and_then(|sample| sample.real_delay_ms),
+                }
+            });
+        subs.chain(manuals)
+    }
+
+    pub fn preview_candidate(
+        &self,
+        subscriptions: &[Subscription],
+        manual_nodes: &[ManualNode],
+    ) -> Option<ConnectionCandidate> {
+        match self.strategy {
+            AutoResolveStrategy::ListOrder => self
+                .candidate_refs(subscriptions, manual_nodes)
+                .next()
+                .map(CandidateRef::into_candidate),
+            AutoResolveStrategy::LowestLatency => {
+                let candidates = self.candidate_refs(subscriptions, manual_nodes);
+                let best = if self.use_real_delay_for_lowest_latency {
+                    candidates.min_by_key(|c| match (c.real_delay_ms, c.latency_ms) {
+                        (Some(real), _) => (0u8, real),
+                        (None, Some(tcp)) => (1u8, tcp),
+                        (None, None) => (2u8, u64::MAX),
+                    })
+                } else {
+                    candidates.min_by_key(|c| c.latency_ms.unwrap_or(u64::MAX))
+                };
+                best.map(CandidateRef::into_candidate)
+            }
+            AutoResolveStrategy::Random => {
+                let candidates: Vec<_> = self.candidate_refs(subscriptions, manual_nodes).collect();
+                if candidates.is_empty() {
+                    return None;
+                }
+                let index = rand::Rng::random_range(&mut rand::rng(), 0..candidates.len());
+                candidates
+                    .into_iter()
+                    .nth(index)
+                    .map(CandidateRef::into_candidate)
+            }
+            AutoResolveStrategy::LastSuccessful => {
+                let target = self.last_success.as_ref().map(|last| last.node_ref);
+                let mut first = None;
+                for candidate in self.candidate_refs(subscriptions, manual_nodes) {
+                    if Some(candidate.node_ref) == target {
+                        return Some(candidate.into_candidate());
+                    }
+                    if first.is_none() {
+                        first = Some(candidate);
+                    }
+                }
+                first.map(CandidateRef::into_candidate)
             }
         }
     }
