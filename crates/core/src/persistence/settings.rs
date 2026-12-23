@@ -21,6 +21,14 @@ fn validate_for_save(settings: &AppSettings) -> Result<(), PersistenceError> {
     settings
         .validate_tcp_keepalive()
         .and_then(|()| settings.antidpi.validate())
+        .and_then(|()| settings.validate_proxy_ports())
+        .and_then(|()| {
+            if settings.tun.enabled {
+                settings.tun.validate()
+            } else {
+                Ok(())
+            }
+        })
         .map_err(|e| PersistenceError::InvalidSettings(e.to_string()))
 }
 
@@ -196,6 +204,31 @@ mod tests {
         save_settings(&paths, &settings).unwrap();
         let loaded = load_settings(&paths).unwrap();
         assert_eq!(settings, loaded);
+    }
+
+    #[test]
+    fn save_settings_rejects_equal_proxy_ports() {
+        let (_tmp, paths) = super::super::test_paths();
+        let mut settings = AppSettings::default();
+        settings.http_port = settings.socks_port;
+
+        let result = save_settings(&paths, &settings);
+
+        assert!(matches!(result, Err(PersistenceError::InvalidSettings(_))));
+        assert!(!paths.settings_path().exists());
+    }
+
+    #[test]
+    fn save_settings_rejects_ipv6_cidr_in_tun_address_v4() {
+        let (_tmp, paths) = super::super::test_paths();
+        let mut settings = AppSettings::default();
+        settings.tun.enabled = true;
+        settings.tun.address_v4 = "fd00::1/126".into();
+
+        let result = save_settings(&paths, &settings);
+
+        assert!(matches!(result, Err(PersistenceError::InvalidSettings(_))));
+        assert!(!paths.settings_path().exists());
     }
 
     #[test]
