@@ -359,19 +359,24 @@ fn user_dns_entries(
             .map(|d| format!("domain:{}", strip_suffix_wildcard(d)))
             .collect();
         match plan.split_horizon_index() {
-            Some(index) => match &mut entries[index].scope {
-                DnsScope::Domains(domains) => domains.extend(exclude),
-                DnsScope::All => {
+            Some(index) => {
+                let extend = plan.servers[index].detours_direct()
+                    && matches!(entries[index].scope, DnsScope::Domains(_));
+                if extend {
+                    if let DnsScope::Domains(domains) = &mut entries[index].scope {
+                        domains.extend(exclude);
+                    }
+                } else {
                     let dedicated = entry(
                         entries[index].address.clone(),
                         entries[index].transport,
-                        entries[index].path,
+                        DnsPath::Direct,
                         entries[index].source,
                         DnsScope::Domains(exclude),
                     );
                     entries.insert(index + 1, dedicated);
                 }
-            },
+            }
             None => entries.push(entry(
                 "localhost",
                 None,

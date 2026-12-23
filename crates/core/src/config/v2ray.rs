@@ -992,7 +992,9 @@ fn attach_exclude_domains(
         return;
     };
 
-    if let Some(Value::Array(domains)) = servers[index].get_mut("domains") {
+    if plan.servers[index].detours_direct()
+        && let Some(Value::Array(domains)) = servers[index].get_mut("domains")
+    {
         for d in &exclude_domains {
             domains.push(json!(d));
         }
@@ -1004,6 +1006,7 @@ fn attach_exclude_domains(
     if dedicated.is_string() {
         dedicated = json!({ "address": dedicated });
     }
+    dedicated["tag"] = json!(DNS_DIRECT_TAG);
     dedicated["domains"] = json!(&exclude_domains);
     dedicated["skipFallback"] = json!(true);
     servers.insert(index + 1, dedicated);
@@ -2690,6 +2693,33 @@ mod tests {
             .expect("excluded domains need their own server entry");
         assert_eq!(dedicated["address"], "1.1.1.1");
         assert_eq!(dedicated["skipFallback"], true);
+        assert_eq!(dedicated["tag"], DNS_DIRECT_TAG);
+    }
+
+    #[test]
+    fn xray_excluded_domains_get_direct_scope_without_direct_resolver() {
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.dns.enabled = true;
+        settings.tun.exclude_domains = vec!["corp.example.com".to_string()];
+        settings.dns.servers = vec![udp_server("main")];
+
+        let config =
+            generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::Xray);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let user = servers
+            .iter()
+            .find(|s| s.as_str() == Some("223.5.5.5") || s["address"] == "223.5.5.5")
+            .expect("the user resolver entry not found");
+        assert!(user.get("tag").is_none());
+        let dedicated = servers
+            .iter()
+            .find(|s| {
+                s["domains"]
+                    .as_array()
+                    .is_some_and(|d| d == &[json!("domain:corp.example.com")])
+            })
+            .expect("no server answers the excluded domain");
         assert_eq!(dedicated["tag"], DNS_DIRECT_TAG);
     }
 
