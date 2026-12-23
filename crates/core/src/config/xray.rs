@@ -2,7 +2,9 @@ use serde_json::Value;
 
 use crate::config::v2ray::{V2rayFamilyBackend, generate_v2ray_family_config};
 use crate::config::{ConfigError, ConfigGenerator, ResolvedNodeSet};
-use crate::models::{AppSettings, BackendType, ProxyNode, RoutingRule, VlessConfig};
+use crate::models::{
+    AppSettings, BackendType, ProxyNode, RoutingRule, TransportSettings, VlessConfig,
+};
 
 pub struct XrayGenerator;
 
@@ -39,6 +41,12 @@ impl ConfigGenerator for XrayGenerator {
                 node: node.remark().unwrap_or(node.address()).to_string(),
             });
         }
+        if let Some(node) = nodes.iter().find(|n| uses_legacy_h2(n)) {
+            return Err(ConfigError::UnsupportedTransport {
+                backend: BackendType::Xray,
+                node: node.remark().unwrap_or(node.address()).to_string(),
+            });
+        }
 
         let mut config =
             generate_v2ray_family_config(&nodes, rules, settings, V2rayFamilyBackend::Xray);
@@ -52,6 +60,17 @@ impl ConfigGenerator for XrayGenerator {
 
         Ok(config)
     }
+}
+
+/// Xray removed the legacy HTTP/2 transport; V2Fly and sing-box still emit it.
+pub(crate) fn uses_legacy_h2(node: &ProxyNode) -> bool {
+    let transport = match node {
+        ProxyNode::Vless(c) => &c.transport,
+        ProxyNode::Vmess(c) => &c.transport,
+        ProxyNode::Trojan(c) => &c.transport,
+        ProxyNode::Shadowsocks(_) => return false,
+    };
+    matches!(transport, TransportSettings::H2(_))
 }
 
 /// xray 26.6.22+ removed `allowInsecure` with no drop-in replacement, so a node
@@ -791,6 +810,37 @@ mod tests {
             servers
                 .iter()
                 .all(|s| s["address"] != "9.9.9.9" || s.get("tag").is_none())
+        );
+    }
+
+    #[test]
+    fn xray_refuses_h2_transport_node() {
+        let node = ProxyNode::Vless(VlessConfig {
+            address: "h2.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some("none".into()),
+            flow: None,
+            transport: TransportSettings::H2(H2Settings {
+                host: Vec::new(),
+                path: String::new(),
+            }),
+            tls: Some(TlsSettings::default()),
+            remark: Some("H2 Node".into()),
+        });
+
+        let err = XrayGenerator
+            .generate(&[node], &[], &AppSettings::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnsupportedTransport {
+                    backend: BackendType::Xray,
+                    ..
+                }
+            ),
+            "{err:?}"
         );
     }
 }

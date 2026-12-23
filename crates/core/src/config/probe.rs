@@ -238,7 +238,10 @@ impl ProbeConfigGenerator for XrayProbeGenerator {
         timeout_ms: u32,
         egress_ports: &[u16],
     ) -> Value {
-        let emittable = |i: usize| !nodes[i].node.tls_verify_disabled();
+        let emittable = |i: usize| {
+            !nodes[i].node.tls_verify_disabled()
+                && !crate::config::xray::uses_legacy_h2(&nodes[i].node)
+        };
         let outbounds: Vec<Value> = nodes
             .iter()
             .enumerate()
@@ -405,8 +408,8 @@ mod tests {
     use super::*;
     use crate::models::ProxyNode;
     use crate::models::{
-        ShadowsocksConfig, SubscriptionNode, TlsSettings, TransportSettings, TrojanConfig,
-        VlessConfig, VmessConfig,
+        H2Settings, ShadowsocksConfig, SubscriptionNode, TlsSettings, TransportSettings,
+        TrojanConfig, VlessConfig, VmessConfig,
     };
 
     fn mixed_nodes() -> Vec<SubscriptionNode> {
@@ -591,6 +594,51 @@ mod tests {
             "unverified node keeps no egress inbound"
         );
         assert_eq!(ports.get(&1), Some(&31_002));
+    }
+
+    #[test]
+    fn xray_probe_omits_h2_candidates() {
+        let vless = |transport: TransportSettings| {
+            SubscriptionNode::new(ProxyNode::Vless(VlessConfig {
+                address: "node.example.com".into(),
+                port: 443,
+                uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+                encryption: None,
+                flow: None,
+                transport,
+                tls: None,
+                remark: None,
+            }))
+        };
+        let tcp = vless(TransportSettings::Tcp);
+        let h2 = vless(TransportSettings::H2(H2Settings {
+            host: Vec::new(),
+            path: String::new(),
+        }));
+        let refs = vec![&tcp, &h2];
+
+        let config = XrayProbeGenerator.generate(
+            &refs,
+            19_098,
+            "https://cp.cloudflare.com/generate_204",
+            4000,
+            &[41_001, 41_002],
+        );
+
+        let tags: Vec<&str> = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ob| ob["tag"].as_str())
+            .collect();
+        assert_eq!(tags, vec!["probe-0"]);
+
+        let ports = egress_inbound_ports(&config);
+        assert_eq!(
+            ports.keys().copied().collect::<Vec<usize>>(),
+            vec![0],
+            "{ports:?}"
+        );
     }
 
     #[test]
