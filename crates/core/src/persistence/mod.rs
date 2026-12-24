@@ -457,13 +457,24 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
         return;
     }
 
-    if legacy_dir == new_dir || new_dir.starts_with(legacy_dir) || legacy_dir.starts_with(new_dir) {
-        log::warn!(
-            "skipping {what} relocation: {:?} and {:?} overlap",
-            legacy_dir,
-            new_dir
-        );
-        return;
+    match relocation_paths_overlap(legacy_dir, new_dir) {
+        Some(false) => {}
+        Some(true) => {
+            log::warn!(
+                "skipping {what} relocation: {:?} and {:?} overlap",
+                legacy_dir,
+                new_dir
+            );
+            return;
+        }
+        None => {
+            log::warn!(
+                "skipping {what} relocation: cannot prove {:?} and {:?} are separate",
+                legacy_dir,
+                new_dir
+            );
+            return;
+        }
     }
 
     if !is_dir_empty(new_dir) {
@@ -498,6 +509,56 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
             let _ = fs::remove_dir(legacy_dir);
         }
         Err(e) => log::warn!("failed to read legacy {what} dir {:?}: {}", legacy_dir, e),
+    }
+}
+
+fn resolve_path_alias(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Some(resolved);
+    }
+
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        missing.push(current.file_name()?.to_os_string());
+        match fs::symlink_metadata(current) {
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        current = current.parent()?;
+        if let Ok(mut resolved) = fs::canonicalize(current) {
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+    }
+}
+
+fn relocation_paths_overlap(legacy_dir: &Path, new_dir: &Path) -> Option<bool> {
+    let legacy = resolve_path_alias(legacy_dir)?;
+    let new = resolve_path_alias(new_dir)?;
+    if legacy == new || new.starts_with(&legacy) || legacy.starts_with(&new) {
+        return Some(true);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let legacy_meta = fs::metadata(legacy_dir).ok()?;
+        match fs::metadata(new_dir) {
+            Ok(new_meta) => Some(
+                legacy_meta.dev() == new_meta.dev() && legacy_meta.ino() == new_meta.ino(),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Some(false)
     }
 }
 
@@ -951,6 +1012,37 @@ mod tests {
         relocate_legacy_dir(&legacy, &new_dir, "generated config");
 
         assert!(legacy.join("xray.json").exists());
+    }
+
+    #[test]
+    fn relocate_legacy_dir_skips_symlink_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let legacy = tmp.path().join("gen");
+        create_dir_with_permissions(&legacy).unwrap();
+        fs::write(legacy.join("xray.json"), b"{}").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
+
+        relocate_legacy_dir(&legacy, &alias, "generated config");
+
+        assert!(legacy.join("xray.json").exists());
+        assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn relocate_legacy_dir_skips_nested_symlink_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let legacy = tmp.path().join("gen");
+        create_dir_with_permissions(&legacy).unwrap();
+        fs::write(legacy.join("xray.json"), b"{}").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
+        let new_dir = alias.join("sub").join("gen");
+
+        relocate_legacy_dir(&legacy, &new_dir, "generated config");
+
+        assert!(legacy.join("xray.json").exists());
+        assert!(!legacy.join("sub").exists());
     }
 
     #[test]
