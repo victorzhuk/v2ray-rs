@@ -229,23 +229,42 @@ check_runtime_deps() {
         return 0
     fi
 
-    local _missing=""
+    local _missing="" _unverified=""
 
-    if check_cmd pkg-config && pkg-config --exists gtk4 libadwaita-1 2>/dev/null; then
-        pkg-config --atleast-version="$GTK_MIN" gtk4 2>/dev/null || _missing="$_missing gtk4>=$GTK_MIN"
-        pkg-config --atleast-version="$ADW_MIN" libadwaita-1 2>/dev/null || _missing="$_missing libadwaita>=$ADW_MIN"
-    elif check_cmd ldconfig; then
-        # Without development metadata only presence is checkable, not the version.
-        ldconfig -p 2>/dev/null | grep -q 'libgtk-4\.so' || _missing="$_missing gtk4"
-        ldconfig -p 2>/dev/null | grep -q 'libadwaita-1\.so' || _missing="$_missing libadwaita"
+    if check_cmd pkg-config; then
+        if pkg-config --exists gtk4 2>/dev/null; then
+            pkg-config --atleast-version="$GTK_MIN" gtk4 2>/dev/null ||
+                _missing="$_missing gtk4>=$GTK_MIN"
+        else
+            _unverified="$_unverified gtk4"
+        fi
+        if pkg-config --exists libadwaita-1 2>/dev/null; then
+            pkg-config --atleast-version="$ADW_MIN" libadwaita-1 2>/dev/null ||
+                _missing="$_missing libadwaita>=$ADW_MIN"
+        else
+            _unverified="$_unverified libadwaita"
+        fi
     else
-        warn "cannot verify GTK $GTK_MIN / libadwaita $ADW_MIN are installed (no pkg-config or ldconfig)"
-        return 0
+        _unverified=" gtk4 libadwaita"
     fi
 
-    [ -z "$_missing" ] && return 0
+    if [ -n "$_unverified" ]; then
+        if check_cmd ldconfig; then
+            # Without development metadata only presence is checkable, not the version.
+            case " $_unverified " in
+                *" gtk4 "*) ldconfig -p 2>/dev/null | grep -q 'libgtk-4\.so' ||
+                    _missing="$_missing gtk4" ;;
+            esac
+            case " $_unverified " in
+                *" libadwaita "*) ldconfig -p 2>/dev/null | grep -q 'libadwaita-1\.so' ||
+                    _missing="$_missing libadwaita" ;;
+            esac
+            _unverified=""
+        fi
+    fi
 
-    cat >&2 <<EOF
+    if [ -n "$_missing" ]; then
+        cat >&2 <<EOF
 error: missing runtime dependencies:$_missing
 
   Debian/Ubuntu   sudo apt install libgtk-4-1 libadwaita-1-0
@@ -254,7 +273,13 @@ error: missing runtime dependencies:$_missing
 
   GTK $GTK_MIN and libadwaita $ADW_MIN are the minimum.
 EOF
-    exit 1
+        exit 1
+    fi
+
+    if [ -n "$_unverified" ]; then
+        warn "cannot verify GTK $GTK_MIN / libadwaita $ADW_MIN are installed (no pkg-config metadata or ldconfig for:$_unverified)"
+    fi
+    return 0
 }
 
 # A substituted version starts with a digit; the placeholder does not.

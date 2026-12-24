@@ -309,10 +309,23 @@ install_appimage() {
 }
 
 exec_argument() {
-    local _escaped
-    _escaped=$(printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g') ||
-        return 1
-    printf '"%s"\n' "$_escaped"
+    # Two layers: the desktop entry string escapes each backslash, then the
+    # Exec quoting escapes the reserved characters and field codes.
+    printf '%s' "$1" | awk '
+        BEGIN { bs = "\\" }
+        {
+            out = ""
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == bs) out = out bs bs bs bs
+                else if (c == "\"") out = out bs bs "\""
+                else if (c == "$") out = out bs bs "$"
+                else if (c == "`") out = out bs bs "`"
+                else if (c == "%") out = out "%%"
+                else out = out c
+            }
+            printf "\"%s\"\n", out
+        }' || return 1
 }
 
 # linuxdeploy bakes Exec=v2ray-rs, which only resolves when $PREFIX/bin is on

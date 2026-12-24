@@ -182,6 +182,89 @@ run_installer() {
         sh "$script" "$@"
 }
 
+# Resolve the program argument of a desktop entry's Exec= line using the
+# Desktop Entry spec: first undo the key-file string escapes, then undo Exec
+# double-quote escaping and the %% field code. Nothing is executed.
+desktop_exec_program() {
+    awk '
+        /^Exec=/ { line = substr($0, 6); found = 1; exit }
+        END {
+            if (!found) exit 1
+            bs = "\\"
+            val = ""
+            n = length(line)
+            for (i = 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (c == bs) {
+                    if (i == n) exit 1
+                    i++
+                    d = substr(line, i, 1)
+                    if (d == "s") val = val " "
+                    else if (d == "n") val = val "\n"
+                    else if (d == "t") val = val "\t"
+                    else if (d == "r") val = val "\r"
+                    else if (d == bs) val = val bs
+                    else exit 1
+                } else {
+                    val = val c
+                }
+            }
+            n = length(val)
+            i = 1
+            while (i <= n && (substr(val, i, 1) == " " || substr(val, i, 1) == "\t")) i++
+            if (i > n) exit 1
+            prog = ""
+            if (substr(val, i, 1) == "\"") {
+                i++
+                closed = 0
+                while (i <= n) {
+                    c = substr(val, i, 1)
+                    if (c == "\"") { i++; closed = 1; break }
+                    if (c == bs) {
+                        if (i == n) exit 1
+                        i++
+                        d = substr(val, i, 1)
+                        if (d == bs || d == "\"" || d == "`" || d == "$") prog = prog d
+                        else exit 1
+                        i++
+                        continue
+                    }
+                    if (c == "$" || c == "`") exit 1
+                    if (c == "%") {
+                        if (i < n && substr(val, i + 1, 1) == "%") { prog = prog "%"; i += 2; continue }
+                        exit 1
+                    }
+                    prog = prog c
+                    i++
+                }
+                if (!closed) exit 1
+            } else {
+                while (i <= n && substr(val, i, 1) != " " && substr(val, i, 1) != "\t") {
+                    c = substr(val, i, 1)
+                    if (c == bs) {
+                        if (i == n) exit 1
+                        i++
+                        d = substr(val, i, 1)
+                        if (d == bs || d == "\"" || d == "`" || d == "$") prog = prog d
+                        else exit 1
+                        i++
+                        continue
+                    }
+                    if (c == "$" || c == "`" || c == "\"") exit 1
+                    if (c == "%") {
+                        if (i < n && substr(val, i + 1, 1) == "%") { prog = prog "%"; i += 2; continue }
+                        exit 1
+                    }
+                    prog = prog c
+                    i++
+                }
+            }
+            if (prog == "") exit 1
+            printf "%s\n", prog
+        }
+    ' "$1"
+}
+
 expect_failure() {
     local name=$1 expected=$2 script=$3 prefix=$4 url=$5
     shift 5
@@ -629,6 +712,24 @@ if run_installer "$appimage_installer" "$work/pre fix&|co" \
     pass "appimage-launcher-special-prefix"
 else
     fail "appimage-launcher-special-prefix: installer failed: $(tail -n 3 "$work/app-special-prefix.log" | tr '\n' ' ')"
+fi
+
+# Both the desktop string layer and the Exec quoting layer must escape a path
+# with every reserved character, and a spec parser must resolve it back exactly
+# without launching the desktop entry.
+special_prefix="$work/"'pre fix&|$dollar `tick` "quote" \back %pct%'
+if run_installer "$appimage_installer" "$special_prefix" \
+    "file://$fixtures/v2ray-rs-x86_64.AppImage" >"$work/app-escaped-prefix.log" 2>&1; then
+    desktop="$special_prefix/share/applications/com.github.v2ray-rs.desktop"
+    resolved=$(desktop_exec_program "$desktop") ||
+        fail "appimage-launcher-escapes: the desktop entry does not parse"
+    if [ "$resolved" = "$special_prefix/bin/v2ray-rs.AppImage" ]; then
+        pass "appimage-launcher-escapes"
+    else
+        fail "appimage-launcher-escapes: Exec resolved to '$resolved', expected '$special_prefix/bin/v2ray-rs.AppImage'"
+    fi
+else
+    fail "appimage-launcher-escapes: installer failed: $(tail -n 3 "$work/app-escaped-prefix.log" | tr '\n' ' ')"
 fi
 
 note "AppImage uninstaller"
@@ -1207,6 +1308,72 @@ if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gtk-nopc" \
     pass "tar-gtk-runtime-without-dev-metadata"
 else
     fail "tar-gtk-runtime-without-dev-metadata: installer failed: $(tail -n 3 "$work/tar-gtk-nopc.log" | tr '\n' ' ')"
+fi
+
+# Too-old GTK development metadata must fail even when libadwaita is present
+# only as a runtime library reported by ldconfig.
+rt_gtk_old="$work/rt-gtk-old-metadata"
+cp -R "$rt_gtk_ok" "$rt_gtk_old"
+cat >"$rt_gtk_old/pkg-config" <<'EOF'
+#!/bin/sh
+case "$1" in
+    --exists)
+        [ "$2" = gtk4 ] && exit 0
+        exit 1
+        ;;
+    --atleast-version=*)
+        exit 1
+        ;;
+esac
+exit 1
+EOF
+chmod 0755 "$rt_gtk_old/pkg-config"
+seed_prefix "$work/p-tar-gtk-old"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-gtk-old" \
+    V2RAY_RS_VERSION=0.22.1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gtk_old" \
+    sh "$tar_installer" >"$work/tar-gtk-old.log" 2>&1; then
+    fail "tar-gtk-old-metadata-runtime-adwaita: installer succeeded with too-old gtk4 metadata"
+else
+    grep -q "gtk4>=4.18" "$work/tar-gtk-old.log" ||
+        fail "tar-gtk-old-metadata-runtime-adwaita: missing gtk4>=4.18 not reported"
+    assert_untouched "$work/p-tar-gtk-old" "tar-gtk-old-metadata-runtime-adwaita"
+    pass "tar-gtk-old-metadata-runtime-adwaita"
+fi
+
+# Too-old libadwaita development metadata must fail even when GTK is present
+# only as a runtime library reported by ldconfig.
+rt_adw_old="$work/rt-adw-old-metadata"
+cp -R "$rt_gtk_ok" "$rt_adw_old"
+cat >"$rt_adw_old/pkg-config" <<'EOF'
+#!/bin/sh
+case "$1" in
+    --exists)
+        [ "$2" = libadwaita-1 ] && exit 0
+        exit 1
+        ;;
+    --atleast-version=*)
+        exit 1
+        ;;
+esac
+exit 1
+EOF
+chmod 0755 "$rt_adw_old/pkg-config"
+seed_prefix "$work/p-tar-adw-old"
+: >"$marker"
+if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-adw-old" \
+    V2RAY_RS_VERSION=0.22.1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_adw_old" \
+    sh "$tar_installer" >"$work/tar-adw-old.log" 2>&1; then
+    fail "tar-adwaita-old-metadata-runtime-gtk: installer succeeded with too-old libadwaita metadata"
+else
+    grep -q "libadwaita>=1.7" "$work/tar-adw-old.log" ||
+        fail "tar-adwaita-old-metadata-runtime-gtk: missing libadwaita>=1.7 not reported"
+    assert_untouched "$work/p-tar-adw-old" "tar-adwaita-old-metadata-runtime-gtk"
+    pass "tar-adwaita-old-metadata-runtime-gtk"
 fi
 
 # --- release workflow publication gating -------------------------------------
