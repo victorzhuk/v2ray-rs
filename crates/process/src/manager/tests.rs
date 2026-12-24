@@ -18,6 +18,18 @@ fn manager_for(dir: &tempfile::TempDir, script_body: &str) -> ProcessManager {
     ProcessManager::new(binary, config, dir.path().join("backend.pid"), None)
 }
 
+fn release_wait(dir: &std::path::Path) -> String {
+    let marker = dir.join("crash-release");
+    let marker = marker.to_string_lossy().replace('\'', "'\\''");
+    format!(
+        "marker='{marker}'\n_wait_i=0\nwhile [ ! -e \"$marker\" ] && [ \"$_wait_i\" -lt 1000 ]; do _wait_i=$((_wait_i + 1)); sleep 0.01; done\n[ -e \"$marker\" ] || exit 99\n"
+    )
+}
+
+fn release_crash(dir: &std::path::Path) {
+    std::fs::write(dir.join("crash-release"), b"go\n").unwrap();
+}
+
 const VERSION_STUB: &str = "if [ \"$1\" = version ]; then echo 'Xray 26.3.27 (Xray, Penetrates Everything.)'; exit 0; fi\n";
 const SINGBOX_VERSION_STUB: &str =
     "[ \"$1\" = version ] && { echo 'sing-box version 1.13.0'; exit 0; }\n";
@@ -110,10 +122,15 @@ async fn config_check_success_starts_backend() {
 #[tokio::test]
 async fn crash_error_includes_last_stderr_line() {
     let dir = tempfile::TempDir::new().unwrap();
-    let mut mgr = manager_for(&dir, "echo 'fatal: tls handshake exploded' >&2\nexit 3\n");
+    let wait = release_wait(dir.path());
+    let mut mgr = manager_for(
+        &dir,
+        &format!("echo 'fatal: tls handshake exploded' >&2\n{wait}exit 3\n"),
+    );
     mgr.set_auto_restart(false);
 
     mgr.start_with_connection(None).await.unwrap();
+    release_crash(dir.path());
     let code = mgr.wait_and_handle_exit().await.unwrap();
     assert_eq!(code, Some(3));
     match mgr.state() {
@@ -293,15 +310,17 @@ async fn session_record_version_stripped_of_escapes() {
 #[tokio::test]
 async fn backend_escapes_stripped_before_file_buffer_and_stream() {
     let dir = tempfile::TempDir::new().unwrap();
+    let wait = release_wait(dir.path());
     let mut mgr = manager_for(
             &dir,
-            &format!("{VERSION_STUB}printf '\\033[31mFATAL\\033[0m[0000] start service: boom\\n' >&2\nprintf '\\033]0;t\\007plain out\\n'\nexit 0\n"),
+            &format!("{VERSION_STUB}printf '\\033[31mFATAL\\033[0m[0000] start service: boom\\n' >&2\nprintf '\\033]0;t\\007plain out\\n'\n{wait}exit 0\n"),
         )
         .with_log_file(Some(backend_log(dir.path())));
     let mut rx = mgr.subscribe_logs();
     mgr.set_auto_restart(false);
 
     mgr.start_with_connection(None).await.unwrap();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
 
     let log = std::fs::read_to_string(dir.path().join("backend.log")).unwrap();
@@ -472,6 +491,7 @@ async fn session_extra_dns_lines_repeat_after_crash_respawn() {
         ]);
     mgr.restart_delay = Duration::from_millis(50);
     mgr.start().await.unwrap();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
     let _ = mgr.shutdown().await;
 
@@ -686,14 +706,16 @@ async fn exit_record_marks_start_failed_on_xray_up_failure() {
 #[tokio::test]
 async fn exit_record_marks_unrequested_crash() {
     let dir = tempfile::TempDir::new().unwrap();
+    let wait = release_wait(dir.path());
     let mut mgr = manager_for(
         &dir,
-        &format!("{VERSION_STUB}echo 'fatal: tls handshake exploded' >&2\nexit 3\n"),
+        &format!("{VERSION_STUB}echo 'fatal: tls handshake exploded' >&2\n{wait}exit 3\n"),
     )
     .with_log_file(Some(backend_log(dir.path())));
     mgr.set_auto_restart(false);
 
     mgr.start().await.unwrap();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
     let lines = wait_for_lines(&dir.path().join("backend.log"), 2).await;
     assert!(lines[0].contains("session backend="), "{}", lines[0]);
@@ -711,11 +733,13 @@ async fn exit_record_marks_unrequested_crash() {
 }
 
 async fn crash_exit_record(dir: &tempfile::TempDir, body: &str) -> (String, String) {
-    let mut mgr = manager_for(dir, &format!("{VERSION_STUB}{body}"))
+    let wait = release_wait(dir.path());
+    let mut mgr = manager_for(dir, &format!("{VERSION_STUB}{body}{wait}exit 3\n"))
         .with_log_file(Some(backend_log(dir.path())));
     mgr.set_auto_restart(false);
 
     mgr.start().await.unwrap();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
     let ProcessState::Error(msg) = mgr.state() else {
         panic!("expected Error state, got {:?}", mgr.state());
@@ -735,7 +759,7 @@ async fn last_error_survives_access_noise() {
     let access =
         "2026/09/16 10:00:01 from 127.0.0.1:50002 accepted tcp:example.com:443 [socks -> proxy]";
     let body = format!(
-        "echo '[Warning] cert about to expire'\necho '2026/09/16 10:00:00 from 127.0.0.1:50001 accepted tcp:example.org:443 [socks -> proxy]'\necho '{access}'\nexit 3\n"
+        "echo '[Warning] cert about to expire'\necho '2026/09/16 10:00:00 from 127.0.0.1:50001 accepted tcp:example.org:443 [socks -> proxy]'\necho '{access}'\n"
     );
     let (exit, msg) = crash_exit_record(&dir, &body).await;
     assert!(
@@ -750,7 +774,7 @@ async fn last_error_survives_access_noise() {
 #[tokio::test]
 async fn last_error_is_none_without_warnings() {
     let dir = tempfile::TempDir::new().unwrap();
-    let (exit, _) = crash_exit_record(&dir, "echo 'started'\nexit 3\n").await;
+    let (exit, _) = crash_exit_record(&dir, "echo 'started'\n").await;
     assert!(
         exit.ends_with("last_output=started last_error=none"),
         "{exit}"
@@ -762,7 +786,7 @@ async fn last_error_matches_through_ansi() {
     let dir = tempfile::TempDir::new().unwrap();
     let (exit, _) = crash_exit_record(
         &dir,
-        "printf '\\033[33m[Warning]\\033[0m tls retry\\n'\necho 'done'\nexit 3\n",
+        "printf '\\033[33m[Warning]\\033[0m tls retry\\n'\necho 'done'\n",
     )
     .await;
     assert!(exit.ends_with("last_error=[Warning] tls retry"), "{exit}");
@@ -1576,6 +1600,7 @@ async fn antidpi_engine_is_reused_across_a_crash_respawn() {
         .with_antidpi(Some(antidpi_rt(antidpi)));
 
     mgr.start().await.unwrap();
+    release_crash(dir.path());
     // First backend dies; the respawn loop relaunches it while the engine
     // child from the first launch is still alive.
     mgr.wait_and_handle_exit().await.unwrap();
@@ -1678,6 +1703,7 @@ async fn antidpi_dead_engine_is_respawned_with_the_backend() {
         .with_antidpi(Some(antidpi_rt(antidpi)));
 
     mgr.start().await.unwrap();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
     assert_eq!(mgr.state(), ProcessState::Running);
     // The respawned engine's stub logs its arguments shortly after the
@@ -1999,9 +2025,11 @@ async fn abandoned_singbox_runtime_shutdown_leaves_the_journal_untouched() {
 
 fn crashing_backend(dir: &std::path::Path, crashes: usize) -> String {
     let runs = dir.join("runs");
+    let wait = release_wait(dir);
     format!(
-        "echo run >> {runs}\nn=$(wc -l < {runs})\n[ $n -le {crashes} ] && exit 1\nexec sleep 30\n",
-        runs = runs.display()
+        "echo run >> {runs}\nn=$(wc -l < {runs})\nif [ $n -le {crashes} ]; then\n{wait}exit 1\nfi\nexec sleep 30\n",
+        runs = runs.display(),
+        wait = wait
     )
 }
 
@@ -2045,6 +2073,7 @@ async fn respawn_skips_preflight() {
     mgr.restart_delay = Duration::from_millis(50);
 
     mgr.start().await.unwrap();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
 
     assert_eq!(mgr.state(), ProcessState::Running);
@@ -2062,6 +2091,7 @@ async fn crash_respawn_records_crash_count() {
     mgr.start().await.unwrap();
 
     let mut rx = mgr.subscribe();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
 
     assert_eq!(
@@ -2104,6 +2134,7 @@ async fn failed_respawn_is_retried() {
     mgr.tun = Some(xray_on_lo(helper));
 
     let mut rx = mgr.subscribe();
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
 
     assert_eq!(mgr.state(), ProcessState::Running);
@@ -2148,6 +2179,7 @@ async fn stop_during_respawn_wait_reaches_stopped() {
     let (helper, calls) = stub_helper(dir.path(), "");
     mgr.tun = Some(xray_on_lo(helper));
 
+    release_crash(dir.path());
     let waited = tokio::time::timeout(Duration::from_millis(300), mgr.wait_and_handle_exit()).await;
     assert!(waited.is_err(), "respawn should still be waiting");
     assert_eq!(mgr.state(), ProcessState::Starting);
@@ -2218,6 +2250,7 @@ async fn crash_respawn_keeps_journal_identity() {
     let renewed = journal.session_id.clone();
 
     // ...while a crash respawn must keep it.
+    release_crash(dir.path());
     mgr.wait_and_handle_exit().await.unwrap();
     assert_eq!(mgr.state(), ProcessState::Running);
     assert_eq!(
