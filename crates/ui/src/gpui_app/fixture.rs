@@ -130,6 +130,7 @@ pub fn fixture_callbacks() -> ShellCallbacks {
         }),
         on_discard_restart: Box::new(|state| {
             state.request_discard_restart();
+            state.complete_discard(Ok(()));
         }),
         on_retry_cleanup: Box::new(|state| {
             let generation = state.desktop.connection_generation;
@@ -256,8 +257,12 @@ mod tests {
         let _ = state.desktop.project(&ProcessState::Running);
         state.desktop.restart_required = true;
         state.request_discard_restart();
-        assert!(!state.desktop.restart_required);
+        assert!(state.desktop.restart_required);
         assert!(state.discard_confirmed);
+        assert!(state.discard_in_flight);
+        state.complete_discard(Ok(()));
+        assert!(!state.desktop.restart_required);
+        assert!(!state.discard_in_flight);
 
         // CleanupPending disables Connect and surfaces retry.
         assert!(

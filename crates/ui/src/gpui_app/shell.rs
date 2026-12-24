@@ -186,6 +186,7 @@ pub struct ShellState {
     pub routing_repair_error: Option<String>,
     pub status_notice: Option<String>,
     pub discard_confirmed: bool,
+    pub discard_in_flight: bool,
     pub persisted_log_lines: Vec<String>,
     pub detected_backends: Vec<DetectedBackend>,
     pub tun_net_admin_ready: bool,
@@ -261,6 +262,7 @@ impl ShellState {
             routing_repair_error: None,
             status_notice: None,
             discard_confirmed: false,
+            discard_in_flight: false,
             persisted_log_lines: Vec::new(),
             detected_backends: Vec::new(),
             tun_net_admin_ready: false,
@@ -427,10 +429,23 @@ impl ShellState {
     }
 
     pub fn request_discard_restart(&mut self) {
-        if self.desktop.restart_required {
-            self.desktop.restart_required = false;
+        if self.desktop.restart_required && !self.discard_in_flight {
             self.discard_confirmed = true;
-            self.status_notice = Some(tr("Pending runtime changes discarded"));
+            self.discard_in_flight = true;
+        }
+    }
+
+    pub fn complete_discard(&mut self, result: Result<(), String>) {
+        self.discard_in_flight = false;
+        self.discard_confirmed = false;
+        match result {
+            Ok(()) => {
+                self.desktop.clear_restart_flow();
+                self.status_notice = Some(tr("Pending runtime changes discarded"));
+            }
+            Err(err) => {
+                self.preferences_error = Some(err);
+            }
         }
     }
 
@@ -1020,7 +1035,10 @@ impl Default for ShellCallbacks {
             on_toggle_connect: Box::new(|_| {}),
             on_connect_node: Box::new(|_, _, _| {}),
             on_apply_restart: Box::new(|_| {}),
-            on_discard_restart: Box::new(|state| state.request_discard_restart()),
+            on_discard_restart: Box::new(|state| {
+                state.request_discard_restart();
+                state.complete_discard(Ok(()));
+            }),
             on_retry_cleanup: Box::new(|_| {}),
             on_reset_settings: Box::new(|state| state.confirm_settings_repair()),
             on_reset_routing_rules: Box::new(|state| state.confirm_routing_repair()),
@@ -4929,6 +4947,24 @@ mod tests {
         assert_eq!(verdict_sample.latency_ms, None);
         assert_eq!(verdict_sample.verdicts, verdicts);
         assert!(snapshot.get(only_ref).is_none());
+    }
+
+    #[test]
+    fn discard_keeps_the_banner_until_the_writer_commits() {
+        let mut state = ShellState::new(AppSettings::default());
+        state.desktop.restart_required = true;
+        state.request_discard_restart();
+        assert!(state.desktop.restart_required);
+        assert!(state.discard_in_flight);
+
+        state.complete_discard(Err("disk full".to_string()));
+        assert!(state.desktop.restart_required);
+        assert_eq!(state.preferences_error.as_deref(), Some("disk full"));
+
+        state.request_discard_restart();
+        state.complete_discard(Ok(()));
+        assert!(!state.desktop.restart_required);
+        assert!(!state.discard_in_flight);
     }
 
     #[test]

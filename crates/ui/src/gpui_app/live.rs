@@ -55,14 +55,15 @@ use crate::gpui_app::shell::{
 };
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::{
-    generate_config_preview, parse_bypass_argv, preview_error_messages,
+    confirm_discard_runtime_changes, generate_config_preview, parse_bypass_argv,
+    preview_error_messages,
 };
 use crate::i18n::tr;
 use crate::platform;
 use crate::platform::dbus_activation::{
     PrimaryActivationService, status_notifier_host_registered, try_activate_running_instance,
 };
-use crate::workspace::WorkspaceStore;
+use crate::workspace::{SettingsBaseline, WorkspaceStore};
 
 enum UiEvent {
     Session(u64, SessionEvent),
@@ -72,6 +73,10 @@ enum UiEvent {
     QuitSignal,
     StartupRecoveryFailed(String),
     OperatorRecoveryFinished(Result<(), String>),
+    DiscardFinished {
+        result: Result<AppSettings, String>,
+        snapshot: RuntimeConfigSnapshot,
+    },
     GeodataFinished(Result<(), String>),
     AutoReconnectFire(u32),
     SubscriptionRefreshed {
@@ -478,28 +483,12 @@ impl LiveRuntime {
             return;
         };
         let s = &shell.desktop.settings;
-        let current = RuntimeConfigSnapshot {
-            backend_type: s.backend.backend_type,
-            binary_path: s.backend.binary_path.clone(),
-            config_output_dir: s.backend.config_output_dir.clone(),
-            socks_port: s.socks_port,
-            http_port: s.http_port,
-            listen_address: s.listen_address.clone(),
-            dns: s.dns.clone(),
-            routing: shell.routing_rules.clone(),
-            manual_nodes: shell.manual_nodes.clone(),
-            subscriptions: shell.subscriptions.clone(),
-            auto_resolve_strategy: s.auto_resolve_strategy,
-            use_real_delay_for_lowest_latency: s.real_delay.use_for_lowest_latency,
-            tun: s.tun.clone(),
-            antidpi: s.antidpi.clone(),
-            idle_timeout_secs: s.idle_timeout_secs,
-            ws_heartbeat_secs: s.ws_heartbeat_secs,
-            tcp_keepalive_secs: s.tcp_keepalive_secs,
-            logging: s.logging,
-            timestamp: snap.timestamp,
-        };
-        shell.desktop.restart_required = snap != &current;
+        shell.desktop.restart_required = snap.diverges_from(
+            s,
+            &shell.routing_rules,
+            &shell.manual_nodes,
+            &shell.subscriptions,
+        );
     }
 }
 
@@ -1079,6 +1068,32 @@ async fn reopen_main_window(
     }
 }
 
+async fn discard_runtime_changes(
+    store: &WorkspaceStore,
+    snapshot: &RuntimeConfigSnapshot,
+    baseline: SettingsBaseline,
+) -> Result<AppSettings, String> {
+    let settings = confirm_discard_runtime_changes(store, snapshot, baseline).await?;
+    let subscriptions = snapshot.restore_subscriptions();
+    let restored = store
+        .enqueue_update_subscriptions(move |target| {
+            *target = subscriptions;
+        })
+        .await;
+    let barrier = store.enqueue_barrier().await;
+    match restored {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => return Err(format!("restore subscriptions failed: {err}")),
+        Err(_) => return Err("workspace writer stopped".to_string()),
+    }
+    match barrier {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(format!("discard writes did not commit: {err}")),
+        Err(_) => return Err("workspace writer stopped".to_string()),
+    }
+    Ok(settings)
+}
+
 fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
     ShellCallbacks {
         on_toggle_connect: {
@@ -1103,6 +1118,26 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
                 live.start_connection(shell, shell.active_node, ConnectOrigin::Restart);
+            })
+        },
+        on_discard_restart: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                if shell.discard_in_flight || !shell.desktop.restart_required {
+                    return;
+                }
+                let Some(snapshot) = shell.desktop.runtime_snapshot.clone() else {
+                    return;
+                };
+                let baseline = SettingsBaseline::new(&shell.desktop.settings);
+                shell.preferences_error = None;
+                shell.request_discard_restart();
+                let store = live.store.clone();
+                let ui_tx = live.ui_tx.clone();
+                live.rt.spawn(async move {
+                    let result = discard_runtime_changes(&store, &snapshot, baseline).await;
+                    let _ = ui_tx.send(UiEvent::DiscardFinished { result, snapshot });
+                });
             })
         },
         on_retry_cleanup: {
@@ -2028,6 +2063,31 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             view.update(cx, |shell, cx| {
                 shell.state.desktop.park_recovery(&message);
                 live.publish_tray(&shell.state);
+                cx.notify();
+            });
+        }
+        UiEvent::DiscardFinished { result, snapshot } => {
+            view.update(cx, |shell, cx| {
+                match result {
+                    Ok(settings) => {
+                        shell.state.complete_discard(Ok(()));
+                        shell.state.desktop.settings = settings;
+                        shell.state.manual_nodes = snapshot.restore_manual_nodes();
+                        shell.state.subscriptions = snapshot.restore_subscriptions();
+                        shell.state.routing_rules = snapshot.routing;
+                        shell.state.sync_save_baselines();
+                        shell.state.recompute_active_nodes();
+                        shell.state.bump_collection_revision();
+                        live.refresh_config_preview(&mut shell.state);
+                        live.sync_geodata_refresh(&shell.state);
+                    }
+                    Err(err) => {
+                        shell.state.complete_discard(Err(format!(
+                            "{}: {err}",
+                            tr("Failed to discard runtime changes")
+                        )));
+                    }
+                }
                 cx.notify();
             });
         }
