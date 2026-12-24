@@ -1,3 +1,7 @@
+use crate::desktop::tun_recovery::{
+    OperatorRecoveryOutcome, OperatorRecoveryTargetError, RecoveryOutcome,
+    foreign_controller_notice, operator_recovery_target,
+};
 use crate::desktop::*;
 use std::sync::{Arc, Mutex};
 
@@ -202,9 +206,11 @@ pub enum AppMsg {
     ShowToast(String),
     FlushSettings(u64, u64),
     AutoReconnect(u32),
-    /// Route release finished; the flag reports whether routes and the
-    /// recovery journal were cleared. A failed release keeps its journal.
-    TunReleased(bool),
+    /// Startup TUN recovery finished; the outcome decides connect gating and notice.
+    StartupRecoveryFinished(Result<crate::desktop::tun_recovery::RecoveryOutcome, String>),
+    /// Route release finished. A failed release keeps its journal; a foreign
+    /// owner keeps Connect gated and names the live instance.
+    TunReleased(Result<crate::desktop::tun_recovery::RecoveryOutcome, String>),
     TunGrantRequired(u64),
     /// A manager's cleanup failed: the session holds it parked for a retry,
     /// so rules may remain and no terminal state arrives until then.
@@ -230,16 +236,13 @@ pub enum AppMsg {
     },
     /// The user activated the offered refresh action.
     RefreshSubscription(uuid::Uuid),
-    /// A failed TUN release or startup recovery offers the operator recovery
-    /// action instead of only naming the CLI escape hatch.
-    ShowRecoveryToast(String),
     /// The user activated the offered operator recovery action.
     ConfirmRecoverTunOperator,
     /// The confirmed dialog handed off: run the elevated recovery helper.
     RecoverTunOperator,
-    /// The confirmed operator recovery finished; the flag reports whether the
-    /// journal was cleared.
-    TunOperatorRecovered(bool),
+    /// The confirmed operator recovery finished; a foreign owner keeps the
+    /// journal and Connect gated.
+    TunOperatorRecovered(Result<crate::desktop::tun_recovery::OperatorRecoveryOutcome, String>),
     QualWorkloadTick(
         crate::qual_workload::WorkloadTick,
         Arc<crate::qual_workload::WorkloadDelivery>,
@@ -254,6 +257,10 @@ impl App {
     /// The dead-end recovery toast carries the operator recovery action: a
     /// plain toast would leave the leaked TUN state unfixable from the app.
     fn show_recovery_toast(&self, message: &str, sender: &ComponentSender<Self>) {
+        if let Some(pid) = self.desktop.foreign_tun_owner {
+            self.show_toast(&foreign_controller_notice(pid));
+            return;
+        }
         let toast = adw::Toast::builder()
             .title(message)
             .button_label("Recover TUN routes")
@@ -361,6 +368,12 @@ impl App {
         if self.quit_or_restart_flush_active() {
             return;
         }
+        if !self
+            .desktop
+            .admit_connect(&request, self.process_handle.is_some())
+        {
+            return;
+        }
         if self.connect_flush_in_flight {
             self.connect_after_flush = Some(request);
             return;
@@ -376,6 +389,12 @@ impl App {
 
     fn resume_connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
         if self.quit_or_restart_flush_active() {
+            return;
+        }
+        if !self
+            .desktop
+            .admit_connect(&request, self.process_handle.is_some())
+        {
             return;
         }
         if self.runner.cleanup_blocks_connect() {
@@ -530,15 +549,17 @@ impl App {
     }
 
     /// Iface and backend an operator recovery must clear: the journal records
-    /// what leaked; without one the current settings name the target.
-    fn operator_recovery_target(&self) -> (String, BackendType) {
-        match v2ray_rs_core::persistence::load_tun_session(&self.paths) {
-            Some(session) => (session.iface, session.backend),
-            None => (
-                self.desktop.settings.tun.interface_name.clone(),
-                self.desktop.settings.backend.backend_type,
-            ),
-        }
+    /// what leaked; without one the current settings name the target. A live
+    /// foreign controller is refused before any elevation.
+    fn operator_recovery_target(
+        &self,
+    ) -> Result<(String, BackendType), crate::desktop::tun_recovery::OperatorRecoveryTargetError>
+    {
+        crate::desktop::tun_recovery::operator_recovery_target(
+            &self.paths,
+            &self.desktop.settings.tun.interface_name,
+            self.desktop.settings.backend.backend_type,
+        )
     }
 
     /// Releases TUN routes left installed by a session that ended without a
@@ -555,23 +576,10 @@ impl App {
         let s = sender.input_sender().clone();
         tokio::spawn(async move {
             let _lifecycle = lifecycle.lock().await;
-            let outcome = recover_tun_session(&paths, &v2ray_rs_process::helper_path()).await;
-            let released = match &outcome {
-                Ok(crate::desktop::tun_recovery::RecoveryOutcome::ForeignControllerAlive {
-                    pid,
-                }) => {
-                    s.emit(AppMsg::ShowToast(
-                        crate::desktop::tun_recovery::foreign_controller_notice(*pid),
-                    ));
-                    false
-                }
-                Ok(_) => true,
-                Err(failure) => {
-                    s.emit(AppMsg::ShowRecoveryToast(failure.toast()));
-                    false
-                }
-            };
-            s.emit(AppMsg::TunReleased(released));
+            let outcome = recover_tun_session(&paths, &v2ray_rs_process::helper_path())
+                .await
+                .map_err(|failure| failure.toast());
+            s.emit(AppMsg::TunReleased(outcome));
         });
     }
 
@@ -1635,6 +1643,8 @@ impl SimpleComponent for App {
         if let Err(err) = latency {
             log::warn!("load latency snapshot for init: {err}");
         }
+        let mut desktop = Desktop::new(settings);
+        desktop.startup_recovery_pending = true;
         // Off the GTK thread: orphan reaping can wait ~1.5s on a stubborn
         // process and TUN recovery up to HELPER_TIMEOUT. Recovery flushes the
         // tunnel routing table wholesale, so it takes the lifecycle lock: an
@@ -1655,22 +1665,10 @@ impl SimpleComponent for App {
                     }
                 })
                 .await;
-                match recover_tun_session(&bg_paths, &v2ray_rs_process::helper_path()).await {
-                    Ok(crate::desktop::tun_recovery::RecoveryOutcome::ForeignControllerAlive {
-                        pid,
-                    }) => {
-                        s.emit(AppMsg::ShowToast(
-                            crate::desktop::tun_recovery::foreign_controller_notice(pid),
-                        ));
-                    }
-                    Ok(
-                        crate::desktop::tun_recovery::RecoveryOutcome::Clean
-                        | crate::desktop::tun_recovery::RecoveryOutcome::Recovered,
-                    ) => {}
-                    Err(failure) => {
-                        s.emit(AppMsg::ShowRecoveryToast(failure.toast()));
-                    }
-                }
+                let outcome = recover_tun_session(&bg_paths, &v2ray_rs_process::helper_path())
+                    .await
+                    .map_err(|failure| failure.toast());
+                s.emit(AppMsg::StartupRecoveryFinished(outcome));
             });
         }
 
@@ -1686,10 +1684,10 @@ impl SimpleComponent for App {
             })
             .collect();
 
-        let show_wizard = settings_load_error.is_none() && !settings.onboarding_complete;
+        let show_wizard = settings_load_error.is_none() && !desktop.settings.onboarding_complete;
 
         let subscriptions_page = SubscriptionsPage::builder()
-            .launch((store.clone(), settings.clone()))
+            .launch((store.clone(), desktop.settings.clone()))
             .forward(sender.input_sender(), |msg| match msg {
                 SubscriptionsOutput::ActiveNodesChanged(has) => AppMsg::ActiveNodesChanged(has),
                 SubscriptionsOutput::SubscriptionsChanged => AppMsg::SubscriptionsChanged,
@@ -1708,7 +1706,7 @@ impl SimpleComponent for App {
             });
 
         let nodes_page = NodesPage::builder()
-            .launch((store.clone(), settings.clone()))
+            .launch((store.clone(), desktop.settings.clone()))
             .forward(sender.input_sender(), |msg| match msg {
                 NodesOutput::ActiveNodesChanged(has) => AppMsg::ActiveNodesChanged(has),
                 NodesOutput::NodesChanged => AppMsg::ManualNodesChanged,
@@ -1722,7 +1720,7 @@ impl SimpleComponent for App {
         let logs_page = LogsPage::builder().launch(runner.logs()).detach();
 
         let wizard = OnboardingWizard::builder()
-            .launch(settings.clone())
+            .launch(desktop.settings.clone())
             .forward(sender.input_sender(), |msg| match msg {
                 crate::wizard::WizardOutput::Complete {
                     settings,
@@ -1734,16 +1732,16 @@ impl SimpleComponent for App {
         let status_label = gtk::Label::new(None);
         let status_details = gtk::Label::new(None);
 
-        let has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
+        desktop.has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
         let (geodata_toasts, mut geodata_toast_rx) =
             tokio::sync::mpsc::unbounded_channel::<String>();
         let geodata_service = GeodataRefreshService::spawn(
             GeodataRefreshConfig::from_settings(
                 &paths,
-                &settings,
+                &desktop.settings,
                 &routing_rules,
                 &subscriptions,
-                crate::geodata_service::backend_available(&settings),
+                crate::geodata_service::backend_available(&desktop.settings),
             ),
             geodata_toasts,
         );
@@ -1770,10 +1768,7 @@ impl SimpleComponent for App {
         }
 
         let model = App {
-            desktop: Desktop {
-                has_active_nodes,
-                ..Desktop::new(settings)
-            },
+            desktop,
             runtime,
             runner,
             paths,
@@ -2123,11 +2118,11 @@ impl App {
                 self.subscriptions_page
                     .emit(SubscriptionsMsg::UpdateSubscription(subscription_id));
             }
-            AppMsg::ShowRecoveryToast(message) => {
-                self.show_recovery_toast(&message, &sender);
-            }
             AppMsg::ConfirmRecoverTunOperator => {
-                let (iface, _) = self.operator_recovery_target();
+                if let Some(pid) = self.desktop.foreign_tun_owner {
+                    self.show_toast(&foreign_controller_notice(pid));
+                    return;
+                }
                 if self.desktop.tun_release_in_flight
                     || self.desktop.tun_operator_in_flight
                     || self.process_handle.is_some()
@@ -2135,9 +2130,24 @@ impl App {
                     self.show_toast("Stop the connection before recovering TUN routes");
                     return;
                 }
-                show_recover_tun_dialog(&self.window, &iface, &sender);
+                match self.operator_recovery_target() {
+                    Ok((iface, _)) => show_recover_tun_dialog(&self.window, &iface, &sender),
+                    Err(OperatorRecoveryTargetError::ForeignControllerAlive { pid }) => {
+                        self.desktop.foreign_tun_owner = Some(pid);
+                        self.show_toast(&foreign_controller_notice(pid));
+                    }
+                    Err(OperatorRecoveryTargetError::InvalidInterface { iface }) => {
+                        self.show_toast(&format!(
+                            "refusing operator recovery for invalid interface {iface}"
+                        ));
+                    }
+                }
             }
             AppMsg::RecoverTunOperator => {
+                if let Some(pid) = self.desktop.foreign_tun_owner {
+                    self.show_toast(&foreign_controller_notice(pid));
+                    return;
+                }
                 if self.desktop.tun_release_in_flight
                     || self.desktop.tun_operator_in_flight
                     || self.process_handle.is_some()
@@ -2145,8 +2155,11 @@ impl App {
                     self.show_toast("Stop the connection before recovering TUN routes");
                     return;
                 }
-                let (iface, backend) = self.operator_recovery_target();
-                self.desktop.tun_operator_in_flight = true;
+                if !self.desktop.begin_tun_operator_recovery() {
+                    return;
+                }
+                let fallback_iface = self.desktop.settings.tun.interface_name.clone();
+                let fallback_backend = self.desktop.settings.backend.backend_type;
                 self.sync_tun_probe_gate();
                 let paths = self.paths.clone();
                 let lifecycle = self.tun_lifecycle.clone();
@@ -2156,22 +2169,45 @@ impl App {
                     // serializes behind any session lifecycle like the startup
                     // recovery pass does.
                     let _lifecycle = lifecycle.lock().await;
-                    let run = v2ray_rs_process::operator_recover(
-                        &v2ray_rs_process::helper_path(),
-                        &iface,
-                        backend,
-                    )
-                    .await;
-                    let result = finish_operator_recovery(&paths, &iface, run);
-                    let recovered = result.is_ok();
-                    match result {
-                        Ok(()) => s.emit(AppMsg::ShowToast("TUN routes recovered".into())),
-                        Err(error) => s.emit(AppMsg::ShowToast(error)),
-                    }
-                    s.emit(AppMsg::TunOperatorRecovered(recovered));
+                    let result =
+                        match operator_recovery_target(&paths, &fallback_iface, fallback_backend) {
+                            Ok((iface, backend)) => {
+                                let run = v2ray_rs_process::operator_recover(
+                                    &v2ray_rs_process::helper_path(),
+                                    &iface,
+                                    backend,
+                                )
+                                .await;
+                                finish_operator_recovery(&paths, &iface, run)
+                                    .map(|()| OperatorRecoveryOutcome::Recovered)
+                            }
+                            Err(OperatorRecoveryTargetError::ForeignControllerAlive { pid }) => {
+                                Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid })
+                            }
+                            Err(OperatorRecoveryTargetError::InvalidInterface { iface }) => Err(
+                                format!("refusing operator recovery for invalid interface {iface}"),
+                            ),
+                        };
+                    s.emit(AppMsg::TunOperatorRecovered(result));
                 });
             }
-            AppMsg::TunOperatorRecovered(recovered) => {
+            AppMsg::TunOperatorRecovered(result) => {
+                let recovered = match result {
+                    Ok(OperatorRecoveryOutcome::Recovered) => {
+                        self.desktop.foreign_tun_owner = None;
+                        self.show_toast("TUN routes recovered");
+                        true
+                    }
+                    Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid }) => {
+                        self.desktop.foreign_tun_owner = Some(pid);
+                        self.show_toast(&foreign_controller_notice(pid));
+                        false
+                    }
+                    Err(error) => {
+                        self.show_toast(&error);
+                        false
+                    }
+                };
                 let continuation = self
                     .desktop
                     .recovery_finished(RecoveryKind::Operator, recovered);
@@ -2297,10 +2333,43 @@ impl App {
                     self.connect(request, &sender);
                 }
             }
-            AppMsg::TunReleased(released) => {
+            AppMsg::StartupRecoveryFinished(outcome) => {
+                let (continuation, notice) = complete_startup_recovery(&mut self.desktop, outcome);
+                match notice {
+                    StartupRecoveryNotice::ForeignOwner(pid) => {
+                        self.show_toast(&foreign_controller_notice(pid));
+                    }
+                    StartupRecoveryNotice::Failed(message) => {
+                        self.present_recovery();
+                        self.show_recovery_toast(&message, &sender);
+                    }
+                    StartupRecoveryNotice::None => {}
+                }
+                self.sync_tun_probe_gate();
+                self.sync_tray_snapshot();
+                self.apply_recovery_continuation(continuation, &sender);
+            }
+            AppMsg::TunReleased(result) => {
+                let recovered = match result {
+                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => {
+                        self.desktop.foreign_tun_owner = None;
+                        true
+                    }
+                    Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
+                        self.desktop.foreign_tun_owner = Some(pid);
+                        self.show_toast(&foreign_controller_notice(pid));
+                        false
+                    }
+                    Err(message) => {
+                        self.desktop.park_recovery(&message);
+                        self.present_recovery();
+                        self.show_recovery_toast(&message, &sender);
+                        false
+                    }
+                };
                 let continuation = self
                     .desktop
-                    .recovery_finished(RecoveryKind::Release, released);
+                    .recovery_finished(RecoveryKind::Release, recovered);
                 self.sync_tun_probe_gate();
                 self.sync_tray_snapshot();
                 self.apply_recovery_continuation(continuation, &sender);
@@ -2638,6 +2707,37 @@ fn cleanup_banner_title(cleanup_recovery: bool, detail: Option<&str>) -> String 
         }
         _ => tr("Manual recovery required"),
     }
+}
+
+/// What the startup recovery handler must surface after resolving the outcome.
+enum StartupRecoveryNotice {
+    None,
+    ForeignOwner(u32),
+    Failed(String),
+}
+
+/// Resolves startup TUN recovery through the shared desktop transition so the
+/// gate clears, a foreign owner stays recorded, and failures park recovery.
+fn complete_startup_recovery(
+    desktop: &mut Desktop,
+    outcome: Result<RecoveryOutcome, String>,
+) -> (RecoveryContinuation, StartupRecoveryNotice) {
+    let (recovered, notice) = match outcome {
+        Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => {
+            desktop.foreign_tun_owner = None;
+            (true, StartupRecoveryNotice::None)
+        }
+        Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
+            desktop.foreign_tun_owner = Some(pid);
+            (false, StartupRecoveryNotice::ForeignOwner(pid))
+        }
+        Err(message) => {
+            desktop.park_recovery(&message);
+            (false, StartupRecoveryNotice::Failed(message))
+        }
+    };
+    let continuation = desktop.recovery_finished(RecoveryKind::Startup, recovered);
+    (continuation, notice)
 }
 
 /// The one degraded notice, with the engine's failure detail substituted into

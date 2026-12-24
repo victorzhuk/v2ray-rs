@@ -99,3 +99,80 @@ fn connect_barrier_resumes_without_restart_side_effects() {
     assert!(desktop.restart_required);
     assert!(!desktop.reconnect_pending);
 }
+
+#[test]
+fn startup_recovery_foreign_owner_keeps_connect_gated_and_exits_quit() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.startup_recovery_pending = true;
+    let request = DeferredConnect::Plan(ConnectOrigin::User);
+    assert!(!desktop.admit_connect(&request, false));
+    assert!(desktop.deferred_connect.is_none());
+
+    let (continuation, notice) = complete_startup_recovery(
+        &mut desktop,
+        Ok(RecoveryOutcome::ForeignControllerAlive { pid: 42 }),
+    );
+    assert!(matches!(continuation, RecoveryContinuation::Await));
+    assert!(matches!(notice, StartupRecoveryNotice::ForeignOwner(42)));
+    assert!(!desktop.startup_recovery_pending);
+    assert_eq!(desktop.foreign_tun_owner, Some(42));
+    assert!(!desktop.admit_connect(&request, false));
+    assert!(desktop.deferred_connect.is_none());
+
+    assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+    assert_eq!(
+        desktop.finish_quit(false, true),
+        QuitEffect::Proceed(QuitPlan::Exit)
+    );
+    assert_eq!(desktop.foreign_tun_owner, Some(42));
+}
+
+#[test]
+fn startup_recovery_clean_clears_a_stale_foreign_owner_and_unblocks_connect() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.startup_recovery_pending = true;
+    desktop.foreign_tun_owner = Some(9);
+    let request = DeferredConnect::Plan(ConnectOrigin::User);
+    assert!(!desktop.admit_connect(&request, false));
+
+    let (continuation, notice) =
+        complete_startup_recovery(&mut desktop, Ok(RecoveryOutcome::Recovered));
+    assert!(matches!(continuation, RecoveryContinuation::Await));
+    assert!(matches!(notice, StartupRecoveryNotice::None));
+    assert_eq!(desktop.foreign_tun_owner, None);
+    assert!(!desktop.startup_recovery_pending);
+    assert!(desktop.admit_connect(&request, false));
+}
+
+#[test]
+fn startup_recovery_failure_parks_recovery_and_keeps_connect_gated() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.startup_recovery_pending = true;
+    let (continuation, notice) =
+        complete_startup_recovery(&mut desktop, Err("helper exited 1".into()));
+    assert!(matches!(continuation, RecoveryContinuation::Await));
+    assert!(matches!(
+        notice,
+        StartupRecoveryNotice::Failed(message) if message == "helper exited 1"
+    ));
+    assert!(!desktop.startup_recovery_pending);
+    assert!(desktop.cleanup_pending);
+    assert!(desktop.cleanup_recovery);
+    assert_eq!(desktop.cleanup_error.as_deref(), Some("helper exited 1"));
+    assert!(!desktop.admit_connect(&DeferredConnect::Plan(ConnectOrigin::User), false));
+}
+
+#[test]
+fn foreign_owner_blocks_operator_cleanup_and_survives_failed_startup() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.startup_recovery_pending = true;
+    desktop.foreign_tun_owner = Some(31);
+    let (_, notice) = complete_startup_recovery(&mut desktop, Err("refresh failed".into()));
+    assert!(matches!(notice, StartupRecoveryNotice::Failed(_)));
+    assert_eq!(desktop.foreign_tun_owner, Some(31));
+
+    let generation = desktop.connection_generation;
+    assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
+    assert!(!desktop.request_cleanup_retry(true));
+    assert_eq!(desktop.runner_gate(), (false, true, false));
+}
