@@ -43,8 +43,8 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    pub fn current() -> io::Result<Self> {
-        let stat = std::fs::read_to_string("/proc/self/stat")?;
+    pub fn of(pid: u32) -> io::Result<Self> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         let (_, fields) = stat
             .rsplit_once(") ")
             .ok_or_else(|| io::Error::other("invalid process stat"))?;
@@ -55,9 +55,20 @@ impl ProcessIdentity {
             .parse()
             .map_err(io::Error::other)?;
         Ok(Self {
-            pid: std::process::id(),
+            pid,
             start_time_ticks,
         })
+    }
+
+    pub fn current() -> io::Result<Self> {
+        Self::of(std::process::id())
+    }
+
+    pub fn parent() -> io::Result<Self> {
+        // SAFETY: `getppid` takes no arguments and always returns the
+        // caller's parent PID without touching memory.
+        let ppid = unsafe { libc::getppid() };
+        Self::of(ppid as u32)
     }
 }
 
@@ -109,6 +120,17 @@ impl Ownership {
     }
     pub fn controller_matches(&self) -> io::Result<bool> {
         Ok(self.controller == ProcessIdentity::current()?)
+    }
+
+    /// Whether the recorded controller is still the live process with that PID
+    /// and it is not the caller. A dead PID, a reused PID with different start
+    /// ticks, and the calling controller itself all return false.
+    pub fn controller_is_foreign_and_alive(&self, caller: &ProcessIdentity) -> io::Result<bool> {
+        match ProcessIdentity::of(self.controller.pid) {
+            Ok(live) => Ok(live == self.controller && live != *caller),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn verify_epoch(&self) -> io::Result<()> {
@@ -222,6 +244,44 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(original_mode))
             .unwrap();
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn controller_gate_refuses_only_a_live_foreign_controller() {
+        let current = ProcessIdentity::current().unwrap();
+        let mut ownership = Ownership::new().unwrap();
+        ownership.controller = current.clone();
+        assert!(!ownership.controller_is_foreign_and_alive(&current).unwrap());
+
+        let foreign_caller = ProcessIdentity {
+            pid: 1,
+            start_time_ticks: 0,
+        };
+        assert!(
+            ownership
+                .controller_is_foreign_and_alive(&foreign_caller)
+                .unwrap()
+        );
+
+        ownership.controller = ProcessIdentity {
+            pid: u32::MAX,
+            start_time_ticks: 0,
+        };
+        assert!(
+            !ownership
+                .controller_is_foreign_and_alive(&foreign_caller)
+                .unwrap()
+        );
+
+        ownership.controller = ProcessIdentity {
+            pid: current.pid,
+            start_time_ticks: current.start_time_ticks + 1,
+        };
+        assert!(
+            !ownership
+                .controller_is_foreign_and_alive(&foreign_caller)
+                .unwrap()
+        );
     }
 
     #[test]

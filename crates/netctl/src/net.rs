@@ -317,14 +317,26 @@ pub async fn xray_down(handle: &Handle, iface: &str) -> Result<(), String> {
     // fallback routes blackholing traffic after the session ended.
     let routes_result = flush_table_routes(handle, XRAY_ROUTE_TABLE).await;
 
-    // Only ever delete a TUN device. If the name resolves to something else
-    // (a bridge, a WireGuard link, a physical NIC) leave it alone — rules are
-    // still torn down above, which is all that's needed once the device is gone.
+    // Only ever delete a TUN device that carries our ownership alias. If the
+    // name resolves to something else (a bridge, a WireGuard link, a physical
+    // NIC) leave it alone — rules are still torn down above, which is all
+    // that's needed once the device is gone.
     let device_result = async {
         if crate::validate::is_tun_device(iface)
-            && let Some(index) = link_index(handle, iface).await?
+            && let Some(link) = link_by_name(handle, iface).await?
         {
-            match handle.link().del(index).execute().await {
+            let marked = link.attributes.iter().any(|attribute| {
+                matches!(
+                    attribute,
+                    LinkAttribute::IfAlias(alias) if alias.starts_with(ALIAS_PREFIX)
+                )
+            });
+            if !marked {
+                return Err(format!(
+                    "refusing to delete {iface}: not marked as a v2ray-rs device; delete it with ip link delete"
+                ));
+            }
+            match handle.link().del(link.header.index).execute().await {
                 Ok(()) => {}
                 Err(e) if is_no_such_device(&e) => {}
                 Err(e) => return Err(format!("delete link {iface}: {e}")),
@@ -412,17 +424,22 @@ pub fn combine_cleanup(
     }
 }
 
-async fn link_index(handle: &Handle, iface: &str) -> Result<Option<u32>, String> {
+async fn link_by_name(handle: &Handle, iface: &str) -> Result<Option<LinkMessage>, String> {
     let mut links = handle.link().get().match_name(iface.to_string()).execute();
     match links.try_next().await {
-        Ok(Some(link)) => Ok(Some(link.header.index)),
+        Ok(link) => Ok(link),
         // A name-filtered link lookup answers with ENODEV (not an empty dump)
         // when the device is absent; treat that as "not found" so xray-down and
         // recover stay idempotent.
-        Ok(None) => Ok(None),
         Err(e) if is_no_such_device(&e) => Ok(None),
         Err(e) => Err(format!("look up interface {iface}: {e}")),
     }
+}
+
+async fn link_index(handle: &Handle, iface: &str) -> Result<Option<u32>, String> {
+    Ok(link_by_name(handle, iface)
+        .await?
+        .map(|link| link.header.index))
 }
 
 async fn add_address(

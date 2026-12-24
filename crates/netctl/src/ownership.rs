@@ -9,7 +9,9 @@ use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkInfo, LinkMessa
 use rtnetlink::packet_route::route::{RouteAttribute, RouteMessage, RouteMessageBuffer};
 use rtnetlink::packet_route::rule::{RuleAttribute, RuleMessage, RuleMessageBuffer};
 use rtnetlink::{Handle, IpVersion, LinkDummy, LinkUnspec, RouteMessageBuilder};
-use v2ray_rs_tun_session::{ALIAS_PREFIX, Ownership, Phase, RESERVATION_NAME, Resource, Session};
+use v2ray_rs_tun_session::{
+    ALIAS_PREFIX, Ownership, Phase, ProcessIdentity, RESERVATION_NAME, Resource, Session,
+};
 
 use crate::net;
 
@@ -365,9 +367,23 @@ impl Owner {
         Ok(())
     }
 
-    pub async fn cleanup(&mut self, handle: &Handle) -> Result<(), String> {
+    pub async fn cleanup(
+        &mut self,
+        handle: &Handle,
+        caller: &ProcessIdentity,
+    ) -> Result<(), String> {
         if self.state().phase == Phase::Complete {
             return Ok(());
+        }
+        if self
+            .state()
+            .controller_is_foreign_and_alive(caller)
+            .map_err(|e| format!("check TUN session controller: {e}"))?
+        {
+            return Err(format!(
+                "TUN session controller (PID {}) is alive; automatic cleanup refused",
+                self.state().controller.pid
+            ));
         }
         let Some(marker) = link(handle, RESERVATION_NAME).await? else {
             if self.state().phase == Phase::Prepared

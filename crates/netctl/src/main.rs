@@ -239,7 +239,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             };
             let handle = net::connect()?;
             if let Some(owner) = owner.as_mut() {
-                owner.cleanup(&handle).await
+                let caller = v2ray_rs_tun_session::ProcessIdentity::parent()
+                    .map_err(|e| format!("identify the calling controller: {e}"))?;
+                owner.cleanup(&handle, &caller).await
             } else {
                 net::xray_down(&handle, &iface).await
             }
@@ -260,7 +262,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             };
             let handle = net::connect()?;
             if let Some(owner) = owner.as_mut() {
-                return owner.cleanup(&handle).await;
+                let caller = v2ray_rs_tun_session::ProcessIdentity::parent()
+                    .map_err(|e| format!("identify the calling controller: {e}"))?;
+                return owner.cleanup(&handle, &caller).await;
             }
             if backend.singbox {
                 net::recover_singbox(&handle, &iface).await
