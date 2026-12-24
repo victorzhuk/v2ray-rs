@@ -123,7 +123,17 @@ pub fn reset_instance(
         return Err(InstanceError::ResetProductionDenied);
     }
 
-    let keep_locks = lock_files(paths);
+    let keep_locks = lock_files(paths).map(|lock| {
+        let Some(parent) = lock.parent() else {
+            return lock;
+        };
+        let Some(name) = lock.file_name() else {
+            return lock;
+        };
+        std_fs::canonicalize(parent)
+            .map(|parent| parent.join(name))
+            .unwrap_or(lock)
+    });
 
     remove_dir_contents(paths.config_dir(), &keep_locks)?;
     remove_dir_contents(paths.data_dir(), &keep_locks)?;
@@ -140,31 +150,38 @@ fn remove_dir_contents(
     dir: &std::path::Path,
     keep: &[std::path::PathBuf],
 ) -> Result<(), InstanceError> {
-    if !dir.exists() {
-        return Ok(());
-    }
+    let dir = match std_fs::canonicalize(dir) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
 
-    for entry in std_fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if keep.iter().any(|kept| kept == &path) {
-            continue;
-        }
-        if keep.iter().any(|kept| kept.starts_with(&path)) {
-            if file_type.is_dir() {
-                remove_dir_contents(&path, keep)?;
+    fn remove_entries(
+        dir: &std::path::Path,
+        keep: &[std::path::PathBuf],
+    ) -> Result<(), InstanceError> {
+        for entry in std_fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if keep.iter().any(|kept| kept == &path) {
+                continue;
             }
-            continue;
+            if file_type.is_dir() {
+                if keep.iter().any(|kept| kept.starts_with(&path)) {
+                    remove_entries(&path, keep)?;
+                } else {
+                    std_fs::remove_dir_all(&path)?;
+                }
+            } else {
+                std_fs::remove_file(&path)?;
+            }
         }
-        if file_type.is_dir() {
-            std_fs::remove_dir_all(&path)?;
-        } else {
-            std_fs::remove_file(&path)?;
-        }
+
+        Ok(())
     }
 
-    Ok(())
+    remove_entries(&dir, keep)
 }
 
 pub struct InstanceLock {
@@ -715,41 +732,83 @@ mod tests {
 
     #[test]
     fn reset_keeps_nested_runtime_lock_files_under_contention() {
-        let tmp = TempDir::new().unwrap();
-        #[allow(deprecated)]
-        let paths = AppPaths::from_paths(tmp.path().join("config"), tmp.path().join("data"));
-        paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        use crate::cli::PathOverrides;
 
-        let other_data = paths.data_dir().join("other.txt");
-        std_fs::write(&other_data, b"x").unwrap();
-        let other_runtime = paths.runtime_dir().join("generated").join("config.json");
-        std_fs::create_dir_all(other_runtime.parent().unwrap()).unwrap();
-        std_fs::write(&other_runtime, b"{}").unwrap();
-        let outside = tmp.path().join("outside");
-        std_fs::create_dir_all(&outside).unwrap();
-        let outside_file = outside.join("marker");
-        std_fs::write(&outside_file, b"keep").unwrap();
-        let link = paths.data_dir().join("link");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        for alias in ["plain", "symlink", "parent"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let real = root.join("real");
+            std_fs::create_dir_all(&real).unwrap();
+            let real_data = real.join("data");
+            let paths = match alias {
+                "plain" =>
+                {
+                    #[allow(deprecated)]
+                    AppPaths::from_paths(root.join("config"), real_data.clone())
+                }
+                "symlink" => {
+                    let link = root.join("alias");
+                    std::os::unix::fs::symlink(&real, &link).unwrap();
+                    AppPaths::with_overrides(
+                        AppProfile::Test,
+                        &PathOverrides {
+                            config_dir: Some(real.join("config")),
+                            data_dir: Some(link.join("data")),
+                            cache_dir: Some(real.join("cache")),
+                            runtime_dir: Some(real_data.join("runtime")),
+                            state_dir: Some(real_data.join("state")),
+                            install_icons: None,
+                        },
+                    )
+                    .unwrap()
+                }
+                "parent" => AppPaths::with_overrides(
+                    AppProfile::Test,
+                    &PathOverrides {
+                        config_dir: Some(real.join("config")),
+                        data_dir: Some(real.join("..").join("real").join("data")),
+                        cache_dir: Some(real.join("cache")),
+                        runtime_dir: Some(real_data.join("runtime")),
+                        state_dir: Some(real_data.join("state")),
+                        install_icons: None,
+                    },
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            };
+            paths.ensure_dirs().unwrap();
+            let _lock = InstanceLock::acquire(&paths).unwrap();
 
-        reset_instance(&paths, &AppProfile::Test, false).unwrap();
+            let other_data = paths.data_dir().join("other.txt");
+            std_fs::write(&other_data, b"x").unwrap();
+            let other_runtime = paths.runtime_dir().join("generated").join("config.json");
+            std_fs::create_dir_all(other_runtime.parent().unwrap()).unwrap();
+            std_fs::write(&other_runtime, b"{}").unwrap();
+            let outside = root.join("outside");
+            std_fs::create_dir_all(&outside).unwrap();
+            let outside_file = outside.join("marker");
+            std_fs::write(&outside_file, b"keep").unwrap();
+            let link = paths.data_dir().join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
 
-        for path in lock_files(&paths) {
-            assert!(
-                path.exists(),
-                "{} must survive nested reset",
-                path.display()
-            );
-        }
-        assert!(paths.runtime_dir().is_dir());
-        assert!(!other_data.exists());
-        assert!(!other_runtime.exists());
-        assert!(!link.exists());
-        assert!(outside_file.exists());
-        match InstanceLock::acquire(&paths).err() {
-            Some(InstanceError::LockHeld { .. }) => {}
-            other => panic!("expected LockHeld after nested reset, got {other:?}"),
+            reset_instance(&paths, &AppProfile::Test, false).unwrap();
+
+            for path in lock_files(&paths) {
+                assert!(
+                    path.exists(),
+                    "{} must survive nested reset ({alias})",
+                    path.display()
+                );
+            }
+            assert!(paths.runtime_dir().is_dir(), "{alias}");
+            assert!(!other_data.exists(), "{alias}");
+            assert!(!other_runtime.exists(), "{alias}");
+            assert!(!link.exists(), "{alias}");
+            assert!(outside_file.exists(), "{alias}");
+            match InstanceLock::acquire(&paths).err() {
+                Some(InstanceError::LockHeld { .. }) => {}
+                other => panic!("expected LockHeld after nested reset ({alias}), got {other:?}"),
+            }
         }
     }
 
