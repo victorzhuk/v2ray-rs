@@ -108,6 +108,8 @@ pub enum ProcessError {
     Spawn(#[from] std::io::Error),
     #[error("wait process: {0}")]
     Wait(std::io::Error),
+    #[error("backend is already running")]
+    AlreadyRunning,
     #[error("backend process {pid} did not exit after SIGKILL within {timeout:?}")]
     ExitUnconfirmed { pid: u32, timeout: Duration },
     #[error("{0}")]

@@ -25,6 +25,14 @@ impl ProcessManager {
         &mut self,
         connection: Option<ConnectionMetadata>,
     ) -> Result<(), ProcessError> {
+        // An ordinary start launches a new backend, never swaps one under a
+        // live manager: overwriting `self.child` would kill the running backend
+        // when the old handle drops. Restart tears down first.
+        if self.child.is_some()
+            || !matches!(self.state(), ProcessState::Stopped | ProcessState::Error(_))
+        {
+            return Err(ProcessError::AlreadyRunning);
+        }
         if !self.binary_path.exists() {
             self.state
                 .transition(ProcessState::Starting, connection.clone())?;

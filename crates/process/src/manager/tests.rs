@@ -3313,3 +3313,25 @@ async fn slow_relaunch_failures_end_the_episode() {
         other => panic!("expected Error state, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn second_start_on_a_running_manager_is_rejected() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let marker = dir.path().join("runs");
+    let mut mgr = manager_for(
+        &dir,
+        &format!("echo run >> {}\nexec sleep 30\n", marker.display()),
+    );
+
+    mgr.start().await.unwrap();
+    assert_eq!(mgr.state(), ProcessState::Running);
+    assert_eq!(wait_for_lines(&marker, 1).await.len(), 1);
+    let second = mgr.start().await;
+    assert!(
+        matches!(second, Err(ProcessError::AlreadyRunning)),
+        "expected AlreadyRunning, got {second:?}"
+    );
+    assert_eq!(mgr.state(), ProcessState::Running);
+    assert_eq!(read_lines(&marker).len(), 1);
+    mgr.stop().await.unwrap();
+}
