@@ -46,8 +46,6 @@ struct Inner {
     pending_reopen: bool,
 }
 
-const O_NOFOLLOW: i32 = 0o400000;
-
 fn rotated_path(base: &Path, generation: u32) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
     name.push(format!(".{generation}"));
@@ -204,7 +202,7 @@ impl RotatingFileWriter {
         }
         let file = match fs::OpenOptions::new()
             .write(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
             .open(path)
         {
             Ok(file) => file,
