@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem::{Discriminant, discriminant};
 use std::time::Duration;
 
 use chrono::Utc;
+use serde_json::Value;
 use thiserror::Error;
 use v2ray_rs_core::models::{
     ImportedProfile, ProxyNode, Subscription, SubscriptionNode, SubscriptionSource,
@@ -63,19 +64,48 @@ fn node_key(node: &ProxyNode) -> NodeKey {
     (node.address().to_owned(), node.port(), discriminant(node))
 }
 
+fn without_remark(node: &ProxyNode) -> ProxyNode {
+    let mut node = node.clone();
+    match &mut node {
+        ProxyNode::Vless(c) => c.remark = None,
+        ProxyNode::Vmess(c) => c.remark = None,
+        ProxyNode::Shadowsocks(c) => c.remark = None,
+        ProxyNode::Trojan(c) => c.remark = None,
+    }
+    node
+}
+
+fn connection_key(node: &ProxyNode) -> String {
+    let value = serde_json::to_value(without_remark(node)).expect("ProxyNode serializes");
+    let mut out = String::new();
+    write_canonical(&value, &mut out);
+    out
+}
+
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            for (key, child) in entries {
+                out.push_str(key);
+                out.push('\u{1}');
+                write_canonical(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                write_canonical(item, out);
+                out.push('\u{1}');
+            }
+        }
+        _ => out.push_str(&value.to_string()),
+    }
+}
+
 /// Connection equality that ignores the display remark, so a provider renaming
 /// a node does not count as a connection change.
 pub fn same_connection(left: &ProxyNode, right: &ProxyNode) -> bool {
-    fn without_remark(node: &ProxyNode) -> ProxyNode {
-        let mut node = node.clone();
-        match &mut node {
-            ProxyNode::Vless(c) => c.remark = None,
-            ProxyNode::Vmess(c) => c.remark = None,
-            ProxyNode::Shadowsocks(c) => c.remark = None,
-            ProxyNode::Trojan(c) => c.remark = None,
-        }
-        node
-    }
     without_remark(left) == without_remark(right)
 }
 
@@ -83,9 +113,14 @@ pub fn reconcile_with_counts(
     old_nodes: &[SubscriptionNode],
     new_parsed: Vec<ProxyNode>,
 ) -> (Vec<SubscriptionNode>, UpdateResult) {
-    let mut index: HashMap<NodeKey, Vec<usize>> = HashMap::new();
+    let mut index: HashMap<NodeKey, VecDeque<usize>> = HashMap::new();
+    let mut by_connection: HashMap<String, VecDeque<usize>> = HashMap::new();
     for (idx, old) in old_nodes.iter().enumerate() {
-        index.entry(node_key(&old.node)).or_default().push(idx);
+        index.entry(node_key(&old.node)).or_default().push_back(idx);
+        by_connection
+            .entry(connection_key(&old.node))
+            .or_default()
+            .push_back(idx);
     }
 
     let mut added = 0;
@@ -94,17 +129,15 @@ pub fn reconcile_with_counts(
     let mut result = Vec::new();
 
     let mut matches = vec![None; new_parsed.len()];
+    let mut exact = vec![false; new_parsed.len()];
     for (position, new_node) in new_parsed.iter().enumerate() {
-        let key = node_key(new_node);
-        if let Some(idx) = index
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .copied()
-            .find(|&idx| !matched_old[idx] && same_connection(&old_nodes[idx].node, new_node))
+        if let Some(idx) = by_connection
+            .get_mut(&connection_key(new_node))
+            .and_then(VecDeque::pop_front)
         {
             matches[position] = Some(idx);
             matched_old[idx] = true;
+            exact[position] = true;
         }
     }
     let mut remaining_counts = HashMap::new();
@@ -134,11 +167,11 @@ pub fn reconcile_with_counts(
             matched_old[idx] = true;
         }
     }
-    for (new_node, matched) in new_parsed.into_iter().zip(matches) {
+    for (position, (new_node, matched)) in new_parsed.into_iter().zip(matches).enumerate() {
         if let Some(idx) = matched {
             unchanged += 1;
             let old = &old_nodes[idx];
-            let same = same_connection(&old.node, &new_node);
+            let same = exact[position];
             let mut node = SubscriptionNode::with_id(old.id, new_node, old.enabled);
             if same {
                 node.last_latency_ms = old.last_latency_ms;
@@ -345,7 +378,9 @@ mod tests {
     use std::sync::Once;
     use std::sync::atomic::{AtomicU32, Ordering};
     use uuid::Uuid;
-    use v2ray_rs_core::models::{ShadowsocksConfig, TransportSettings, VlessConfig, VmessConfig};
+    use v2ray_rs_core::models::{
+        ShadowsocksConfig, TlsSettings, TransportSettings, VlessConfig, VmessConfig, WsSettings,
+    };
 
     fn test_client() -> reqwest::Client {
         static RUSTLS_PROVIDER: Once = Once::new();
@@ -554,6 +589,45 @@ mod tests {
         assert_eq!(result[1].id, second_id);
         assert!(!result[0].enabled);
         assert!(result[1].enabled);
+    }
+
+    #[test]
+    fn reconcile_shared_endpoint_is_linear() {
+        let node = |uuid: String| {
+            ProxyNode::Vless(VlessConfig {
+                address: "shared.example.com".into(),
+                port: 443,
+                uuid,
+                encryption: None,
+                flow: None,
+                transport: TransportSettings::Ws(WsSettings {
+                    path: "/ws".into(),
+                    host: Some("cdn.example.com".into()),
+                    headers: Default::default(),
+                }),
+                tls: Some(TlsSettings {
+                    server_name: Some("sni.example.com".into()),
+                    alpn: vec!["h2".into(), "http/1.1".into()],
+                    ..Default::default()
+                }),
+                remark: None,
+            })
+        };
+        let old: Vec<_> = (0..4096)
+            .map(|i| SubscriptionNode::new(node(format!("old-{i}"))))
+            .collect();
+        let new: Vec<_> = (0..4096).map(|i| node(format!("new-{i}"))).collect();
+
+        let started = std::time::Instant::now();
+        let (_, result) = reconcile_with_counts(&old, new);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "reconciliation took {elapsed:?}"
+        );
+        assert_eq!(result.added, 4096);
+        assert_eq!(result.removed, 4096);
     }
 
     #[tokio::test]
