@@ -653,19 +653,21 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
 }
 
 fn push_rule(exp: &mut RuleExpansion, idx: usize, match_condition: RuleMatch, action: RuleAction) {
-    if exp.rules.len() >= MAX_IMPORTED_RULES {
-        exp.overflow = true;
-        return;
-    }
     match validate_rule_match(&match_condition) {
-        Ok(()) => exp.rules.push(RoutingRule {
-            id: Uuid::new_v4(),
-            match_condition,
-            action,
-            enabled: true,
-            group: None,
-            via_node: None,
-        }),
+        Ok(()) => {
+            if exp.rules.len() >= MAX_IMPORTED_RULES {
+                exp.overflow = true;
+                return;
+            }
+            exp.rules.push(RoutingRule {
+                id: Uuid::new_v4(),
+                match_condition,
+                action,
+                enabled: true,
+                group: None,
+                via_node: None,
+            });
+        }
         Err(e) => exp
             .skipped
             .push(format!("routing rule {idx}: {e}, ignored")),
@@ -969,12 +971,12 @@ fn parse_xray_dns_server(raw: &str) -> Result<(DnsProtocol, String, Option<u16>)
             "tls" => DnsProtocol::Dot,
             "quic" => DnsProtocol::Doq,
             "tcp" => DnsProtocol::Tcp,
-            other => return Err(format!("unsupported DNS scheme '{other}'")),
+            _ => return Err("unsupported DNS scheme".to_string()),
         };
         if matches!(protocol, DnsProtocol::Doh | DnsProtocol::H3)
             && !matches!(parsed.path(), "" | "/" | "/dns-query")
         {
-            return Err(format!("unsupported custom DoH path '{}'", parsed.path()));
+            return Err("unsupported custom DoH path".to_string());
         }
         let host = crate::parser::normalize_host(host);
         refuse_non_public_literal(&host)?;

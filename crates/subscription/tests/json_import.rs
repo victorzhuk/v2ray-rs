@@ -368,6 +368,60 @@ fn xray_local_dns_schemes_and_pseudo_servers_are_refused() {
 }
 
 #[test]
+fn dns_refusal_diagnostics_bound_huge_scheme_and_custom_doh_path() {
+    let scheme = "x".repeat(8_000);
+    let path = format!("/{}", "p".repeat(8_000));
+    let bundle = serde_json::json!({
+        "remarks": "DNS Diagnostics",
+        "outbounds": [
+            vless_outbound(
+                "proxy",
+                "dns.example.net",
+                serde_json::json!({"network": "tcp"})
+            )
+        ],
+        "dns": {
+            "servers": [
+                format!("{scheme}://dns.example.com/dns-query"),
+                format!("https://dns.example.com{path}")
+            ]
+        },
+        "routing": {"rules": []}
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    assert!(profile.dns.is_none(), "{:?}", profile.dns);
+
+    let scheme_warning = profile
+        .skipped
+        .iter()
+        .find(|w| w.contains("dns server 0"))
+        .expect("scheme diagnostic");
+    assert!(
+        scheme_warning.contains("unsupported DNS scheme"),
+        "{scheme_warning}"
+    );
+    assert!(scheme_warning.len() <= 400, "{scheme_warning}");
+    assert!(!scheme_warning.contains(&"x".repeat(256)), "{scheme_warning}");
+
+    let path_warning = profile
+        .skipped
+        .iter()
+        .find(|w| w.contains("dns server 1"))
+        .expect("path diagnostic");
+    assert!(
+        path_warning.contains("unsupported custom DoH path"),
+        "{path_warning}"
+    );
+    assert!(path_warning.len() <= 400, "{path_warning}");
+    assert!(
+        !path_warning.contains(&"p".repeat(256)),
+        "{path_warning}"
+    );
+}
+
+#[test]
 fn wildcard_full_domain_is_skipped_and_wildcard_or_tld_dns_suffix_accepted() {
     use v2ray_rs_core::models::{DnsRuleMatch, RuleMatch};
 
@@ -608,6 +662,45 @@ fn routing_rules_over_cap_drops_profile_rules() {
     assert!(profile.rules.is_empty());
     assert!(
         profile.skipped.iter().any(|w| w.contains("rule limit")),
+        "{:?}",
+        profile.skipped
+    );
+}
+
+#[test]
+fn invalid_matcher_past_the_rule_cap_keeps_the_valid_prefix() {
+    let mut domains: Vec<String> = (0..1_024).map(|i| format!("domain:a{i}.com")).collect();
+    domains.push("full:*.late.example.com".to_string());
+    let bundle = serde_json::json!([{
+        "remarks": "Rules",
+        "outbounds": [
+            vless_outbound("proxy", "rules.example.net", serde_json::json!({"network": "tcp"})),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "outboundTag": "direct", "domain": domains}
+            ]
+        }
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+
+    assert_eq!(profile.rules.len(), 1_024, "{:?}", profile.skipped);
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .all(|w| !w.contains("rule limit")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|w| w.contains("routing rule 0") && w.contains("*.late.example.com")),
         "{:?}",
         profile.skipped
     );
