@@ -55,15 +55,26 @@ pub fn warning_toast(line: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailureClassification {
     pub cause: &'static str,
+    pub host_wide: bool,
 }
 
-/// Signatures of known failure modes: `(backend, all-needles, classification)`.
-/// A signature matches when every needle appears in the captured output.
-const FAILURE_SIGNATURES: &[(BackendType, &[&str], &str)] = &[(
-    BackendType::Xray,
-    &["REALITY: received real certificate"],
-    "server rejected REALITY authentication; the subscription's REALITY keys may be stale",
-)];
+/// Signatures of known failure modes: `(backend, all-needles, classification,
+/// host-wide)`. A signature matches when every needle appears in the captured
+/// output. Host-wide means no node can avoid the failure.
+const FAILURE_SIGNATURES: &[(BackendType, &[&str], &str, bool)] = &[
+    (
+        BackendType::Xray,
+        &["REALITY: received real certificate"],
+        "server rejected REALITY authentication; the subscription's REALITY keys may be stale",
+        false,
+    ),
+    (
+        BackendType::SingBox,
+        &["configure tun interface", "operation not permitted"],
+        "the backend cannot configure its TUN interface: operation not permitted",
+        true,
+    ),
+];
 
 /// Classifies a candidate failure from its captured backend output, or `None`
 /// when nothing matches and the generic report applies. One call over one
@@ -75,10 +86,13 @@ pub fn classify_failure(
 ) -> Option<FailureClassification> {
     FAILURE_SIGNATURES
         .iter()
-        .filter(|(b, needles, _)| {
+        .filter(|(b, needles, _, _)| {
             *b == backend && needles.iter().all(|n| captured_output.contains(n))
         })
-        .map(|(_, _, cause)| FailureClassification { cause })
+        .map(|(_, _, cause, host_wide)| FailureClassification {
+            cause,
+            host_wide: *host_wide,
+        })
         .next()
 }
 

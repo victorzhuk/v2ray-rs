@@ -673,12 +673,45 @@ fn attempts(marker: &std::path::Path) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn same_failure_on_consecutive_candidates_stops_failover() {
+async fn untried_candidate_runs_after_two_matching_failures() {
+    let stub = stub(
+        r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0
+if [ "$1" = check ]; then
+    grep -q 203.0.113.3 "$3" && exit 0
+    echo "FATAL dial failed" >&2
+    exit 1
+fi
+exec sleep 30"#,
+    );
+    let (_listener, settings) = ready_singbox_settings();
+    let (_handle, mut rx) = connect(
+        &stub,
+        settings,
+        vec![
+            candidate("203.0.113.1"),
+            candidate("203.0.113.2"),
+            candidate("203.0.113.3"),
+        ],
+    );
+
+    loop {
+        let (state, connection) = next_state(&mut rx).await;
+        assert!(relays(&state), "failover reported {state:?}");
+        if matches!(state, ProcessState::Running)
+            && connection.is_some_and(|c| c.node_address == "203.0.113.3")
+        {
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_wide_failure_ends_failover_after_one_candidate() {
     let launches = tempfile::tempdir().unwrap();
     let marker = launches.path().join("launched");
     let stub = stub(&format!(
         r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0
-[ "$1" = check ] || exec sleep 30
+if [ "$1" = check ]; then exit 0; fi
 echo attempt >> {}
 printf '\033[31mFATAL\033[0m[0000] configure tun interface: operation not permitted\n' >&2
 exit 1"#,
@@ -699,22 +732,17 @@ exit 1"#,
         panic!("expected a single error terminal, got {terminal:?}");
     };
     assert!(
-        msg.starts_with("Connection failed on consecutive nodes with the same error"),
+        msg.contains("the backend cannot configure its TUN interface: operation not permitted"),
         "{msg}"
     );
-    assert!(
-        msg.contains("configure tun interface: operation not permitted"),
-        "{msg}"
-    );
-    assert!(!msg.contains('\u{1b}'), "{msg}");
-    assert_eq!(attempts(&marker), 2);
+    assert_eq!(attempts(&marker), 1);
 
     let config = std::fs::read_to_string(stub.paths.generated_dir().join("sing-box.json"))
         .expect("generated config readable");
-    assert!(config.contains("203.0.113.2"), "{config}");
+    assert!(config.contains("203.0.113.1"), "{config}");
     assert!(
-        !config.contains("203.0.113.3"),
-        "third candidate must not be attempted: {config}"
+        !config.contains("203.0.113.2"),
+        "second candidate must not be attempted: {config}"
     );
 }
 

@@ -378,9 +378,6 @@ pub(super) fn spawn_with(
                             position,
                             total,
                         );
-                        if repeats_previous(&failures) {
-                            break 'candidates;
-                        }
                         continue;
                     }
                 };
@@ -406,9 +403,6 @@ pub(super) fn spawn_with(
                         position,
                         total,
                     );
-                    if repeats_previous(&failures) {
-                        break 'candidates;
-                    }
                     continue;
                 }
             };
@@ -616,6 +610,7 @@ pub(super) fn spawn_with(
                     // a known signature classifies here exactly as it does for
                     // a later crash give-up.
                     let classified = classify_candidate(&mgr, settings.backend.backend_type);
+                    let host_wide = classified.is_some_and(|c| c.host_wide);
                     let reason = classified
                         .as_ref()
                         .map(|c| c.cause.to_string())
@@ -674,7 +669,7 @@ pub(super) fn spawn_with(
                     }
                     supersede_parked(&mut parked, &mgr, &mut orphaned).await;
                     parked = Some(mgr);
-                    if repeats_previous(&failures) {
+                    if host_wide {
                         break 'candidates;
                     }
                     continue;
@@ -771,6 +766,7 @@ pub(super) fn spawn_with(
                 flush_log_batch(&log_sender, generation, batcher.take());
             });
             let mut forwarders = vec![state_forwarder, log_forwarder];
+            let host_wide;
             if effective_settings.health_check.enabled {
                 forwarders.push(spawn_health_monitor(
                     HealthProbe {
@@ -806,6 +802,7 @@ pub(super) fn spawn_with(
                             ProcessState::Error(msg) => {
                                 let classified =
                                     classify_candidate(&mgr, settings.backend.backend_type);
+                                host_wide = classified.is_some_and(|c| c.host_wide);
                                 let reason = classified
                                     .as_ref()
                                     .map(|c| c.cause.to_string())
@@ -878,7 +875,7 @@ pub(super) fn spawn_with(
             }
             supersede_parked(&mut parked, &mgr, &mut orphaned).await;
             parked = Some(mgr);
-            if repeats_previous(&failures) {
+            if host_wide {
                 break 'candidates;
             }
         }
