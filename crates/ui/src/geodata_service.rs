@@ -136,6 +136,209 @@ fn rule_set_tag(rule: &RoutingRule) -> Option<String> {
     }
 }
 
+pub struct GeodataRefreshService {
+    config_tx: tokio::sync::watch::Sender<GeodataRefreshConfig>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl GeodataRefreshService {
+    pub fn spawn(
+        initial: GeodataRefreshConfig,
+        toasts: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Self {
+        let (config_tx, config_rx) = tokio::sync::watch::channel(initial);
+        let handle = tokio::spawn(async move {
+            run_loop(config_rx, toasts).await;
+        });
+        Self { config_tx, handle }
+    }
+
+    pub fn update(&self, config: GeodataRefreshConfig) {
+        self.config_tx.send_if_modified(|current| {
+            if *current == config {
+                false
+            } else {
+                *current = config;
+                true
+            }
+        });
+    }
+
+    pub async fn shutdown(self) {
+        let Self { config_tx, handle } = self;
+        drop(config_tx);
+        let _ = handle.await;
+    }
+}
+
+fn refresh_outcome_toast(
+    streak: &mut FailureStreak,
+    outcome: &Result<(), String>,
+) -> Option<String> {
+    match outcome {
+        Ok(()) => {
+            streak.record_success();
+            None
+        }
+        Err(err) => streak
+            .record_failure()
+            .then(|| format!("Geodata refresh failed: {err}")),
+    }
+}
+
+async fn run_loop(
+    mut config_rx: tokio::sync::watch::Receiver<GeodataRefreshConfig>,
+    toasts: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    let mut streak = FailureStreak::new();
+    let mut first_pass = true;
+    loop {
+        let config = config_rx.borrow().clone();
+        if !config.enabled {
+            if config_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let refresh_config = config.clone();
+        let force_all = !first_pass;
+        first_pass = false;
+        let result =
+            tokio::task::spawn_blocking(move || refresh_once(refresh_config, force_all)).await;
+        let outcome: Result<(), String> = match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                log::warn!("geodata refresh failed: {err}");
+                Err(err)
+            }
+            Err(err) => {
+                log::warn!("geodata refresh task failed: {err}");
+                Err(err.to_string())
+            }
+        };
+        if let Some(toast) = refresh_outcome_toast(&mut streak, &outcome) {
+            let _ = toasts.send(toast);
+        }
+
+        let sleep = tokio::time::sleep(Duration::from_secs(config.interval_secs));
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            _ = &mut sleep => {}
+            changed = config_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), String> {
+    #[cfg(feature = "geodata-fetch")]
+    {
+        use v2ray_rs_core::geodata::{
+            GeodataManager, check_and_download, download_singbox_rule_sets, rule_sets_to_fetch,
+        };
+        use v2ray_rs_core::geodata_index::GeodataIndexManager;
+
+        let manager = GeodataManager::new(&config.paths);
+        let index_manager = GeodataIndexManager::new(&config.paths);
+
+        if config.backend_type == BackendType::SingBox {
+            let index_missing = index_manager
+                .load_index(BackendType::SingBox)
+                .map_err(|err| err.to_string())?
+                .is_none();
+
+            let fetch = rule_sets_to_fetch(&manager, &config.singbox_rule_set_tags, force_all);
+
+            if !fetch.is_empty() {
+                download_singbox_rule_sets(&manager, &fetch, force_all)
+                    .map_err(|err| err.to_string())?;
+            }
+
+            if fetch.is_empty() && index_missing {
+                manager
+                    .reindex(BackendType::SingBox)
+                    .map_err(|err| err.to_string())?;
+            }
+        } else {
+            let interval = Duration::from_secs(config.interval_secs);
+            let changed = check_and_download(&manager, interval).map_err(|err| err.to_string())?;
+
+            let index_missing = index_manager
+                .load_index(config.backend_type)
+                .map_err(|err| err.to_string())?
+                .is_none();
+
+            if changed.is_none() && index_missing {
+                manager
+                    .reindex(config.backend_type)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(feature = "geodata-fetch"))]
+    {
+        let _ = config;
+        Ok(())
+    }
+}
+
+pub(crate) fn update_geodata(paths: &AppPaths, backend: BackendType) -> Result<(), String> {
+    #[cfg(feature = "geodata-fetch")]
+    {
+        use v2ray_rs_core::geodata::{
+            GeodataManager, download_geodata, download_singbox_rule_sets, rule_sets_to_fetch,
+        };
+        use v2ray_rs_core::geodata_index::GeodataIndexManager;
+        use v2ray_rs_core::persistence::{
+            load_routing_rules, load_settings_or_default, load_subscriptions,
+        };
+
+        let geodata_manager = GeodataManager::new(paths);
+        let index_manager = GeodataIndexManager::new(paths);
+
+        if backend == BackendType::SingBox {
+            let rules = load_routing_rules(paths).unwrap_or_default();
+            let subscriptions = load_subscriptions(paths).unwrap_or_default();
+            let settings = load_settings_or_default(paths);
+            let tags = singbox_rule_set_tags(&rules, &subscriptions, &settings);
+            let fetch = rule_sets_to_fetch(&geodata_manager, &tags, true);
+            let index_missing = index_manager
+                .load_index(BackendType::SingBox)
+                .map_err(|e| format!("Index load failed: {}", e))?
+                .is_none();
+
+            if !fetch.is_empty() {
+                download_singbox_rule_sets(&geodata_manager, &fetch, true)
+                    .map_err(|e| format!("Download failed: {}", e))?;
+            }
+
+            if fetch.is_empty() && index_missing {
+                index_manager
+                    .build_singbox_index(&geodata_manager.rule_sets_dir())
+                    .map_err(|e| format!("Index build failed: {}", e))?;
+            }
+        } else {
+            download_geodata(&geodata_manager).map_err(|e| format!("Download failed: {}", e))?;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(feature = "geodata-fetch"))]
+    {
+        let _ = (paths, backend);
+        Err("Geodata download feature not enabled".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,208 +567,5 @@ mod tests {
             refresh_outcome_toast(&mut streak, &Err("boom".into())),
             Some("Geodata refresh failed: boom".to_string())
         );
-    }
-}
-
-pub struct GeodataRefreshService {
-    config_tx: tokio::sync::watch::Sender<GeodataRefreshConfig>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl GeodataRefreshService {
-    pub fn spawn(
-        initial: GeodataRefreshConfig,
-        toasts: tokio::sync::mpsc::UnboundedSender<String>,
-    ) -> Self {
-        let (config_tx, config_rx) = tokio::sync::watch::channel(initial);
-        let handle = tokio::spawn(async move {
-            run_loop(config_rx, toasts).await;
-        });
-        Self { config_tx, handle }
-    }
-
-    pub fn update(&self, config: GeodataRefreshConfig) {
-        self.config_tx.send_if_modified(|current| {
-            if *current == config {
-                false
-            } else {
-                *current = config;
-                true
-            }
-        });
-    }
-
-    pub async fn shutdown(self) {
-        let Self { config_tx, handle } = self;
-        drop(config_tx);
-        let _ = handle.await;
-    }
-}
-
-fn refresh_outcome_toast(
-    streak: &mut FailureStreak,
-    outcome: &Result<(), String>,
-) -> Option<String> {
-    match outcome {
-        Ok(()) => {
-            streak.record_success();
-            None
-        }
-        Err(err) => streak
-            .record_failure()
-            .then(|| format!("Geodata refresh failed: {err}")),
-    }
-}
-
-async fn run_loop(
-    mut config_rx: tokio::sync::watch::Receiver<GeodataRefreshConfig>,
-    toasts: tokio::sync::mpsc::UnboundedSender<String>,
-) {
-    let mut streak = FailureStreak::new();
-    let mut first_pass = true;
-    loop {
-        let config = config_rx.borrow().clone();
-        if !config.enabled {
-            if config_rx.changed().await.is_err() {
-                break;
-            }
-            continue;
-        }
-
-        let refresh_config = config.clone();
-        let force_all = !first_pass;
-        first_pass = false;
-        let result =
-            tokio::task::spawn_blocking(move || refresh_once(refresh_config, force_all)).await;
-        let outcome: Result<(), String> = match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                log::warn!("geodata refresh failed: {err}");
-                Err(err)
-            }
-            Err(err) => {
-                log::warn!("geodata refresh task failed: {err}");
-                Err(err.to_string())
-            }
-        };
-        if let Some(toast) = refresh_outcome_toast(&mut streak, &outcome) {
-            let _ = toasts.send(toast);
-        }
-
-        let sleep = tokio::time::sleep(Duration::from_secs(config.interval_secs));
-        tokio::pin!(sleep);
-
-        tokio::select! {
-            _ = &mut sleep => {}
-            changed = config_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), String> {
-    #[cfg(feature = "geodata-fetch")]
-    {
-        use v2ray_rs_core::geodata::{
-            GeodataManager, check_and_download, download_singbox_rule_sets, rule_sets_to_fetch,
-        };
-        use v2ray_rs_core::geodata_index::GeodataIndexManager;
-
-        let manager = GeodataManager::new(&config.paths);
-        let index_manager = GeodataIndexManager::new(&config.paths);
-
-        if config.backend_type == BackendType::SingBox {
-            let index_missing = index_manager
-                .load_index(BackendType::SingBox)
-                .map_err(|err| err.to_string())?
-                .is_none();
-
-            let fetch = rule_sets_to_fetch(&manager, &config.singbox_rule_set_tags, force_all);
-
-            if !fetch.is_empty() {
-                download_singbox_rule_sets(&manager, &fetch, force_all)
-                    .map_err(|err| err.to_string())?;
-            }
-
-            if fetch.is_empty() && index_missing {
-                manager
-                    .reindex(BackendType::SingBox)
-                    .map_err(|err| err.to_string())?;
-            }
-        } else {
-            let interval = Duration::from_secs(config.interval_secs);
-            let changed = check_and_download(&manager, interval).map_err(|err| err.to_string())?;
-
-            let index_missing = index_manager
-                .load_index(config.backend_type)
-                .map_err(|err| err.to_string())?
-                .is_none();
-
-            if changed.is_none() && index_missing {
-                manager
-                    .reindex(config.backend_type)
-                    .map_err(|err| err.to_string())?;
-            }
-        }
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "geodata-fetch"))]
-    {
-        let _ = config;
-        Ok(())
-    }
-}
-
-pub(crate) fn update_geodata(paths: &AppPaths, backend: BackendType) -> Result<(), String> {
-    #[cfg(feature = "geodata-fetch")]
-    {
-        use v2ray_rs_core::geodata::{
-            GeodataManager, download_geodata, download_singbox_rule_sets, rule_sets_to_fetch,
-        };
-        use v2ray_rs_core::geodata_index::GeodataIndexManager;
-        use v2ray_rs_core::persistence::{
-            load_routing_rules, load_settings_or_default, load_subscriptions,
-        };
-
-        let geodata_manager = GeodataManager::new(paths);
-        let index_manager = GeodataIndexManager::new(paths);
-
-        if backend == BackendType::SingBox {
-            let rules = load_routing_rules(paths).unwrap_or_default();
-            let subscriptions = load_subscriptions(paths).unwrap_or_default();
-            let settings = load_settings_or_default(paths);
-            let tags = singbox_rule_set_tags(&rules, &subscriptions, &settings);
-            let fetch = rule_sets_to_fetch(&geodata_manager, &tags, true);
-            let index_missing = index_manager
-                .load_index(BackendType::SingBox)
-                .map_err(|e| format!("Index load failed: {}", e))?
-                .is_none();
-
-            if !fetch.is_empty() {
-                download_singbox_rule_sets(&geodata_manager, &fetch, true)
-                    .map_err(|e| format!("Download failed: {}", e))?;
-            }
-
-            if fetch.is_empty() && index_missing {
-                index_manager
-                    .build_singbox_index(&geodata_manager.rule_sets_dir())
-                    .map_err(|e| format!("Index build failed: {}", e))?;
-            }
-        } else {
-            download_geodata(&geodata_manager).map_err(|e| format!("Download failed: {}", e))?;
-        }
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "geodata-fetch"))]
-    {
-        let _ = (paths, backend);
-        Err("Geodata download feature not enabled".to_string())
     }
 }

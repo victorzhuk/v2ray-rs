@@ -158,9 +158,11 @@ struct OpenWindowFailure {
 }
 
 enum WindowStateSource {
-    Initial(ShellState),
+    Initial(Box<ShellState>),
     Retained(gpui_kit::Entity<ShellView>),
 }
+
+type RoutingCompletion = (u64, Result<(), String>);
 
 struct LiveRuntime {
     rt: tokio::runtime::Handle,
@@ -173,7 +175,7 @@ struct LiveRuntime {
     active_session: Mutex<Option<Arc<SessionHandle>>>,
     geodata_service: Mutex<Option<GeodataRefreshService>>,
     main_window: Arc<Mutex<Option<MainWindow>>>,
-    routing_completions: Mutex<HashMap<u64, (u64, Result<(), String>)>>,
+    routing_completions: Mutex<HashMap<u64, RoutingCompletion>>,
     latency_writes: Arc<Mutex<LatencyWriteState>>,
     subscriptions_save_revision: Arc<AtomicU64>,
     activation_token: Arc<Mutex<Option<String>>>,
@@ -913,7 +915,7 @@ pub fn run_production_gpui() -> Result<(), String> {
             let rt_for_open = rt_handle.clone();
             cx.spawn(async move |cx| {
                 if let Err(failure) = open_main_window(
-                    WindowStateSource::Initial(state),
+                    WindowStateSource::Initial(Box::new(state)),
                     &live_for_open,
                     &rt_for_open,
                     cx,
@@ -972,7 +974,7 @@ async fn open_main_window(
     cx: &mut gpui_kit::AsyncApp,
 ) -> Result<MainWindow, OpenWindowFailure> {
     let (initial_state, retained_view) = match state_source {
-        WindowStateSource::Initial(state) => (Some(state), None),
+        WindowStateSource::Initial(state) => (Some(*state), None),
         WindowStateSource::Retained(view) => (None, Some(view)),
     };
     let pending_state = Rc::new(RefCell::new(initial_state));
@@ -1894,6 +1896,7 @@ fn present_recovery_window(
     shell: &mut ShellState,
     cx: &mut gpui_kit::App,
 ) {
+    let mut decision = shell.lifecycle.present_for_recovery();
     let Some(main) = live.main_window.lock().unwrap().clone() else {
         log::warn!("recovery presentation requested before any main window opened");
         return;
@@ -1907,7 +1910,10 @@ fn present_recovery_window(
         return;
     }
     shell.lifecycle.on_window_lost();
-    match shell.lifecycle.present_for_recovery() {
+    if matches!(decision, OpenDecision::FocusExisting(_)) {
+        decision = shell.lifecycle.present_for_recovery();
+    }
+    match decision {
         OpenDecision::SpawnOpenWindow(_) => spawn_reopen_main_window(live, main.view, cx),
         OpenDecision::CoalesceInFlight => log::debug!("main window reopen already in flight"),
         OpenDecision::FocusExisting(_) | OpenDecision::IgnoreQuitting => {}
@@ -2070,10 +2076,7 @@ fn apply_routing_saved(
         .unwrap()
         .insert(seq, (revision, result));
     let mut progressed = false;
-    loop {
-        let Some(first) = shell.desktop.routing_writes_in_flight.first().copied() else {
-            break;
-        };
+    while let Some(first) = shell.desktop.routing_writes_in_flight.first().copied() {
         let Some((revision, result)) = live.routing_completions.lock().unwrap().remove(&first)
         else {
             break;

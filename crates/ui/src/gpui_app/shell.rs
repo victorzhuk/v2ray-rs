@@ -5604,11 +5604,10 @@ mod tests {
         assert!(state.pending_manual_nodes_saves.is_empty());
         assert!(state.desktop.routing_writes_in_flight.is_empty());
         assert!(
-            state
+            !state
                 .desktop
                 .routing_writes_in_flight
-                .get(&routing_seq)
-                .is_none()
+                .contains(&routing_seq)
         );
 
         assert!(!state.on_settings_saved(
