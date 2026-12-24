@@ -229,6 +229,7 @@ Finish the Wave 5 local gates and record green CI for the pushed SHA before docu
 - Deviation: the owner approved one replacement `ALL` matrix on `46b323b2b2` after the `d7b3daa483` run. Both verified tarballs contain executable SHA-256 `1de1e12ab8bd7bb1789e63a9a6a099e0c7341090754fed4a5ebeb269c6bf1f2b`. The test and workflow changes require a new revision-bound report despite the identical digest.
 - First attempt `d7b3daa48389-1de1e12ab8bd`: 18/19 passed. G18 passed Rust 1.100.0 check, test, Clippy and musl builds but failed the matching green CI requirement. The attempt is not certified.
 - Replacement `46b323b2b253-1de1e12ab8bd`: 19/19 passed, including G18 with CI `51654827760`. `scripts/check-qualification.py` accepted the certified report for the executable from Release `51654827102`. Report: `docs/qualification/v0.23.0.json`.
+- Non-publishing rehearsal `51676112446` passed on `0c35719715`. All 12 checks passed. GitHub Release and AUR publication were skipped. The owner held the tag for Xray 26.12.22 compatibility. Keep 6.1 open until the revision containing that fix passes qualification and rehearsal.
 
 ## 7. Wave 8: Publication
 
