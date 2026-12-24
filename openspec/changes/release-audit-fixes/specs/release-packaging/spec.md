@@ -75,3 +75,8 @@ Installers SHALL normalize explicit versions and use payload-specific runtime ch
 - **WHEN** the user installs an AppImage into such a prefix
 - **THEN** the installed desktop entry SHALL launch the exact executable path as one argument
 - **AND** the installer SHALL encode the path as one `Exec=` argument without interpolating it through `sed`
+
+#### Scenario: Prefix contains a literal percent sign
+- **WHEN** the installation prefix contains `%`
+- **THEN** the desktop entry SHALL pass the absolute AppImage path and URLs as positional arguments to a fixed `exec "$@"` command without evaluating them as shell source or environment assignments
+- **AND** the entry SHALL pass desktop validation and launch through GLib with the original path and URL arguments intact

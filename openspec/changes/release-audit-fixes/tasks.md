@@ -42,7 +42,7 @@ Use the approved annex for each ID. Run its red and green checks unless the anne
 
 - [x] 1.29 RL-01: Make the AUR workflow callable only. `6685d7ccc0` - `release-gating`.
 - [x] 1.30 RL-02: Self-check the staged AppImage before modifying the prefix. `2363a86` - `appimage-selfcheck-fails-before-install`.
-- [ ] 1.31 RL-07: Encode the AppImage launcher path as a single desktop-entry argument. `7f0f84a`, `c3faaa9` - `appimage-launcher-special-prefix`, `appimage-launcher-escapes`. Blocked for `%`: desktop validation requires `%%`, but GLib 2.90.2 checks the doubled path before expansion. Decide whether to reject these prefixes before installation or change the launcher contract.
+- [x] 1.31 RL-07: Encode the AppImage launcher path as a single desktop-entry argument. `7f0f84a`, `c3faaa9`, `627b357` - `appimage-launcher-special-prefix`, `appimage-launcher-escapes`, `appimage-desktop-direct`, `appimage-launcher-glib`. Desktop validation and headless GLib launch verified the exact path and URL, including a prefix containing both `%` and `=`.
 - [x] 1.32 RL-05: Accept tagged versions and historical GTK hosts with runtime dependencies only. `b60e65e` - `tar-gtk-runtime-without-dev-metadata`, `appimage-version-v-prefix-uses-baked-digest`.
 - [x] 1.33 RL-06: Validate both recipes before stamping release checksums. `a3ac5e8` - `stamp-bad-source-recipe-leaves-bin-untouched`, `parity-space-in-root`.
 - [ ] 1.34 RL-03: Verify rendered interaction and translated text in smoke checks. Blocked: can the release workflow run on a temporary branch before the first master push?
