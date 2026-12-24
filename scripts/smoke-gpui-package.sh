@@ -96,32 +96,97 @@ if env -u DISPLAY -u WAYLAND_DISPLAY timeout 10s "$bin" --profile development \
     exit 1
 fi
 
-wait_sigterm_clean_exit() {
-    local pid=$1
-    local log=$2
-    kill -TERM "$pid"
-    local attempts=$((deadline * 4))
-    local i
+smoke_proc_start_ticks() {
+    local pid=$1 stat rest
+    [[ -r /proc/$pid/stat ]] || return 1
+    stat=$(<"/proc/$pid/stat") || return 1
+    rest=${stat##*) }
+    local -a fields
+    read -r -a fields <<<"$rest"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+smoke_proc_matches() {
+    local pid=$1 start=$2 now
+    [[ $pid =~ ^[0-9]+$ && -n $start ]] || return 1
+    now=$(smoke_proc_start_ticks "$pid") || return 1
+    [[ $now == "$start" ]]
+}
+
+smoke_apprun_child() {
+    local wrapper=$1 wrapper_start=$2
+    smoke_proc_matches "$wrapper" "$wrapper_start" || return 1
+    local file children="" child
+    for file in /proc/"$wrapper"/task/*/children; do
+        [[ -r $file ]] || continue
+        children+=" $(<"$file")"
+    done
+    local found_pid="" found_start=""
+    for child in $children; do
+        [[ -r /proc/$child/stat && -r /proc/$child/comm ]] || continue
+        local stat rest comm start
+        stat=$(<"/proc/$child/stat") || continue
+        rest=${stat##*) }
+        local -a fields
+        read -r -a fields <<<"$rest"
+        [[ ${fields[1]:-} == "$wrapper" ]] || continue
+        comm=$(<"/proc/$child/comm") || continue
+        [[ $comm == AppRun ]] || continue
+        start=$(smoke_proc_start_ticks "$child") || continue
+        [[ -z $found_pid ]] || return 1
+        found_pid=$child
+        found_start=$start
+    done
+    [[ -n $found_pid ]] || return 1
+    printf '%s %s\n' "$found_pid" "$found_start"
+}
+
+smoke_signal_app() {
+    local signal=$1 wrapper=$2 wrapper_start=$3 target child child_start
+    [[ -n $wrapper ]] || return 1
+    if target=$(smoke_apprun_child "$wrapper" "$wrapper_start"); then
+        child=${target%% *}
+        child_start=${target#* }
+        if smoke_proc_matches "$child" "$child_start" &&
+            smoke_proc_matches "$wrapper" "$wrapper_start"; then
+            kill -s "$signal" "$child" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    if smoke_proc_matches "$wrapper" "$wrapper_start"; then
+        kill -s "$signal" "$wrapper" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+smoke_stop_app() {
+    local deadline=$1 log=$2 tag=$3 wrapper=$4 wrapper_start=$5
+    local attempts=$((deadline * 4)) i rc
+    smoke_signal_app TERM "$wrapper" "$wrapper_start" || true
     for ((i = 1; i <= attempts; i++)); do
-        if ! kill -0 "$pid" 2>/dev/null; then
+        if ! kill -0 "$wrapper" 2>/dev/null; then
             set +e
-            wait "$pid"
-            local rc=$?
+            wait "$wrapper"
+            rc=$?
             set -e
             if [[ $rc -ne 0 ]]; then
-                echo "smoke-gpui-package: app exited with status $rc after SIGTERM" >&2
+                echo "smoke-gpui-package($tag): non-zero exit $rc after SIGTERM" >&2
                 cat "$log" >&2 || true
-                exit 1
+                return 1
             fi
             return 0
         fi
         sleep 0.25
     done
-    echo "smoke-gpui-package: app did not exit within ${deadline}s after SIGTERM" >&2
-    kill -KILL "$pid" 2>/dev/null || true
+    echo "smoke-gpui-package($tag): did not exit cleanly within ${deadline}s" >&2
     cat "$log" >&2 || true
-    exit 1
+    return 1
 }
+
+export -f smoke_proc_start_ticks smoke_proc_matches smoke_apprun_child \
+    smoke_signal_app smoke_stop_app
 
 if [[ $backend == x11 ]]; then
     for tool in xvfb-run xwininfo xdotool import identify compare; do
@@ -149,7 +214,16 @@ deadline=$5
 
 "$bin" --profile development >"$app_log" 2>&1 &
 app_pid=$!
-trap 'kill -KILL "$app_pid" 2>/dev/null || true' EXIT
+app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
+cleanup_app() {
+    if [[ -n ${app_pid:-} ]]; then
+        if smoke_signal_app KILL "$app_pid" "${app_start:-}"; then
+            wait "$app_pid" 2>/dev/null || true
+        fi
+        app_pid=""
+    fi
+}
+trap cleanup_app EXIT
 
 ready=0
 win_id=""
@@ -252,27 +326,12 @@ if [[ $delta -ne 1 ]]; then
     exit 1
 fi
 
-kill -TERM "$app_pid"
-attempts=$((deadline * 4))
-for _ in $(seq 1 "$attempts"); do
-    if ! kill -0 "$app_pid" 2>/dev/null; then
-        set +e
-        wait "$app_pid"
-        rc=$?
-        set -e
-        trap - EXIT
-        if [[ $rc -ne 0 ]]; then
-            echo "smoke-gpui-package(x11): non-zero exit $rc after SIGTERM" >&2
-            cat "$app_log" >&2 || true
-            exit 1
-        fi
-        exit 0
-    fi
-    sleep 0.25
-done
-echo "smoke-gpui-package(x11): did not exit cleanly within ${deadline}s" >&2
-cat "$app_log" >&2 || true
-exit 1
+if ! smoke_stop_app "$deadline" "$app_log" x11 "$app_pid" "${app_start:-}"; then
+    exit 1
+fi
+app_pid=""
+trap - EXIT
+exit 0
 X11_SMOKE
     echo "ok: gpui x11 smoke ($bin, locale=$locale_name)"
     exit 0
@@ -313,9 +372,13 @@ weston -B x11 --renderer=pixman --shell=kiosk -S "$wl_socket" --no-config \
     --width=1280 --height=800 >"$weston_log" 2>&1 &
 weston_pid=$!
 app_pid=""
+app_start=""
 cleanup() {
-    if [[ -n $app_pid ]]; then
-        kill -KILL "$app_pid" 2>/dev/null || true
+    if [[ -n ${app_pid:-} ]]; then
+        if smoke_signal_app KILL "$app_pid" "${app_start:-}"; then
+            wait "$app_pid" 2>/dev/null || true
+        fi
+        app_pid=""
     fi
     kill -TERM "$weston_pid" 2>/dev/null || true
 }
@@ -346,6 +409,7 @@ env -u DISPLAY -u XAUTHORITY \
     LIBGL_ALWAYS_SOFTWARE=1 \
     "$bin" --profile development >"$app_log" 2>&1 &
 app_pid=$!
+app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
 
 for _ in $(seq 1 12); do
     if ! kill -0 "$app_pid" 2>/dev/null; then
@@ -400,26 +464,10 @@ then
     exit 1
 fi
 
-kill -TERM "$app_pid"
-attempts=$((deadline * 4))
-for _ in $(seq 1 "$attempts"); do
-    if ! kill -0 "$app_pid" 2>/dev/null; then
-        set +e
-        wait "$app_pid"
-        rc=$?
-        set -e
-        app_pid=""
-        if [[ $rc -ne 0 ]]; then
-            echo "smoke-gpui-package(wayland): non-zero exit $rc after SIGTERM" >&2
-            cat "$app_log" >&2 || true
-            exit 1
-        fi
-        exit 0
-    fi
-    sleep 0.25
-done
-echo "smoke-gpui-package(wayland): did not exit cleanly within ${deadline}s" >&2
-cat "$app_log" >&2 || true
-exit 1
+if ! smoke_stop_app "$deadline" "$app_log" wayland "$app_pid" "${app_start:-}"; then
+    exit 1
+fi
+app_pid=""
+exit 0
 WL_SMOKE
 echo "ok: gpui native wayland smoke ($bin, locale=$locale_name)"
