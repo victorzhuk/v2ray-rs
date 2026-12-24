@@ -70,7 +70,7 @@ impl RotatingFileWriter {
         }
 
         let file = Self::open_file(&path)?;
-        for generation in 1..ROTATIONS_KEPT {
+        for generation in 1..=ROTATIONS_KEPT {
             Self::tighten_existing_rotation(&rotated_path(&path, generation))?;
         }
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -406,7 +406,7 @@ mod tests {
     fn open_tightens_existing_rotations_to_0600() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("x.log");
-        for generation in [1, 2] {
+        for generation in 1..=ROTATIONS_KEPT {
             let rotation = rotated_path(&path, generation);
             fs::write(&rotation, b"old").unwrap();
             fs::set_permissions(&rotation, fs::Permissions::from_mode(0o644)).unwrap();
@@ -414,7 +414,7 @@ mod tests {
 
         let _writer = RotatingFileWriter::open(&path, DEFAULT_MAX_BYTES).unwrap();
 
-        for generation in [1, 2] {
+        for generation in 1..=ROTATIONS_KEPT {
             let mode = fs::metadata(rotated_path(&path, generation))
                 .unwrap()
                 .permissions()
