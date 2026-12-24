@@ -1,4 +1,5 @@
 use crate::failure_streak::FailureStreak;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use v2ray_rs_core::geodata::canonical_rule_set_tag;
@@ -35,15 +36,21 @@ impl GeodataRefreshConfig {
     }
 }
 
-pub(crate) fn backend_available(settings: &AppSettings) -> bool {
+pub(crate) fn resolve_backend_binary(settings: &AppSettings) -> Option<PathBuf> {
     if let Some(custom) = &settings.backend.binary_path
         && custom.exists()
     {
-        return true;
+        return Some(custom.clone());
     }
     v2ray_rs_core::backend::detect_all()
         .into_iter()
-        .any(|b| b.backend_type == settings.backend.backend_type)
+        .find(|b| b.backend_type == settings.backend.backend_type)
+        .map(|b| b.binary_path)
+}
+
+#[cfg(feature = "gtk-ui")]
+pub(crate) fn backend_available(settings: &AppSettings) -> bool {
+    resolve_backend_binary(settings).is_some()
 }
 
 /// Derives the full sing-box rule-set tags (`geoip-ru`, `geosite-google`, ...)

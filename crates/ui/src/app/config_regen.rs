@@ -18,43 +18,6 @@ pub(super) fn restart_banner_visible_for_state(
     restart_required && runtime_process_active(state)
 }
 
-/// v2ray and xray read `geoip:`/`geosite:` references from local .dat files and
-/// refuse to start without them; sing-box rule-sets are fetched per tag elsewhere.
-pub(super) fn missing_geodata(
-    backend: BackendType,
-    rules: &[RoutingRule],
-    subscriptions: &[Subscription],
-    dns: &DnsConfig,
-    geoip_exists: bool,
-    geosite_exists: bool,
-) -> bool {
-    if backend == BackendType::SingBox || (geoip_exists && geosite_exists) {
-        return false;
-    }
-    let geo_rule = |r: &RoutingRule| {
-        r.enabled
-            && matches!(
-                r.match_condition,
-                RuleMatch::GeoIp { .. } | RuleMatch::GeoSite { .. }
-            )
-    };
-    let geo_dns = |d: &DnsConfig| {
-        d.enabled
-            && d.use_custom_rules
-            && d.rules
-                .iter()
-                .any(|r| matches!(r.match_condition, DnsRuleMatch::GeoSite { .. }))
-    };
-    rules.iter().any(geo_rule)
-        || geo_dns(dns)
-        || subscriptions
-            .iter()
-            .filter(|s| s.enabled)
-            .filter(|s| s.use_imported_profile)
-            .filter_map(|s| s.imported_profile.as_ref())
-            .any(|p| p.rules.iter().any(geo_rule) || p.dns.as_ref().is_some_and(geo_dns))
-}
-
 /// Whether TUN owns host routing and probes must stay suppressed. While a
 /// session lives the launched snapshot decides, not the current settings,
 /// which may already have been edited mid-session. The marker exists exactly

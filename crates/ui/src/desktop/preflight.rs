@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, DnsConfig, DnsRuleMatch, RoutingRule,
@@ -26,6 +28,45 @@ pub(crate) struct ConnectPreflight<'a> {
     pub(crate) paths: &'a AppPaths,
 }
 
+fn rule_needs_geodata(rule: &RoutingRule) -> bool {
+    rule.enabled
+        && matches!(
+            rule.match_condition,
+            RuleMatch::GeoIp { .. } | RuleMatch::GeoSite { .. }
+        )
+}
+
+fn dns_needs_geodata(dns: &DnsConfig) -> bool {
+    dns.enabled
+        && dns.use_custom_rules
+        && dns
+            .rules
+            .iter()
+            .any(|r| matches!(r.match_condition, DnsRuleMatch::GeoSite { .. }))
+}
+
+fn subscription_needs_geodata(subscription: &Subscription) -> bool {
+    subscription.enabled
+        && subscription.use_imported_profile
+        && subscription
+            .imported_profile
+            .as_ref()
+            .is_some_and(|profile| {
+                profile.rules.iter().any(rule_needs_geodata)
+                    || profile.dns.as_ref().is_some_and(dns_needs_geodata)
+            })
+}
+
+fn geodata_needed<'a>(
+    mut rules: impl Iterator<Item = &'a RoutingRule>,
+    mut subscriptions: impl Iterator<Item = &'a Subscription>,
+    dns: &DnsConfig,
+) -> bool {
+    rules.any(rule_needs_geodata)
+        || dns_needs_geodata(dns)
+        || subscriptions.any(subscription_needs_geodata)
+}
+
 /// v2ray and xray read `geoip:`/`geosite:` references from local .dat files and
 /// refuse to start without them; sing-box rule-sets are fetched per tag elsewhere.
 pub(crate) fn missing_geodata(
@@ -39,36 +80,15 @@ pub(crate) fn missing_geodata(
     if backend == BackendType::SingBox || (geoip_exists && geosite_exists) {
         return false;
     }
-    let geo_rule = |r: &RoutingRule| {
-        r.enabled
-            && matches!(
-                r.match_condition,
-                RuleMatch::GeoIp { .. } | RuleMatch::GeoSite { .. }
-            )
-    };
-    let geo_dns = |d: &DnsConfig| {
-        d.enabled
-            && d.use_custom_rules
-            && d.rules
-                .iter()
-                .any(|r| matches!(r.match_condition, DnsRuleMatch::GeoSite { .. }))
-    };
-    rules.iter().any(geo_rule)
-        || geo_dns(dns)
-        || subscriptions
-            .iter()
-            .filter(|s| s.enabled)
-            .filter(|s| s.use_imported_profile)
-            .filter_map(|s| s.imported_profile.as_ref())
-            .any(|p| p.rules.iter().any(geo_rule) || p.dns.as_ref().is_some_and(geo_dns))
+    geodata_needed(rules.iter(), subscriptions.iter(), dns)
 }
 
 pub(crate) fn check_connect_prerequisites(
     input: &ConnectPreflight<'_>,
-) -> Result<(), PreflightFailure> {
-    if !crate::geodata_service::backend_available(input.settings) {
+) -> Result<PathBuf, PreflightFailure> {
+    let Some(binary_path) = crate::geodata_service::resolve_backend_binary(input.settings) else {
         return Err(PreflightFailure::BackendMissing);
-    }
+    };
     if tun_ipv6_unavailable(
         &input.settings.tun,
         input.settings.backend.backend_type,
@@ -77,31 +97,27 @@ pub(crate) fn check_connect_prerequisites(
         return Err(PreflightFailure::TunIpv6Unavailable);
     }
     let geodata = GeodataManager::new(input.paths);
-    let enabled_rules: Vec<RoutingRule> = input.rules.enabled_rules().cloned().collect();
-    let candidate_subscriptions: Vec<Subscription> = input
-        .subscriptions
-        .iter()
-        .filter(|s| {
-            input.candidates.iter().any(|c| match c.node_ref {
-                ConnectionNodeRef::Subscription {
-                    subscription_id, ..
-                } => subscription_id == s.id,
-                ConnectionNodeRef::Manual { .. } => false,
-            })
+    let geoip_exists = geodata.geoip_path().exists();
+    let geosite_exists = geodata.geosite_path().exists();
+    let candidate_subscriptions = input.subscriptions.iter().filter(|s| {
+        input.candidates.iter().any(|c| match c.node_ref {
+            ConnectionNodeRef::Subscription {
+                subscription_id, ..
+            } => subscription_id == s.id,
+            ConnectionNodeRef::Manual { .. } => false,
         })
-        .cloned()
-        .collect();
-    if missing_geodata(
-        input.settings.backend.backend_type,
-        &enabled_rules,
-        &candidate_subscriptions,
-        &input.settings.dns,
-        geodata.geoip_path().exists(),
-        geodata.geosite_path().exists(),
-    ) {
+    });
+    if input.settings.backend.backend_type != BackendType::SingBox
+        && !(geoip_exists && geosite_exists)
+        && geodata_needed(
+            input.rules.enabled_rules(),
+            candidate_subscriptions,
+            &input.settings.dns,
+        )
+    {
         return Err(PreflightFailure::GeodataMissing);
     }
-    Ok(())
+    Ok(binary_path)
 }
 
 #[cfg(test)]

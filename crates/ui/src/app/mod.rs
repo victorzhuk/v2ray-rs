@@ -18,9 +18,9 @@ use v2ray_rs_core::instance::{
     CompatibilityResult, InstanceError, InstanceLock, InstanceStamp, check_compatibility,
 };
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, DnsConfig, DnsRuleMatch,
-    HostOverride, ManualNode, RoutingRule, RoutingRuleSet, RuleMatch, Subscription,
-    SubscriptionSource, resolve_effective_config, uses_imported_profile,
+    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, DnsRuleMatch, HostOverride,
+    ManualNode, RoutingRule, RoutingRuleSet, RuleMatch, Subscription, SubscriptionSource,
+    resolve_effective_config, uses_imported_profile,
 };
 use v2ray_rs_core::persistence::AppPaths;
 #[cfg(test)]

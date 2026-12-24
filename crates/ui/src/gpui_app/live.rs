@@ -183,15 +183,7 @@ impl LiveRuntime {
     }
 
     fn resolve_backend_binary(&self, settings: &AppSettings) -> Option<PathBuf> {
-        if let Some(custom) = &settings.backend.binary_path
-            && custom.exists()
-        {
-            return Some(custom.clone());
-        }
-        detect_all()
-            .into_iter()
-            .find(|b| b.backend_type == settings.backend.backend_type)
-            .map(|b| b.binary_path)
+        geodata_service::resolve_backend_binary(settings)
     }
 
     fn probe_capabilities(&self, settings: &AppSettings) -> (bool, bool) {
@@ -294,7 +286,7 @@ impl LiveRuntime {
         }
 
         let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
-        if let Err(failure) = check_connect_prerequisites(&ConnectPreflight {
+        let binary_path = match check_connect_prerequisites(&ConnectPreflight {
             settings: &settings,
             rules: &shell.routing_rules,
             subscriptions: &shell.subscriptions,
@@ -302,31 +294,28 @@ impl LiveRuntime {
             host_has_ipv6,
             paths: &self.paths,
         }) {
-            match failure {
-                PreflightFailure::BackendMissing => {
-                    shell.status_notice = Some(tr(
-                        "Selected backend binary not found — configure it in Preferences → System",
-                    ));
+            Ok(binary_path) => binary_path,
+            Err(failure) => {
+                match failure {
+                    PreflightFailure::BackendMissing => {
+                        shell.status_notice = Some(tr(
+                            "Selected backend binary not found — configure it in Preferences → System",
+                        ));
+                    }
+                    PreflightFailure::TunIpv6Unavailable => {
+                        shell.status_notice = Some(tr(TUN_IPV6_DISABLED));
+                    }
+                    PreflightFailure::GeodataMissing => {
+                        shell.missing_geodata_notice = true;
+                        shell.status_notice = Some(tr(
+                            "GeoIP/GeoSite rules require geodata files — click Download Geodata",
+                        ));
+                    }
                 }
-                PreflightFailure::TunIpv6Unavailable => {
-                    shell.status_notice = Some(tr(TUN_IPV6_DISABLED));
-                }
-                PreflightFailure::GeodataMissing => {
-                    shell.missing_geodata_notice = true;
-                    shell.status_notice = Some(tr(
-                        "GeoIP/GeoSite rules require geodata files — click Download Geodata",
-                    ));
-                }
+                return;
             }
-            return;
-        }
-        shell.missing_geodata_notice = false;
-        let Some(binary_path) = self.resolve_backend_binary(&settings) else {
-            shell.status_notice = Some(tr(
-                "Selected backend binary not found — configure it in Preferences → System",
-            ));
-            return;
         };
+        shell.missing_geodata_notice = false;
         let enabled_rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
 
         if origin == ConnectOrigin::User {
