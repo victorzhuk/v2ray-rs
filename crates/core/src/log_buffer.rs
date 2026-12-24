@@ -73,12 +73,10 @@ impl LogBuffer {
     }
 
     pub fn push(&mut self, mut line: LogLine) {
-        let sanitized = match sanitize_record(&line.content) {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(content) => Some(content),
-        };
-        if let Some(content) = sanitized {
-            line.content = content;
+        let sanitized = sanitize_record(&line.content);
+        match sanitized {
+            Cow::Borrowed(slice) => line.content.truncate(slice.len()),
+            Cow::Owned(content) => line.content = content,
         }
         if self.lines.len() >= self.capacity {
             self.lines.pop_front();
@@ -135,6 +133,20 @@ mod tests {
         assert!(!lines[0].content.contains('\r'));
         assert!(lines[0].content.starts_with("a  b"));
         assert!(lines[0].content.len() <= 16 * 1024);
+    }
+
+    #[test]
+    fn push_truncates_oversized_utf8_at_char_boundary() {
+        let mut buffer = LogBuffer::new();
+        let content = format!("a{}", "é".repeat(9_000));
+        assert!(content.len() > MAX_RECORD_BYTES);
+
+        buffer.push(LogLine::stdout(content.clone()));
+
+        let lines = buffer.last_n(1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].content.len(), MAX_RECORD_BYTES - 1);
+        assert_eq!(lines[0].content, &content[..MAX_RECORD_BYTES - 1]);
     }
 
     #[test]
