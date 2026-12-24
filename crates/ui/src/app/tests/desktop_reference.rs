@@ -80,6 +80,41 @@ async fn stale_dialog_receipt_after_quit_barrier_preserves_committed_bytes() {
 }
 
 #[test]
+fn connect_barrier_cancellation_clears_queued_starts_and_preserves_accounting() {
+    let target = ConnectionNodeRef::Manual {
+        node_id: uuid::Uuid::nil(),
+    };
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.pending_direct_target = Some(target.clone());
+    desktop.deferred_connect = Some(DeferredConnect::Plan(ConnectOrigin::Restart));
+    let mut regen = RegenScheduler::default();
+    assert!(regen.request());
+    assert!(
+        regen
+            .gate_connect(DeferredConnect::Plan(ConnectOrigin::User))
+            .is_none()
+    );
+    let mut after_flush = Some(DeferredConnect::Node(target.clone(), ConnectOrigin::User));
+    let seq = desktop.begin_settings_write();
+    let through = desktop.begin_workspace_barrier(PersistenceKind::Connect);
+
+    cancel_queued_connect_starts(&mut after_flush, &mut regen, &mut desktop);
+
+    assert!(after_flush.is_none());
+    assert!(desktop.deferred_connect.is_none());
+    assert_eq!(desktop.pending_direct_target.as_ref(), Some(&target));
+    assert_eq!(desktop.persistence_flush, Some(PersistenceKind::Connect));
+    assert!(!regen.completed());
+    assert!(regen.take_deferred_connect().is_none());
+    assert_eq!(
+        desktop.workspace_barrier_resolved(PersistenceKind::Connect, through, None),
+        FlushDecision::Wait
+    );
+    desktop.finish_settings_write(seq);
+    assert_eq!(desktop.resume_deferred_flush(), FlushDecision::Connect);
+}
+
+#[test]
 fn connect_barrier_resumes_without_restart_side_effects() {
     let mut desktop = Desktop::new(AppSettings::default());
     desktop.restart_required = true;

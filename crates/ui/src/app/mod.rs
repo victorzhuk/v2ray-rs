@@ -343,6 +343,7 @@ impl App {
     /// Stops the running session without touching the health failover, which
     /// relies on its exclusion and budget surviving into the reconnect.
     fn stop_session(&mut self, sender: &ComponentSender<Self>) {
+        self.cancel_queued_connect();
         let marker_present = self.tun_marker_present();
         let effect = self
             .desktop
@@ -362,8 +363,20 @@ impl App {
         }
     }
 
+    fn connect_blocked_by_setup(&self) -> bool {
+        setup_blocks_connect(self.show_wizard, self.settings_load_error.as_deref())
+    }
+
+    fn cancel_queued_connect(&mut self) {
+        cancel_queued_connect_starts(
+            &mut self.connect_after_flush,
+            &mut self.regen,
+            &mut self.desktop,
+        );
+    }
+
     fn connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
-        if self.quit_or_restart_flush_active() {
+        if self.quit_or_restart_flush_active() || self.connect_blocked_by_setup() {
             return;
         }
         if !self
@@ -386,7 +399,7 @@ impl App {
     }
 
     fn resume_connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
-        if self.quit_or_restart_flush_active() {
+        if self.quit_or_restart_flush_active() || self.connect_blocked_by_setup() {
             return;
         }
         if !self
@@ -617,7 +630,11 @@ impl App {
     }
 
     fn quit(&mut self, sender: &ComponentSender<Self>, signal: bool) {
-        match self.desktop.request_quit(signal) {
+        let request = self.desktop.request_quit(signal);
+        if !matches!(request, QuitRequest::Force) {
+            self.cancel_queued_connect();
+        }
+        match request {
             QuitRequest::Await => {}
             QuitRequest::Flush => self.begin_persistence_flush(sender, PersistenceKind::Quit),
             QuitRequest::Force => {
@@ -797,7 +814,7 @@ impl App {
                 routing,
             } => {
                 self.connect_flush_in_flight = false;
-                self.connect_after_flush = None;
+                self.cancel_queued_connect();
                 if let Some(error) = workspace {
                     self.show_toast(&format!(
                         "Failed to save workspace changes: {error}. Your edits were not saved"
@@ -818,17 +835,17 @@ impl App {
             }
             FlushDecision::FlushAgain => {
                 self.connect_flush_in_flight = false;
-                self.connect_after_flush = None;
+                self.cancel_queued_connect();
                 self.begin_persistence_flush(sender, PersistenceKind::Quit);
             }
             FlushDecision::Quit => {
                 self.connect_flush_in_flight = false;
-                self.connect_after_flush = None;
+                self.cancel_queued_connect();
                 self.finish_quit(sender);
             }
             FlushDecision::Restart => {
                 self.connect_flush_in_flight = false;
-                self.connect_after_flush = None;
+                self.cancel_queued_connect();
                 sender.input(AppMsg::Disconnect);
             }
         }
@@ -1859,6 +1876,7 @@ impl App {
                     if generation
                         .map_or(self.process_handle.is_none(), |id| self.desktop.accepts(id)) =>
                 {
+                    self.cancel_queued_connect();
                     if self.desktop.stop_requested() {
                         self.stop_session(&sender);
                     }
@@ -2240,6 +2258,7 @@ impl App {
                 self.connect(DeferredConnect::Node(node, origin), &sender);
             }
             AppMsg::Disconnect => {
+                self.cancel_queued_connect();
                 if self.desktop.stop_requested() {
                     self.stop_session(&sender);
                 }
@@ -2589,7 +2608,7 @@ impl App {
                     self.regenerate_config_disconnected(&sender);
                 }
                 if let Some(request) = self.regen.take_deferred_connect() {
-                    self.resume_connect(request, &sender);
+                    self.connect(request, &sender);
                 }
             }
             AppMsg::ApplyAndRestart => {

@@ -57,6 +57,25 @@ pub(super) fn regeneration_rules(store: &WorkspaceStore) -> Result<RoutingRuleSe
         .map_err(|err| format!("Failed to load routing rules: {err}"))
 }
 
+/// Drops every connect request queued behind a pending barrier, regeneration
+/// job, or deferred start. The barrier itself keeps its accounting so its
+/// resolution still clears the in-flight marker.
+pub(super) fn cancel_queued_connect_starts(
+    connect_after_flush: &mut Option<DeferredConnect>,
+    regen: &mut RegenScheduler,
+    desktop: &mut Desktop,
+) {
+    *connect_after_flush = None;
+    regen.cancel_deferred();
+    desktop.deferred_connect = None;
+}
+
+/// Tray and resumed connect requests stay blocked while onboarding or the
+/// broken-settings repair flow is active.
+pub(super) fn setup_blocks_connect(show_wizard: bool, settings_load_error: Option<&str>) -> bool {
+    show_wizard || settings_load_error.is_some()
+}
+
 impl RegenScheduler {
     /// Records a request. Returns true when the caller must start a new job.
     pub(super) fn request(&mut self) -> bool {
@@ -93,6 +112,12 @@ impl RegenScheduler {
         } else {
             self.deferred.take()
         }
+    }
+
+    /// Drops a held connect request after an explicit disconnect or quit so a
+    /// finished regeneration cannot replay it.
+    pub(super) fn cancel_deferred(&mut self) {
+        self.deferred = None;
     }
 }
 
@@ -131,5 +156,42 @@ mod tests {
             regen.take_deferred_connect(),
             Some(DeferredConnect::Plan(ConnectOrigin::User))
         ));
+    }
+
+    #[test]
+    fn cancelling_regen_deferral_drops_the_start_but_replays_a_later_one() {
+        let mut regen = RegenScheduler::default();
+        assert!(regen.request());
+        assert!(!regen.request());
+        assert!(
+            regen
+                .gate_connect(DeferredConnect::Plan(ConnectOrigin::User))
+                .is_none()
+        );
+        regen.cancel_deferred();
+        assert!(regen.completed(), "the coalesced regeneration still reruns");
+        assert!(regen.take_deferred_connect().is_none());
+
+        let target = DeferredConnect::Node(
+            v2ray_rs_core::models::ConnectionNodeRef::Manual {
+                node_id: uuid::Uuid::nil(),
+            },
+            ConnectOrigin::User,
+        );
+        assert!(regen.request());
+        assert!(regen.gate_connect(target).is_none());
+        assert!(!regen.completed());
+        assert!(matches!(
+            regen.take_deferred_connect(),
+            Some(DeferredConnect::Node(_, ConnectOrigin::User))
+        ));
+    }
+
+    #[test]
+    fn setup_blocks_connect_during_onboarding_and_settings_repair() {
+        assert!(setup_blocks_connect(true, None));
+        assert!(setup_blocks_connect(false, Some("corrupt settings")));
+        assert!(setup_blocks_connect(true, Some("corrupt settings")));
+        assert!(!setup_blocks_connect(false, None));
     }
 }
