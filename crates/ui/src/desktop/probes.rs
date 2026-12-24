@@ -222,7 +222,7 @@ mod tests {
                 true,
             )
         };
-        let mut subscription = Subscription::new_from_file("Test", "subscription.txt");
+        let mut subscription = Subscription::new_from_file("Test", "/subscription.txt");
         subscription.nodes = vec![node(1, 1001), node(2, 1002), node(3, 1003)];
         let targets = probe_targets(&subscription.nodes);
         subscription.nodes = vec![node(3, 1003), node(1, 2001), node(4, 1004)];

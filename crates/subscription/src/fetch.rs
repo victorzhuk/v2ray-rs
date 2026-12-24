@@ -345,10 +345,24 @@ async fn fetch_with_targets_policy(
 pub fn fetch_from_file(path: &str) -> Result<String, FetchError> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    if !std::path::Path::new(path).is_absolute() {
+        return Err(FetchError::FileError(std::io::Error::other(
+            "subscription file path must be absolute",
+        )));
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                FetchError::FileError(std::io::Error::other(
+                    "subscription source must not be a symbolic link",
+                ))
+            } else {
+                FetchError::FileError(e)
+            }
+        })?;
     if !file.metadata()?.is_file() {
         return Err(FetchError::FileError(std::io::Error::other(
             "subscription source must be a regular file",
@@ -497,6 +511,32 @@ mod tests {
         file.set_len(MAX_SUBSCRIPTION_SIZE + 1).unwrap();
         assert!(fetch_from_file(path.to_str().unwrap()).is_err());
         assert!(fetch_from_file("/dev/zero").is_err());
+    }
+
+    #[test]
+    fn local_import_refuses_relative_paths_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("subscription.txt");
+        let content = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443#A";
+        std::fs::write(&real, content).unwrap();
+
+        let relative = fetch_from_file("subscription.txt").unwrap_err().to_string();
+        assert!(
+            relative.contains("must be absolute"),
+            "relative path must be refused: {relative}"
+        );
+
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let symlinked = fetch_from_file(link.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            symlinked.contains("must not be a symbolic link"),
+            "symlink must be refused: {symlinked}"
+        );
+
+        assert_eq!(fetch_from_file(real.to_str().unwrap()).unwrap(), content);
     }
 
     #[test]

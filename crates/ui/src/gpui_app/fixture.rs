@@ -14,7 +14,7 @@ pub fn build_fixture_state() -> ShellState {
     let mut state = ShellState::new(AppSettings::default());
     let sub_id = Uuid::from_u128(1);
     let node_id = Uuid::from_u128(2);
-    let mut sub = Subscription::new_from_file("Fixture Source", "fixture-only.txt");
+    let mut sub = Subscription::new_from_file("Fixture Source", "/fixture-only.txt");
     sub.id = sub_id;
     sub.nodes.push(SubscriptionNode {
         id: node_id,

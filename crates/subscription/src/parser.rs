@@ -51,7 +51,7 @@ pub fn parse_uri(uri: &str) -> Result<ProxyNode, ParseError> {
         "vmess" => parse_vmess(uri),
         "ss" => parse_ss(uri),
         "trojan" => parse_trojan(uri),
-        other => Err(ParseError::UnsupportedScheme(other.to_owned())),
+        other => Err(ParseError::UnsupportedScheme(truncate_raw(other))),
     }
 }
 

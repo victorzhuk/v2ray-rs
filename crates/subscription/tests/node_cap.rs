@@ -199,3 +199,25 @@ async fn failures_over_record_cap_are_summarized() {
     assert_eq!(result.parse_failures.len(), 101);
     assert_eq!(result.parse_failures[100].uri, "<omitted>");
 }
+
+#[tokio::test]
+async fn long_line_is_recorded_cut() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let service = SubscriptionService::new();
+    let mut content =
+        String::from("vless://550e8400-e29b-41d4-a716-446655440000@a.example.com:443#A\n");
+    content.push_str(&format!("vless://{}", "a".repeat(200_000)));
+    content.push('\n');
+    let path = dir.path().join("long-line.txt");
+    std::fs::write(&path, content).unwrap();
+    let sub = Subscription::new_from_file("LongLine", path.to_string_lossy().into_owned());
+
+    let (sub, result) = service.refresh(sub).await.unwrap();
+
+    assert_eq!(sub.nodes.len(), 1);
+    assert_eq!(result.parse_failures.len(), 1);
+    assert!(result.parse_failures[0].uri.len() <= 203);
+    assert!(result.parse_failures[0].uri.chars().count() <= 203);
+    assert!(result.parse_failures[0].error.chars().count() <= 203);
+}

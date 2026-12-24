@@ -323,7 +323,7 @@ async fn update_subscription_impl(
     .map_err(|e| UpdateError::InvalidContent {
         failures: vec![ParseFailure {
             uri: "<subscription>".to_string(),
-            error: format!("parse task failed: {e}"),
+            error: truncate_raw(&format!("parse task failed: {e}")),
         }],
     })??;
 
@@ -331,7 +331,7 @@ async fn update_subscription_impl(
         .errors
         .into_iter()
         .map(|(uri, error)| ParseFailure {
-            uri,
+            uri: truncate_raw(&uri),
             error: truncate_raw(&error.to_string()),
         })
         .collect();
