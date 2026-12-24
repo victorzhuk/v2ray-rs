@@ -4585,3 +4585,26 @@ async fn stop_queued_before_an_empty_cleanup_tail_reports_stopped() {
     assert!(rx.control.try_recv().is_err(), "unexpected extra event");
     drop(cmd_tx);
 }
+
+#[tokio::test]
+async fn host_lookup_yields_to_a_queued_stop() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    cmd_tx.send(SessionCmd::Stop(StopReason::UserStop)).unwrap();
+    let lookup = tokio::spawn(std::future::pending::<HostTools>());
+    assert!(matches!(
+        resolve_host_tools(lookup, &mut cmd_rx).await,
+        HostLookup::Stopped
+    ));
+    drop(cmd_tx);
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_lookup_times_out() {
+    let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let lookup = tokio::spawn(std::future::pending::<HostTools>());
+    match resolve_host_tools(lookup, &mut cmd_rx).await {
+        HostLookup::Failed(text) => assert!(text.contains("timed out"), "{text}"),
+        HostLookup::Stopped => panic!("expected a timeout failure, got stopped"),
+        HostLookup::Ready(_) => panic!("expected a timeout failure, got ready host tools"),
+    }
+}

@@ -2,6 +2,36 @@ use super::builders::*;
 use super::cleanup::*;
 use super::*;
 
+const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) enum HostLookup {
+    Ready(HostTools),
+    Stopped,
+    Failed(String),
+}
+
+pub(super) async fn resolve_host_tools(
+    mut lookup: tokio::task::JoinHandle<HostTools>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCmd>,
+) -> HostLookup {
+    tokio::select! {
+        biased;
+        Some(SessionCmd::Stop(_)) = cmd_rx.recv() => HostLookup::Stopped,
+        joined = tokio::time::timeout(HOST_LOOKUP_TIMEOUT, &mut lookup) => match joined {
+            Ok(Ok(host)) => HostLookup::Ready(host),
+            Ok(Err(join)) => HostLookup::Failed(format!("Resolve host tools: {join}")),
+            Err(_) => {
+                // Aborting stops a task that has not started; one already inside
+                // the user database query finishes on the blocking pool ignored.
+                lookup.abort();
+                HostLookup::Failed(format!(
+                    "Resolve host tools: timed out after {HOST_LOOKUP_TIMEOUT:?}"
+                ))
+            }
+        }
+    }
+}
+
 pub fn spawn(request: SessionRequest, sender: EventSender) -> SessionHandle {
     spawn_with(request, sender, |mgr| mgr, crate::connected_subnets)
 }
@@ -146,15 +176,15 @@ pub(super) fn spawn_with(
                 .map(|u| u.uid.as_raw()),
             helper_path: crate::helper_path(),
             antidpi_path: crate::antidpi_path(),
-        })
-        .await;
-        let host = match host {
-            Ok(host) => host,
-            Err(join) => {
-                report(
-                    ProcessState::Error(format!("Resolve host tools: {join}")),
-                    None,
-                );
+        });
+        let host = match resolve_host_tools(host, &mut cmd_rx).await {
+            HostLookup::Ready(host) => host,
+            HostLookup::Stopped => {
+                report(ProcessState::Stopped, None);
+                return;
+            }
+            HostLookup::Failed(text) => {
+                report(ProcessState::Error(text), None);
                 return;
             }
         };
