@@ -7,22 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.23.0] - 2026-12-14
+## [0.23.0] - 2026-12-24
 
 ### Added
-- Ship the GPUI desktop frontend, bundle its runtime libraries, and set the Rust 1.100 build floor.
+- Ship the GPUI desktop frontend, bundle selected X11 and XKB libraries in the AppImage, and set the Rust 1.100 build floor.
 - Add or remove individual domains in Anti-DPI preferences. The filter matches names from either the inline list or the existing hostlist file.
+- Provide all six Preferences pages, an Effective DNS summary, redacted config preview, confirmed runtime-change discard, Real Delay and availability probes, and a first-run wizard in the GPUI frontend.
+- Support drag-and-drop and keyboard or button reordering in GPUI for routing runs, subscriptions, nodes, and manual nodes, plus All, Enabled, and Reachable node filters.
+- Add curated light and dark themes and custom JSON theme support in GPUI preferences.
+- Add the `Ctrl+,` shortcut to open Preferences in both GPUI and GTK, and keep the GTK4 and libadwaita frontend available as an optional source build (`--no-default-features --features gtk-ui,geodata-fetch`).
+
+### Changed
+- Update Debian and Arch Linux package dependencies for GPUI (`libxcb`, `libxkbcommon`, `libxkbcommon-x11`, `fontconfig`, `ttf-dejavu`, and D-Bus), and keep `libcap` for privileged helpers.
+- Stamp concrete SHA-256 digests into published `PKGBUILD` and `PKGBUILD-bin` release assets.
+- Reject legacy `h2` transport on Xray and skip it in availability probes, warn when omitting TLS fingerprints on v2ray, and sniff SOCKS and HTTP inbounds for protocol routing rules.
+- Match directive-like domain keywords literally, preserve negated (`!`) GeoSite categories in sing-box, and resolve excluded DNS domains first using domain-suffix matchers.
+- Apply direct DNS detours on v2ray, give Xray excluded domains a direct domain-suffix DNS scope under TUN, and select split-horizon DNS servers by index.
+- Inherit the global update interval for new URL subscriptions, cap imported subscription lines and failures, and accept hostlist files larger than the inline Anti-DPI domain limit.
+- Validate complete installer payloads and AppImage self-checks before writing to the install prefix, accept tagged `V2RAY_RS_VERSION` values and historical GTK releases (`<= 0.22.1`) without development metadata, and handle spaces and `%` safely in installed AppImage desktop entries.
 
 ### Fixed
 - Restore the GPUI window from the tray icon, application activation, and the tray menu after it was hidden.
 - Keep the window open when an earlier edit fails during quit or restart. Retry cleanup without reconnecting or starting a second shutdown.
 - Prevent a reopened Preferences dialog from overwriting an earlier save that was still in progress. A conflict restores the saved settings and prompts you to retry.
-- Request TCP keepalive after 30 idle seconds to help prevent dropped connections behind NATs and firewalls. Set the idle time in Network preferences or use zero to disable the override.
+- Request TCP keepalive after 30 idle seconds to help prevent dropped connections behind NATs and firewalls. Set the idle time in Network preferences; at 0, Xray and v2ray use their defaults and sing-box disables keepalive.
 - Restore the previous keepalive value after an invalid edit or failed save. Network preferences now display longer intervals set in the settings file.
 - Repair malformed inline domain lists in Preferences by confirming a replacement domain. The hostlist file and path stay unchanged.
+- Exit nonzero when the first GPUI window fails to open, and require `ttf-dejavu` in Arch Linux packages so GPUI starts without a missing-font panic.
+- Keep the GPUI subscription panel width fixed on resize, and preserve keyboard focus and log tailing in virtualized lists.
+- Retry GPUI window reopening once after a display loss, show the window when the tray host disappears while hidden, remask secrets and preview reveal on window recreation, and ignore activation requests during quit.
+- Verify the D-Bus bus owner and retain bounded activation tokens on single-instance handoff in GPUI and GTK.
+- Release the Tokio runtime before the instance lock on normal exit, and validate all paths before deleting files during `--reset-instance`.
+- Keep GPUI logs in one bounded 10,000-line buffer with accurate eviction counts, clear pending GTK log delivery on Clear Logs, cap file log records at 16 KiB, and deliver tray notifications under deadlines.
+- Check backend availability, geodata files, and kernel IPv6 support for TUN IPv6 addresses before connecting in GPUI and GTK, and defer connect while config regeneration, pending edits, or startup TUN recovery are running.
+- Keep Connect and quit gated while another live controller owns a TUN session, and stop recovery quit loops.
+- Verify the selected backend binary and wait for a durable subscription import before finishing onboarding, and decode `v2raytun://import/` links consistently in both frontends.
+- Stop the running session before Apply & Restart in GPUI, serialize Discard with restart and quit, restore only runtime settings on confirmed Discard, and preserve failed edits instead of overwriting unreadable files.
+- Validate Real Delay URLs and minimum 500 ms timeouts in GPUI, ignore stale probe samples from edited nodes, scope routing run moves to the matched run, and block subscription reordering while a filter is active.
+- Validate the DNS enable switch before applying it, keep the DNS server editor open on a rejected save, reject stale DNS server saves as conflicts, reject DNS server port 0, and refuse duplicate routing rule IDs.
+- Validate runtime inputs before generating config previews, reject stale preview reads, reset preview reveal state on path changes, and select one candidate consistently.
+- Publish routing edits, subscription refreshes, geodata updates, and latency samples only after durable writes commit, roll back failed saves, preserve health-failover budgets across replacements, and enable geodata auto-update based on backend availability.
+- Give Stop priority over crash recovery, bound stop and probe cleanup waits, cap failed relaunches per recovery episode, continue host-wide failover across candidates, and confirm child exit before reporting stopped.
+- Remove session-owned Anti-DPI rules on every engine exit, handle `SIGQUIT` in standalone shutdown, validate hostlist files before installing rules, and ignore unknown inbound packets.
+- Bind TUN device adoption and `xray-up` teardown to verified kernel reservations and interface indices, refuse cleanup under a live foreign controller, require protected paths for privileged helpers and Run with bypass, and validate proxy ports and TUN settings before saving.
+- Validate GeoIP and GeoSite downloads and publish each pair together, reject path aliases and colliding directory overrides, preserve legacy references when subscriptions fail to load, and validate node addresses, UUIDs, ports, ALPN, fingerprints, and TLS settings before generating configs.
 
 ### Security
 - Update `serde_json` to 1.0.157 for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659).
+- Redact secrets, headers, URL credentials, server array URLs, node debug output, and raw DNS or test URL inputs in config previews, error messages, and info logs.
+- Restrict newly created, existing, and rotated log files and relocated configuration files to owner-only (`0600`) permissions, and refuse hardlinked instance locks and symlinked PID files.
+- Reject non-public addresses and `+local://` resolvers in imported DNS profiles, require absolute paths for file subscriptions, escape retained diagnostics, and require protected root-owned paths when resolving privileged helpers.
+- Validate TUN addresses and bypass UIDs before netlink changes, require kernel reservations before adopting TUN devices, and refuse cleanup when another live controller owns the TUN journal.
 
 ## [0.22.1] - 2026-11-24
 

@@ -6,7 +6,7 @@
 
 **A modern Linux desktop GUI for v2ray/xray/sing-box proxy management**
 
-[![Rust](https://img.shields.io/badge/rust-1.93.1-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.100-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/victorzhuk/v2ray-rs/ci.yml)](https://github.com/victorzhuk/v2ray-rs/actions)
 
@@ -16,23 +16,21 @@
 
 ## Features
 
-- **Multi-backend**: v2ray, xray, sing-box — auto-detected from system PATH
-- **Subscriptions**: Fetch and parse from URLs or local files (VLESS, VMess, Shadowsocks, Trojan)
-- **Routing rules**: GeoIP, GeoSite, domain patterns, IP CIDR with proxy/direct/block actions
-- **Process management**: Async lifecycle with crash recovery, graceful shutdown, log capture
-- **GPUI desktop UI**: Linux desktop interface with system tray integration
-- **XDG compliant**: Full XDG Base Directory layout with runtime profiles and per-directory overrides
-- **Real Delay testing**: End-to-end latency probes through each proxy node. Supports sing-box with Clash API and xray/v2ray with ObservatoryService.
-- **TUN mode**: System-wide transparent proxying for sing-box and xray via a virtual interface — no per-app setup. One-time `setcap` privilege grant, with automatic route recovery after an unclean shutdown.
+- **Multi-backend**: `v2ray`, `xray`, and `sing-box` - auto-detected from `PATH`, `/usr/bin`, and `/usr/local/bin`
+- **Subscriptions**: Fetch and parse from URLs or local files (VLESS, VMess, Shadowsocks, Trojan, sing-box profiles)
+- **Routing rules**: GeoIP, GeoSite, domain patterns, and IP CIDR with proxy, direct, and block actions
+- **Process supervision**: Async session lifecycle, health tracking with failover, crash recovery, bounded log capture, and fail-closed TUN/Anti-DPI cleanup
+- **GPUI desktop UI**: Native Linux desktop interface (X11 and Wayland) with system tray integration
+- **XDG compliant**: Full XDG Base Directory layout with isolated runtime profiles and per-directory overrides
+- **Real Delay testing**: End-to-end latency probes through each proxy node. Supports `sing-box` via Clash API and `xray`/`v2ray` via ObservatoryService
+- **TUN mode**: System-wide transparent proxying for `sing-box` and `xray` via a virtual interface - one-time privilege grant and automatic route recovery after an unclean shutdown
+- **Anti-DPI**: Optional NFQUEUE-based DPI circumvention via the external `v2ray-rs-antidpi` helper
 
 ---
 
 ## Installation
 
-Prebuilt tarballs ship GPUI and require **glibc 2.41 or newer**. The host
-provides `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`,
-fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack.
-Use a native Wayland session or X11, including XWayland.
+Prebuilt release tarballs ship the GPUI client, require **glibc 2.41 or newer**, and link neither GTK4 nor libadwaita. The host provides `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack. Use a native Wayland session or X11, including XWayland.
 
 ### Install script
 
@@ -44,36 +42,39 @@ Installs under `$HOME/.local` by default:
 
 | Path | Contents |
 | --- | --- |
-| `bin/` | `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-run` |
+| `bin/` | `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-run` (`v2ray-rs-run` is skipped on non-root installs) |
 | `share/applications/` | desktop entry |
 | `share/icons/hicolor/` | app and symbolic icons |
-| `share/locale/` | `en_US`, `ru_RU` translations |
+| `share/locale/` | `en_US` and `ru_RU` compiled message catalogs |
+| `share/licenses/v2ray-rs/LICENSE` | Apache-2.0 license text |
+| `env`, `env.fish` | shell snippets adding `bin/` to `PATH` |
 
-The script verifies the download against a checksum baked in when the installer
-was published, falling back to the `.sha256` beside the tarball when you pin a
-different version or override the URL. If neither digest is available, or the
-download does not match it, the installer exits without unpacking anything and
-leaves an existing installation untouched. It checks for the GPUI `libxcb`
-and `libxkbcommon` libraries before unpacking. Pins to `0.22.1` or older
-use the GTK dependency check instead. The script adds `bin/` to `PATH` only
-when missing. It appends to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without
-creating a `~/.bash_profile` that would shadow `~/.profile`.
+Behavior and requirements:
 
-It never runs `sudo`. A home-directory install cannot support TUN mode, because
-the privileged helpers have to be owned by root; the script says so and points
-at the system-wide install or a distribution package (see [TUN mode](#tun-mode)).
+- **Digest verification**: verifies the downloaded archive against the SHA-256 digest baked into the generated installer, falling back to the `.sha256` beside the tarball when pinning a different version or overriding `V2RAY_RS_DOWNLOAD_URL`. If the digest is missing, malformed, or mismatched, the installer exits before unpacking and leaves any existing installation untouched.
+- **Pre-write payload validation**: normalizes explicit versions (accepting an optional leading `v` in `V2RAY_RS_VERSION`), validates every required binary (including `v2ray-rs-antidpi` for releases newer than `0.21.0`), desktop entry, icon, message catalog, and `LICENSE` file, and rejects symlinks, empty files, or unreadable files before writing to the prefix.
+- **Payload-specific runtime checks**: checks `libxcb.so.1`, `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0` for GPUI releases newer than `0.22.1` without requiring development packages. Explicit pins at or below `0.22.1` run the historical GTK4 (`>= 4.18`) / libadwaita (`>= 1.7`) runtime check instead.
+- **PATH handling**: adds `bin/` to `PATH` only when missing, appending to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without creating a `~/.bash_profile` that would shadow `~/.profile`.
+- **Privileges**: never runs `sudo`. Non-root installs skip `v2ray-rs-run` because setuid requires root ownership, so *Run Command with Bypass* (xray TUN) needs the Arch package or a root install. TUN and Anti-DPI require **Grant TUN Privileges** (or a distribution package).
+- **Uninstall**: `--uninstall` removes installed binaries (including `v2ray-rs-run` if installed) and desktop assets, and leaves any root-owned `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` or `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` (created by a privilege grant) and backend binary capabilities untouched, printing manual cleanup instructions.
 
 ```bash
 V2RAY_RS_INSTALL_DIR=/usr/local sh install.sh   # different prefix
-V2RAY_RS_VERSION=0.22.1 sh install.sh           # pin the last GTK release
+V2RAY_RS_VERSION=0.22.1 sh install.sh           # pin a historical GTK release (with or without leading v)
 V2RAY_RS_NO_MODIFY_PATH=1 sh install.sh         # leave shell rc files alone
-sh install.sh --uninstall                       # remove it again
+sh install.sh -v                                # verbose output
+sh install.sh -q                                # quiet output
+sh install.sh --no-modify-path                  # leave shell rc files alone
+sh install.sh --uninstall                       # remove installed files
 ```
+
+Supported environment variables: `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_VERSION`, `V2RAY_RS_NO_MODIFY_PATH`, and `V2RAY_RS_DOWNLOAD_URL`.
 
 ### AppImage
 
-Bundles the `libxkbcommon` libraries and gettext catalogs.
-The host still provides `libxcb.so.1`, fontconfig, D-Bus, and Vulkan or EGL.
+The AppImage bundles `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libxcb-xkb.so.1`, `libXau.so.6`, `libXdmcp.so.6`, gettext catalogs, `v2ray-rs-netctl`, and `v2ray-rs-antidpi`. It does **not** bundle `v2ray-rs-run`.
+
+The host still provides `libxcb.so.1`, fontconfig, D-Bus, and a Vulkan loader or EGL stack, plus an X11 or Wayland session and an installed proxy backend (`v2ray`, `xray`, or `sing-box`). The image uses FUSE to mount; on systems without FUSE (including Ubuntu 24.04+ unless `libfuse2` is installed), pass `--appimage-extract-and-run` or set `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 ```bash
 curl -fsSLO https://github.com/victorzhuk/v2ray-rs/releases/latest/download/v2ray-rs-x86_64.AppImage
@@ -81,59 +82,71 @@ chmod +x v2ray-rs-x86_64.AppImage
 ./v2ray-rs-x86_64.AppImage
 ```
 
-Or let the installer do it:
+Or let the AppImage installer place it in a user prefix:
 
 ```bash
 curl -fsSL https://github.com/victorzhuk/v2ray-rs/releases/latest/download/install-appimage.sh | sh
 ```
 
 ```bash
-sh install-appimage.sh --version v0.22.1   # pin the last GTK release
-sh install-appimage.sh --uninstall         # remove it again
+sh install-appimage.sh --version v0.22.1   # pin a version (with or without leading v)
+sh install-appimage.sh --uninstall         # remove installed files
 sh install-appimage.sh -v                  # verbose
 sh install-appimage.sh -q                  # quiet
 sh install-appimage.sh --no-modify-path    # leave shell rc files alone
 ```
 
-It installs under `$HOME/.local` by default, same as the tarball installer:
+Installs under `$HOME/.local` by default:
 
 | Path | Contents |
 | --- | --- |
 | `bin/v2ray-rs.AppImage` | the image itself, suffix kept so its runtime detects itself |
-| `share/applications/` | desktop entry, `Exec=` rewritten to the installed path |
+| `share/applications/` | desktop entry, `Exec=` rewritten to the installed path as one argument |
 | `share/icons/hicolor/` | app and symbolic icons |
+| `share/licenses/v2ray-rs/LICENSE` | Apache-2.0 license text (when bundled) |
 | `env`, `env.fish` | shell snippets adding `bin/` to `PATH` |
 
-The installer warns if `ldconfig` cannot find `libxcb.so.1`. The AppImage
-needs an X11 or Wayland session and a host proxy backend. It uses FUSE to
-mount. Set `APPIMAGE_EXTRACT_AND_RUN=1` to extract and run without FUSE.
+Behavior and requirements:
 
-The script never runs `sudo`, and it does not create the `v2ray-rs` group or the
-`v2ray-rs-bypass` user, so TUN mode still needs **Grant TUN privileges** in the
-TUN preferences plus membership of the `v2ray-rs` group. An AppImage is mounted
-`nosuid`, so the route helper cannot hold `cap_net_admin` where it sits — the
-grant installs it to `/usr/local/lib/v2ray-rs/` during the same `pkexec` prompt
-and grants it there. Re-run the grant after updating the AppImage; the app
-prompts when it notices a stale helper.
+- **Self-check before prefix writes**: verifies the SHA-256 digest of the AppImage, extracts the desktop entry and icons via `--appimage-extract`, validates the payload, and runs a self-check (`--help`, falling back to `APPIMAGE_EXTRACT_AND_RUN=1`) before modifying the install prefix. A failed check cleans up only the staging download and leaves any existing installation untouched.
+- **Runtime library warning**: `install-appimage.sh` warns if `ldconfig` is available and cannot find `libxcb.so.1`.
+- **Safe desktop `Exec=` encoding**: rewrites `Exec=v2ray-rs` to the absolute installed path as a single argument encoded via `/bin/sh -c 'exec "$@"' sh <quoted>`, preserving prefixes containing spaces, shell metacharacters, or `%` without `sed` interpolation.
+- **Catalogs**: `$PREFIX/share/locale` is intentionally left empty because the AppImage bundles its own gettext catalogs.
+- **TUN and Anti-DPI privileges**: `install-appimage.sh` never runs `sudo` and does not create the `v2ray-rs` group or `v2ray-rs-bypass` user. An AppImage is mounted `nosuid`, so running **Grant TUN Privileges** in **Preferences -> TUN** relocates both `v2ray-rs-netctl` and `v2ray-rs-antidpi` to `/usr/local/lib/v2ray-rs/` during the same `pkexec` prompt and grants capabilities there. Re-run the grant after updating the AppImage; the app prompts when it detects a stale helper.
+- **Run Command with Bypass**: unavailable from an AppImage because `v2ray-rs-run` and the `v2ray-rs-bypass` system user are not bundled.
+- **Uninstall**: `--uninstall` removes `bin/v2ray-rs.AppImage` and desktop/icon entries, and leaves any relocated `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` and `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` untouched with manual cleanup instructions.
 
-*Run with bypass* is unavailable from an AppImage: it needs the
-`v2ray-rs-bypass` system user and the setuid wrapper, neither of which the
-AppImage carries.
+Supported environment variables: `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_VERSION`, `V2RAY_RS_NO_MODIFY_PATH`, and `V2RAY_RS_DOWNLOAD_URL`.
 
 ### Arch Linux (AUR)
 
 ```bash
 yay -S v2ray-rs-bin   # prebuilt from the release tarball
-yay -S v2ray-rs       # compiled from source
+yay -S v2ray-rs       # compiled from source (requires Rust >= 1.100 and protobuf)
 ```
 
-Either package installs the privileged helpers and sets their capabilities
-through the install hook, so TUN mode works after a single re-login.
+Both packages declare runtime dependencies on `libxcb`, `libxkbcommon`, `libxkbcommon-x11`, `fontconfig`, `ttf-dejavu`, `dbus`, and `libcap` (with `polkit` as an optional dependency) and share `pkg/archlinux/v2ray-rs.install`. During installation, the hook:
+
+1. Creates the `v2ray-rs` group and the `v2ray-rs-bypass` system user.
+2. Enforces `root:v2ray-rs` ownership and mode `0750` on `/usr/bin/v2ray-rs-netctl` and `/usr/bin/v2ray-rs-antidpi`, and mode `4750` (setuid) on `/usr/bin/v2ray-rs-run`.
+3. Grants `cap_net_admin+ep` to `v2ray-rs-netctl` and `cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`.
+4. Fails closed if any step fails, revoking partial capabilities or setuid bits and resetting helper modes to `0750`.
+
+**Required post-install step**: add your account to the `v2ray-rs` group and log out and back in (or reboot) so TUN mode, Anti-DPI, and *Run Command with Bypass* can execute the group-restricted helpers:
+
+```bash
+sudo usermod -aG v2ray-rs "$USER"
+```
+
+Removing either package revokes helper capabilities and resets modes to `0750` while keeping the `v2ray-rs` group and `v2ray-rs-bypass` user intact.
 
 ### From Source
 
-The default GPUI build needs `protoc`, `pkgconf`, and development files for
-XCB, xkbcommon, xkbcommon-x11, and fontconfig.
+Build requirements match the workspace compiler floor in `Cargo.toml` and `rust-toolchain.toml`:
+
+- **Rust `1.100` or newer**: `[workspace.package] rust-version = "1.100"` in `Cargo.toml`; `rust-toolchain.toml` pins `1.100.1` with `clippy` and `rustfmt` (matching CI and Arch packaging).
+- **Protocol Buffers compiler**: `protoc` (`protobuf-compiler` on Debian/Ubuntu, `protobuf` on Arch Linux).
+- **GPUI build libraries**: `pkgconf` and development headers for `xcb`, `xkbcommon`, `xkbcommon-x11`, and `fontconfig`.
 
 ```bash
 # Dependencies (Debian/Ubuntu)
@@ -143,53 +156,66 @@ sudo apt install build-essential pkgconf libxcb1-dev libxkbcommon-dev \
 # Dependencies (Arch)
 sudo pacman -S base-devel pkgconf libxcb libxkbcommon libxkbcommon-x11 fontconfig protobuf
 
-# Build
+# Build and run
 git clone https://github.com/victorzhuk/v2ray-rs.git
 cd v2ray-rs
 cargo build --release
+cargo run -p v2ray-rs-ui
 ```
 
-GTK4/Relm4 remains an optional source build. With the GTK4 and libadwaita
-development files installed, build it with
-`cargo build --release --no-default-features --features gtk-ui,geodata-fetch`.
+`cargo build --release` builds the GPUI binary at `target/release/v2ray-rs-ui` (release staging and packaging install it as `v2ray-rs`).
 
-`make dist` builds the GPUI tarball and rejects a UI binary that links GTK
-or libadwaita. It also needs the `x86_64-unknown-linux-musl` target for the helpers.
+GTK4/Relm4 remains an optional source build. With the GTK4 and libadwaita development files installed, build it with:
 
-You also need at least one proxy backend installed: `v2ray`, `xray`, or `sing-box`.
+```bash
+cargo build --release --no-default-features --features gtk-ui,geodata-fetch
+```
+
+`make dist` builds the release GPUI tarball and rejects any UI binary that links GTK or libadwaita. Building the full tarball with `make dist` additionally requires `gettext` (`msgfmt` and `msgunfmt`) and the `x86_64-unknown-linux-musl` Rust target (`rustup target add x86_64-unknown-linux-musl`) to build the static helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi`).
+
+You also need at least one external proxy backend installed: `v2ray`, `xray`, or `sing-box`.
 
 ---
 
 ## Usage
 
-1. Launch the app (or `cargo run -p v2ray-rs-ui` from source)
-2. The onboarding wizard detects installed backends and guides initial setup
-3. Add a subscription URL or local subscription file — nodes are fetched and parsed automatically
-4. Enable desired nodes, configure routing rules, click **Connect**
+1. Launch the app (or `cargo run -p v2ray-rs-ui` from source).
+2. The onboarding wizard detects installed backends and guides initial setup.
+3. Add a subscription URL or local subscription file - nodes are fetched and parsed automatically.
+4. Enable desired nodes, configure routing rules, and click **Connect**.
 
 ### Real Delay
 
 Real Delay measures the full proxy path by sending the configured test URL through each tested node. It is distinct from TCP ping and can be used for manual sorting or the Lowest Latency strategy.
 
 Supported backends:
-- sing-box with Clash API
-- xray with ObservatoryService
-- v2fly/v2ray-core with ObservatoryService
+
+- `sing-box` with Clash API
+- `xray` with ObservatoryService
+- `v2ray` (`v2fly/v2ray-core`) with ObservatoryService
 
 Privacy details: [`docs/real-delay-privacy.md`](docs/real-delay-privacy.md).
 
 ### TUN mode
 
-TUN mode creates a virtual network interface that becomes the system default route, transparently proxying **all** traffic with no per-app configuration. It is available for **sing-box** (self-routes via `auto_route`) and **xray** (a minimal `v2ray-rs-netctl` helper programs the address and split routes); v2ray-core has no native TUN inbound and is excluded.
+TUN mode creates a virtual network interface that becomes the system default route, transparently proxying **all** traffic with no per-app configuration. It is available for **sing-box** (self-routes via `auto_route`) and **xray** (uses the external `v2ray-rs-netctl` helper to program the interface address and split routes); `v2ray` has no native TUN inbound and does not support TUN mode.
 
-TUN requires `CAP_NET_ADMIN` on the backend binary. The TUN preferences page offers a one-time **Grant TUN privileges** action (`setcap` via `pkexec`) and re-checks capabilities before each start. The Arch package installs `v2ray-rs-netctl` and grants it `cap_net_admin` via its install hook; from source, build the workspace so the helper sits alongside the UI binary.
+TUN requires `CAP_NET_ADMIN` on the backend binary (`sing-box` or `xray`) and on `v2ray-rs-netctl`. The **Preferences -> TUN -> TUN Mode & Privileges -> Grant TUN Privileges** action runs `setcap` via `pkexec` (applying `cap_net_admin,cap_net_bind_service,cap_net_raw+ep` to the selected backend binary, `cap_net_admin+ep` to `v2ray-rs-netctl`, `cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`, and mode `4750` to `v2ray-rs-run` where present) and re-checks capabilities before each start.
+
+- **Arch Linux**: `v2ray-rs.install` installs `v2ray-rs-netctl` (`cap_net_admin+ep`), `v2ray-rs-antidpi` (`cap_net_admin,cap_net_raw+ep`), and setuid `v2ray-rs-run` (`4750`), all owned by `root:v2ray-rs`. Join the `v2ray-rs` group (`sudo usermod -aG v2ray-rs "$USER"`) and log out and back in; the install hook grants capabilities to the helpers, while **Grant TUN Privileges** in **Preferences -> TUN** grants `CAP_NET_ADMIN` to the selected proxy backend binary if it lacks it.
+- **AppImage**: **Grant TUN Privileges** relocates both `v2ray-rs-netctl` and `v2ray-rs-antidpi` to `/usr/local/lib/v2ray-rs/` and grants capabilities there alongside backend binary capabilities.
+- **From source**: build the workspace so `v2ray-rs-netctl` and `v2ray-rs-antidpi` sit alongside `v2ray-rs-ui` (or `v2ray-rs`), then run **Grant TUN Privileges** or configure root ownership, group membership, and capabilities on the helpers and backend binary.
+- **xray bypass**: **Preferences -> TUN -> Run Command with Bypass** launches a command under the `v2ray-rs-bypass` UID via `v2ray-rs-run` so it exits xray TUN by UID. It is hidden when the `v2ray-rs-bypass` user is absent and is unavailable in AppImages and non-root user installs.
 
 ### Anti-DPI
 
-Enable it in **Preferences → Anti-DPI**. Add individual domains, choose a
-hostlist file, or use both. A match in either list includes the domain and
-its subdomains. See [Anti-DPI setup](docs/antidpi-registry.md#configure-anti-dpi-in-preferences)
-for filtering, command-line visibility and helper privileges.
+`v2ray-rs-antidpi` runs as an external helper binary (not a Cargo dependency of the UI) using Linux NFQUEUE. Open **Preferences -> Anti-DPI** (`Ctrl+,`):
+
+1. Grant helper capabilities with **Grant Privileges** (also covered by **Grant TUN Privileges** on the **TUN** page) and ensure your user is in the `v2ray-rs` group.
+2. Enable **Enable Anti-DPI** and set the **NFQUEUE Number** (default `200`).
+3. Add individual domains, choose a hostlist file (one domain per line), or use both. A match in either list includes the domain and its subdomains.
+
+See [Anti-DPI setup](docs/antidpi-registry.md#configure-anti-dpi-in-preferences) for strategies, command-line visibility, and helper privileges.
 
 ### Configuration
 
@@ -199,6 +225,10 @@ Settings are stored in `~/.config/v2ray-rs/settings.toml`:
 version = 1
 socks_port = 1080
 http_port = 1081
+listen_address = "127.0.0.1"
+idle_timeout_secs = 600
+ws_heartbeat_secs = 0
+tcp_keepalive_secs = 30
 auto_resolve_strategy = "last-successful"
 auto_update_subscriptions = true
 subscription_update_interval_secs = 86400
@@ -210,23 +240,73 @@ notifications_enabled = true
 onboarding_complete = true
 
 [backend]
-backend_type = "xray"
-binary_path = "/usr/bin/xray"
+backend_type = "xray" # "v2ray", "xray", or "singbox"
+# binary_path = "/usr/bin/xray"
+# config_output_dir = "/tmp/v2ray-rs"
+
+[logging]
+backend_level = "warning" # "error", "warning", "info", or "debug"
+connection_log = false
 
 [dns]
+enabled = true
+strategy = "prefer_ipv4" # "prefer_ipv4", "prefer_ipv6", "ipv4_only", or "ipv6_only"
+
+[[dns.servers]]
+tag = "remote"
+protocol = "doh" # "udp", "tcp", "doh", "dot", "doq", or "h3"
+address = "1.1.1.1"
+detour = "proxy"
+
+[[dns.servers]]
+tag = "domestic"
+protocol = "udp"
+address = "223.5.5.5"
+detour = "direct"
+
+[tun]
 enabled = false
+interface_name = "tun0"
+mtu = 1500
+address_v4 = "172.19.0.1/30"
+stack = "system" # "system", "gvisor", or "mixed"
+strict_route = true
+dns_hijack = "hijack" # "hijack", "native", or "disabled"
+exclude_routes = []
+exclude_processes = []
+exclude_domains = []
 ```
+
+Notes on settings:
+
+- `auto_resolve_strategy` accepts `"list-order"`, `"lowest-latency"`, `"random"`, or `"last-successful"`.
+- Omit `backend.binary_path` and `backend.config_output_dir` to use automatic discovery and the default runtime directory.
+- Additional sections (`[real_delay]`, `[health_check]`, `[antidpi]`, `[appearance]`, `[dns.fakeip]`, `[[dns.rules]]`, and `[[dns.hosts]]`) can be configured in **Preferences** (`Ctrl+,`) or edited in `settings.toml`.
+
+#### Data layout
+
+All directories follow the XDG Base Directory Specification and can be overridden individually:
+
+- `<config-dir>/settings.toml` - application settings
+- `<data-dir>/subscriptions.json` - subscription metadata and node index
+- `<data-dir>/subscriptions/` - persisted JSON config-bundle subscription files (`<uuid>.json`, directory `0700`, files `0600`)
+- `<data-dir>/routing_rules.json` - routing rules
+- `<data-dir>/custom_nodes.json` - manually added nodes
+- `<data-dir>/presets/` - saved presets
+- `<cache-dir>/geodata/` and `<cache-dir>/geodata-index/` - GeoIP, GeoSite, and sing-box rule-set caches
+- `<runtime-dir>/backend.pid`, `<runtime-dir>/generated/`, and `<runtime-dir>/v2ray-rs.lock` - live process state, generated backend configs, and single-instance lock
+- `<state-dir>/latency_snapshot.json`, `<state-dir>/logs/`, `<state-dir>/instance.json`, and `<state-dir>/tun_session.v1.json` - persisted state, rotating logs, instance stamp, and TUN recovery journal
 
 ### Runtime Profiles
 
 The app supports isolated storage profiles so development, test, and production builds never share data:
 
 | Profile | Qualifier | App ID | Default |
-|---------|-----------|--------|---------|
+| --- | --- | --- | --- |
 | `production` | `v2ray-rs` | `com.github.v2ray-rs` | Release builds |
 | `development` | `v2ray-rs-dev` | `com.github.v2ray-rs.dev` | Debug builds |
-| `test` | `v2ray-rs-test` | `com.github.v2ray-rs.test` | — |
-| `custom:<name>` | `v2ray-rs-<name>` | `com.github.v2ray-rs.<name>` | — |
+| `test` | `v2ray-rs-test` | `com.github.v2ray-rs.test` | - |
+| `custom:<name>` | `v2ray-rs-<name>` | `com.github.v2ray-rs.<name>` | - |
 
 Resolution order: `--profile` flag > `V2RAY_RS_PROFILE` env > `V2RAY_RS_DEV` env (deprecated) > compile-time default.
 
@@ -236,7 +316,7 @@ Per-directory overrides:
 v2ray-rs --data-dir /tmp/scratch/data --cache-dir /tmp/scratch/cache
 ```
 
-CLI flags and matching env vars: `--config-dir` (`V2RAY_RS_CONFIG_DIR`), `--data-dir`, `--cache-dir`, `--runtime-dir`, `--state-dir`.
+CLI flags and matching env vars: `--config-dir` (`V2RAY_RS_CONFIG_DIR`), `--data-dir` (`V2RAY_RS_DATA_DIR`), `--cache-dir` (`V2RAY_RS_CACHE_DIR`), `--runtime-dir` (`V2RAY_RS_RUNTIME_DIR`), `--state-dir` (`V2RAY_RS_STATE_DIR`).
 
 To wipe a non-production profile and start fresh:
 
@@ -255,19 +335,29 @@ v2ray-rs --profile production --reset-instance --i-understand
 ## Building & Testing
 
 ```bash
-cargo check --workspace --all-targets       # type-check
-cargo build --release         # release build
-cargo test --workspace --all-targets        # all tests
+cargo check --workspace --all-targets                           # type-check
+cargo build --release                                           # build target/release/v2ray-rs-ui
+cargo test --workspace --all-targets -- --test-threads=4        # bounded workspace tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo fmt --all               # format
+cargo fmt --all -- --check                                      # verify formatting
 ```
 
-Or via Makefile: `make build`, `make test`, `make lint`, `make fmt`.
+Makefile targets: `make build`, `make check-all`, `make test`, `make test-<crate>`, `make test-installers`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
+
+## Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - workspace crates, runtime boundaries, and data layout
+- [`docs/antidpi-registry.md`](docs/antidpi-registry.md) - Anti-DPI strategies and setup
+- [`docs/RELEASE.md`](docs/RELEASE.md) - release packaging, qualification, and AUR workflow
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) - contributor setup, conventions, and verification gates
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
 
 ---
 
 <div align="center">
-
 
 [v2ray](https://github.com/v2fly/v2ray-core) / [xray](https://github.com/XTLS/Xray-core) / [sing-box](https://github.com/SagerNet/sing-box) / [GPUI Kit](https://github.com/longbridge/gpui-kit) / [Relm4](https://github.com/Relm4/Relm4) / [v2fly GeoIP/GeoSite](https://github.com/v2fly/geoip)
 

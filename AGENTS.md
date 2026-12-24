@@ -4,10 +4,10 @@ This file provides guidance to coding agents working in this repository.
 
 ## What This Is
 
-A Linux desktop GUI wrapper for v2ray/xray/sing-box CLI proxy tools. The app manages subscriptions, generates config files, handles process lifecycle, and provides geo-routing rules — all without implementing any protocol logic. The protocol work is delegated entirely to the system-installed CLI binaries.
+A Linux desktop GUI wrapper for v2ray/xray/sing-box CLI proxy tools. The app manages subscriptions, generates config files, handles process lifecycle, geo-routing, DNS, TUN mode, and anti-DPI desync orchestration — all without implementing proxy protocol logic. The protocol work is delegated entirely to the system-installed CLI binaries.
 
 UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend.
-Nine crates: core, subscription, process, netctl, tray, ui, run, tun-session, antidpi.
+Crates: core, subscription, process, netctl, tray, ui, run, tun-session, antidpi.
 
 ## Commands
 
@@ -23,148 +23,193 @@ cargo test -p v2ray-rs-core -- test_name # run a single test by name
 
 ## Architecture
 
-Rust workspace with nine crates:
+Rust workspace crates:
 
 ### `crates/core` (`v2ray-rs-core`)
 
-Domain models and infrastructure:
+Workspace dep: `v2ray-rs-tun-session`. `build.rs` compiles `proto/v2ray_geoip.proto` and `proto/v2ray_geosite.proto` via `prost-build` (requires `protoc`). Features: `default = ["geodata-fetch"]` (`dep:reqwest`), `test-utils = []`.
 
-- **`models/`** — All domain types, organized by concern:
+Production modules (`src/lib.rs`):
+
+- **`models/`** (production) — Domain types organized by concern:
+  - `antidpi.rs` — `AntiDpiConfig` (enabled, queue, strategies, hostlist_path, domains) with wire compat, bounds (`MAX_ANTIDPI_STRATEGIES = 16`, `MAX_ANTIDPI_STRATEGY_LEN = 512`), and standalone domain validation.
+  - `dns.rs` — `DnsConfig` (enabled, strategy, servers, rules, fakeip, disable_cache, client_subnet, hosts, use_custom_rules). `DnsServerConfig` (tag, protocol, address, port, detour). `DnsProtocol` enum (UDP/TCP/DoH/DoT/DoQ/H3) with `server_address()` and `default_port()`. `DnsStrategy` (PreferIpv4/PreferIpv6/Ipv4Only/Ipv6Only). `DnsRule`, `DnsRuleMatch`, `FakeIpConfig`, `HostOverride`. `builtin_dns_presets()`. `DnsConfigWire` for backward-compat migration.
+  - `imported_profile.rs` — `ImportedProfile` (imported routing rules + optional DNS config) and `resolve_effective_config()` for per-subscription profile overrides.
+  - `inline_domains.rs` — Standalone inline domain-list normalization and validation shared by `core`, `antidpi`, and `main`.
+  - `manual_node.rs` — `ManualNode` user-defined proxy node model.
+  - `presets.rs` — `Preset` struct and `builtin_presets()` (RU Bypass, CN Direct, Proxy Popular, Block Ads).
   - `proxy.rs` — `ProxyNode` enum (Vless/Vmess/Shadowsocks/Trojan) with per-protocol config structs and transport/TLS settings. Uses `#[serde(tag = "protocol")]` for tagged serialization.
-  - `subscription.rs` — `Subscription` and `SubscriptionSource` (URL or file). Subscriptions own a `Vec<SubscriptionNode>` where each node can be individually enabled/disabled.
-  - `routing.rs` — `RoutingRuleSet` with ordered `RoutingRule`s. Match conditions: GeoIP, GeoSite, Domain pattern, IP CIDR. Actions: Proxy/Direct/Block. Rule ordering matters (priority by position). CRUD with validation: `add_validated()`, `add_at()`, `edit_rule()`, `remove()`, `move_rule()`, `apply_preset()`.
-  - `validation.rs` — `ValidationError` enum and validators for country codes (extended: ISO 3166-1 + GeoIP tags like GOOGLE/NETFLIX), IP CIDR, domain patterns (wildcard syntax), GeoSite categories.
-  - `presets.rs` — `Preset` struct and `builtin_presets()` returning 4 presets: RU Bypass, CN Direct, Proxy Popular, Block Ads.
-  - `settings.rs` — `AppSettings` with backend config, proxy ports, `listen_address` (default `127.0.0.1`, validated as an IPv4/IPv6 literal via `AppSettings::validate_listen_address`), update intervals, language, tray behavior, `auto_resolve_strategy`, `last_success: Option<LastSuccessMetadata>`, `dns: DnsConfig`, `tun: TunConfig`, and `logging: LoggingSettings` (backend log level, xray/v2ray connection log). Serializes to TOML.
-  - `tun.rs` — `TunConfig` (enabled, interface_name, mtu, address_v4, address_v6, stack, strict_route, dns_hijack, exclude_routes, exclude_processes, exclude_domains) with `validate()` and a `TunConfigWire` forward-compat wire struct. `TunStack` (System/Gvisor/Mixed) and `DnsHijackMode` (Hijack/Native/Disabled) enums serialize to backend literals. Default is TUN disabled.
-  - `dns.rs` — `DnsConfig` (enabled, strategy, servers, rules, fakeip, disable_cache, client_subnet, hosts, use_custom_rules). `DnsServerConfig` (tag, protocol, address, port, detour). `DnsProtocol` enum (UDP/TCP/DoH/DoT/DoQ/H3) with `server_address()` and `default_port()`. `DnsStrategy` (PreferIpv4/PreferIpv6/Ipv4Only/Ipv6Only). `DnsRule`, `FakeIpConfig`, `HostOverride`. `builtin_dns_presets()` returns 8 presets (Cloudflare, Google, AdGuard, Quad9, Ali DNS, Yandex DNS variants). `DnsConfigWire` for backward-compat migration from the old two-field format.
-  - `resolve.rs` — `AutoResolveStrategy` enum (ListOrder/LowestLatency/Random/LastSuccessful/GeoAware). `ConnectionMetadata` for active connection details. `LastSuccessMetadata` and `LatencySample`.
+  - `resolve.rs` — `AutoResolveStrategy` enum (`ListOrder`, `LowestLatency`, `Random`, `LastSuccessful`), `ConnectionNodeRef` (`Subscription` or `Manual`), `ConnectionMetadata`, `EgressSample`, `LastSuccessMetadata`, `LatencySample`, `VerdictRecord`.
+  - `routing.rs` — `RoutingRuleSet` with ordered `RoutingRule`s. Match conditions: GeoIP, GeoSite, Domain, DomainKeyword, DomainFull, IP CIDR, Protocol, Port, Network. Actions: Proxy/Direct/Block. Supports `group` and `via_node` detours. CRUD with validation: `add_validated()`, `add_at()`, `edit_rule()`, `remove()`, `move_rule()`, `apply_preset()`.
+  - `settings.rs` — `AppSettings` with `backend: BackendConfig`, proxy ports (`socks_port`, `http_port`), `listen_address` (default `127.0.0.1`, validated via `AppSettings::validate_listen_address`), `idle_timeout_secs`, `ws_heartbeat_secs`, `tcp_keepalive_secs`, `auto_resolve_strategy`, `last_success`, subscription/geodata auto-update toggles and intervals, `language`, `minimize_to_tray`, `notifications_enabled`, `onboarding_complete`, `dns`, `tun`, `real_delay: RealDelaySettings`, `health_check: HealthCheckSettings`, `logging: LoggingSettings`, `antidpi: AntiDpiConfig`, and `appearance: AppearanceSettings`. Serializes to TOML.
+  - `subscription.rs` — `Subscription` and `SubscriptionSource` (URL or file). Subscriptions own a `Vec<SubscriptionNode>` where each node can be individually enabled/disabled, renamed, latency-checked, and paired with an optional `ImportedProfile`.
+  - `tun.rs` — `TunConfig` (enabled, interface_name, mtu, address_v4, address_v6, stack, strict_route, dns_hijack, exclude_routes, exclude_processes, exclude_domains) with `validate()` and `TunConfigWire`. `TunStack` (System/Gvisor/Mixed), `DnsHijackMode` (Hijack/Native/Disabled), and `MAX_EXCLUDE_ROUTES = 256`.
+  - `validation.rs` — `ValidationError` enum and validators for country codes (ISO 3166-1 + GeoIP tags like GOOGLE/NETFLIX), IP CIDR, domain patterns/keywords/full domains, GeoSite categories, TUN parameters, ports, listen address, and anti-DPI config.
 
-- **`persistence/`** — XDG-compliant file storage via `directories` crate. Settings in TOML (`~/.config/v2ray-rs/settings.toml`), subscriptions and routing rules in JSON (`~/.local/share/v2ray-rs/`). Also persists `latency_snapshot.json`, a versioned `tun_session.v1.json` TUN ownership journal (written at TUN connect, removed on clean stop; its presence at startup triggers a route-recovery pass), and `logs/` under `state_dir` (`$XDG_STATE_HOME/<qualifier>`, falling back to `data_dir/state`), plus custom presets under `data_dir/presets`. Uses atomic writes via `tempfile::NamedTempFile` + persist. Directories created with 0o700 permissions. `AppPaths::new_dev()` isolates dev mode under a `v2ray-rs-dev` qualifier. `AppPaths::from_paths()` is gated on `cfg(any(test, feature = "test-utils"))`.
+- **`persistence/`** (production) — `mod.rs`, `latency.rs`, `manual_nodes.rs`, `presets.rs`, `routing.rs`, `settings.rs`, `subscriptions.rs`, `tun_session.rs`. XDG-compliant file storage via `directories`. Settings in TOML (`<config_dir>/settings.toml`), subscriptions (`subscriptions.json`), JSON config bundles under `data_dir/subscriptions/` (`AppPaths::subscription_blobs_dir()`), manual nodes, routing rules, custom presets (`data_dir/presets/`), and latency snapshot (`state_dir/latency_snapshot.json`). TUN ownership journal (`tun_session.v1.json`) is persisted in `tun_session.rs`. Uses atomic writes via `tempfile::NamedTempFile` + persist. Directories created with `0o700`. `AppProfile` (`Production`, `Development`, `Test`, `Custom`) in `profile.rs` isolates qualifiers (`v2ray-rs`, `v2ray-rs-dev`, `v2ray-rs-test`, `v2ray-rs-<name>`). `AppPaths::for_profile_in()` is public; `AppPaths::from_paths()` is `#[deprecated(since = "0.6.0")]` and public (not cfg-gated); `AppPaths::test_paths()` is `#[cfg(test)]`.
 
-- **`backend.rs`** — Detects installed v2ray/xray/sing-box binaries by checking well-known paths (`/usr/bin/`, `/usr/local/bin/`) and `$PATH` via `which`. Validates executability, extracts version strings. Provides install guidance strings per backend.
+- **`config/`** (production) — Backend config generation:
+  - `mod.rs` — `ConfigGenerator` trait, `ResolvedNodeSet`, `ConfigError`, `generator_for(backend)`.
+  - `common.rs` — Shared outbound/routing/TLS/transport helpers (not test fixtures).
+  - `dns_plan.rs` — `ResolvedDnsPlan` resolving protocol downgrades, bootstrap domains, hosts, and split-horizon detours once.
+  - `effective_dns.rs` — `EffectiveDns` / `effective_dns()` computing effective servers, rules, hosts, and source notes for UI and generators.
+  - `probe.rs` — Probe config generators (`V2rayProbeGenerator`, `XrayProbeGenerator`, `SingboxProbeGenerator`), free loopback port picking, Clash API secret generation.
+  - `redact.rs` — `redact_json()` for safe config preview.
+  - `singbox.rs`, `v2ray.rs`, `xray.rs` — Per-backend `ConfigGenerator` implementations (including `XRAY_TUN_FWMARK` and sing-box `apply_connected_subnets()`).
+  - `writer.rs` — `ConfigWriter` and `validate_runtime_inputs()`. Atomic-writes JSON output (`<runtime_dir>/generated/{v2ray,xray,sing-box}.json` or `settings.backend.config_output_dir`).
+  - Test-only (`#[cfg(test)]`): `test_fixtures.rs`.
 
-- **`geodata.rs`** — `GeodataManager` for GeoIP/GeoSite database management. Handles metadata (last check timestamp, versions), per-backend geodata: `.dat` whole-file downloads for v2ray/xray, and per-tag binary rule-set (`.srs`) files under `cache_dir/geodata/rule-sets/` for sing-box (only the tags referenced by current routing rules; stale legacy `.db` files are deleted on refresh). Update checks (`needs_update()`) and blocking downloads from v2fly/SagerNet GitHub. Feature-gated `geodata-fetch` for reqwest blocking client.
+- Top-level production modules: `ansi.rs` (`strip_ansi`), `backend.rs` (detect/validate v2ray/xray/sing-box binaries + install guidance), `cli.rs` (`CliPaths`), `fs.rs` (`atomic_write`), `geo_probe.rs` (builtin availability service checks, `AvailabilityVerdict`), `geodata.rs` (`GeodataManager`: `.dat` for v2ray/xray, per-tag `.srs` for sing-box), `geodata_index.rs` (`GeodataIndexManager` over `.dat`/`.srs`), `instance.rs` (`InstanceLock`, `InstanceStamp`, `check_compatibility`, `CURRENT_SCHEMA_VERSION = 1`), `log_buffer.rs` (circular `LogBuffer`, 10K lines max), `profile.rs` (`AppProfile`), `resolve.rs` (`ConnectionPlanner`, `ConnectionCandidate`, `LatencySnapshot`), `rotating_log.rs` (`RotatingFileWriter`, 5 MiB threshold, 3 rotated generations `.1`–`.3`), `routing_manager.rs` (`RoutingManager`), `runtime_snapshot.rs` (`RuntimeConfigSnapshot`), `state.rs` (pure `ProcessState`, `ProcessEvent`, `TransitionError`).
 
-- **`routing_manager.rs`** — `RoutingManager` coordinating rule CRUD with persistence and config generation. All mutations (add, edit, delete, reorder, apply_preset) auto-persist. `write_config()` delegates to `ConfigWriter` from `config/`.
-
-- **`resolve.rs`** — `ConnectionPlanner` selects and orders enabled proxy node candidates per `AutoResolveStrategy`. `LatencySnapshot` stores per-node latency keyed by `ConnectionNodeRef` — `(subscription_id, node_id)` for subscription nodes.
-
-- **`config/`** — Backend config generation module:
-  - `mod.rs` — `ConfigGenerator` trait, `ResolvedNodeSet` (primary node plus detour nodes), and `generator_for(backend)` factory.
-  - `dns_plan.rs` — `ResolvedDnsPlan` resolves protocol downgrades, bootstrap domains, hosts, and split-horizon detours once; `v2ray`/`xray`/`sing-box` and Effective DNS lower from it.
-  - `writer.rs` — `ConfigWriter` takes `AppSettings` + `AppPaths` plus a `ResolvedNodeSet`, calls the right generator, atomic-writes the output JSON (e.g., `{runtime_dir}/generated/xray.json`). Respects `settings.backend.config_output_dir` override.
-  - `v2ray.rs`, `xray.rs`, `singbox.rs` — per-backend `ConfigGenerator` implementations.
-  - `common.rs` — shared helpers (outbound tag, test fixtures).
-
-- **`state.rs`** — Pure `ProcessState`, `ProcessEvent`, and `TransitionError` used by process, tray, and UI without async or OS dependencies.
-
-- **`log_buffer.rs`** — Circular `LogBuffer` (VecDeque, 10K lines max) with `LogLine` (source: Stdout/Stderr, content). Methods: push, last_n, search (case-insensitive).
+- Integration tests (`tests/`): `dns_suffix_heal.rs`, `domain_keyword_validation.rs`, `routing_rules_wildcard_roundtrip.rs`, `singbox_check.rs`, `xray_check.rs`.
 
 ### `crates/subscription` (`v2ray-rs-subscription`)
 
-Depends on `v2ray-rs-core` and `v2ray-rs-process`, which manages ephemeral backends for Real Delay and availability probing. Handles subscription fetching and URI parsing:
+Normal deps: `v2ray-rs-core`, `v2ray-rs-process` (`ProbeError`, `ProbeRunner` used by `real_delay.rs`). Feature: `test-utils = []`.
 
-- **`fetch.rs`** — HTTP fetching (reqwest with rustls-tls, 30s connect / 60s total timeout) and local file reading. `decode_subscription_content()` handles both base64-encoded and plaintext subscription responses, splitting into individual URI lines.
+Production modules (`src/lib.rs`):
 
-- **`parser.rs`** — Parses proxy URIs (`vless://`, `vmess://`, `ss://`, `trojan://`) into `ProxyNode` variants. VMess uses base64-encoded JSON. Shadowsocks uses base64-encoded `method:password` userinfo. VLESS and Trojan use standard URL parsing.
+- `fetch.rs` — HTTP fetching (reqwest with rustls-tls, 30s connect / 60s total timeout, redirect cap 10, public-target SSRF policy via `PublicTargetsResolver`) and local file reading (`decode_subscription_content()`).
+- `json_import.rs` — Parses full v2ray/xray/sing-box JSON config bundles as subscriptions, extracting `ProxyNode`s and `ImportedProfile` routing/DNS settings.
+- `manager.rs` — `SubscriptionService` driving refreshes with a 4-request concurrency cap and shared public-target DNS/connect client.
+- `observatory.rs` — Queries running backends for Real Delay / availability probes: v2ray/xray via gRPC `ObservatoryService` protobufs, sing-box via its Clash API (`/proxies/{name}/delay`).
+- `parser.rs` — Parses proxy URIs (`vless://`, `vmess://`, `ss://`, `trojan://`) into `ProxyNode` variants.
+- `ping.rs` — TCP connect latency testing (`tcp_ping()` 5s timeout; `ping_nodes()` bounded by 50-permit process-wide gate).
+- `real_delay.rs` — `measure_real_delay()` driving ephemeral backend probes through `v2ray_rs_process::ProbeRunner`.
+- `update.rs` — `reconcile_nodes()` merging fetched nodes against stored ones (preserving enable flags and renames; `MAX_SUBSCRIPTION_NODES = 4096`).
 
-- **`ping.rs`** — TCP connect latency testing. `tcp_ping()` measures TCP connection time with 5s timeout. `ping_nodes()` pings all nodes concurrently via `tokio::spawn`.
+Integration tests (`tests/`): `e2e.rs`, `json_import.rs`, `node_cap.rs`, `observatory_interop.rs`, `ssrf_public_targets.rs`. Examples (`examples/`): `repro_ab.rs`, `repro_geo.rs`.
 
 ### `crates/process` (`v2ray-rs-process`)
 
-Depends on `v2ray-rs-core`, `tokio`, and `nix`. Async process lifecycle management:
+Normal deps: `v2ray-rs-core`, `tokio`, `nix`, `thiserror`, `log`, `libc`. Dev-deps: `tokio` (`test-util`), `v2ray-rs-core` (`test-utils`). Features: `test-utils = []`, `privileged-tests = []`.
 
-- **`state.rs`** — `StateManager` wraps the core state types with a tokio broadcast channel for event subscribers; the process and event types are re-exported from `v2ray-rs-core`.
+Production modules (`src/`):
 
-- **`session/`** - Headless connection supervisor for candidate failover, DNS pinning and lookups, connected-network snapshots, health monitoring, log batching, and backend warning and failure classification. It emits `SessionEvent`s without a GUI dependency.
+- `antidpi.rs` — External `v2ray-rs-antidpi` helper lifecycle (`AntiDpiRuntime`, `antidpi_path`, `install-rules`, long-lived engine child, `remove-rules`).
+- `manager/` — Production: `mod.rs` (`ProcessManager`, `StopReason`, crash recovery `2s * crashes_in_window`, max 3 crashes per 60s), `lifecycle.rs` (spawn, version/config check, SIGTERM → 5s → SIGKILL, crash restart loop), `logs.rs` (async line readers into `LogBuffer` + `RotatingFileWriter` + channel), `tun.rs` (TUN + anti-DPI startup/teardown orchestration). Test-only (`#[cfg(test)]`): `tests.rs`.
+- `pid.rs` — `PidFile`, `PinnedProcess`, `confirm_exit_by_pidfd`, and `check_and_kill_orphaned()`.
+- `privilege/` — Production: `mod.rs`, `grant.rs`, `probes.rs`, `verify.rs` (capability probes via `getcap`, single `pkexec` elevation, safety/identity/ACL verification, `nosuid` detection). Test-only (`#[cfg(test)]`): `tests.rs`.
+- `probe.rs` — `ProbeRunner` spawning temporary backend instances for Real Delay and availability probes.
+- `session/` — Headless connection supervisor. Production: `mod.rs` (`spawn`, `SessionRequest`, `SessionHandle`, `SessionEvent`, reliable control lane + bounded lossy log lane `LOG_LANE_CAPACITY = 32`), `backend_warning.rs` (warning/fatal pattern matching), `builders.rs` (TUN/anti-DPI runtime builders, hostname DNS pinning), `cleanup.rs` (`stop_or_park`, `finish_or_retry_cleanup`), `health.rs` (proxy reachability + DNS failure window), `probe.rs` (plain HTTP health probes), `supervisor.rs` (coalesced host-tools lookup + candidate failover loop). Test-only (`#[cfg(test)]`): `tests.rs`.
+- `spawn.rs` — `spawn_with_etxtbsy_retry` (overlayfs/Docker race) and `read_bounded_line`.
+- `state.rs` — `StateManager` wrapping core state types with a `tokio::broadcast` channel for `ProcessEvent`; re-exports `ProcessState`, `ProcessEvent`, `TransitionError`, and `LogBuffer`/`LogLine`.
+- `tun.rs` — `TunRuntime`, `helper_access()`, `connected_subnets()`, `wait_for_device()`, `xray_up`/`xray_down`/`reserve`/`recover`, binary resolution (`pick_bin()`, `RELOCATE_DIR = /usr/local/lib/v2ray-rs`, `BYPASS_USER = v2ray-rs-bypass`).
 
-- **`log_buffer`** — Re-exported from `v2ray-rs-core` for existing callers.
-
-- **`pid.rs`** — `PidFile` for writing/reading/removing PID files. `check_and_kill_orphaned()` detects stale processes from previous runs using `kill(pid, 0)` signal probe.
-
-- **`manager.rs`** — `ProcessManager` orchestrator. Spawns backend via `tokio::process::Command` with ETXTBSY retry (handles overlayfs race in containers), pipes stdout/stderr through async line readers into shared `Arc<Mutex<LogBuffer>>` + broadcast channel. Graceful stop (SIGTERM → 5s → SIGKILL). Crash recovery with 2s delay, max 3 crashes per minute before Error state. PID file lifecycle. `with_tun(Option<TunRuntime>)` makes start/stop TUN-aware: a `CAP_NET_ADMIN` gate before start, an xray device-wait + `netctl xray-up`, and an `xray-down` safeguard on stop.
-
-- **`privilege.rs`** — TUN capability model. `has_net_admin()` reads a binary's file capabilities via `getcap`; `grant()` runs a single `pkexec` elevation applying `setcap` to the backend binary and the route helper, and also sets root ownership + the setuid bit on the `v2ray-rs-run` wrapper when it is present; `file_caps_supported()` detects a `nosuid` mount and surfaces the manual `setcap` command.
-
-- **`tun.rs`** — `TunRuntime` (backend, iface, addresses, helper path, optional bypass UID), `helper_path()`/`run_path()` resolution via the pure `pick_bin()` (capability-capable sibling of the running exe, else the relocated copy under `RELOCATE_DIR`, else the capability-less sibling, else `$PATH`), `wait_for_device()` polling `/sys/class/net/<iface>`, and `xray_up`/`xray_down` helper invocations. `bypass_uid`, when set, is passed to `netctl xray-up --bypass-uid` so traffic from the `v2ray-rs-bypass` user skips the tunnel.
+Test-only exports (`#[cfg(any(test, feature = "test-utils"))]`): `manager::HostProbe`, `session::spawn_configured`. Integration tests (`tests/`): `lifecycle.rs`, `singbox_routing.rs`.
 
 ### `crates/run` (`v2ray-rs-run`)
 
-Minimal setuid-root wrapper binary (deps: `libc`). It resolves the `v2ray-rs-bypass` system user, drops real/effective/saved UID and GID to it, clears supplementary groups, sanitizes the environment, and `execvp`s the requested command. Used only for the xray TUN *Run with bypass* action so app-launched tools can exit the tunnel by UID via the `ip rule uidrange` policy rule.
+No workspace deps (`libc` only). Production binary: `src/main.rs`. Minimal setuid-root wrapper that resolves `v2ray-rs-bypass`, drops real/effective/saved UID and GID, clears supplementary groups, sanitizes the environment, closes inherited file descriptors via `/proc/self/fd`, and `execvp`s the requested command. Used only for the xray TUN *Run with bypass* action so app-launched tools exit the tunnel by UID via `ip rule uidrange`.
 
 ### `crates/netctl` (`v2ray-rs-netctl`)
 
-Minimal privileged route helper binary (deps: `rtnetlink`, `tokio`, `clap`, `futures`) invoked by the process layer for xray TUN, since xray creates the device but does not program routes on Linux. Automatic commands require `--journal` and `--session-id`; `reserve` establishes kernel ownership before xray spawn. Legacy operator cleanup requires explicit `--force-legacy`. Subcommands, all idempotent and argument-validated before any netlink call: `xray-up` (link up, assign address, add a device-bound default route in table 2023 and policy rules at priorities 9000–9002, with IPv6 equivalents when configured; installs a `uidrange` policy rule at priority 8998 when `--bypass-uid` is given; repeatable `--exclude <CIDR>` installs priority-8997 rules sending those prefixes to table `main`, replaced on every `xray-up`), `xray-down` (remove exact journaled resources and the verified device), and `recover --singbox|--xray` (verify xray ownership before exact cleanup; refuse automatic sing-box cleanup without ownership evidence). Kept dependency-light on purpose: it is `setcap`'d with `cap_net_admin` and restricted to the `v2ray-rs` group with `root:v2ray-rs` ownership and mode `0750`. Privileged netns tests are gated behind the `privileged-tests` feature.
+Normal deps: `v2ray-rs-tun-session`, `rtnetlink`, `tokio`, `clap`, `futures`, `libc`, `serde`, `serde_json`, `uuid`, `thiserror`, `log`, `env_logger`. Dev-dep: `v2ray-rs-core` (test-only). Feature: `privileged-tests = []`.
 
+Production modules (`src/`): `main.rs`, `net.rs`, `ownership.rs`, `validate.rs`. Integration tests (`tests/`): `privileged.rs`.
+
+Minimal privileged route helper binary invoked by the process layer for xray TUN, since xray creates the device but does not program routes on Linux. Automatic commands require `--journal` and `--session-id`; `reserve` establishes kernel ownership before xray spawn. Legacy operator cleanup requires explicit `--force-legacy`. Subcommands, all idempotent and argument-validated before any netlink call: `xray-up` (link up, assign address, add a device-bound default route in table 2023 and policy rules at priorities 9000–9002, with IPv6 equivalents when configured; installs a `uidrange` policy rule at priority 8998 when `--bypass-uid` is given; repeatable `--exclude <CIDR>` installs priority-8997 rules sending those prefixes to table `main`, replaced on every `xray-up`), `xray-down` (remove exact journaled resources and the verified device), and `recover --singbox|--xray` (verify xray ownership before exact cleanup; refuse automatic sing-box cleanup without ownership evidence). It is `setcap`'d with `cap_net_admin` and restricted to the `v2ray-rs` group with `root:v2ray-rs` ownership and mode `0750`.
 
 ### `crates/tun-session` (`v2ray-rs-tun-session`)
 
-Shared versioned TUN journal schema and bounded owner-only atomic I/O. Used by core and netctl so the privileged helper does not depend on the full domain crate. Recovery verifies session, boot, network namespace, device identity, and exact recorded route/rule objects. Unknown or legacy ownership requires operator recovery.
+No workspace deps (`serde`, `serde_json`, `uuid`, `tempfile`, `libc`). Production library module: `src/lib.rs`. Shared versioned TUN/ownership journal schema and bounded owner-only atomic I/O. Used by core, netctl, and antidpi so privileged helpers do not depend on the full domain crate. Recovery verifies session, boot, network namespace, device identity, and exact recorded route/rule objects. Unknown or legacy ownership requires operator recovery.
 
 ### `crates/antidpi` (`v2ray-rs-antidpi`)
 
-Standalone DPI-circumvention engine binary (NFQUEUE desync strategies; deps: `nfq`, `clap`; L3/L4 packet parsing is hand-rolled in `src/packet.rs`). Subcommands: `check --strategy …` (parses strategy chains, then probes capabilities), `run --queue N --strategy … [--hosts F] [--no-fw]` (installs firewall rules, runs the NFQUEUE loop, removes rules on SIGTERM; `--no-fw` when rules are managed externally), and one-shot `install-rules --queue N` / `remove-rules [--sweep]`. The process crate drives it as an external binary — never a crate dependency: `install-rules` before the backend spawn, the long-lived engine child after route setup, `remove-rules` on stop (`crates/process/src/antidpi.rs`). Settings live in `[antidpi]` of `settings.toml`; an empty strategy list delegates to the crate's built-in `DEFAULT_CHAINS`. Technique catalog and strategy DSL: `docs/antidpi-registry.md`. It is `setcap`'d with `cap_net_admin,cap_net_raw`, restricted to the `v2ray-rs` group with `root:v2ray-rs` ownership and mode `0750`. Privileged netns tests are gated behind the `privileged-tests` feature.
+Normal deps: `v2ray-rs-tun-session`, `nfq`, `clap`, `log`, `thiserror`, `libc`, `serde`, `serde_json`, `env_logger`, `uuid`. Dev-dep: `tempfile`. Feature: `privileged-tests = []`.
+
+Library production modules (`src/lib.rs`): `engine.rs`, `error.rs`, `flow.rs`, `fooling.rs`, `fw.rs`, `nft.rs` (hand-rolled NFPROTO nf_tables netlink client), `packet.rs` (hand-rolled L3/L4 IPv4/TCP/UDP parsing & checksums), `positions.rs`, `quic.rs`, `rawsend.rs`, `state.rs` (owner-only `antidpi.v1.json` journal), `strategy.rs` (nfqws2-like strategy chain DSL), `tls.rs`.
+
+Binaries (`Cargo.toml` ordinary `[[bin]]` targets):
+- `v2ray-rs-antidpi` (`src/main.rs`) — Production CLI; also includes `#[path="../../core/src/models/inline_domains.rs"] mod inline_domains`. Subcommands: `check --strategy …`, `run --queue N --strategy … [--host D]... [--hosts F] [--no-fw]`, `install-rules --queue N [--host D]... [--hosts F]`, and `remove-rules [--sweep]`.
+- `v2ray-rs-antidpi-censor` (`src/censor.rs`) — Ordinary `[[bin]]` target, built for test use as a censor emulator driven by `tests/privileged.rs` inside throwaway network namespaces.
+- `v2ray-rs-antidpi-probe` (`src/probe.rs`) — Ordinary `[[bin]]` target, built for test use as a rawsend probe used by the netns harness with `tcpdump`.
+
+Integration tests (`tests/`): `privileged.rs`. The process crate drives `v2ray-rs-antidpi` as an external binary — never a crate dependency (`crates/process/src/antidpi.rs`). Settings live in `[antidpi]` of `settings.toml`; an empty strategy list delegates to built-in `DEFAULT_CHAINS`. Technique catalog and strategy DSL: `docs/antidpi-registry.md`. It is `setcap`'d with `cap_net_admin,cap_net_raw`, restricted to the `v2ray-rs` group with `root:v2ray-rs` ownership and mode `0750`.
 
 ### `crates/tray` (`v2ray-rs-tray`)
 
-System tray integration via ksni (StatusNotifierItem protocol):
+Normal dep: `v2ray-rs-core`. Dev-deps: `chrono`, `uuid`, `zbus`.
 
-- **`tray.rs`** — `AppTray` implements `ksni::Tray`. `icon_name()` returns an empty string, and `icon_pixmap()` supplies state-specific ARGB32 icons. Menu items: Connect/Disconnect toggle, status label, Open Main Window, Quit. `TrayService::spawn()` listens for process state events without setting up an icon theme.
-
-- **`icons.rs`** — Embeds 3 symbolic SVGs (disconnected/connected/error). `render_svg()` replaces `currentColor` with `#DEDDDA` and renders ARGB32 pixmaps. Startup does not install icons or update an icon cache.
-
-- **`notification.rs`** — Desktop notifications via `notify-rust` for state changes.
+Production modules (`src/`):
+- `tray.rs` — `AppTray` implements `ksni::Tray` (StatusNotifierItem). `icon_name()` returns an empty string, and `icon_pixmap()` supplies state-specific ARGB32 icons. Menu items: Connect/Disconnect toggle, status label, Open Main Window, Quit. `TrayService::spawn()` takes `watch::Receiver<TraySnapshot>`, `Notifier`, `on_action`, and `tray_id` (does not listen to process events directly or set up an icon theme); `TrayHandle::notify_state_change()` emits transition notifications.
+- `icons.rs` — Embeds symbolic SVGs for disconnected/connected/error states. `render_svg()` replaces `currentColor` with `#DEDDDA` and renders ARGB32 pixmaps. Startup does not install icons or update an icon cache.
+- `notification.rs` — Desktop notifications via `notify-rust` for state transitions.
 
 ### `crates/ui` (`v2ray-rs-ui`)
 
-Default features: `gpui-ui` and `geodata-fetch`. `run()` starts GPUI.
-Use `--no-default-features --features gtk-ui,geodata-fetch` to select the optional GTK frontend.
-Without either UI feature, the build cannot open a window.
+Normal deps: `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, `v2ray-rs-tray`. Optional deps: `relm4` + `glib-build-tools` (`gtk-ui`), `gpui-kit` + `zbus` (`gpui-ui`). `build.rs` compiles `icons.gresource` under `gtk-ui`.
+Features: `default = ["gpui-ui", "geodata-fetch"]`; `run()` starts GPUI. Use `--no-default-features --features gtk-ui,geodata-fetch` to select the optional GTK frontend. Without either UI feature, headless/shared modules compile but the binary cannot open a window.
 
-- **`gpui_app/`** - `live` wires production services. `shell` renders the desktop UI.
-  `lifecycle` handles windows, tray, activation, and quit. `preferences` renders settings.
-  `theme` applies appearance settings. `workflows` holds workflow logic. `fixture` drives the fixture shell.
+Always-compiled shared / headless-capable production modules (`src/lib.rs`, plus `qual_workload.rs` when `gtk-ui` or `gpui-ui` is enabled):
 
-- **`platform.rs`** - Shared early startup, including CLI, locale, and instance locking.
-  The GPUI display check prefers `WAYLAND_DISPLAY` over `DISPLAY`.
-  It rejects `GPUI_HEADLESS` when enabled and reports a missing display.
+- `cli.rs` — `CliArgs` (`--profile`, `--config-dir`, `--data-dir`, `--cache-dir`, `--runtime-dir`, `--state-dir`, `--reset-instance`, `--install-icons`, `--i-understand`).
+- `desktop/` (production) — Shared toolkit-independent desktop controller:
+  - `mod.rs` — `Desktop` state machine, active node/session/lifecycle/probe/draft coordination shared by GPUI and GTK.
+  - `import_link.rs` — `decode_import_link()` stripping `v2raytun://import/` deep links.
+  - `intents.rs` — Connect/disconnect/stop intent validation, direct-target preservation, 3×5s reconnect timers, generation gating.
+  - `persistence.rs` — Settings/routing draft reconciliation, revision/sequence ordering, quit/restart writer barriers.
+  - `preflight.rs` — `check_connect_prerequisites()` (backend binary presence, kernel IPv6 check for TUN, geodata presence for v2ray/xray).
+  - `probes.rs` — Bounded probe admission (`MAX_PROBE_JOBS = 32`), source/node/connection matching, transactional `ProbeResults`.
+  - `projection.rs` — Session state/health projection, transition notifications, `TraySnapshot` synthesis, last-success updates.
+  - `recovery.rs` — Quit/restart priority and recovery continuation orchestration.
+  - `runner.rs` — `ServiceRunner`, `LogDelivery` (10,000-line tail behind coalesced paint wake), tray admission, runtime shutdown order.
+  - `session.rs` — Connect-origin/strategy logging and session spawn adapter.
+  - `tun_recovery.rs` — Startup/release/operator TUN journal recovery helpers.
+- `failure_streak.rs` — `FailureStreak` consecutive failure counter for background services.
+- `geodata_service.rs` — `GeodataRefreshService` (interval >= 60s), `resolve_backend_binary()`, `update_geodata()`, and sing-box rule-set tag collection.
+- `i18n.rs` — Shared `gettextrs` (`LC_MESSAGES` + `locale/{en_US,ru_RU}`) initialization and `tr()` used by both GPUI and GTK.
+- `logging.rs` — App logger initialization (`v2ray-rs.log` + stderr, `V2RAY_RS_LOG`).
+- `platform.rs` — Early startup orchestration (CLI parsing, locale, `InstanceLock`/`InstanceStamp`, display check preferring `WAYLAND_DISPLAY` over `DISPLAY`, `dbus_activation` under `gpui-ui`, `gtk_activation` under `gtk-ui && !gpui-ui`).
+- `workspace.rs` — Authoritative `WorkspaceStore`: in-memory `Arc` snapshots of settings, subscriptions, manual nodes, routing rules, and latency data, with serialized persistence on one background writer thread and `SettingsBaseline` stale-edit detection.
+- `qual_workload.rs` (`#[cfg(any(feature = "gtk-ui", feature = "gpui-ui"))]`) — Qualification log delivery helper.
 
-- **`workspace.rs`** — Authoritative `WorkspaceStore`: in-memory `Arc` snapshots of settings, subscriptions, manual nodes, routing rules, and latency data, with serialized persistence on one background writer thread.
+GPUI frontend (`#[cfg(feature = "gpui-ui")]`):
 
-These modules require `gtk-ui`:
+- Production (`gpui_app/`): `mod.rs` (entry), `live.rs` (production runtime/services/desktop wiring), `shell.rs` (main window/view/rendering), `lifecycle.rs` (window/tray/D-Bus activation/quit state machine), `preferences.rs` (Preferences pages: System, Network, Routing, DNS, TUN, Anti-DPI), `theme.rs` (builtin + `<config_dir>/themes` custom themes), `workflows.rs` (shell-free workflow controllers & parity logic), `fixture.rs` (deterministic fixture driver).
+- Test-only (`#[cfg(test)]`): `gpui_app/preferences_bounds.rs`.
+- Example (`examples/`, `required-features = ["gpui-ui"]`): `gpui_shell.rs`.
 
-- **`app/`** - Relm4 app, bootstrap, session policy, config regeneration, and dialogs.
+GTK frontend (`#[cfg(feature = "gtk-ui")]`):
 
-- **`connection.rs`** - Starts the session supervisor and forwards `SessionEvent`s to `AppMsg`.
+- Production:
+  - `app/` — `mod.rs` (Relm4 root component & `Desktop` adapter), `bootstrap.rs` (runtime/tray/StatusNotifier host setup), `config_regen.rs` (coalesced config regeneration), `dialogs.rs` (TUN recovery dialog).
+  - `config_preview.rs` — Redacted generated-config preview dialog.
+  - `connection.rs` — Session supervisor spawn & `SessionEvent` → `AppMsg` bridge (contains `#[cfg(test)]` test hook).
+  - `logs.rs` — Process log viewer backed by `LogDelivery`.
+  - `nodes.rs` — Manual proxy node editor page.
+  - `preferences/` — `mod.rs`, `antidpi.rs`, `network.rs`, `routing.rs`, `system.rs`, `tun.rs`, and `dns/{mod.rs,effective.rs,hosts.rs,rules.rs,servers.rs}`.
+  - `subscriptions/` — `mod.rs`, `rows.rs`, `dialogs.rs`, `probes.rs`.
+  - `wizard.rs` — First-run onboarding wizard.
+- Test-only: `#[cfg(test)]` `app/tests/{desktop_reference.rs,lifecycle_recovery.rs}`; `#[cfg(all(test, feature = "gtk-ui"))]` `gtk_test.rs` (dedicated GTK thread harness).
 
-- **`subscriptions/`** — Subscription management page split into `mod.rs` (component and mutations), `rows.rs` (expander/node rendering), `dialogs.rs` (add/rename/delete and forms), and `probes.rs` (latency and real-delay runs). Features: add/rename/delete subscriptions, toggle nodes, move up/down reordering (subscriptions and nodes), latency testing (TCP ping), sort by latency. Uses `capture_expanded()` to preserve ExpanderRow state across re-renders.
-
-- **`preferences/`** — App settings editor. `dns/` is split into `mod.rs` (page state and mutations), `servers.rs`, `rules.rs`, `hosts.rs`, and `effective.rs` (Effective DNS rendering and backend notes).
-
-- **`logs.rs`** — Process log viewer.
-
-- **`wizard.rs`** — First-run onboarding wizard.
-
-- **`config_preview.rs`** and **`nodes.rs`** - Configuration preview and manual node editor.
+Integration tests (`tests/`): `frontend_roundtrip.rs` (sequential GTK → GPUI → GTK on-disk roundtrip and lock release).
 
 ### Data flow
 
 ```
-Subscription URL/File → fetch → decode (base64?) → split lines → parse URIs → Vec<ProxyNode>
-                                                                                    ↓
-AppSettings + ProxyNodes + RoutingRuleSet → ConfigWriter → JSON config file
-                                                                                    ↓
-                                                         ProcessManager → spawn backend binary
-                                                              ↕                     ↕
-                                                    state events (broadcast)   log capture (buffer)
+Subscription URL/File/JSON → fetch → decode (base64/plaintext/JSON) → parse → reconcile → subscriptions.json
+Manual Node Editor → WorkspaceStore (single writer thread) → custom_nodes.json
+
+GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
+  ↔ desktop::Desktop + desktop::runner::ServiceRunner + WorkspaceStore
+      ↓ (connect intent + preflight)
+    ConfigWriter → ConfigGenerator (v2ray/xray/sing-box) → runtime_dir/generated/<backend>.json
+      ↓
+    process::session::spawn → ProcessManager
+      ├─ [TUN] tun_session.v1.json + (xray: netctl xray-up/xray-down | sing-box: auto_route)
+      ├─ [Anti-DPI] v2ray-rs-antidpi install-rules + engine child + remove-rules
+      ├─ spawn backend binary (run -c <config>)
+      └─ stdout/stderr → strip_ansi → LogBuffer + RotatingFileWriter + EventSender
+      ↓
+    SessionEvent (reliable control lane + bounded lossy log lane) → desktop::runner → Desktop + UI + TraySnapshot/notify_state_change
 ```
 
 ## Key Patterns
 
 - **Tagged enums for serde**: `ProxyNode`, `TransportSettings`, `RuleMatch`, `SubscriptionSource`, `DnsRuleMatch` all use `#[serde(tag = "...")]` for self-describing JSON/TOML.
 - **Atomic file writes**: All persistence goes through `tempfile::NamedTempFile` → `persist()` to avoid corruption.
-- **Tests use `tempfile::TempDir`**: Persistence tests create isolated temp directories via `AppPaths::from_paths()` (gated on `cfg(any(test, feature = "test-utils"))`).
+- **Isolated test paths**: Persistence tests create isolated directories via `AppPaths::for_profile_in()` (or deprecated `AppPaths::from_paths()`); `test_fixtures.rs` in `crates/core/src/config/` and `tests.rs` submodules are `#[cfg(test)]`.
 - **Workspace dependencies**: All shared deps declared in root `Cargo.toml` `[workspace.dependencies]` and used via `.workspace = true`.
 - **Edition 2024**: Uses Rust edition 2024.
 

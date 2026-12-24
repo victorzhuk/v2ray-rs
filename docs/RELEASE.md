@@ -1,220 +1,245 @@
 # Releasing
 
-## What a release produces
+This runbook describes workspace release boundaries, tooling agreement, qualification, packaging, installer validation, and AUR publication for `v2ray-rs`.
+
+---
+
+## Workspace Boundaries, Tooling, and Release Assets
+
+### The Nine Crates and External Executables
+
+The workspace under `crates/*` contains nine crates:
+
+- `v2ray-rs-core` (`crates/core`) - domain models, effective DNS and host-override rendering (`config/`), config generation, and XDG atomic persistence (`AppPaths`, `subscription_blobs/`, TUN session journal)
+- `v2ray-rs-subscription` (`crates/subscription`) - subscription fetching, parsing, sing-box/Xray JSON import, and Real Delay probe helpers (`core`, `process`)
+- `v2ray-rs-process` (`crates/process`) - backend process management, PID files, route/Anti-DPI orchestration, pre-launch TUN DNS pinning, and session supervision (`session/`: `supervisor.rs`, `builders.rs`, `health.rs`, `cleanup.rs`, `backend_warning.rs`)
+- `v2ray-rs-netctl` (`crates/netctl`) - privileged route helper binary (`tun-session`; `core` dev-only)
+- `v2ray-rs-run` (`crates/run`) - minimal setuid-root bypass wrapper (`libc` only)
+- `v2ray-rs-tun-session` (`crates/tun-session`) - shared TUN ownership journal and recovery state machine (leaf crate)
+- `v2ray-rs-tray` (`crates/tray`) - StatusNotifierItem system tray (`core`)
+- `v2ray-rs-ui` (`crates/ui`) - shared `desktop/` controller, `WorkspaceStore` (`workspace.rs`), default `gpui_app/` frontend, and optional `gtk-ui` frontend (`core`, `process`, `subscription`, `tray`)
+- `v2ray-rs-antidpi` (`crates/antidpi`) - NFQUEUE DPI-circumvention library and `v2ray-rs-antidpi` helper binary (`tun-session`)
+
+Direct Cargo dependencies exist only among these workspace crates. The following executables are external runtime binaries, not Cargo dependencies: `v2ray-rs-antidpi`, `v2ray-rs-netctl`, `v2ray-rs-run`, and the external proxy backends (`v2ray`, `xray`, and `sing-box`).
+
+### Runtime Boundaries and Data Layout
+
+- **Process supervision and pre-launch TUN DNS pinning**: `crates/process/src/session/` (`supervisor.rs`, `builders.rs`, `health.rs`, `cleanup.rs`, `backend_warning.rs`) supervises backend processes, bounds log channels (dropping excess batches rather than growing memory), tracks health and DNS failure windows for optional failover, and enforces fail-closed cleanup (`CleanupPending`, `CleanupRecoveryRequired`, and `EngineDegraded`) for TUN and Anti-DPI helpers. Pre-launch TUN hostname DNS pinning (`pins_enabled`, `resolve_pins`, `pin_hosts_for`, `pin_hosts`, `apply_pins`, `unpinned_host`, `probe_pins`) lives in `crates/process/src/session/{builders,supervisor}.rs` and runs **only** when `settings.tun.enabled && settings.backend.backend_type != BackendType::V2ray` (TUN mode with `xray` or `sing-box`, never proxy-only mode and never `v2ray`), resolving node hostnames via OS lookup, writing `HostOverride` entries into `effective_settings.dns.hosts`, and gating xray TUN `capture_dns`.
+- **Effective DNS and host-override rendering**: `crates/core/src/resolve.rs` does not perform DNS pinning (`resolve_via_nodes`, `ConnectionCandidate`, `LatencySnapshot`, `ConnectionPlanner`); `crates/core/src/config/` consumes `settings.dns.hosts` (`HostOverride`), `EffectiveDns`, and `effective_dns_strategy` when emitting generated backend configs (`v2ray`, `xray`, and `sing-box`), protecting reserved server tags (`hosts`, `fakeip`, `sys-dns-bootstrap`, `tun-dns-fallback`) and normalizing sing-box domain suffixes (`normalize_domain_suffix`).
+- **`WorkspaceStore`**: `crates/ui/src/workspace.rs` initializes after acquiring the single-instance lock (`runtime_dir/v2ray-rs.lock`), loads persisted settings, subscriptions, routing rules, and custom nodes, publishes store snapshots before the UI starts, and serializes runtime updates on its writer thread.
+- **`subscription_blobs/`**: `AppPaths::subscription_blobs_dir()` resolves to `<data-dir>/subscriptions/` (mode `0700`) for persisted JSON config-bundle subscription files written as `<uuid>.json` (mode `0600` via `crates/core/src/fs.rs` and `crates/ui/src/subscriptions/dialogs.rs`). Removal canonicalizes paths inside `subscription_blobs_dir()` so user-added local `File` sources outside that directory are never deleted.
+
+### Compiler Floor and Tooling Agreement
+
+All compiler and tooling pins MUST agree across `Cargo.toml`, `rust-toolchain.toml`, CI workflows, Arch packaging, `README.md`, `CONTRIBUTING.md`, and this document:
+
+- **Workspace compiler floor**: `Cargo.toml` sets `edition = "2024"` and `rust-version = "1.100"`, with release profile `lto = "thin"`, `codegen-units = 1`, and `strip = "debuginfo"` (preserving `.symtab` for readable backtraces).
+- **Toolchain pin**: `rust-toolchain.toml` pins `1.100.1` with `clippy` and `rustfmt`.
+- **CI and packaging**: `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `pkg/archlinux/PKGBUILD`, and `pkg/archlinux/bin/PKGBUILD` use Rust `1.100.1`.
+- **Packaging toolchain**: `protobuf-compiler` (`protoc`; `protobuf` on Arch), `gettext` (`msgfmt` and `msgunfmt`), `pkgconf`, XCB/xkbcommon/xkbcommon-x11/fontconfig development files, and the `x86_64-unknown-linux-musl` Rust target for static helpers. `.github/workflows/release.yml` enforces `GLIBC_MAX=2.41`.
+
+### What a Release Produces
 
 | Artifact | Built by | Notes |
 | --- | --- | --- |
-| `v2ray-rs-x86_64-linux.tar.gz` | `tarball` job | GPUI, all three helpers, desktop entry, icons, and translations |
-| `v2ray-rs-x86_64-linux.tar.gz.sha256` | `tarball` job | fallback digest when the installer's baked one does not apply |
-| `install.sh` | `tarball` job | `scripts/install.sh` with the version and digest substituted |
-| `v2ray-rs-x86_64.AppImage` | `appimage` job | GPUI, `v2ray-rs-netctl`, and `v2ray-rs-antidpi` |
-| `v2ray-rs-x86_64.AppImage.sha256` | `appimage` job | |
-| `install-appimage.sh` | `appimage` job | `scripts/install-appimage.sh` with the version substituted; installs the AppImage into a user prefix |
-| `PKGBUILD`, `PKGBUILD-bin` | `release` job | copies of the two Arch recipes with the release SHA-256 digests stamped into `sha256sums` — never `SKIP`; the tracked repo copies keep `SKIP` for the AUR `updpkgsums` flow |
-| `v2ray-rs.install` | `release` job | Arch install scriptlet shared by `PKGBUILD` and `PKGBUILD-bin` |
+| `v2ray-rs-x86_64-linux.tar.gz` | `tarball` job | GPUI `v2ray-rs`, static helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, `v2ray-rs-antidpi`), desktop entry, icons, `en_US`/`ru_RU` `.mo` catalogs, and `LICENSE` |
+| `v2ray-rs-x86_64-linux.tar.gz.sha256` | `tarball` job | fallback digest when the installer's baked digest does not apply |
+| `install.sh` | `tarball` job | generated by `scripts/gen-installer.sh` from `scripts/install.sh` with version and SHA-256 substituted |
+| `v2ray-rs-x86_64.AppImage` | `appimage` job | GPUI `v2ray-rs`, `v2ray-rs-netctl`, and `v2ray-rs-antidpi` (excludes `v2ray-rs-run`, `LICENSE`, `README.md`, and `share/locale`) |
+| `v2ray-rs-x86_64.AppImage.sha256` | `appimage` job | SHA-256 digest of the AppImage |
+| `install-appimage.sh` | `appimage` job | generated by `scripts/gen-installer-appimage.sh` from `scripts/install-appimage.sh` with version substituted |
+| `PKGBUILD`, `PKGBUILD-bin` | `release` job | Arch recipes from the tagged commit stamped by `scripts/stamp-release-pkgbuilds.sh` with concrete 64-hex SHA-256 digests (never `SKIP`; tracked repo copies keep `SKIP` for AUR `updpkgsums`) |
+| `v2ray-rs.install` | `release` job | Arch install scriptlet (`pkg/archlinux/v2ray-rs.install`) shared by `PKGBUILD` and `PKGBUILD-bin` |
 
-## Linkage
-
-The helpers are static. The GPUI binary links against the system runtime.
+### Linkage and Runtime Requirements
 
 | Binary | Target | Linkage |
 | --- | --- | --- |
-| `v2ray-rs` | `x86_64-unknown-linux-gnu` on `debian:trixie` | Dynamic, glibc 2.41 |
-| `v2ray-rs-netctl` | `x86_64-unknown-linux-musl` | static |
-| `v2ray-rs-run` | `x86_64-unknown-linux-musl` | static |
-| `v2ray-rs-antidpi` | `x86_64-unknown-linux-musl` | static |
+| `v2ray-rs` | `x86_64-unknown-linux-gnu` on `debian:trixie` | Dynamic, glibc `<= 2.41`, no GTK4 or libadwaita |
+| `v2ray-rs-netctl` | `x86_64-unknown-linux-musl` | Static (zero `NEEDED` entries) |
+| `v2ray-rs-run` | `x86_64-unknown-linux-musl` | Static (zero `NEEDED` entries) |
+| `v2ray-rs-antidpi` | `x86_64-unknown-linux-musl` | Static (zero `NEEDED` entries) |
 
-Debian 13 (`debian:trixie`) sets the tarball's glibc floor at 2.41. The
-`tarball` job uses `objdump` to reject a higher glibc requirement. If the
-floor changes, update the `tarball` and `appimage` containers and `GLIBC_MAX`
-in `.github/workflows/release.yml`. Record the new floor in the changelog.
+Debian 13 (`debian:trixie`) sets the tarball's glibc floor at `2.41`. The `tarball` job checks symbols with `objdump -T` and rejects anything above `GLIBC_MAX=2.41`. If the floor changes, update the `tarball` and `appimage` containers and `GLIBC_MAX` in `.github/workflows/release.yml` and record the new floor in `CHANGELOG.md`.
 
-The tarball needs `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`,
-fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack. The
-desktop can use native Wayland or X11, including XWayland.
+The GPUI binary links neither GTK4 nor libadwaita and requires `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack on X11 or native Wayland (including XWayland).
 
-Release builds use thin LTO, one codegen unit, and `strip = "debuginfo"`. The
-last keeps `.symtab`, so a backtrace out of a shipped binary still names
-functions.
+---
 
-## Cutting a release
+## Cutting a Release
 
-1. Bump the version in **four** places:
-   - `Cargo.toml` — `[workspace.package] version`
-   - `pkg/archlinux/PKGBUILD` — `pkgver`
-   - `pkg/archlinux/bin/PKGBUILD` — `pkgver`
-   - `CHANGELOG.md` — new section plus the link refs at the bottom
-2. `cargo check` to regenerate `Cargo.lock`.
-3. Commit as `chore(release): bump version to X.Y.Z`.
-4. `git tag vX.Y.Z && git push --tags`.
-   CI's advisory-audit job reads `Cargo.lock` against the RustSec database and
-   fails the build whenever a resolved dependency carries a vulnerability
-   advisory. A deferred advisory needs a recorded exception naming an owner and
-   a review date.
+### Documentation Ordering and Qualification Gate
 
-Tag pushes and manual dispatch run the same build and verification jobs.
-Publication needs `quality`, `qualification`, `tarball`, `tarball-smoke`,
-`appimage`, `appimage-smoke`, and `arch-packages` to pass on the tagged
-revision. A dispatch on a branch does not publish.
+**Create and push an annotated release tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`) ONLY AFTER qualification passes on the exact final candidate commit.**
 
-The `qualification` job reads `docs/qualification/v<version>.json`, the
-harness report for the release-candidate matrix, and binds it to the staged
-executable: the report revision must be an ancestor of the checked-out
-revision with an identical tree outside `docs/qualification` and `openspec`,
-all 19 gates must pass with filter `ALL`, and the executable's SHA-256 must
-equal the reported candidate digest. A branch dispatch without a report for
-its version fails this job, and because publication needs it, `release` and
-`aur` are skipped.
+Follow this order strictly:
 
-The `tarball` job's `Metadata` step checks both Arch `pkgver` fields against
-the workspace version. For tag runs it also checks the tag against that
-version. A mismatch blocks downstream packaging and publication.
+1. **Pass CI before release documentation lands.** Code and packaging changes MUST pass `.github/workflows/ci.yml` on the release revision before documentation commits land. Documentation may be prepared in advance, but MUST NOT land before CI is green.
+2. **Bump version metadata together.** Update:
+   - `Cargo.toml` (`[workspace.package] version`)
+   - `pkg/archlinux/PKGBUILD` (`pkgver`)
+   - `pkg/archlinux/bin/PKGBUILD` (`pkgver`)
+   - `CHANGELOG.md` (release section and reference links at the bottom)
+3. **Refresh `Cargo.lock` and verify compiler floor parity.** Run `cargo check` to update `Cargo.lock`, and confirm the compiler floor and tooling requirements agree across `Cargo.toml`, `rust-toolchain.toml`, CI workflows, `PKGBUILD`, `bin/PKGBUILD`, `README.md`, `CONTRIBUTING.md`, and `docs/RELEASE.md`.
+4. **Run local gates.**
 
-The reusable `ci.yml` workflow has `contents: read` permissions. Its feature
-matrix checks the default GPUI build and the optional `gtk-ui,geodata-fetch`
-build, then runs headless UI library tests. The test job runs `make test` on
-the default build, then runs the optional GTK tests with a 10-minute deadline.
-The Arch Clippy and test jobs install `libxcb`, `libxkbcommon`,
-`libxkbcommon-x11`, and `fontconfig`. The test job also installs `mesa` and `vulkan-swrast`.
+   ```bash
+   make fmt
+   make clippy
+   make check-all
+   make test
+   make test-installers
+   make test-qualification
+   cargo audit --file Cargo.lock
+   ```
+5. **Commit and wait for green CI.** Land the release commit(s) and confirm CI passes on `HEAD`.
+6. **Qualify the exact final candidate commit after documentation lands.** Produce `docs/qualification/vX.Y.Z.json` from the release-candidate qualification harness summary (`filter: "ALL"`, `certified: true`, all 19 expected gates passing, candidate `revision`, `candidate.sha256`, and CI run metadata). Note that `scripts/test-qualification.sh` runs negative-fixture self-tests of `scripts/check-qualification.py` in `/var/tmp`, and `scripts/check-qualification.py` is a read-only verifier - neither script generates the qualification report. Verify the committed report against the staged release executable with `python3 scripts/check-qualification.py --report docs/qualification/vX.Y.Z.json --executable <path>`. The verifier requires `revision` to be a full 40-hex commit ID that is an ancestor of `HEAD` with no diff between `revision` and `HEAD` outside `docs/qualification` and `openspec` (`git diff --quiet <revision> HEAD -- . ':(exclude)docs/qualification' ':(exclude)openspec'`), every gate's `revision` matching `revision`, every gate's `candidate_sha256` and the executable's SHA-256 matching `candidate.sha256`, `filter == "ALL"`, `certified == true`, and all 19 expected gates passing. Qualify the exact final candidate commit after release documentation lands so `revision` matches `HEAD` directly; an ancestor `revision` passes only when `HEAD` changes nothing outside `docs/qualification` and `openspec` and fails on any source, workflow, or packaging change. Commit `docs/qualification/vX.Y.Z.json` and confirm CI passes on that commit.
+7. **Create and push the annotated tag only after qualification succeeds.**
 
-Quality includes required xray, v2ray, and sing-box checks, display-backed tests, and
-isolated routing acceptance. Real Delay acceptance drives the production
-measurement path against locally installed xray and v2ray serving a loopback
-fixture, and checks that a reachable node alone receives a delay while probe
-processes and temporary configs exit with the session. Missing required
-backends, display, or routing prerequisites fail their jobs. Test commands have
-deadlines and worker limits.
+   ```bash
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
 
-Backend and packaging downloads use fixed release asset IDs or a commit-pinned
-source URL, and the pinned upstream downloads are verified against a SHA-256
-digest before use. Each installer verifies its own payload before extraction.
-The `release` job verifies the tarball against its sidecar before stamping
-`PKGBUILD-bin`. The tagged source archive remains
-the exception: it is hashed after download, and that digest is what the
-`release` job stamps into `PKGBUILD`.
-Updating a pin requires verifying the new upstream asset and its
-digest together. A deleted asset fails the build; it never selects a replacement.
-The selected linuxdeploy AppImage includes its AppImage output plugin and
-appimagetool, so the same digest covers those bundled tools. The AppImage runtime
-is separately pinned and verified, then supplied through `LDAI_RUNTIME_FILE`;
-appimagetool must not fetch a replacement runtime during packaging.
+   Pushing the annotated `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which independently re-runs CI, packaging, qualification, installed GUI smoke on X11 and native Wayland, Arch package smoke, GitHub Release publication, and AUR publication.
 
-The AUR job runs after publication: `updpkgsums` for `v2ray-rs-bin` downloads the
-release tarball, which does not exist until `release` has uploaded it.
+---
 
-`make dist` builds the GPUI tarball locally. It rejects GTK or libadwaita
-linkage and fails if `readelf -d` cannot inspect the binary. The tarball uses
-the local host's glibc. Use it to check layout, not portability.
+## Release Pipeline (`.github/workflows/release.yml`)
 
-## Installer verification
+`.github/workflows/release.yml` runs with `permissions: contents: write` and `GLIBC_MAX=2.41`. Both tag pushes (`v*`) and manual dispatch run the build and verification jobs, but `release` and `aur` execute **only** when `startsWith(github.ref, 'refs/tags/')`. A branch dispatch validates packaging and qualification without publishing anything.
 
-Both installers refuse to modify the prefix unless the payload matches a
-SHA-256 digest. They prefer the digest baked into the generated installer, then
-the `.sha256` published beside the artifact. A missing `sha256sum`, a missing or
-malformed sidecar, and a mismatched digest all exit unsuccessfully before
-extraction, execution, or any prefix write; `--quiet` does not relax this. An
-offline mirror must publish the matching `.sha256` beside the artifact, or the
-installer must be regenerated with the artifact digest. `make test-installers`
-exercises every failure mode against local fixtures, asserts that an existing
-prefix is untouched, and checks that no downloaded payload runs. It also
-verifies workspace/PKGBUILD version parity and the checksum stamping the
-`release` job applies to the published `PKGBUILD` and `PKGBUILD-bin` assets.
+The workflow executes the following jobs in dependency order:
 
-## Verifying a release
+1. **`quality`** - calls `.github/workflows/ci.yml` (`permissions: contents: read`):
+   - `fmt`: `cargo fmt --check --all`.
+   - `clippy` (`archlinux:base`, Rust `1.100.1`): `cargo clippy --workspace --all-targets --all-features -- -D warnings`, UI feature matrix check (default GPUI and `--no-default-features --features gtk-ui,geodata-fetch`) + headless UI library tests, and compile-gated `--features privileged-tests`.
+   - `test` (`archlinux:base`, Rust `1.100.1`): pinned `sing-box`, `xray`, `v2ray`, and geodata; runs `make test-installers`; runs bounded non-root builder tests `make test CARGO_FLAGS="--locked -j 2 --no-fail-fast" TEST_TIMEOUT=10m TEST_THREADS=2` and bounded GTK tests (`timeout 10m cargo test ... -- --test-threads=2`).
+   - `routing-acceptance` (`ubuntu-latest`): installs `protobuf-compiler`, `iproute2`, `nftables`, `ethtool`, `openssl`, `jq`, and pinned `sing-box`, then runs isolated network-namespace tests for `singbox_routing` (`v2ray-rs-process --features privileged-tests`), `v2ray-rs-antidpi` (`--features privileged-tests --test privileged` in `unshare`), `v2ray-rs-netctl` (`--features privileged-tests` in disposable namespaces), and `scripts/test-arch-hook-namespace.sh`.
+   - `audit`: runs pinned `cargo-audit` (`v0.22.2`) with `cargo audit --file Cargo.lock` against the RustSec advisory database and fails the build on any vulnerability. Deferred advisories require a documented exception with an owner and review date.
+2. **`helpers`** (no `needs`) - builds static musl helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, `v2ray-rs-antidpi`) on Rust `1.100.1` (`x86_64-unknown-linux-musl`) and verifies with `readelf -d` that none contain dynamic `NEEDED` entries.
+3. **`tarball`** (`needs: helpers`, `debian:trixie`, Rust `1.100.1`):
+   - Builds the GPUI release binary (`v2ray-rs-ui`) and rejects any GTK or libadwaita linkage via `readelf -d`.
+   - Checks glibc symbol requirements via `objdump -T` against `GLIBC_MAX=2.41`.
+   - Runs `scripts/check-pkgbuild-version.sh`, passing `pkg/archlinux/PKGBUILD` and `pkg/archlinux/bin/PKGBUILD` as single arguments to confirm both `pkgver` values match the workspace version (and the pushed tag on tag runs).
+   - Runs `scripts/stage-dist.sh` (requiring `msgfmt` and `msgunfmt` from `gettext`) to stage `v2ray-rs`, static helpers, desktop entry, icons, `en_US`/`ru_RU` `.mo` catalogs, and `LICENSE` (`share/licenses/v2ray-rs/LICENSE`), producing `v2ray-rs-x86_64-linux.tar.gz` and `.sha256`.
+   - Generates `install.sh` via `scripts/gen-installer.sh`.
+4. **`qualification`** (`needs: tarball`, `fetch-depth: 0`, runs in parallel with `tarball-smoke`): rehearses negative-fixture rejection cases with `scripts/test-qualification.sh` ("Rehearse rejected reports"), then runs `python3 scripts/check-qualification.py --report docs/qualification/v${version}.json --executable ...` ("Check the qualification report for this revision"). Verifies that `docs/qualification/v${version}.json` exists, binds to the staged executable SHA-256, passes all 19 expected gates with `filter: "ALL"` and `certified: true`, and matches the tagged revision (ancestor with identical tree outside `docs/qualification` and `openspec`).
+5. **`tarball-smoke`** (`needs: tarball`, `debian:trixie`, runs in parallel with `qualification`): installs the staged tarball through its generated `install.sh` into a prefix, verifies the installed entries, and runs `scripts/smoke-gpui-package.sh` on both X11 and native Wayland with `ru_RU.UTF-8`. Both backends must verify a rendered nonblank baseline, a visible Preferences transition, a known translated label, and a clean shutdown within deadline. Missing displays, XWayland fallback on the Wayland leg, or blank windows fail and block publication.
+6. **`appimage`** (`needs: tarball`, `debian:trixie`): builds the GPUI release binary, removes `v2ray-rs-run` (not bundled in AppImage), `LICENSE`, and `README.md`, builds `v2ray-rs-x86_64.AppImage` using SHA-256-pinned `linuxdeploy` (including bundled `appimagetool` and AppImage output plugin) and a separately pinned AppImage runtime supplied via `LDAI_RUNTIME_FILE`, generates `install-appimage.sh` via `scripts/gen-installer-appimage.sh`, and verifies the GPUI payload contract.
+7. **`appimage-smoke`** (`needs: appimage`, `ubuntu:24.04`): verifies `--help` and extracted squashfs contents, installs the AppImage through its generated `install-appimage.sh` into a user prefix (checking `Exec=` encoding), and runs `scripts/smoke-gpui-package.sh` on both X11 and native Wayland with `ru_RU.UTF-8`.
+8. **`arch-packages`** (`needs: tarball`, `archlinux:base`): builds and installs `PKGBUILD` (`v2ray-rs`) and `bin/PKGBUILD` (`v2ray-rs-bin`) separately, checks source-recipe linkage via `readelf`, and runs a bounded installed GUI smoke (`timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11 --locale ru_RU.UTF-8`) against `/usr/bin/v2ray-rs` for each package.
+9. **`release`** (`needs: [quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]`, `if: startsWith(github.ref, 'refs/tags/')`): collects `PKGBUILD`, `PKGBUILD-bin`, and `v2ray-rs.install` from the tagged commit, runs `scripts/stamp-release-pkgbuilds.sh`, and publishes all release assets via `softprops/action-gh-release@v2`.
+10. **`aur`** (`needs: release`, `if: startsWith(github.ref, 'refs/tags/')`): invokes `./.github/workflows/aur-publish.yml` with `secrets: inherit`.
 
-Use `readelf -d` to inspect the tarball binaries. The helpers must have no
-`NEEDED` entries. A successful `--help` without a display checks CLI startup
-and library loading, not rendering. For rendering, use the X11 and Wayland
-smoke jobs described below.
+Tooling and backend downloads in CI and packaging (`sing-box`, `xray`, `v2ray`, geodata, `cargo-audit`, `linuxdeploy` with bundled `appimagetool`/plugin, and the AppImage runtime via `LDAI_RUNTIME_FILE`) use fixed release asset IDs or commit-pinned URLs verified against pinned SHA-256 digests; a deleted or mismatched asset fails the build rather than selecting a replacement. The tagged source archive downloaded during `PKGBUILD` checksum stamping is the exception: it is downloaded from GitHub's tag archive URL and hashed after download, and that SHA-256 digest is what `release` stamps into `PKGBUILD`.
 
-Re-running either installer must be idempotent, and `--uninstall` on either one
-must leave no files behind under the prefix.
+---
 
-## AppImage payload
+## PKGBUILD Validation and Checksum Stamping
 
-The AppImage bundles `v2ray-rs-netctl` and `v2ray-rs-antidpi` (the anti-DPI
-engine) but **not** `v2ray-rs-run`. The wrapper
-drops to the `v2ray-rs-bypass` system user, which only a distribution package
-creates, so a setuid-root copy shipped in an AppImage could not work. Both
-helpers are inert where they sit — the squashfs is `nosuid` — and exist only
-as the source the privileged grant copies to `/usr/local/lib/v2ray-rs/`.
-See the TUN section of `docs/ARCHITECTURE.md`.
+- **Pre-tag version check (`scripts/check-pkgbuild-version.sh`)**: validates `pkg/archlinux/PKGBUILD` and `pkg/archlinux/bin/PKGBUILD` against `Cargo.toml` (and the pushed tag) with each recipe path passed as one argument. Any mismatch blocks packaging and publication.
+- **Release asset stamping (`scripts/stamp-release-pkgbuilds.sh`)**: runs in the `release` job before uploading `PKGBUILD` and `PKGBUILD-bin`. It requires every checksum command to succeed before parsing output, validates both complete recipes and their 64-hex SHA-256 digests, and fails closed without replacing either staged recipe if any check fails. Uploaded assets contain concrete SHA-256 digests (tagged source archive digest in `PKGBUILD`, verified Linux tarball digest in `PKGBUILD-bin`), never `SKIP`.
 
-The AppImage bundles `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`,
-`libxcb-xkb.so.1`, `libXau.so.6`, `libXdmcp.so.6`, and the gettext catalogs.
-It relies on the host for `libxcb.so.1`, fontconfig, D-Bus, and the Vulkan
-or EGL stack. `install-appimage.sh` warns if `ldconfig` is available and
-does not list `libxcb.so.1`.
+---
 
-The image also does not carry FUSE, a desktop session, or a proxy backend. It
-needs FUSE to mount, with `APPIMAGE_EXTRACT_AND_RUN=1` as a slower fallback that
-extracts and runs in place, an X11 or Wayland session to draw in, and one of
-v2ray, xray or sing-box installed on the host.
+## AUR Publication (`.github/workflows/aur-publish.yml`)
 
-`install-appimage.sh` installs the image into a user prefix. It extracts the
-desktop entry and the icons out of the squashfs and rewrites `Exec=` to the
-installed path, because the baked `Exec=v2ray-rs` only resolves when `$PREFIX/bin`
-is on `$PATH` and it is not, from a desktop launcher. `$PREFIX/share/locale`
-stays empty on purpose: the image carries its own gettext catalogs.
+AUR publication is strictly callable-only:
 
-## The AUR packages
+- `.github/workflows/aur-publish.yml` declares **only** `on: workflow_call`. It has **no** standalone `workflow_dispatch`.
+- Standalone dispatch SHALL NOT publish to AUR, and publication CANNOT bypass qualification, installed package smoke, Arch package smoke, or `release`. The `aur` job runs only after `release` succeeds for the same tagged revision and artifacts.
+- The workflow publishes the matrix (`v2ray-rs` and `v2ray-rs-bin`) using `KSXGitHub/github-actions-deploy-aur@v4.1.3` with `assets: pkg/archlinux/v2ray-rs.install`, `updpkgsums: true`, and `post_process: rm -f ./*.tar.gz`.
+- `updpkgsums: true` runs after `release` uploads the tarball, and the tracked recipes under `pkg/archlinux/` keep `sha256sums=('SKIP')` while release asset copies are stamped with concrete SHA-256 digests. No manual `pkgrel` bump is needed for a new upstream version.
+- If an AUR push fails transiently, re-run the failed `aur` job (or failed job chain) **within the original tag-triggered release workflow run** in GitHub Actions. Never bypass qualification or dispatch AUR publication standalone. An AUR repository is created on the first push to its name unless another maintainer already owns `v2ray-rs-bin`.
 
-`v2ray-rs-bin` unpacks the release tarball; `v2ray-rs` compiles from the source
-tarball. `v2ray-rs-bin` declares `provides`/`conflicts` on `v2ray-rs` — the
-usual one-sided arrangement for a `-bin` sibling — so only one can be installed.
-Both share `pkg/archlinux/v2ray-rs.install`, which creates the `v2ray-rs` group
-and `v2ray-rs-bypass` user and applies the helper capabilities.
+---
 
-Both Arch recipes declare `libxcb`, `libxkbcommon`, `libxkbcommon-x11`,
-`fontconfig`, `dbus`, and `libcap`. The source recipe honors `RUSTUP_TOOLCHAIN`
-and uses `stable` when unset. It uses `gettext` to compile `.mo` catalogs
-from the tracked `.po` files.
+## Installer Verification Contract
 
-The Debian metadata in `crates/ui/Cargo.toml` declares `libxcb1`,
-`libxkbcommon0`, `libxkbcommon-x11-0`, `libfontconfig1`, `libdbus-1-3`,
-`libcap2`, and `libcap2-bin`.
+Both generated installers fail closed before modifying the install prefix:
 
-Provisioning starts from group-restricted helpers. The hook verifies that all
-three helpers exist, applies `root:v2ray-rs` ownership and mode 0750, verifies
-that baseline, then grants `CAP_NET_ADMIN` to netctl, the
-`cap_net_admin,cap_net_raw` pair to the anti-DPI helper, and the setuid bit to
-run. It verifies the final state — netctl 0750 with `cap_net_admin`, antidpi
-0750 with `cap_net_admin,cap_net_raw`, run 4750, all owned by `root:v2ray-rs` —
-and on any failure reports the affected helper, removes a partially applied
-capability or setuid bit, and leaves TUN and the anti-DPI engine disabled until
-an operator repairs permissions. Removal strips the capability but keeps the
-`v2ray-rs` group and `v2ray-rs-bypass` user, so a reinstall preserves their
-UID, GID, and memberships. `make test-installers` exercises install, upgrade,
-induced failure, removal, and reinstall against a temporary helper tree.
+- **`install.sh` (`scripts/install.sh`)**:
+  - Normalizes explicit versions (`V2RAY_RS_VERSION`), accepting an optional leading `v`.
+  - Verifies the downloaded archive against its baked SHA-256 digest, falling back to the `.sha256` beside the artifact when overriding version or `V2RAY_RS_DOWNLOAD_URL`. Missing `sha256sum`, missing or malformed `.sha256`, or digest mismatch exits before extraction or prefix writes (`--quiet` does not relax this).
+  - Validates the complete payload before prefix writes: all required binaries (requiring `v2ray-rs-antidpi` only for releases newer than `0.21.0`), desktop entry, icons, `en_US`/`ru_RU` catalogs, and `LICENSE` (installed to `<prefix>/share/licenses/v2ray-rs/LICENSE`), rejecting symlinks, empty files, or unreadable inputs. Failed checks leave existing installations untouched.
+  - Runs payload-specific runtime checks without requiring development metadata: checks `libxcb.so.1`, `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0` for GPUI releases newer than `0.22.1`, and accepts historical GTK payloads (`<= 0.22.1`) on hosts with GTK4 (`>= 4.18`) / libadwaita (`>= 1.7`) runtime libraries.
+  - `--uninstall` removes installed binaries and share files while leaving root-owned `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` and `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` and backend binary capabilities untouched, printing manual removal instructions.
+- **`install-appimage.sh` (`scripts/install-appimage.sh`)**:
+  - Normalizes `--version <TAG>` and `V2RAY_RS_VERSION` (accepting an optional leading `v`) and verifies the AppImage against its SHA-256 digest.
+  - Extracts the desktop entry and icons from the verified squashfs via `--appimage-extract` and runs an AppImage self-check (`--help`, falling back to `APPIMAGE_EXTRACT_AND_RUN=1`) **before** prefix writes. Failed checks remove only the staging download and leave any existing installation untouched.
+  - Rewrites `Exec=v2ray-rs` to the absolute installed path as a single argument via `/bin/sh -c 'exec "$@"' sh <quoted>` without `sed` interpolation, preserving prefixes that contain spaces, shell metacharacters, or literal `%` characters through GLib desktop launch.
+  - Installs optional `LICENSE` to `<prefix>/share/licenses/v2ray-rs/LICENSE` and intentionally skips `share/locale` because the AppImage bundles its own gettext catalogs.
+  - `--uninstall` removes `bin/v2ray-rs.AppImage` and desktop/icon entries while leaving any relocated `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` and `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` untouched.
 
-An AUR repository is created by the first push to its name, so no manual
-registration is needed. The push only fails if someone else already owns
-`v2ray-rs-bin`.
+`make test-installers` runs `scripts/test-installers.sh`, `scripts/test-arch-hook.sh`, and `scripts/test-arch-hook-namespace.sh` to exercise checksum failures, damaged archives, historical GTK hosts, spaces/`%` prefixes, Arch hook failure rollback, and workspace/PKGBUILD parity against local fixtures.
 
-## GPUI packaging gates and GTK rollback runbook
+---
+
+## Local Build and Verification Commands
+
+`make dist` builds the release GPUI tarball locally, checks `readelf -d` to reject GTK/libadwaita linkage, compiles static helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, `v2ray-rs-antidpi`) for `x86_64-unknown-linux-musl`, and runs `scripts/stage-dist.sh` (requiring `msgfmt` and `msgunfmt` from `gettext`). Local tarballs inherit the host's glibc; use them to inspect layout and run local smoke tests, not to test glibc portability.
+
+```bash
+make dist                                    # builds dist/v2ray-rs-x86_64-linux.tar.gz + .sha256
+make test-installers                         # runs installer + Arch hook + namespace hook tests
+make test-qualification                      # runs qualification gate tests
+scripts/check-pkgbuild-version.sh            # validates PKGBUILD & bin/PKGBUILD versions
+scripts/stamp-release-pkgbuilds.sh           # validates & stamps release PKGBUILD digests
+scripts/smoke-gpui-package.sh --bin <path> --backend x11 --locale ru_RU.UTF-8
+```
+
+Use `readelf -d` to inspect binaries from the tarball or Arch packages: the static helpers must have no `NEEDED` entries and `v2ray-rs` must link neither GTK4 nor libadwaita. A headless `--help` check verifies CLI startup and library loading, not rendering; use `scripts/smoke-gpui-package.sh` on X11 and native Wayland to verify rendered frames, Preferences navigation (`Ctrl+,`), translated labels, and clean `SIGTERM` exit.
+
+---
+
+## AppImage Payload
+
+The AppImage bundles `v2ray-rs-netctl` and `v2ray-rs-antidpi` (the Anti-DPI engine) but **not** `v2ray-rs-run`. The wrapper drops privileges to the `v2ray-rs-bypass` system user, which only a distribution package creates, so shipping a setuid-root `v2ray-rs-run` inside an AppImage cannot work. Both helpers sit inert inside the `nosuid` squashfs and act as the source copied to `/usr/local/lib/v2ray-rs/` when the user runs **Grant TUN Privileges**.
+
+The AppImage bundles `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libxcb-xkb.so.1`, `libXau.so.6`, `libXdmcp.so.6`, and the gettext catalogs. It relies on the host for `libxcb.so.1`, fontconfig, D-Bus, and Vulkan or EGL, as well as an X11 or Wayland session, a proxy backend (`v2ray`, `xray`, or `sing-box`), and FUSE (or `APPIMAGE_EXTRACT_AND_RUN=1`).
+
+---
+
+## The Arch Packages and `v2ray-rs.install`
+
+`v2ray-rs-bin` unpacks the release tarball; `v2ray-rs` compiles from the source tarball (using Rust `1.100.1` when built via CI or the pinned toolchain). `v2ray-rs-bin` declares `provides`/`conflicts` on `v2ray-rs` so only one can be installed at a time.
+
+Both recipes declare runtime dependencies on `libxcb`, `libxkbcommon`, `libxkbcommon-x11`, `fontconfig`, `ttf-dejavu`, `dbus`, and `libcap` (with `polkit` optional; the source recipe also declares build dependencies and `gettext` to compile `.mo` catalogs from the tracked `.po` files). The Debian metadata in `crates/ui/Cargo.toml` declares `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libfontconfig1`, `libdbus-1-3`, `libcap2`, and `libcap2-bin`.
+
+Both recipes share `pkg/archlinux/v2ray-rs.install`. Provisioning starts from group-restricted helpers:
+
+1. Creates the `v2ray-rs` group and `v2ray-rs-bypass` system user.
+2. Verifies all three helpers exist, applies `root:v2ray-rs` ownership and mode `0750`, verifies that baseline, then grants `cap_net_admin+ep` to `v2ray-rs-netctl`, `cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`, and mode `4750` (setuid) to `v2ray-rs-run`.
+3. Verifies the final state (`v2ray-rs-netctl` `0750` with `cap_net_admin`, `v2ray-rs-antidpi` `0750` with `cap_net_admin,cap_net_raw`, `v2ray-rs-run` `4750`, all owned by `root:v2ray-rs`). On any failure, it reports the affected helper, revokes partially applied capabilities or setuid bits, and resets `0750`.
+4. Removal (`pre_remove`) strips capabilities and setuid bits, resets `0750`, and preserves the `v2ray-rs` group and `v2ray-rs-bypass` user so reinstalling preserves UID, GID, and memberships.
+
+Users must be in the `v2ray-rs` group (`sudo usermod -aG v2ray-rs "$USER"`) and log out and back in to run TUN mode, Anti-DPI, and *Run Command with Bypass*.
+
+---
+
+## Post-Release Verification
+
+After `.github/workflows/release.yml` finishes:
+
+1. Verify all GitHub Release assets are published: `v2ray-rs-x86_64-linux.tar.gz`, `.sha256`, `install.sh`, `v2ray-rs-x86_64.AppImage`, `.sha256`, `install-appimage.sh`, `PKGBUILD`, `PKGBUILD-bin`, and `v2ray-rs.install`.
+2. Verify `PKGBUILD` and `PKGBUILD-bin` assets carry concrete 64-hex SHA-256 digests (not `SKIP`).
+3. Verify both AUR packages (`v2ray-rs` and `v2ray-rs-bin`) publish the tagged `pkgver` with `v2ray-rs.install`.
+4. Verify upgrade from the previous release and rollback (see below) work cleanly against published artifacts.
+
+---
+
+## GPUI Packaging Gates and GTK Rollback Runbook
 
 - `tarball` builds GPUI on Debian 13 and rejects GTK or libadwaita linkage.
-- `appimage` uses pinned `linuxdeploy` and AppImage runtime assets. It checks
-  that the bundle excludes GTK and libadwaita, includes the two static helpers,
-  excludes `v2ray-rs-run`, and retains the desktop entry, icons, and catalogs.
-- `tarball-smoke` on Debian 13 and `appimage-smoke` on Ubuntu 24.04 run
-  `scripts/smoke-gpui-package.sh` without GTK. They check `--help` and reject
-  graphical startup without a display. X11 and native Wayland each check
-  that `Ctrl+,` changes the rendered frame and `SIGTERM` exits cleanly.
-  The Wayland check unsets `DISPLAY` to prevent XWayland fallback.
-- `arch-packages` builds both recipes on `archlinux:base` without GTK. It
-  installs them separately and checks linkage and `--help` for each.
-
-An unsuccessful `readelf -d` fails the linkage gate. These checks do not
-qualify hardware performance or accessibility.
-
-`install.sh` checks the GPUI libraries by default. An explicit
-`V2RAY_RS_VERSION` pin at or below `0.22.1` selects the GTK4/libadwaita check.
+- `appimage` uses pinned `linuxdeploy` and AppImage runtime assets. It verifies the bundle excludes GTK and libadwaita, includes `v2ray-rs-netctl` and `v2ray-rs-antidpi`, excludes `v2ray-rs-run`, and retains the desktop entry, icons, and catalogs.
+- `tarball-smoke` on Debian 13 and `appimage-smoke` on Ubuntu 24.04 install each package via its generated installer and run `scripts/smoke-gpui-package.sh` without GTK on X11 and native Wayland (`ru_RU.UTF-8`). The Wayland check unsets `DISPLAY` to prevent XWayland fallback.
+- `arch-packages` builds and installs both recipes on `archlinux:base` without GTK and runs bounded X11 GUI smoke on `/usr/bin/v2ray-rs`.
 
 ### GTK rollback target
 
 - **Last shipped GTK release:** `v0.22.1` (`https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1`, AUR `v2ray-rs` / `v2ray-rs-bin` `0.22.1-1`).
-- **Verified SHA-256 digests (GitHub Release `v0.22.1`):**
+- **Recorded SHA-256 digests (GitHub Release `v0.22.1`, carried from prior release record; re-verify against published assets during post-release verification):**
   - `v2ray-rs-x86_64-linux.tar.gz`: `82a5f38f8e90e2147b4aaf394ff450d58dc3a76d17d87c65d171c1317b423e3b`
   - `v2ray-rs-x86_64.AppImage`: `3449921c484ace4857a757008f17077f3728b1bec049580996c1813161ee42c0`
   - `install.sh`: `6bdacc3ed27bc73c766eced044e63624fd7419fd5c02ee678fff5b3f5f65d1ba`
@@ -223,7 +248,27 @@ qualify hardware performance or accessibility.
   - `PKGBUILD-bin`: `71c6c16bad6d93a7d3462066cdd67f7b8a0db2bf6d1fb219751a9907b8a21348`
   - `v2ray-rs.install`: `e95f566e9fd5434551f50a63603fc2244b03ad7ea8cf108056c3592db4d5fcce`
 - **Rollback steps:**
-  1. Cleanly stop any active proxy session and verify no pending TUN or anti-DPI recovery journal remains.
-  2. Exit `v2ray-rs` so `runtime_dir/v2ray-rs.lock` is released.
-  3. Reinstall `v0.22.1` via `V2RAY_RS_VERSION=0.22.1 sh install.sh` (or `install-appimage.sh --version v0.22.1` / Arch package downgrade).
-  4. Launch `v2ray-rs` against the existing profile without resetting data; settings, subscriptions, manual nodes, and routing rules remain schema-compatible.
+  1. **Stop the running app cleanly**: disconnect or stop any active proxy session and confirm no pending cleanup or TUN recovery journal (`<state-dir>/tun_session.v1.json`, default `~/.local/state/v2ray-rs/tun_session.v1.json`) remains. Quit `v2ray-rs` completely - close the main window and exit from the system tray icon so StatusNotifierItem/D-Bus teardown finishes and `<runtime-dir>/v2ray-rs.lock` is released.
+  2. **Back up profile data**: copy `~/.config/v2ray-rs/` and `~/.local/share/v2ray-rs/` before downgrading. Static doc inspection has not executed a live `0.23.0` -> `v0.22.1` downgrade; verify settings, subscriptions, manual nodes, and routing rules against the published artifacts.
+  3. **Uninstall the current install method if switching methods**: both `install.sh` and `install-appimage.sh` write `share/applications/com.github.v2ray-rs.desktop` while installing different binaries (`bin/v2ray-rs` vs `bin/v2ray-rs.AppImage`). If switching between the tarball installer and the AppImage installer in the same prefix, run `--uninstall` on the existing method first (`V2RAY_RS_INSTALL_DIR=<prefix> sh install.sh --uninstall` or `V2RAY_RS_INSTALL_DIR=<prefix> sh install-appimage.sh --uninstall`) so no orphaned binary remains.
+  4. **Reinstall `v0.22.1` using the matching method**:
+     - **Tarball (`install.sh`, requires GTK4 `>= 4.18` and libadwaita `>= 1.7` runtime libraries on the host; `v0.22.1`'s installer expects `V2RAY_RS_VERSION=0.22.1` without a leading `v` when overridden, does not install `share/licenses/v2ray-rs/LICENSE`, and bakes the `v0.22.1` archive URL):**
+       ```bash
+       curl -fsSLO https://github.com/victorzhuk/v2ray-rs/releases/download/v0.22.1/install.sh
+       sh install.sh
+       ```
+       (With an unpinned `0.23.0` installer instead, `V2RAY_RS_VERSION=0.22.1 sh install.sh` also selects the GTK runtime check.)
+     - **AppImage (`install-appimage.sh`; `v0.22.1`'s AppImage bundles GTK/libadwaita rather than `libxkbcommon`, and `v0.22.1`'s installer omits the newer `0.23.0` pre-prefix `--help` self-check and `/bin/sh -c 'exec "$@"'` `Exec=` encoding):**
+       ```bash
+       curl -fsSLO https://github.com/victorzhuk/v2ray-rs/releases/download/v0.22.1/install-appimage.sh
+       sh install-appimage.sh
+       ```
+       (With the `0.23.0` installer instead, `sh install-appimage.sh --version v0.22.1` also downloads and installs `v0.22.1`.)
+     - **Arch Linux (`pacman`)**: check which package is installed (`pacman -Q v2ray-rs v2ray-rs-bin`). Because `v2ray-rs-bin` declares `provides`/`conflicts` on `v2ray-rs`, uninstall the currently installed package name first only when switching between `v2ray-rs` and `v2ray-rs-bin` (`sudo pacman -Rns v2ray-rs-bin` or `sudo pacman -Rns v2ray-rs`). Then install the matching `v0.22.1-1` package file:
+       ```bash
+       sudo pacman -U ./v2ray-rs-bin-0.22.1-1-x86_64.pkg.tar.zst   # for v2ray-rs-bin
+       sudo pacman -U ./v2ray-rs-0.22.1-1-x86_64.pkg.tar.zst       # for v2ray-rs
+       ```
+       If the older package is not in `/var/cache/pacman/pkg/`, build it from the `v0.22.1` `PKGBUILD-bin` / `PKGBUILD` + `v2ray-rs.install` release assets or the AUR `v2ray-rs` / `v2ray-rs-bin` `0.22.1-1` recipe (`makepkg -si`). The Arch install hook preserves the `v2ray-rs` group and `v2ray-rs-bypass` user across reinstall.
+  5. **Handle relocated privileged helpers in `/usr/local/lib/v2ray-rs/`**: neither `--uninstall` removes `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` or `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi`. Because runtime helper selection (`pick_bin`) prefers a relocated copy when bundled helpers lack capabilities, remove stale `0.23.0` relocated helpers (`sudo rm -f /usr/local/lib/v2ray-rs/v2ray-rs-netctl /usr/local/lib/v2ray-rs/v2ray-rs-antidpi`) or, after an AppImage downgrade, re-run **Grant TUN Privileges** in `v0.22.1` so the `v0.22.1` helpers replace the newer relocated binaries.
+  6. **Launch and verify**: start `v2ray-rs` against the existing profile without resetting data and confirm settings, subscriptions, manual nodes, routing rules, and backend startup behave as expected.
