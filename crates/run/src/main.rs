@@ -215,8 +215,13 @@ fn close_fds_via_procfs() -> Result<(), &'static str> {
         let dir_fd = libc::dirfd(dir);
         let mut to_close = Vec::new();
         loop {
+            *libc::__errno_location() = 0;
             let entry = libc::readdir(dir);
             if entry.is_null() {
+                if *libc::__errno_location() != 0 {
+                    libc::closedir(dir);
+                    return Err("cannot enumerate inherited descriptors");
+                }
                 break;
             }
             let name = CStr::from_ptr((*entry).d_name.as_ptr());
