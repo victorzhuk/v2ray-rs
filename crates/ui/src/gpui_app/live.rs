@@ -310,6 +310,9 @@ impl LiveRuntime {
         }
         shell.missing_geodata_notice = false;
 
+        if origin == ConnectOrigin::User {
+            shell.desktop.health_failover.cancel();
+        }
         if let Some(excluded) = shell.desktop.health_failover.excluded
             && candidates.len() > 1
         {
@@ -1782,7 +1785,6 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         if matches!(state, ProcessState::Running) {
                             shell.state.logs.set_running(true);
                             shell.state.desktop.auto_reconnect_attempts = 0;
-                            shell.state.desktop.health_failover.cancel();
                         }
                         let _ = shell
                             .state
@@ -1813,6 +1815,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     }
                     SessionEvent::Health(generation, health) => {
                         if generation == shell.state.desktop.connection_generation {
+                            shell.state.desktop.health_failover.note_health(&health);
                             let trigger_failover = matches!(health, Health::Unhealthy(_))
                                 && shell.state.desktop.settings.health_check.failover
                                 && shell.state.desktop.health_failover.candidates > 1

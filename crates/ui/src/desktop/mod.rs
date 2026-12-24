@@ -229,4 +229,27 @@ impl HealthFailover {
         self.excluded = None;
         self.reconnect_pending = false;
     }
+
+    pub(crate) fn note_health(&mut self, health: &Health) {
+        if matches!(health, Health::Healthy) {
+            self.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failover_budget_survives_readiness_and_resets_on_health() {
+        let mut failover = HealthFailover::default();
+        failover.begin(None);
+        failover.begin(None);
+        assert_eq!(failover.count, 2);
+        failover.note_health(&Health::Unhealthy("x".into()));
+        assert_eq!(failover.count, 2);
+        failover.note_health(&Health::Healthy);
+        assert_eq!(failover.count, 0);
+    }
 }
