@@ -27,7 +27,11 @@ pub fn resolve_via_nodes(
 
     if rules.iter().any(|r| r.enabled && r.via_node.is_some()) {
         let mut nodes_by_ref: HashMap<ConnectionNodeRef, Option<&ProxyNode>> = HashMap::new();
+        let mut seen_subscriptions = HashSet::new();
         for sub in subscriptions {
+            if !seen_subscriptions.insert(sub.id) {
+                continue;
+            }
             for node in &sub.nodes {
                 let candidate = (sub.enabled && node.enabled).then_some(&node.node);
                 nodes_by_ref
@@ -1056,6 +1060,24 @@ mod tests {
         let node_ref = ConnectionNodeRef::Subscription {
             subscription_id: first.id,
             node_id: first.nodes[0].id,
+        };
+        let mut rules = vec![via_rule(Some(node_ref))];
+
+        let nodes = resolve_via_nodes(&mut rules, &[first, second], &[]);
+
+        assert!(nodes.is_empty());
+        assert_eq!(rules[0].via_node, None);
+    }
+
+    #[test]
+    fn resolve_via_nodes_ignores_later_duplicate_subscriptions_with_missing_nodes() {
+        let first = subscription_with_nodes("Alpha", vec![(vless_node("a.com", "A"), true, None)]);
+        let mut second =
+            subscription_with_nodes("Alpha", vec![(vless_node("b.com", "B"), true, None)]);
+        second.id = first.id;
+        let node_ref = ConnectionNodeRef::Subscription {
+            subscription_id: first.id,
+            node_id: second.nodes[0].id,
         };
         let mut rules = vec![via_rule(Some(node_ref))];
 
