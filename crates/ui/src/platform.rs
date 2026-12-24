@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use clap::Parser;
 use v2ray_rs_core::cli::PathOverrides;
@@ -81,17 +82,79 @@ pub(crate) fn init_early_context_from_args(cli_args: CliArgs) -> Result<EarlyCon
     })
 }
 
+pub(crate) enum LockOutcome {
+    Acquired(InstanceLock),
+    Activated,
+}
+
+const ACTIVATION_ATTEMPTS: usize = 5;
+const ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+fn exit_lock_held(pid: Option<u32>, profile: &str) -> ! {
+    let pid_label = pid.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    eprintln!(
+        "Another instance is already running (PID {pid_label}), profile '{profile}' is locked."
+    );
+    std::process::exit(75);
+}
+
 pub(crate) fn acquire_lock_or_exit(paths: &AppPaths) -> Result<InstanceLock, String> {
     InstanceLock::acquire(paths).map_err(|e| {
-        if let InstanceError::LockHeld { pid, profile: p } = e {
-            let pid_label = pid.map_or_else(|| "unknown".to_string(), |n| n.to_string());
-            eprintln!(
-                "Another instance is already running (PID {pid_label}), profile '{p}' is locked."
-            );
-            std::process::exit(75);
+        if let InstanceError::LockHeld { pid, profile } = e {
+            exit_lock_held(pid, &profile);
         }
         format!("failed to acquire instance lock: {e}")
     })
+}
+
+pub(crate) fn acquire_lock_or_activate(
+    rt: &tokio::runtime::Handle,
+    paths: &AppPaths,
+    app_id: &str,
+    activation_token: Option<&str>,
+) -> Result<LockOutcome, String> {
+    acquire_lock_with_activation(paths, || {
+        activate_running_instance(rt, app_id, activation_token)
+    })
+}
+
+#[cfg(feature = "gpui-ui")]
+fn activate_running_instance(
+    rt: &tokio::runtime::Handle,
+    app_id: &str,
+    activation_token: Option<&str>,
+) -> bool {
+    dbus_activation::try_activate_running_instance(rt, app_id, activation_token)
+}
+
+#[cfg(not(feature = "gpui-ui"))]
+fn activate_running_instance(
+    _rt: &tokio::runtime::Handle,
+    _app_id: &str,
+    _activation_token: Option<&str>,
+) -> bool {
+    false
+}
+
+fn acquire_lock_with_activation(
+    paths: &AppPaths,
+    mut activate: impl FnMut() -> bool,
+) -> Result<LockOutcome, String> {
+    match InstanceLock::acquire(paths) {
+        Ok(lock) => Ok(LockOutcome::Acquired(lock)),
+        Err(InstanceError::LockHeld { pid, profile }) => {
+            for attempt in 0..ACTIVATION_ATTEMPTS {
+                if activate() {
+                    return Ok(LockOutcome::Activated);
+                }
+                if attempt + 1 < ACTIVATION_ATTEMPTS {
+                    std::thread::sleep(ACTIVATION_RETRY_DELAY);
+                }
+            }
+            exit_lock_held(pid, &profile)
+        }
+        Err(err) => Err(format!("failed to acquire instance lock: {err}")),
+    }
 }
 
 pub(crate) fn handle_reset_if_requested(ctx: &EarlyContext) -> Result<bool, String> {
@@ -676,6 +739,37 @@ mod tests {
             .expect_err("production reset without --i-understand must fail");
         assert!(matches!(err, InstanceError::ResetProductionDenied));
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel = true\n");
+    }
+
+    #[test]
+    fn lock_contention_activates_the_running_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_paths = paths.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = InstanceLock::acquire(&holder_paths).expect("holder acquires lock");
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        ready_rx.recv().unwrap();
+
+        let activations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = std::sync::Arc::clone(&activations);
+        let outcome = acquire_lock_with_activation(&paths, || {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            attempt > 0
+        })
+        .unwrap();
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(matches!(outcome, LockOutcome::Activated));
+        assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _lock = InstanceLock::acquire(&paths).unwrap();
     }
 
     #[test]

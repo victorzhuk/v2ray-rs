@@ -69,7 +69,7 @@ enum UiEvent {
     Session(u64, SessionEvent),
     LogsPaint,
     TrayWake,
-    ActivateWindow,
+    ActivateWindow(Option<String>),
     QuitSignal,
     WorkspaceFlushed {
         kind: PersistenceKind,
@@ -565,12 +565,25 @@ pub fn run_production_gpui() -> Result<(), String> {
         .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok());
 
     if !ctx.overrides.has_directory_overrides()
+        && !ctx.cli_args.reset_instance
         && try_activate_running_instance(rt.handle(), &ctx.app_id, activation_token.as_deref())
     {
         return Ok(());
     }
 
-    let _lock = platform::acquire_lock_or_exit(&ctx.paths)?;
+    let _lock = if ctx.cli_args.reset_instance {
+        platform::acquire_lock_or_exit(&ctx.paths)?
+    } else {
+        match platform::acquire_lock_or_activate(
+            rt.handle(),
+            &ctx.paths,
+            &ctx.app_id,
+            activation_token.as_deref(),
+        )? {
+            platform::LockOutcome::Acquired(lock) => lock,
+            platform::LockOutcome::Activated => return Ok(()),
+        }
+    };
     if platform::handle_reset_if_requested(&ctx)? {
         return Ok(());
     }
@@ -651,8 +664,8 @@ pub fn run_production_gpui() -> Result<(), String> {
     if activation_service.is_some() {
         let tx = ui_tx.clone();
         rt.spawn(async move {
-            while activation_rx.recv().await.is_some() {
-                let _ = tx.send(UiEvent::ActivateWindow);
+            while let Some(event) = activation_rx.recv().await {
+                let _ = tx.send(UiEvent::ActivateWindow(event.activation_token));
             }
         });
     }
@@ -1028,7 +1041,11 @@ async fn open_main_window(
 
 /// Presents the main window: activates the live window, or consults the
 /// lifecycle on the retained view when only the window was lost.
-fn present_main_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
+fn present_main_window(
+    live: &Arc<LiveRuntime>,
+    activation_token: Option<String>,
+    cx: &mut gpui_kit::App,
+) {
     let Some(main) = live.main_window.lock().unwrap().clone() else {
         log::warn!("present requested before any main window opened");
         return;
@@ -1040,10 +1057,9 @@ fn present_main_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
     {
         return;
     }
-    match main
-        .view
-        .update(cx, |shell, _| shell.state.lifecycle.request_present(None))
-    {
+    match main.view.update(cx, |shell, _| {
+        shell.state.lifecycle.request_present(activation_token)
+    }) {
         OpenDecision::SpawnOpenWindow(_) => spawn_reopen_main_window(live, main.view, cx),
         OpenDecision::CoalesceInFlight => log::debug!("main window reopen already in flight"),
         OpenDecision::FocusExisting(_) | OpenDecision::IgnoreQuitting => {}
@@ -2204,7 +2220,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                             cx.notify();
                         });
                     }
-                    TrayInput::ShowWindow => present_main_window(live, cx),
+                    TrayInput::ShowWindow => present_main_window(live, None, cx),
                     TrayInput::HostLost => {
                         let decision =
                             view.update(cx, |shell, _| shell.state.lifecycle.on_tray_host_lost());
@@ -2229,7 +2245,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
             }
         }
-        UiEvent::ActivateWindow => present_main_window(live, cx),
+        UiEvent::ActivateWindow(token) => present_main_window(live, token, cx),
         UiEvent::QuitSignal => {
             view.update(cx, |shell, cx| {
                 let outcome = shell
