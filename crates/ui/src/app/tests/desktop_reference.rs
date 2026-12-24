@@ -85,7 +85,7 @@ fn connect_barrier_cancellation_clears_queued_starts_and_preserves_accounting() 
         node_id: uuid::Uuid::nil(),
     };
     let mut desktop = Desktop::new(AppSettings::default());
-    desktop.pending_direct_target = Some(target.clone());
+    desktop.pending_direct_target = Some(target);
     desktop.deferred_connect = Some(DeferredConnect::Plan(ConnectOrigin::Restart));
     let mut regen = RegenScheduler::default();
     assert!(regen.request());
@@ -94,7 +94,7 @@ fn connect_barrier_cancellation_clears_queued_starts_and_preserves_accounting() 
             .gate_connect(DeferredConnect::Plan(ConnectOrigin::User))
             .is_none()
     );
-    let mut after_flush = Some(DeferredConnect::Node(target.clone(), ConnectOrigin::User));
+    let mut after_flush = Some(DeferredConnect::Node(target, ConnectOrigin::User));
     let seq = desktop.begin_settings_write();
     let through = desktop.begin_workspace_barrier(PersistenceKind::Connect);
 

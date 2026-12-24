@@ -348,9 +348,9 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
     content.append(&warning_label);
     content.append(&private_warning_label);
 
-    let cancel_button = gtk::Button::builder().label(&tr("Cancel")).build();
+    let cancel_button = gtk::Button::builder().label(tr("Cancel")).build();
     let save_button = gtk::Button::builder()
-        .label(&tr(if is_edit { "Save" } else { "Add" }))
+        .label(tr(if is_edit { "Save" } else { "Add" }))
         .css_classes(["suggested-action"])
         .build();
     let button_row = gtk::Box::builder()
