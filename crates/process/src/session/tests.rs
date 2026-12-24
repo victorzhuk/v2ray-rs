@@ -133,14 +133,11 @@ async fn flush_reports_dropped_lines_with_a_marker() {
     );
     drop(sender);
 
-    match rx.logs.recv().await.expect("batch message") {
-        SessionLogBatch { generation, lines } => {
-            assert_eq!(generation, GENERATION);
-            assert_eq!(lines.len(), 2);
-            assert!(lines[0].contains('2'), "marker must report the count");
-            assert_eq!(lines[1], "kept");
-        }
-    }
+    let SessionLogBatch { generation, lines } = rx.logs.recv().await.expect("batch message");
+    assert_eq!(generation, GENERATION);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains('2'), "marker must report the count");
+    assert_eq!(lines[1], "kept");
 }
 use v2ray_rs_core::models::{
     DnsConfig, DnsProtocol, DnsRule, DnsRuleMatch, DnsServerConfig, DnsStrategy, ImportedProfile,
@@ -3558,13 +3555,11 @@ async fn collect_until_running(
                 SessionEvent::Toast(toast) => toasts.push(toast),
                 _ => {}
             },
-            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()) => match batch
-                .expect("warning lines not relayed in time")
-                .expect("connection task ended before relaying the warnings")
-            {
-                SessionLogBatch { lines: batch, .. } => {
-                    relayed += batch.iter().filter(|line| line.contains(marker)).count();
-                }
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()) => {
+                let SessionLogBatch { lines: batch, .. } = batch
+                    .expect("warning lines not relayed in time")
+                    .expect("connection task ended before relaying the warnings");
+                relayed += batch.iter().filter(|line| line.contains(marker)).count();
             },
         }
     }
@@ -3861,11 +3856,13 @@ async fn stop_halts_every_forwarder() {
                 }
                 Some(_) => {}
             },
-            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()), if logs_open => match batch
-                .expect("connection task outlived its terminal state")
-            {
-                None => logs_open = false,
-                Some(_) => {}
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()), if logs_open => {
+                if batch
+                    .expect("connection task outlived its terminal state")
+                    .is_none()
+                {
+                    logs_open = false;
+                }
             },
         }
     }
