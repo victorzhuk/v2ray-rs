@@ -29,7 +29,11 @@ pub(super) async fn finish_or_retry_cleanup(
     let mut pending = pending;
     pending.append(orphaned);
     if pending.is_empty() {
-        sender.emit(SessionEvent::State(generation, on_clean, None));
+        if matches!(cmd_rx.try_recv(), Ok(SessionCmd::Stop(_))) {
+            sender.emit(SessionEvent::State(generation, ProcessState::Stopped, None));
+        } else {
+            sender.emit(SessionEvent::State(generation, on_clean, None));
+        }
     } else if pending
         .iter()
         .any(ProcessManager::requires_operator_recovery)

@@ -4558,3 +4558,30 @@ fn prefer_ipv6_pin_needs_a_tunnel_v6_address() {
     settings.tun.address_v6 = Some("fd12::1/126".into());
     assert_eq!(unpinned_host(&settings, &nodes), None);
 }
+
+#[tokio::test]
+async fn stop_queued_before_an_empty_cleanup_tail_reports_stopped() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    cmd_tx.send(SessionCmd::Stop(StopReason::UserStop)).unwrap();
+    let (sender, mut rx) = EventSender::channel();
+    let mut orphaned = Vec::new();
+    finish_or_retry_cleanup(
+        Vec::new(),
+        &mut orphaned,
+        GENERATION,
+        &mut cmd_rx,
+        &sender,
+        ProcessState::Error("all failed".into()),
+    )
+    .await;
+    let event = rx.control.try_recv().expect("state event");
+    assert!(
+        matches!(
+            event,
+            SessionEvent::State(GENERATION, ProcessState::Stopped, None)
+        ),
+        "{event:?}"
+    );
+    assert!(rx.control.try_recv().is_err(), "unexpected extra event");
+    drop(cmd_tx);
+}

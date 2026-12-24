@@ -782,6 +782,7 @@ pub(super) fn spawn_with(
 
             loop {
                 tokio::select! {
+                    biased;
                     Some(SessionCmd::Stop(reason)) = cmd_rx.recv() => {
                         let mut pending = Vec::new();
                         stop_or_park(mgr, reason, &mut pending).await;
