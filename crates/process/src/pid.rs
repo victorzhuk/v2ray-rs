@@ -384,6 +384,13 @@ impl PidFile {
     }
 
     pub fn check_and_kill_orphaned(&self) -> io::Result<bool> {
+        self.check_and_kill_orphaned_with(process_uid)
+    }
+
+    fn check_and_kill_orphaned_with(
+        &self,
+        lookup_uid: impl FnOnce(u32) -> io::Result<u32>,
+    ) -> io::Result<bool> {
         let Some(entry) = self.read_entry()? else {
             return Ok(false);
         };
@@ -413,7 +420,15 @@ impl PidFile {
             Err(OpenFailure::Failed(err)) => return Err(err),
         };
 
-        if !record_may_be_signaled(process_uid(record.pid)?, nix::unistd::getuid().as_raw()) {
+        let uid = match lookup_uid(record.pid) {
+            Ok(uid) => uid,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.remove()?;
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        if !record_may_be_signaled(uid, nix::unistd::getuid().as_raw()) {
             self.remove()?;
             return Ok(false);
         }
@@ -1033,6 +1048,40 @@ mod tests {
             process_uid(std::process::id()).unwrap(),
             nix::unistd::getuid().as_raw()
         );
+    }
+
+    #[test]
+    fn process_uid_disappearance_removes_stale_record() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = PidFile::new(test_pid_path(&dir));
+        let pid = std::process::id();
+        pid_file
+            .write(pid, fake_binary_path(), fake_config_path())
+            .unwrap();
+
+        let found_orphan = pid_file
+            .check_and_kill_orphaned_with(|_| Err(io::Error::from(io::ErrorKind::NotFound)))
+            .unwrap();
+
+        assert!(!found_orphan);
+        assert!(!pid_file.path.exists());
+    }
+
+    #[test]
+    fn process_uid_permission_error_is_propagated() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = PidFile::new(test_pid_path(&dir));
+        let pid = std::process::id();
+        pid_file
+            .write(pid, fake_binary_path(), fake_config_path())
+            .unwrap();
+
+        let result = pid_file.check_and_kill_orphaned_with(|_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(pid_file.path.exists());
     }
 
     #[test]
