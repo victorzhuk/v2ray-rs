@@ -371,7 +371,7 @@ impl ProcessManager {
     pub(super) async fn finish_stop(&mut self) -> Result<(), ProcessError> {
         let antidpi = self.teardown_antidpi().await;
         let tun = self.teardown_tun().await;
-        self.pid_file.remove().ok();
+        self.remove_pid_record();
         // A manager that already sits in Error (start failure, earlier failed
         // cleanup) cannot re-enter Error through the state machine; the
         // returned error still carries the fresh cleanup failure.
@@ -608,11 +608,16 @@ impl ProcessManager {
                 pid_file.write(pid, &binary_path, &config_path)
             })
             .await;
-            if let Err(err) = match write {
+            let result = match write {
                 Ok(result) => result,
                 Err(join) => Err(std::io::Error::other(join)),
-            } {
-                log::warn!("failed to write pid ownership record: {err}");
+            };
+            match result {
+                Ok(()) => self.owned_pid = Some(pid),
+                Err(err) => {
+                    log::warn!("failed to write pid ownership record: {err}");
+                    self.owned_pid = None;
+                }
             }
         }
 
@@ -873,6 +878,14 @@ impl ProcessManager {
         self.write_exit_record(requested, reason, status.as_ref());
     }
 
+    // Only the manager that wrote the record may remove it: a superseded
+    // manager shares the path with its live replacement.
+    pub(super) fn remove_pid_record(&mut self) {
+        if self.owned_pid.take().is_some() {
+            self.pid_file.remove().ok();
+        }
+    }
+
     pub(super) async fn handle_unexpected_exit(&mut self, status: ExitStatus) {
         let mut msg = self.exit_reason(&status);
 
@@ -962,7 +975,7 @@ impl ProcessManager {
     /// the observation handle so a retry can request the stop again — the
     pub(super) async fn cleanup_after_exit(&mut self) {
         self.child = None;
-        self.pid_file.remove().ok();
+        self.remove_pid_record();
         // Child exit closed the pipes: let the readers drain what's left so the
         // crash reason reaches the buffer before it is read back.
         for handle in self.log_handles.drain(..) {

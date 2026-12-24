@@ -591,6 +591,54 @@ async fn failover_reports_no_stopped_and_stop_reports_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failover_keeps_the_replacement_pid_record() {
+    let launched = tempfile::tempdir().unwrap();
+    let marker = launched.path().join("replacement-pid");
+    let stub = stub(&format!(
+        r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0
+[ "$1" = check ] && exit 0
+grep -q 203.0.113.1 "$3" && {{ sleep 2; exit 1; }}
+echo $$ > {}
+exec sleep 30"#,
+        marker.display()
+    ));
+    let (_listener, settings) = ready_singbox_settings();
+    let (handle, mut rx) = connect_with(
+        &stub,
+        settings,
+        vec![candidate("203.0.113.1"), candidate("203.0.113.2")],
+        |mut mgr| {
+            mgr.set_auto_restart(false);
+            mgr
+        },
+    );
+
+    loop {
+        let (state, connection) = next_state(&mut rx).await;
+        assert!(relays(&state), "failover reported {state:?}");
+        if matches!(state, ProcessState::Running)
+            && connection.is_some_and(|c| c.node_address == "203.0.113.2")
+        {
+            break;
+        }
+    }
+
+    let record = crate::pid::PidFile::new(stub.paths.pid_file_path())
+        .read()
+        .unwrap()
+        .expect("replacement pid record must survive superseding the crashed manager");
+    let replacement_pid: u32 = std::fs::read_to_string(&marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(record.pid, replacement_pid);
+
+    let _ = handle.stop(StopReason::UserStop);
+    let _ = drain(&mut rx).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn last_candidate_failure_reports_one_error() {
     let stub = stub(
         r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0; [ "$1" = check ] && { grep -q 203.0.113.3 "$3" && exit 1; exit 0; }; grep -q 203.0.113.1 "$3" && exit 1; exec sleep 30"#,

@@ -286,6 +286,7 @@ pub struct ProcessManager {
     advisory_subs: Arc<Mutex<Vec<mpsc::UnboundedSender<ProcessAdvisory>>>>,
     log_buffer: Arc<Mutex<LogBuffer>>,
     pid_file: PidFile,
+    owned_pid: Option<u32>,
     child: Option<Child>,
     binary_path: PathBuf,
     config_path: PathBuf,
@@ -444,7 +445,7 @@ impl Drop for ProcessManager {
                 let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
                 let _ = child.try_wait();
             }
-            self.pid_file.remove().ok();
+            self.remove_pid_record();
             for handle in self.log_handles.drain(..) {
                 handle.abort();
             }
@@ -473,6 +474,7 @@ impl ProcessManager {
             advisory_subs: Arc::new(Mutex::new(Vec::new())),
             log_buffer: Arc::new(Mutex::new(LogBuffer::new())),
             pid_file: PidFile::new(pid_path),
+            owned_pid: None,
             child: None,
             binary_path,
             config_path,
