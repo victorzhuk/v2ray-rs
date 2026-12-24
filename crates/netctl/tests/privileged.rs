@@ -5,7 +5,9 @@
 //! Run with: `sudo -E cargo test -p v2ray-rs-netctl --features privileged-tests`.
 #![cfg(feature = "privileged-tests")]
 
-use std::process::Command;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_v2ray-rs-netctl");
 const NS: &str = "nctl-test-ns";
@@ -23,6 +25,52 @@ const IFACE: &str = "nctltest0";
 const MAIN_IFACE: &str = "nctlmain0";
 const ADDR: &str = "172.31.255.1/30";
 const ADDR6: &str = "fd00:ffff::1/64";
+const BYPASS_ACCOUNT_UID: u32 = 999990;
+const ROTATED_BYPASS_ACCOUNT_UID: u32 = 999991;
+const PRIVATE_PASSWD_SCRIPT: &str =
+    "mount --make-rprivate / && mount --bind \"$1\" /etc/passwd && shift && exec \"$@\"";
+
+/// A test-only passwd file that maps `v2ray-rs-bypass` to a fixed UID. Each
+/// helper child bind-mounts it over `/etc/passwd` in a private mount namespace,
+/// so host accounts and files remain untouched.
+struct PasswdFixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl PasswdFixture {
+    fn new(uid: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passwd");
+        std::fs::write(
+            &path,
+            format!(
+                "root:x:0:0:root:/root:/bin/sh\nv2ray-rs-bypass:x:{uid}:{uid}::/:/usr/sbin/nologin\n"
+            ),
+        )
+        .unwrap();
+        Self { _dir: dir, path }
+    }
+}
+
+/// Arguments to `unshare(1)` that enter a private mount namespace with private
+/// propagation, bind the fixture over `/etc/passwd`, and `exec` the program in
+/// place so the child keeps its parent identity.
+fn private_passwd_args(fixture: &PasswdFixture, program: &OsStr) -> Vec<OsString> {
+    vec![
+        "--mount".into(),
+        "--propagation".into(),
+        "private".into(),
+        "--".into(),
+        "sh".into(),
+        "-eu".into(),
+        "-c".into(),
+        PRIVATE_PASSWD_SCRIPT.into(),
+        "sh".into(),
+        fixture.path.as_os_str().to_owned(),
+        program.to_owned(),
+    ]
+}
 
 fn run(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd)
@@ -77,9 +125,13 @@ fn ip_in_full(ns: &str, args: &[&str]) -> (bool, String) {
 /// Runs the netctl binary inside the given namespace, so its netlink socket
 /// operates on that namespace's network stack rather than the host's.
 fn netctl_in(ns: &str, args: &[&str]) -> bool {
-    let mut full = vec!["netns", "exec", ns, BIN, "--force-legacy"];
-    full.extend_from_slice(args);
-    run("ip", &full)
+    let fixture = PasswdFixture::new(BYPASS_ACCOUNT_UID);
+    let mut cmd = Command::new("ip");
+    cmd.args(["netns", "exec", ns, "unshare"])
+        .args(private_passwd_args(&fixture, OsStr::new(BIN)))
+        .arg("--force-legacy")
+        .args(args);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn netctl(args: &[&str]) -> bool {
@@ -836,15 +888,25 @@ fn exclusions_replaced_on_reup_and_cleared_on_teardown() {
     );
 }
 
-fn owned_command(path: &std::path::Path, identity: &str, args: &[&str]) -> std::process::Output {
-    Command::new(BIN)
+fn owned_command_with_passwd(
+    path: &Path,
+    identity: &str,
+    passwd_uid: u32,
+    args: &[&str],
+) -> Output {
+    let fixture = PasswdFixture::new(passwd_uid);
+    let mut cmd = Command::new("unshare");
+    cmd.args(private_passwd_args(&fixture, OsStr::new(BIN)))
         .arg("--journal")
         .arg(path)
         .arg("--session-id")
         .arg(identity)
-        .args(args)
-        .output()
-        .unwrap()
+        .args(args);
+    cmd.output().unwrap()
+}
+
+fn owned_command(path: &Path, identity: &str, args: &[&str]) -> Output {
+    owned_command_with_passwd(path, identity, BYPASS_ACCOUNT_UID, args)
 }
 
 #[test]
@@ -1435,8 +1497,8 @@ fn journaled_rerun_without_optional_flags_removes_stale_rules() {
     };
     let identity = session.ownership.as_ref().unwrap().session_id.to_string();
     v2ray_rs_tun_session::write(&path, &session).unwrap();
-    let owned = |args: &[&str]| {
-        let result = owned_command(&path, &identity, args);
+    let owned_with_passwd = |passwd_uid: u32, args: &[&str]| {
+        let result = owned_command_with_passwd(&path, &identity, passwd_uid, args);
         if !result.status.success() {
             let pending = v2ray_rs_tun_session::read::<String>(&path)
                 .ok()
@@ -1448,6 +1510,7 @@ fn journaled_rerun_without_optional_flags_removes_stale_rules() {
             );
         }
     };
+    let owned = |args: &[&str]| owned_with_passwd(BYPASS_ACCOUNT_UID, args);
     owned(&["reserve", "--iface", IFACE]);
     assert!(run("ip", &["tuntap", "add", "dev", IFACE, "mode", "tun"]));
     let index = std::fs::read_to_string(format!("/sys/class/net/{IFACE}/ifindex")).unwrap();
@@ -1479,17 +1542,20 @@ fn journaled_rerun_without_optional_flags_removes_stale_rules() {
 
     // Changed UID while the earlier rule is still installed: the rerun must
     // replace it, not stack beside it.
-    owned(&[
-        "xray-up",
-        "--iface",
-        IFACE,
-        "--addr",
-        ADDR,
-        "--ifindex",
-        index,
-        "--bypass-uid",
-        "999991",
-    ]);
+    owned_with_passwd(
+        ROTATED_BYPASS_ACCOUNT_UID,
+        &[
+            "xray-up",
+            "--iface",
+            IFACE,
+            "--addr",
+            ADDR,
+            "--ifindex",
+            index,
+            "--bypass-uid",
+            "999991",
+        ],
+    );
     let live = kernel_rules();
     assert_eq!(
         live.iter().filter(|line| line.contains("8998:")).count(),
