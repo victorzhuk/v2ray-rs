@@ -3448,8 +3448,15 @@ async fn failed_respawn_retaining_child_ends_recovery() {
     mgr.antidpi_exit_unverified = true;
     let status = std::process::Command::new("true").status().unwrap();
 
-    mgr.handle_unexpected_exit(status).await;
-
+    let error = mgr
+        .handle_unexpected_exit(status)
+        .await
+        .expect_err("a retained child must surface as an exit handling error");
+    assert!(
+        matches!(error, ProcessError::RetainedChild(_)),
+        "expected RetainedChild, got {error:?}"
+    );
+    assert!(error.to_string().contains("restart failed"), "{error}");
     match mgr.state() {
         ProcessState::Error(msg) => {
             assert!(msg.contains("restart failed"), "{msg}");
@@ -3499,4 +3506,72 @@ async fn start_final_readiness_failure_reaches_error() {
     assert!(mgr.child.is_none());
     assert!(!dir.path().join("backend.pid").exists());
     assert!(read_lines(&calls).iter().any(|line| line == "xray-up"));
+}
+
+#[tokio::test]
+async fn cancelled_launch_keeps_child_until_late_pid_write_settles() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    mgr.pid_record_hook = Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+    }));
+
+    let mut start = Box::pin(mgr.start());
+    let polled = tokio::time::timeout(Duration::from_millis(100), &mut start).await;
+    assert!(polled.is_err(), "start must wait for the pid record write");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pid record write must start");
+    drop(start);
+
+    assert!(
+        mgr.child.is_some(),
+        "a cancelled launch must keep the spawned child"
+    );
+    assert!(!dir.path().join("backend.pid").exists());
+
+    let mut stop = Box::pin(mgr.stop());
+    let stopped = tokio::time::timeout(Duration::from_millis(200), &mut stop).await;
+    assert!(stopped.is_err(), "stop must settle the pending pid record write");
+    release_tx.send(()).unwrap();
+    stop.await.unwrap();
+
+    assert_eq!(mgr.state(), ProcessState::Stopped);
+    assert!(mgr.child.is_none());
+    assert!(
+        !dir.path().join("backend.pid").exists(),
+        "cleanup must remove the record written after cancellation"
+    );
+}
+
+#[tokio::test]
+async fn wait_and_handle_exit_errors_when_restart_retains_child() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    mgr.start().await.unwrap();
+    mgr.restart_delay = Duration::from_millis(20);
+    mgr.fail_after_spawn = true;
+    mgr.child.as_mut().unwrap().kill().await.unwrap();
+
+    let result = mgr.wait_and_handle_exit().await;
+    assert!(
+        matches!(result, Err(ProcessError::RetainedChild(_))),
+        "expected RetainedChild, got {result:?}"
+    );
+    assert!(
+        mgr.child.is_some(),
+        "the failed restart must keep the replacement child"
+    );
+    assert!(dir.path().join("backend.pid").exists());
+    match mgr.state() {
+        ProcessState::Error(msg) => assert!(msg.contains("restart failed"), "{msg}"),
+        other => panic!("expected Error state, got {other:?}"),
+    }
 }

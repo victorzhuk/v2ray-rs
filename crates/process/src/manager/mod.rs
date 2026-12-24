@@ -206,6 +206,8 @@ pub enum ProcessError {
     ExitedBeforeReady(String),
     #[error("backend did not accept connections on {addr} within {timeout:?}")]
     ReadyTimeout { addr: SocketAddr, timeout: Duration },
+    #[error("{0}")]
+    RetainedChild(String),
 }
 
 impl ProcessError {
@@ -299,6 +301,7 @@ pub struct ProcessManager {
     pid_file: PidFile,
     owned_pid: Option<u32>,
     child: Option<Child>,
+    pending_pid_record: Option<PendingPidRecord>,
     binary_path: PathBuf,
     config_path: PathBuf,
     geodata_dir: Option<PathBuf>,
@@ -328,6 +331,16 @@ pub struct ProcessManager {
     session_extra: Vec<String>,
     #[cfg(any(test, feature = "test-utils"))]
     host_probe: Option<HostProbe>,
+    #[cfg(test)]
+    pub(super) pid_record_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) fail_after_spawn: bool,
+}
+
+/// A pid ownership record write still in flight for a launched child.
+struct PendingPidRecord {
+    pid: u32,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 /// Live anti-DPI engine child, owned by its monitor task. The manager holds
@@ -488,6 +501,7 @@ impl ProcessManager {
             pid_file: PidFile::new(pid_path),
             owned_pid: None,
             child: None,
+            pending_pid_record: None,
             binary_path,
             config_path,
             geodata_dir,
@@ -514,6 +528,10 @@ impl ProcessManager {
             session_extra: Vec::new(),
             #[cfg(any(test, feature = "test-utils"))]
             host_probe: None,
+            #[cfg(test)]
+            pid_record_hook: None,
+            #[cfg(test)]
+            fail_after_spawn: false,
         }
     }
 

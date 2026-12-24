@@ -412,6 +412,7 @@ impl ProcessManager {
     pub(super) async fn finish_stop(&mut self) -> Result<(), ProcessError> {
         let antidpi = self.teardown_antidpi().await;
         let tun = self.teardown_tun().await;
+        self.settle_pid_record().await;
         self.remove_pid_record();
         // A manager that already sits in Error (start failure, earlier failed
         // cleanup) cannot re-enter Error through the state machine; the
@@ -499,7 +500,7 @@ impl ProcessManager {
         self.state.emit(ProcessEvent::ProcessExited { exit_code });
 
         if self.state.state() == ProcessState::Running {
-            self.handle_unexpected_exit(status).await;
+            self.handle_unexpected_exit(status).await?;
         }
 
         Ok(exit_code)
@@ -656,30 +657,32 @@ impl ProcessManager {
             }
         }
         let mut child = self.try_spawn().await?;
+        self.capture_output(&mut child);
+        let pid = child.id();
+        self.child = Some(child);
 
-        if let Some(pid) = child.id() {
+        if let Some(pid) = pid {
             let pid_file = self.pid_file.clone();
             let binary_path = self.binary_path.clone();
             let config_path = self.config_path.clone();
-            let write = tokio::task::spawn_blocking(move || {
-                pid_file.write(pid, &binary_path, &config_path)
-            })
-            .await;
-            let result = match write {
-                Ok(result) => result,
-                Err(join) => Err(std::io::Error::other(join)),
-            };
-            match result {
-                Ok(()) => self.owned_pid = Some(pid),
-                Err(err) => {
-                    log::warn!("failed to write pid ownership record: {err}");
-                    self.owned_pid = None;
+            #[cfg(test)]
+            let hook = self.pid_record_hook.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook();
                 }
-            }
+                pid_file.write(pid, &binary_path, &config_path)
+            });
+            self.pending_pid_record = Some(PendingPidRecord { pid, task });
+            self.settle_pid_record().await;
         }
-
-        self.capture_output(&mut child);
-        self.child = Some(child);
+        #[cfg(test)]
+        if self.fail_after_spawn {
+            return Err(ProcessError::Spawn(std::io::Error::other(
+                "injected failure after spawn",
+            )));
+        }
 
         // xray creates the device but does not program routes on Linux: wait for
         // the device, then drive the privileged helper. sing-box self-routes.
@@ -957,6 +960,30 @@ impl ProcessManager {
         }
     }
 
+    /// Waits for an in-flight pid ownership record write before ownership
+    /// changes or cleanup remove it. Cancellation leaves the handle in the
+    /// manager so a later cleanup settles the same write.
+    pub(super) async fn settle_pid_record(&mut self) {
+        let Some(pending) = self.pending_pid_record.as_mut() else {
+            return;
+        };
+        let result = (&mut pending.task).await;
+        let Some(pending) = self.pending_pid_record.take() else {
+            return;
+        };
+        match result {
+            Ok(Ok(())) => self.owned_pid = Some(pending.pid),
+            Ok(Err(err)) => {
+                log::warn!("failed to write pid ownership record: {err}");
+                self.owned_pid = None;
+            }
+            Err(join) => {
+                log::warn!("failed to write pid ownership record: {join}");
+                self.owned_pid = None;
+            }
+        }
+    }
+
     // Only the manager that wrote the record may remove it: a superseded
     // manager shares the path with its live replacement.
     pub(super) fn remove_pid_record(&mut self) {
@@ -965,7 +992,10 @@ impl ProcessManager {
         }
     }
 
-    pub(super) async fn handle_unexpected_exit(&mut self, status: ExitStatus) {
+    pub(super) async fn handle_unexpected_exit(
+        &mut self,
+        status: ExitStatus,
+    ) -> Result<(), ProcessError> {
         let mut msg = self.exit_reason(&status);
 
         // Reaching here means the backend died while we still expected it
@@ -983,7 +1013,7 @@ impl ProcessManager {
 
         if !self.auto_restart {
             let _ = self.state.transition(ProcessState::Error(msg), None);
-            return;
+            return Ok(());
         }
 
         let mut failed_relaunches = 0usize;
@@ -996,7 +1026,7 @@ impl ProcessManager {
                     )),
                     None,
                 );
-                return;
+                return Ok(());
             }
             if failed_relaunches >= MAX_FAILED_RELAUNCHES {
                 let _ = self.state.transition(
@@ -1005,7 +1035,7 @@ impl ProcessManager {
                     )),
                     None,
                 );
-                return;
+                return Ok(());
             }
 
             log::info!(
@@ -1024,7 +1054,7 @@ impl ProcessManager {
             sleep(self.restart_delay * self.crash_times.len() as u32).await;
 
             match self.respawn().await {
-                Ok(()) => return,
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     msg = format!("restart failed: {e}");
                     log::warn!("{msg}");
@@ -1034,8 +1064,10 @@ impl ProcessManager {
                     // retried without overwriting that handle: give up and
                     // keep the retained ownership for a confirmed stop.
                     if self.child.is_some() {
-                        let _ = self.state.transition(ProcessState::Error(msg), None);
-                        return;
+                        let _ = self
+                            .state
+                            .transition(ProcessState::Error(msg.clone()), None);
+                        return Err(ProcessError::RetainedChild(msg));
                     }
                 }
             }
@@ -1073,6 +1105,7 @@ impl ProcessManager {
     /// the observation handle so a retry can request the stop again — the
     pub(super) async fn cleanup_after_exit(&mut self) {
         self.child = None;
+        self.settle_pid_record().await;
         self.remove_pid_record();
         // Child exit closed the pipes: let the readers drain what's left so the
         // crash reason reaches the buffer before it is read back.
