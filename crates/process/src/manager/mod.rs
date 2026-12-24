@@ -46,6 +46,9 @@ fn parse_semver_triple(text: &str) -> Option<(u32, u32, u32)> {
 }
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Escalation budget after SIGTERM expires: a backend that survives SIGKILL
+/// for this long cannot be confirmed dead, so its record must stay.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const CRASH_RESTART_DELAY: Duration = Duration::from_secs(2);
 /// Upper bound on waiting for the anti-DPI engine to actually exit after the
 /// stop signal: the engine's own SIGTERM budget plus slack for the wait.
@@ -102,6 +105,8 @@ pub enum ProcessError {
     Spawn(#[from] std::io::Error),
     #[error("wait process: {0}")]
     Wait(std::io::Error),
+    #[error("backend process {pid} did not exit after SIGKILL within {timeout:?}")]
+    ExitUnconfirmed { pid: u32, timeout: Duration },
     #[error("{0}")]
     Transition(#[from] TransitionError),
     #[error("backend {0} lacks CAP_NET_ADMIN required for TUN mode; grant TUN privileges first")]
@@ -218,6 +223,7 @@ impl ProcessError {
                 | ProcessError::TunHelperAccessProbe { .. }
                 | ProcessError::TunJournal(_)
                 | ProcessError::CleanupFailed { .. }
+                | ProcessError::ExitUnconfirmed { .. }
                 | ProcessError::AntiDpiHelper(_)
                 | ProcessError::AntiDpiExitUnverified(_)
                 | ProcessError::AntiDpiHelperMissing

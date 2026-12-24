@@ -2474,6 +2474,21 @@ fn drain_states(rx: &mut broadcast::Receiver<ProcessEvent>) -> Vec<ProcessState>
 }
 
 #[tokio::test]
+async fn stop_retries_from_error_while_the_child_is_alive() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    mgr.start().await.unwrap();
+    assert_eq!(mgr.state(), ProcessState::Running);
+    mgr.state
+        .transition(ProcessState::Error("stop failed".into()), None)
+        .unwrap();
+
+    mgr.stop().await.unwrap();
+    assert_eq!(mgr.state(), ProcessState::Stopped);
+    assert!(!dir.path().join("backend.pid").exists());
+}
+
+#[tokio::test]
 async fn stop_from_starting_without_child_reaches_stopped() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut mgr = manager_for(

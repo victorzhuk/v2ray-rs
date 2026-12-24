@@ -56,7 +56,9 @@ impl ProcessManager {
         }
     }
 
-    pub(super) async fn graceful_stop(&mut self) {
-        self.stop_child(true, self.stop_reason.as_str()).await;
+    pub(super) async fn graceful_stop(&mut self) -> Result<(), ProcessError> {
+        self.stop_child(true, self.stop_reason.as_str())
+            .await
+            .map(|_| ())
     }
 }

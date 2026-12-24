@@ -355,12 +355,19 @@ impl ProcessManager {
             }
             // A cancelled start or an exit whose wait future was dropped leaves
             // Starting/Running/Stopping with no child; finish the stop anyway.
+            // Error with a live child retries the kill without the Stopping hop.
+            ProcessState::Error(_) => {}
             ProcessState::Stopping => {}
             _ => {
                 self.state.transition(ProcessState::Stopping, None)?;
             }
         }
-        self.graceful_stop().await;
+        if let Err(error) = self.graceful_stop().await {
+            let _ = self
+                .state
+                .transition(ProcessState::Error(error.to_string()), None);
+            return Err(error);
+        }
         self.finish_stop().await
     }
 
@@ -488,9 +495,7 @@ impl ProcessManager {
             let exited = match self.child.as_mut().map(Child::try_wait) {
                 Some(Ok(status)) => status,
                 Some(Err(err)) => {
-                    self.stop_child(false, StopReason::StartFailed.as_str())
-                        .await;
-                    return Err(ProcessError::Wait(err));
+                    return Err(self.stop_after_failed_start(ProcessError::Wait(err)).await);
                 }
                 None => None,
             };
@@ -509,12 +514,11 @@ impl ProcessManager {
                 return Ok(());
             }
             if probe_start.elapsed() >= self.ready_timeout {
-                self.stop_child(false, StopReason::StartFailed.as_str())
-                    .await;
-                return Err(ProcessError::ReadyTimeout {
+                let error = ProcessError::ReadyTimeout {
                     addr,
                     timeout: self.ready_timeout,
-                });
+                };
+                return Err(self.stop_after_failed_start(error).await);
             }
             sleep(READY_POLL_INTERVAL).await;
         }
@@ -569,7 +573,7 @@ impl ProcessManager {
         // without fresh readiness.
         self.retain_live_engine().await;
         // An unverified engine exit from an earlier launch blocks both rule
-        // churn and a replacement engine until operator recovery.
+        // churn and a replacement engine until a teardown confirms rule removal.
         if self.antidpi_exit_unverified {
             return Err(ProcessError::AntiDpiExitUnverified(
                 "previous anti-DPI engine exit was never verified; no replacement may start".into(),
@@ -632,9 +636,8 @@ impl ProcessManager {
             let Some(ifindex) =
                 crate::tun::wait_for_device(&rt.iface, crate::tun::DEVICE_TIMEOUT).await
             else {
-                self.stop_child(false, StopReason::StartFailed.as_str())
-                    .await;
-                return Err(ProcessError::TunDeviceTimeout(rt.iface.clone()));
+                let error = ProcessError::TunDeviceTimeout(rt.iface.clone());
+                return Err(self.stop_after_failed_start(error).await);
             };
             rt.device_ifindex = Some(ifindex);
             // Pin teardown to the exact device the backend created, so a name
@@ -645,9 +648,9 @@ impl ProcessManager {
             let run = crate::tun::xray_up(&rt).await;
             self.log_helper("xray-up", &run);
             if let Err(e) = run.result {
-                self.stop_child(false, StopReason::StartFailed.as_str())
-                    .await;
-                return Err(ProcessError::TunHelper(e));
+                return Err(self
+                    .stop_after_failed_start(ProcessError::TunHelper(e))
+                    .await);
             }
         }
 
@@ -660,9 +663,7 @@ impl ProcessManager {
                 .clone()
                 .expect("session id allocated with the runtime");
             if let Err(e) = self.start_antidpi_engine(&rt, &session).await {
-                self.stop_child(false, StopReason::StartFailed.as_str())
-                    .await;
-                return Err(e);
+                return Err(self.stop_after_failed_start(e).await);
             }
         }
 
@@ -856,26 +857,51 @@ impl ProcessManager {
         })
         .await
     }
-    pub(super) async fn stop_child(&mut self, requested: bool, reason: &str) {
+    pub(super) async fn stop_child(
+        &mut self,
+        requested: bool,
+        reason: &str,
+    ) -> Result<Option<ExitStatus>, ProcessError> {
         let Some(child) = &mut self.child else {
-            return;
+            return Ok(None);
         };
 
         if let Some(pid) = child.id() {
             let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
         }
 
-        let mut status = tokio::time::timeout(STOP_TIMEOUT, child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok);
+        let mut status = match tokio::time::timeout(STOP_TIMEOUT, child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(err)) => return Err(ProcessError::Wait(err)),
+            Err(_) => None,
+        };
         if status.is_none() {
-            child.kill().await.ok();
-            status = child.wait().await.ok();
+            let _ = child.start_kill();
+            status = match tokio::time::timeout(KILL_TIMEOUT, child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(err)) => return Err(ProcessError::Wait(err)),
+                Err(_) => {
+                    return Err(ProcessError::ExitUnconfirmed {
+                        pid: child.id().unwrap_or_default(),
+                        timeout: KILL_TIMEOUT,
+                    });
+                }
+            };
         }
 
         self.cleanup_after_exit().await;
         self.write_exit_record(requested, reason, status.as_ref());
+        Ok(status)
+    }
+
+    async fn stop_after_failed_start(&mut self, error: ProcessError) -> ProcessError {
+        match self
+            .stop_child(false, StopReason::StartFailed.as_str())
+            .await
+        {
+            Ok(_) => error,
+            Err(stop) => stop,
+        }
     }
 
     // Only the manager that wrote the record may remove it: a superseded
