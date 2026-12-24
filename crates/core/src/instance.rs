@@ -200,7 +200,10 @@ impl InstanceLock {
             .open(&path)?;
 
         let meta = file.metadata()?;
-        if !meta.file_type().is_file() || meta.uid() != nix::unistd::geteuid().as_raw() {
+        if !meta.file_type().is_file()
+            || meta.uid() != nix::unistd::geteuid().as_raw()
+            || meta.nlink() != 1
+        {
             return Err(InstanceError::UnsafeLockFile(path));
         }
         if meta.mode() & 0o077 != 0 {
@@ -264,8 +267,38 @@ pub fn record_lock_holder(paths: &AppPaths) -> std::io::Result<()> {
     write_holder_pid(&lock_path, std::process::id())
 }
 
+const MAX_HOLDER_FILE_BYTES: u64 = 4096;
+
+fn read_holder_file(path: &std::path::Path) -> Result<String, std::io::Error> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut file = std_fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC)
+                .bits(),
+        )
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.len() > MAX_HOLDER_FILE_BYTES
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "unsafe holder file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_HOLDER_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_HOLDER_FILE_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "oversized holder file"));
+    }
+    String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+
 fn read_stamp_holder_pid(paths: &AppPaths) -> Result<u32, InstanceError> {
-    let content = std_fs::read_to_string(paths.instance_stamp_path())?;
+    let content = read_holder_file(&paths.instance_stamp_path())?;
     let stamp: InstanceStamp = serde_json::from_str(&content)?;
     Ok(stamp.last_started_pid)
 }
@@ -273,7 +306,7 @@ fn read_stamp_holder_pid(paths: &AppPaths) -> Result<u32, InstanceError> {
 /// The companion file is authoritative because it travels with the lock; the
 /// instance stamp is the fallback for holders written before it existed.
 fn read_holder_pid(paths: &AppPaths) -> Option<u32> {
-    if let Ok(content) = std_fs::read_to_string(holder_pid_path(&paths.instance_lock_path()))
+    if let Ok(content) = read_holder_file(&holder_pid_path(&paths.instance_lock_path()))
         && let Ok(pid) = content.trim().parse::<u32>()
     {
         return Some(pid);
@@ -552,6 +585,103 @@ mod tests {
             .err()
             .expect("symlinked lock file must be refused");
         assert!(matches!(err, InstanceError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn acquire_refuses_a_hardlinked_lock_file_without_changing_its_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let target = tmp.path().join("target");
+        std_fs::write(&target, b"x").unwrap();
+        std_fs::set_permissions(&target, std_fs::Permissions::from_mode(0o644)).unwrap();
+        std_fs::hard_link(&target, paths.instance_lock_path()).unwrap();
+
+        let err = InstanceLock::acquire(&paths)
+            .err()
+            .expect("hardlinked lock file must be refused");
+        assert!(matches!(err, InstanceError::UnsafeLockFile(_)), "{err:?}");
+
+        let lock_meta = std_fs::symlink_metadata(paths.instance_lock_path()).unwrap();
+        assert_eq!(lock_meta.nlink(), 2);
+        assert_eq!(lock_meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            std_fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn unsafe_lock_companion_reads_fall_back_to_stamp() {
+        use nix::sys::stat::Mode;
+
+        let (tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let companion = holder_pid_path(&paths.instance_lock_path());
+        let mut stamp = InstanceStamp::load_or_create(&paths).unwrap();
+        stamp.last_started_pid = 4242;
+        stamp.save_to(&paths.instance_stamp_path()).unwrap();
+
+        let expect_stamp_pid = |paths: &AppPaths| match InstanceLock::acquire(paths).err() {
+            Some(InstanceError::LockHeld { pid, .. }) => {
+                assert_eq!(pid, Some(4242), "companion read must fall back to stamp")
+            }
+            other => panic!("expected LockHeld, got {other:?}"),
+        };
+
+        std_fs::remove_file(&companion).unwrap();
+        let target = tmp.path().join("foreign.pid");
+        std_fs::write(&target, b"7777").unwrap();
+        std::os::unix::fs::symlink(&target, &companion).unwrap();
+        expect_stamp_pid(&paths);
+
+        std_fs::remove_file(&companion).unwrap();
+        let mut oversized = b"7777".to_vec();
+        oversized.resize(usize::try_from(MAX_HOLDER_FILE_BYTES).unwrap() + 1, b' ');
+        std_fs::write(&companion, &oversized).unwrap();
+        expect_stamp_pid(&paths);
+
+        std_fs::remove_file(&companion).unwrap();
+        nix::unistd::mkfifo(&companion, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        expect_stamp_pid(&paths);
+    }
+
+    #[test]
+    fn unsafe_instance_stamp_reads_report_unknown_pid() {
+        let (tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let _lock = InstanceLock::acquire(&paths).unwrap();
+        std_fs::remove_file(holder_pid_path(&paths.instance_lock_path())).unwrap();
+        let stamp_path = paths.instance_stamp_path();
+        let mut stamp = InstanceStamp::load_or_create(&paths).unwrap();
+        stamp.last_started_pid = 4242;
+        stamp.save_to(&stamp_path).unwrap();
+
+        let expect_unknown_pid = |paths: &AppPaths| {
+            let err = InstanceLock::acquire(paths)
+                .err()
+                .expect("second acquire must fail");
+            match &err {
+                InstanceError::LockHeld { pid, .. } => {
+                    assert_eq!(*pid, None, "unsafe stamp must not report a pid")
+                }
+                other => panic!("expected LockHeld, got {other:?}"),
+            }
+            assert!(err.to_string().contains("PID unknown"), "{err}");
+        };
+
+        let mut oversized = std_fs::read_to_string(&stamp_path).unwrap();
+        oversized.push_str(&" ".repeat(usize::try_from(MAX_HOLDER_FILE_BYTES).unwrap() + 1));
+        std_fs::write(&stamp_path, oversized).unwrap();
+        expect_unknown_pid(&paths);
+
+        std_fs::remove_file(&stamp_path).unwrap();
+        let target = tmp.path().join("foreign.json");
+        std_fs::write(&target, serde_json::to_vec(&stamp).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &stamp_path).unwrap();
+        expect_unknown_pid(&paths);
     }
 
     #[test]
