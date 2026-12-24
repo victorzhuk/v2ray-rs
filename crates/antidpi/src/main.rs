@@ -322,8 +322,8 @@ fn run_verified_engine(
     controller: &Option<state::ProcessIdentity>,
 ) -> Result<()> {
     let guard = fw::verify_active_for_run(queue, session, controller.as_ref(), require_journal)?;
-    // Signal-driven teardown: SIGINT, SIGTERM, and SIGHUP flip the flag; the
-    // queue loop polls it. A lost controller counts as shutdown too.
+    // Signal-driven teardown: SIGINT, SIGTERM, SIGHUP, and SIGQUIT flip the
+    // flag; the queue loop polls it. A lost controller counts as shutdown too.
     unsafe {
         set_signal_handlers();
     }
@@ -473,13 +473,15 @@ extern "C" fn on_signal(_: libc::c_int) {
     SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// SIGINT, SIGTERM, and SIGHUP only flip the shutdown flag; the queue loop polls it.
+/// SIGINT, SIGTERM, SIGHUP, and SIGQUIT only flip the shutdown flag; the
+/// queue loop polls it.
 unsafe fn set_signal_handlers() {
     unsafe {
         let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGINT, h);
         libc::signal(libc::SIGTERM, h);
         libc::signal(libc::SIGHUP, h);
+        libc::signal(libc::SIGQUIT, h);
     }
 }
 
@@ -537,8 +539,8 @@ fn cmd_remove_rules(
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Cmd, DEFAULT_CHAINS, HostFilter, cmd_install_rules, cmd_run, load_hosts, parent_gone,
-        parse_rotation, validate_inputs, verify_plan,
+        Cli, Cmd, DEFAULT_CHAINS, HostFilter, SHUTDOWN, cmd_install_rules, cmd_run, load_hosts,
+        parent_gone, parse_rotation, set_signal_handlers, validate_inputs, verify_plan,
     };
     use clap::Parser;
 
@@ -840,5 +842,91 @@ mod tests {
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(load_hosts(&fifo).is_err());
+    }
+
+    #[test]
+    fn signal_shutdown_child() {
+        if std::env::var_os("V2RAYRS_ANTIDPI_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        unsafe { set_signal_handlers() };
+        println!("signal-child-ready");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shutdown flag not set"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn standalone_shutdown_handlers_stop_the_queue_loop() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::signal_shutdown_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("V2RAYRS_ANTIDPI_SIGNAL_CHILD", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut sent = false;
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if !sent && line.contains("signal-child-ready") {
+                        sent = true;
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            if rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                panic!("signal child did not become ready for signal {signal}");
+            }
+            let sent = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+            assert_eq!(
+                sent,
+                0,
+                "kill({signal}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait().unwrap() {
+                    Some(status) => break status,
+                    None if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    None => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        panic!("signal {signal} did not stop the child within 10s");
+                    }
+                }
+            };
+            let _ = reader.join();
+            assert!(
+                status.success(),
+                "signal {signal} ended the child with {status}"
+            );
+        }
     }
 }
