@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 const MAX_DOMAINS: usize = 128;
@@ -6,11 +7,21 @@ const MAX_LABEL_BYTES: usize = 63;
 
 /// Normalize the inline filter while preserving entry order.
 pub fn normalize_inline_domains(domains: &[String]) -> Result<Vec<String>, String> {
-    if domains.len() > MAX_DOMAINS {
-        return Err(format!("Use at most {MAX_DOMAINS} inline domains"));
+    normalize_domains(domains, MAX_DOMAINS, "inline")
+}
+
+/// Normalize a hostname list up to `max_entries` while preserving entry order.
+pub fn normalize_domains(
+    domains: &[String],
+    max_entries: usize,
+    scope: &str,
+) -> Result<Vec<String>, String> {
+    if domains.len() > max_entries {
+        return Err(format!("Use at most {max_entries} {scope} domains"));
     }
 
     let mut normalized = Vec::with_capacity(domains.len());
+    let mut seen = HashSet::with_capacity(domains.len());
     for (index, domain) in domains.iter().enumerate() {
         let domain = domain.trim();
         let domain = domain.strip_suffix('.').unwrap_or(domain);
@@ -24,7 +35,7 @@ pub fn normalize_inline_domains(domains: &[String]) -> Result<Vec<String>, Strin
             ));
         }
         let domain = domain.to_ascii_lowercase();
-        if normalized.contains(&domain) {
+        if !seen.insert(domain.clone()) {
             return Err(format!("Inline domain {} is a duplicate", index + 1));
         }
         normalized.push(domain);
@@ -84,6 +95,15 @@ mod tests {
         assert_eq!(
             normalize_inline_domains(&domains).unwrap_err(),
             "Inline domain 2 is a duplicate"
+        );
+    }
+
+    #[test]
+    fn inline_domains_refuse_129_entries() {
+        let domains: Vec<String> = (0..129).map(|i| format!("h{i}.example")).collect();
+        assert_eq!(
+            normalize_inline_domains(&domains).unwrap_err(),
+            "Use at most 128 inline domains"
         );
     }
 

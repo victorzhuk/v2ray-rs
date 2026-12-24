@@ -171,7 +171,7 @@ fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
             "hostlist has more than {HOSTLIST_MAX_ENTRIES} entries"
         )));
     }
-    inline_domains::normalize_inline_domains(&lines)
+    inline_domains::normalize_domains(&lines, HOSTLIST_MAX_ENTRIES, "hostlist")
         .map_err(|e| Error::Strategy(format!("hostlist {path:?}: {e}")))
 }
 
@@ -766,6 +766,23 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("hostlist"), "{text}");
         assert!(text.contains("Inline domain 1"), "{text}");
+    }
+
+    #[test]
+    fn hostlist_accepts_10000_distinct_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        let mut body = String::new();
+        for i in 0..10_000 {
+            body.push_str(&format!("h{i}.example\n"));
+        }
+        std::fs::write(&hosts, body).unwrap();
+        let filter = HostFilter {
+            file: Some(hosts),
+            ..HostFilter::default()
+        };
+        let (_, list) = validate_inputs(&[], &filter).unwrap();
+        assert_eq!(list.unwrap().len(), 10_000);
     }
 
     #[test]
