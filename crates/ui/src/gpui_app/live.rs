@@ -951,6 +951,9 @@ pub fn run_production_gpui() -> Result<(), String> {
     if let Some(service) = activation_service {
         rt.block_on(service.shutdown());
     }
+    if let Some(service) = live.geodata_service.lock().unwrap().take() {
+        rt.block_on(service.shutdown());
+    }
 
     drop(_rt_guard);
     drop(rt);

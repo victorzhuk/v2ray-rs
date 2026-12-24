@@ -18,6 +18,21 @@ pub struct GeodataRefreshConfig {
     pub singbox_rule_set_tags: Vec<String>,
 }
 
+impl PartialEq for GeodataRefreshConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.paths.config_dir() == other.paths.config_dir()
+            && self.paths.data_dir() == other.paths.data_dir()
+            && self.paths.cache_dir() == other.paths.cache_dir()
+            && self.paths.runtime_dir() == other.paths.runtime_dir()
+            && self.paths.state_dir() == other.paths.state_dir()
+            && self.paths.profile() == other.paths.profile()
+            && self.backend_type == other.backend_type
+            && self.enabled == other.enabled
+            && self.interval_secs == other.interval_secs
+            && self.singbox_rule_set_tags == other.singbox_rule_set_tags
+    }
+}
+
 impl GeodataRefreshConfig {
     pub fn from_settings(
         paths: &AppPaths,
@@ -256,6 +271,79 @@ mod tests {
         assert!(cfg.enabled);
     }
 
+    fn refresh_config(enabled: bool) -> GeodataRefreshConfig {
+        GeodataRefreshConfig {
+            paths: AppPaths::for_profile_in(
+                v2ray_rs_core::profile::AppProfile::Test,
+                &std::env::temp_dir(),
+            ),
+            backend_type: BackendType::SingBox,
+            enabled,
+            interval_secs: 3600,
+            singbox_rule_set_tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unchanged_refresh_config_does_not_notify() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (toast_tx, _toast_rx) = tokio::sync::mpsc::unbounded_channel();
+            let initial = refresh_config(false);
+            let svc = GeodataRefreshService::spawn(initial.clone(), toast_tx);
+            let rx = svc.config_tx.subscribe();
+
+            svc.update(initial.clone());
+
+            assert!(!rx.has_changed().expect("watch sender lives"));
+            svc.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn changed_refresh_tags_notify() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (toast_tx, _toast_rx) = tokio::sync::mpsc::unbounded_channel();
+            let initial = refresh_config(false);
+            let svc = GeodataRefreshService::spawn(initial, toast_tx);
+            let mut rx = svc.config_tx.subscribe();
+
+            let mut changed = refresh_config(false);
+            changed.singbox_rule_set_tags = vec!["geosite-google".to_string()];
+            svc.update(changed);
+
+            assert!(rx.has_changed().expect("watch sender lives"));
+            assert_eq!(
+                rx.borrow_and_update().singbox_rule_set_tags,
+                vec!["geosite-google".to_string()]
+            );
+            svc.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn disabled_refresh_service_shuts_down_without_network() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (toast_tx, _toast_rx) = tokio::sync::mpsc::unbounded_channel();
+            let svc = GeodataRefreshService::spawn(refresh_config(false), toast_tx);
+
+            tokio::time::timeout(Duration::from_secs(5), svc.shutdown())
+                .await
+                .expect("disabled refresh loop stops");
+        });
+    }
+
     #[test]
     fn geodata_failure_toasts_once_per_streak() {
         let mut streak = FailureStreak::new();
@@ -279,9 +367,9 @@ mod tests {
     }
 }
 
-#[derive(Clone)]
 pub struct GeodataRefreshService {
     config_tx: tokio::sync::watch::Sender<GeodataRefreshConfig>,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 impl GeodataRefreshService {
@@ -290,14 +378,27 @@ impl GeodataRefreshService {
         toasts: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Self {
         let (config_tx, config_rx) = tokio::sync::watch::channel(initial);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             run_loop(config_rx, toasts).await;
         });
-        Self { config_tx }
+        Self { config_tx, handle }
     }
 
     pub fn update(&self, config: GeodataRefreshConfig) {
-        let _ = self.config_tx.send(config);
+        self.config_tx.send_if_modified(|current| {
+            if *current == config {
+                false
+            } else {
+                *current = config;
+                true
+            }
+        });
+    }
+
+    pub async fn shutdown(self) {
+        let Self { config_tx, handle } = self;
+        drop(config_tx);
+        let _ = handle.await;
     }
 }
 
