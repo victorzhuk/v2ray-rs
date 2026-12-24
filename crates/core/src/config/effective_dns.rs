@@ -360,7 +360,12 @@ fn user_dns_entries(
             .collect();
         match plan.split_horizon_index() {
             Some(index) => {
+                let proxy_scope_index = entries.iter().position(|entry| {
+                    entry.path == DnsPath::Proxy && matches!(entry.scope, DnsScope::Domains(_))
+                });
+                let earlier_proxy_scope = proxy_scope_index.is_some_and(|p| p < index);
                 let extend = plan.servers[index].detours_direct()
+                    && !earlier_proxy_scope
                     && matches!(entries[index].scope, DnsScope::Domains(_));
                 if extend {
                     if let DnsScope::Domains(domains) = &mut entries[index].scope {
@@ -374,7 +379,10 @@ fn user_dns_entries(
                         entries[index].source,
                         DnsScope::Domains(exclude),
                     );
-                    entries.insert(index + 1, dedicated);
+                    let insert_at = proxy_scope_index
+                        .filter(|p| *p < index + 1)
+                        .unwrap_or(index + 1);
+                    entries.insert(insert_at, dedicated);
                 }
             }
             None => entries.push(entry(
@@ -1190,6 +1198,94 @@ mod tests {
                 .any(|e| e.scope == DnsScope::Domains(vec!["domain:corp.example.com".into()])),
             "excluded domains need a scoped entry: {matching:?}"
         );
+    }
+
+    #[test]
+    fn xray_tun_excluded_domains_precede_overlapping_proxy_scopes() {
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.tun.exclude_domains = vec!["corp.example.com".into()];
+        settings.dns.enabled = true;
+        settings.dns.use_custom_rules = true;
+        settings.dns.servers = vec![
+            scoped_server("remote", DnsProtocol::Doh, "9.9.9.9", "proxy"),
+            scoped_server("domestic", DnsProtocol::Udp, "77.88.8.8", "direct"),
+        ];
+        settings.dns.rules = vec![
+            dns_rule("corp.example.com", "remote"),
+            dns_rule("ru", "domestic"),
+        ];
+
+        let summary = effective_dns(BackendType::Xray, &settings, &[], &["ss.example.com"]);
+        let entries = summary.entries();
+        assert_eq!(entries[0].source, DnsSource::Bootstrap);
+        assert_eq!(entries[1].source, DnsSource::Bootstrap);
+
+        let dedicated = entries
+            .iter()
+            .position(|e| {
+                e.path == DnsPath::Direct
+                    && e.scope == DnsScope::Domains(vec!["domain:corp.example.com".into()])
+            })
+            .expect("direct exclusion entry not found");
+        let proxy = entries
+            .iter()
+            .position(|e| {
+                e.path == DnsPath::Proxy
+                    && e.scope == DnsScope::Domains(vec!["domain:corp.example.com".into()])
+            })
+            .expect("proxy-scoped entry not found");
+        let remote = entries
+            .iter()
+            .position(|e| e.address == "https://9.9.9.9/dns-query")
+            .expect("remote proxy server not found");
+        let domestic = entries
+            .iter()
+            .position(|e| {
+                e.address == "77.88.8.8:53"
+                    && e.scope == DnsScope::Domains(vec!["domain:ru".into()])
+            })
+            .expect("domestic direct server not found");
+
+        assert!(dedicated < proxy);
+        assert!(dedicated < remote);
+        assert!(remote < domestic, "user scope order must be preserved");
+        assert!(1 < dedicated, "bootstrap entries must stay first");
+    }
+
+    #[test]
+    fn xray_tun_excluded_domains_precede_selected_proxy_scope() {
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.tun.exclude_domains = vec!["corp.example.com".into()];
+        settings.dns.enabled = true;
+        settings.dns.use_custom_rules = true;
+        settings.dns.servers = vec![scoped_server(
+            "remote",
+            DnsProtocol::Udp,
+            "9.9.9.9",
+            "proxy",
+        )];
+        settings.dns.rules = vec![dns_rule("corp.example.com", "remote")];
+
+        let summary = effective_dns(BackendType::Xray, &settings, &[], &["203.0.113.10"]);
+        let entries = summary.entries();
+        let dedicated = entries
+            .iter()
+            .position(|e| {
+                e.path == DnsPath::Direct
+                    && e.scope == DnsScope::Domains(vec!["domain:corp.example.com".into()])
+            })
+            .expect("direct exclusion entry not found");
+        let proxy = entries
+            .iter()
+            .position(|e| {
+                e.path == DnsPath::Proxy
+                    && e.scope == DnsScope::Domains(vec!["domain:corp.example.com".into()])
+            })
+            .expect("proxy-scoped entry not found");
+
+        assert!(dedicated < proxy);
     }
 
     #[test]

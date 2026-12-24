@@ -273,11 +273,16 @@ fn build_inbounds(
         "port": settings.http_port,
     });
     if sniff_protocols {
-        let sniffing = json!({
-            "enabled": true,
-            "destOverride": ["http", "tls", "quic"],
-            "routeOnly": true,
-        });
+        let sniffing = match backend {
+            V2rayFamilyBackend::Xray => json!({
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": true,
+            }),
+            V2rayFamilyBackend::V2ray => json!({
+                "enabled": true,
+            }),
+        };
         socks["sniffing"] = sniffing.clone();
         http["sniffing"] = sniffing;
     }
@@ -673,6 +678,7 @@ fn build_routing(
 const DOMAIN_KEYWORD_MATCHER_PREFIXES: &[&str] = &[
     "full:",
     "domain:",
+    "dotless:",
     "regexp:",
     "regex:",
     "keyword:",
@@ -680,6 +686,7 @@ const DOMAIN_KEYWORD_MATCHER_PREFIXES: &[&str] = &[
     "ext:",
     "ext-domain:",
     "ext-ip:",
+    "ext-site:",
 ];
 
 /// Emit a keyword that looks like a V2Ray matcher prefix as a literal regex,
@@ -695,7 +702,10 @@ fn literal_domain_keyword(keyword: &str) -> String {
     let mut literal = String::with_capacity(keyword.len() + "regexp:".len());
     literal.push_str("regexp:");
     for c in keyword.chars() {
-        if !c.is_ascii_alphanumeric() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
             literal.push('\\');
         }
         literal.push(c);
@@ -1062,7 +1072,16 @@ fn attach_exclude_domains(
         return;
     };
 
-    if plan.servers[index].detours_direct()
+    let proxy_scope_index = plan
+        .servers
+        .iter()
+        .zip(servers.iter())
+        .position(|(server, entry)| {
+            !server.detours_direct() && entry.get("domains").is_some_and(Value::is_array)
+        });
+    let earlier_proxy_scope = proxy_scope_index.is_some_and(|p| p < index);
+    if !earlier_proxy_scope
+        && plan.servers[index].detours_direct()
         && let Some(Value::Array(domains)) = servers[index].get_mut("domains")
     {
         for d in &exclude_domains {
@@ -1079,7 +1098,10 @@ fn attach_exclude_domains(
     dedicated["tag"] = json!(DNS_DIRECT_TAG);
     dedicated["domains"] = json!(&exclude_domains);
     dedicated["skipFallback"] = json!(true);
-    servers.insert(index + 1, dedicated);
+    let insert_at = proxy_scope_index
+        .filter(|p| *p < index + 1)
+        .unwrap_or(index + 1);
+    servers.insert(insert_at, dedicated);
 }
 
 #[cfg(test)]
@@ -1546,19 +1568,32 @@ mod tests {
             .generate(&[vless_node()], &rules, &default_settings())
             .unwrap();
         for inbound in &config["inbounds"].as_array().unwrap()[..2] {
-            assert_eq!(inbound["sniffing"]["enabled"], true);
-            assert_eq!(
-                inbound["sniffing"]["destOverride"],
-                json!(["http", "tls", "quic"])
-            );
-            assert_eq!(inbound["sniffing"]["routeOnly"], true);
+            assert_eq!(inbound["sniffing"], json!({ "enabled": true }));
         }
 
-        let config = V2rayGenerator
-            .generate(&[vless_node()], &[], &default_settings())
-            .unwrap();
+        let config = generate_v2ray_family_config(
+            &[vless_node()],
+            &rules,
+            &default_settings(),
+            V2rayFamilyBackend::Xray,
+        );
         for inbound in &config["inbounds"].as_array().unwrap()[..2] {
-            assert!(inbound.get("sniffing").is_none());
+            assert_eq!(
+                inbound["sniffing"],
+                json!({
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true,
+                })
+            );
+        }
+
+        for backend in [V2rayFamilyBackend::V2ray, V2rayFamilyBackend::Xray] {
+            let config =
+                generate_v2ray_family_config(&[vless_node()], &[], &default_settings(), backend);
+            for inbound in &config["inbounds"].as_array().unwrap()[..2] {
+                assert!(inbound.get("sniffing").is_none(), "{backend:?}");
+            }
         }
     }
 
@@ -1768,26 +1803,59 @@ mod tests {
             via_node: None,
         };
 
-        let config = V2rayGenerator
-            .generate(
-                &[vless_node()],
-                &[keyword_rule("full:example.com")],
-                &default_settings(),
-            )
-            .unwrap();
-        assert_eq!(
-            config["routing"]["rules"][0]["domain"],
-            json!(["regexp:full\\:example\\.com"])
-        );
+        for (keyword, emitted) in [
+            ("full:example.com", "regexp:full:example\\.com"),
+            ("dotless:пример", "regexp:dotless:пример"),
+            ("ext-site:example.com", "regexp:ext-site:example\\.com"),
+            ("sina", "sina"),
+        ] {
+            let config = V2rayGenerator
+                .generate(
+                    &[vless_node()],
+                    &[keyword_rule(keyword)],
+                    &default_settings(),
+                )
+                .unwrap();
+            assert_eq!(
+                config["routing"]["rules"][0]["domain"],
+                json!([emitted]),
+                "{keyword}"
+            );
+        }
+    }
 
-        let config = V2rayGenerator
-            .generate(
-                &[vless_node()],
-                &[keyword_rule("sina")],
-                &default_settings(),
-            )
-            .unwrap();
-        assert_eq!(config["routing"]["rules"][0]["domain"], json!(["sina"]));
+    #[test]
+    fn dns_keyword_with_matcher_prefix_stays_literal() {
+        let mut settings = default_settings();
+        settings.dns.enabled = true;
+        settings.dns.servers = vec![DnsServerConfig {
+            tag: "remote".into(),
+            protocol: DnsProtocol::Doh,
+            address: "9.9.9.9".into(),
+            port: None,
+            detour: None,
+        }];
+        settings.dns.use_custom_rules = true;
+        settings.dns.rules = vec![
+            DnsRule {
+                match_condition: DnsRuleMatch::DomainKeyword {
+                    keyword: "dotless:пример".into(),
+                },
+                server_tag: "remote".into(),
+            },
+            DnsRule {
+                match_condition: DnsRuleMatch::DomainKeyword {
+                    keyword: "ext-site:example.com".into(),
+                },
+                server_tag: "remote".into(),
+            },
+        ];
+
+        let dns = build_dns(&[], &settings);
+        assert_eq!(
+            dns["servers"][0]["domains"],
+            json!(["regexp:dotless:пример", "regexp:ext-site:example\\.com"])
+        );
     }
 
     #[test]
@@ -2913,6 +2981,82 @@ mod tests {
             })
             .expect("no server answers the excluded domain");
         assert_eq!(dedicated["tag"], DNS_DIRECT_TAG);
+    }
+
+    #[test]
+    fn xray_excluded_domains_precede_overlapping_proxy_scopes() {
+        use crate::models::{DnsRule, DnsRuleMatch};
+
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.dns.enabled = true;
+        settings.tun.exclude_domains = vec!["corp.example.com".into()];
+        settings.dns.use_custom_rules = true;
+        settings.dns.servers = vec![
+            DnsServerConfig {
+                tag: "remote".into(),
+                protocol: DnsProtocol::Doh,
+                address: "9.9.9.9".into(),
+                port: None,
+                detour: None,
+            },
+            DnsServerConfig {
+                tag: "domestic".into(),
+                protocol: DnsProtocol::Udp,
+                address: "77.88.8.8".into(),
+                port: None,
+                detour: Some("direct".into()),
+            },
+        ];
+        settings.dns.rules = vec![
+            DnsRule {
+                match_condition: DnsRuleMatch::DomainSuffix {
+                    suffix: "corp.example.com".into(),
+                },
+                server_tag: "remote".into(),
+            },
+            DnsRule {
+                match_condition: DnsRuleMatch::DomainSuffix {
+                    suffix: "ru".into(),
+                },
+                server_tag: "domestic".into(),
+            },
+        ];
+
+        let config =
+            generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::Xray);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers[0]["domains"], json!(["full:ss.example.com"]));
+        assert_eq!(servers[1]["domains"], json!(["full:ss.example.com"]));
+
+        let dedicated = servers
+            .iter()
+            .position(|s| {
+                s["tag"] == DNS_DIRECT_TAG && s["domains"] == json!(["domain:corp.example.com"])
+            })
+            .expect("direct exclusion entry not found");
+        let proxy = servers
+            .iter()
+            .position(|s| {
+                s["tag"] != DNS_DIRECT_TAG
+                    && s["domains"]
+                        .as_array()
+                        .is_some_and(|d| d.contains(&json!("domain:corp.example.com")))
+            })
+            .expect("proxy-scoped entry not found");
+        let remote = servers
+            .iter()
+            .position(|s| s["address"] == "https://9.9.9.9/dns-query")
+            .expect("remote proxy server not found");
+        let domestic = servers
+            .iter()
+            .position(|s| s["address"] == "77.88.8.8" && s["domains"] == json!(["domain:ru"]))
+            .expect("domestic direct server not found");
+
+        assert!(dedicated < proxy);
+        assert!(dedicated < remote);
+        assert!(remote < domestic, "user scope order must be preserved");
+        assert!(1 < dedicated, "bootstrap entries must stay first");
     }
 
     #[test]
