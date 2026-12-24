@@ -691,6 +691,44 @@ fn imported_dns_refuses_non_public_literals_and_local_detour() {
 }
 
 #[test]
+fn imported_dns_zero_port_is_dropped() {
+    let bundle = serde_json::json!({
+        "remarks": "DNS Zero Port",
+        "outbounds": [
+            vless_outbound(
+                "proxy",
+                "dns-zero.example.net",
+                serde_json::json!({"network": "tcp"})
+            )
+        ],
+        "dns": {
+            "servers": [
+                {"address": "https://1.1.1.1:0/dns-query"}
+            ]
+        },
+        "routing": {"rules": []}
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    assert_eq!(import.result.nodes.len(), 1);
+    assert_eq!(
+        import.result.nodes[0].node.address(),
+        "dns-zero.example.net"
+    );
+    let profile = import.profile.expect("profile extracted");
+    assert!(profile.dns.is_none(), "{:?}", profile.dns);
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|warning| warning.contains("dns profile invalid")),
+        "missing dns profile diagnostic: {:?}",
+        profile.skipped
+    );
+}
+
+#[test]
 fn imported_hosts_refuse_non_public_literals() {
     let bundle = serde_json::json!({
         "remarks": "DNS Hosts",
