@@ -214,7 +214,7 @@ smoke_stop_app() {
 
 smoke_compare_ae() {
     local image_a=$1 image_b=$2 output rc
-    local metric_re='^([0-9]+)( \([^()[:space:]]+\))?$'
+    local metric_re='^([0-9]+)(\.[0-9]+)?( \([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?\))?$'
     if output=$(compare -metric AE -precision 16 "$image_a" "$image_b" \
         null: 2>&1 >/dev/null); then
         rc=0
