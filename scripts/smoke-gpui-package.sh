@@ -185,8 +185,9 @@ smoke_stop_app() {
     return 1
 }
 
-export -f smoke_proc_start_ticks smoke_proc_matches smoke_apprun_child \
-    smoke_signal_app smoke_stop_app
+smoke_helpers=$(declare -f smoke_proc_start_ticks smoke_proc_matches \
+    smoke_apprun_child smoke_signal_app smoke_stop_app)
+export smoke_helpers
 
 if [[ $backend == x11 ]]; then
     for tool in xvfb-run xwininfo xdotool import identify compare; do
@@ -211,6 +212,9 @@ app_log=$2
 frame1=$3
 frame2=$4
 deadline=$5
+
+eval "$smoke_helpers"
+unset smoke_helpers
 
 "$bin" --profile development >"$app_log" 2>&1 &
 app_pid=$!
@@ -367,6 +371,9 @@ app_log=$5
 frame1=$6
 frame2=$7
 deadline=$8
+
+eval "$smoke_helpers"
+unset smoke_helpers
 
 weston -B x11 --renderer=pixman --shell=kiosk -S "$wl_socket" --no-config \
     --width=1280 --height=800 >"$weston_log" 2>&1 &
