@@ -92,6 +92,7 @@ pub struct App {
     geodata_service: GeodataRefreshService,
     settings_debounce: Option<tokio::task::JoinHandle<()>>,
     regen: RegenScheduler,
+    regen_parked: bool,
     _signal_sources: Vec<glib::SourceId>,
 }
 
@@ -355,6 +356,9 @@ impl App {
         if self.runner.cleanup_blocks_connect() {
             return;
         }
+        let Some(request) = self.regen.gate_connect(request) else {
+            return;
+        };
         let direct = matches!(request, DeferredConnect::Node(..));
         if !self
             .desktop
@@ -979,6 +983,11 @@ impl App {
         manual_nodes: &[ManualNode],
         sender: &ComponentSender<Self>,
     ) {
+        if self.process_handle.is_some() {
+            // The launch file belongs to the live session until its backend exits.
+            self.regen_parked = true;
+            return;
+        }
         let planner = ConnectionPlanner::new(
             self.desktop.settings.auto_resolve_strategy,
             self.desktop.settings.last_success.clone(),
@@ -1710,6 +1719,7 @@ impl SimpleComponent for App {
             geodata_service,
             settings_debounce: None,
             regen: RegenScheduler::default(),
+            regen_parked: false,
             _signal_sources: signal_sources,
         };
 
@@ -2130,6 +2140,9 @@ impl App {
                 let stopped = change.stopped;
                 if stopped {
                     self.process_handle = None;
+                    if std::mem::take(&mut self.regen_parked) {
+                        self.regenerate_config_disconnected(&sender);
+                    }
                     self.logs_page.emit(LogsMsg::SetRunning(false));
                     // Retire the TUN journal only on a clean stop, and only
                     // when it holds no kernel state. On Error the routes stay
@@ -2428,6 +2441,9 @@ impl App {
                 }
                 if rerun {
                     self.regenerate_config_disconnected(&sender);
+                }
+                if let Some(request) = self.regen.take_deferred_connect() {
+                    self.connect(request, &sender);
                 }
             }
             AppMsg::ApplyAndRestart => {

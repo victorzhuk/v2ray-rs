@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct RegenScheduler {
     in_flight: bool,
     pending: bool,
+    deferred: Option<DeferredConnect>,
 }
 
 pub(super) fn runtime_process_active(state: &ProcessState) -> bool {
@@ -72,5 +73,63 @@ impl RegenScheduler {
     pub(super) fn completed(&mut self) -> bool {
         self.in_flight = false;
         std::mem::replace(&mut self.pending, false)
+    }
+
+    /// Holds a connect request while regeneration runs so the launch file
+    /// belongs to the session only after the write finishes.
+    pub(super) fn gate_connect(&mut self, request: DeferredConnect) -> Option<DeferredConnect> {
+        if self.in_flight {
+            self.deferred = Some(request);
+            None
+        } else {
+            Some(request)
+        }
+    }
+
+    /// Releases the held connect request once no regeneration job runs.
+    pub(super) fn take_deferred_connect(&mut self) -> Option<DeferredConnect> {
+        if self.in_flight {
+            None
+        } else {
+            self.deferred.take()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_waits_for_the_running_regeneration() {
+        let mut regen = RegenScheduler::default();
+        assert!(regen.request());
+        assert!(
+            regen
+                .gate_connect(DeferredConnect::Plan(ConnectOrigin::User))
+                .is_none()
+        );
+        assert!(!regen.completed());
+        assert!(matches!(
+            regen.take_deferred_connect(),
+            Some(DeferredConnect::Plan(ConnectOrigin::User))
+        ));
+
+        let mut regen = RegenScheduler::default();
+        assert!(regen.request());
+        assert!(!regen.request());
+        assert!(
+            regen
+                .gate_connect(DeferredConnect::Plan(ConnectOrigin::User))
+                .is_none()
+        );
+        assert!(regen.completed());
+        assert!(regen.request());
+        assert!(regen.take_deferred_connect().is_none());
+        assert!(!regen.completed());
+        assert!(matches!(
+            regen.take_deferred_connect(),
+            Some(DeferredConnect::Plan(ConnectOrigin::User))
+        ));
     }
 }
