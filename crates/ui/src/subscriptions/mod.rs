@@ -587,7 +587,7 @@ fn drag_targets<T>(
     }
     let dragged = id(&items[from]);
     let anchor_index = if from < to { to + 1 } else { to };
-    let before = items.get(anchor_index).map(|item| id(item));
+    let before = items.get(anchor_index).map(id);
     Some((dragged, before))
 }
 

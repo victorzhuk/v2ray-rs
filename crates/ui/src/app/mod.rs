@@ -3642,11 +3642,62 @@ mod tests {
         sub
     }
 
+    fn subscription_candidate(subscription_id: uuid::Uuid) -> ConnectionCandidate {
+        ConnectionCandidate {
+            node_ref: ConnectionNodeRef::Subscription {
+                subscription_id,
+                node_id: uuid::Uuid::nil(),
+            },
+            ..manual_candidate(uuid::Uuid::nil())
+        }
+    }
+
+    fn geodata_missing(
+        backend: BackendType,
+        rules: &[RoutingRule],
+        subscriptions: &[Subscription],
+        dns: &DnsConfig,
+        geoip_exists: bool,
+        geosite_exists: bool,
+    ) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let geodata_dir = paths.geodata_dir();
+        std::fs::create_dir_all(&geodata_dir).unwrap();
+        if geoip_exists {
+            std::fs::write(geodata_dir.join("geoip.dat"), []).unwrap();
+        }
+        if geosite_exists {
+            std::fs::write(geodata_dir.join("geosite.dat"), []).unwrap();
+        }
+        let mut rule_set = RoutingRuleSet::default();
+        for rule in rules {
+            rule_set.add_validated(rule.clone()).unwrap();
+        }
+        let mut settings = AppSettings::default();
+        settings.backend.backend_type = backend;
+        settings.backend.binary_path = Some(std::env::current_exe().unwrap());
+        settings.dns = dns.clone();
+        let candidates: Vec<_> = subscriptions
+            .iter()
+            .map(|sub| subscription_candidate(sub.id))
+            .collect();
+        let input = ConnectPreflight {
+            settings: &settings,
+            rules: &rule_set,
+            subscriptions,
+            candidates: &candidates,
+            host_has_ipv6: true,
+            paths: &paths,
+        };
+        check_connect_prerequisites(&input) == Err(PreflightFailure::GeodataMissing)
+    }
+
     #[test]
     fn missing_geodata_xray_geosite_rule_without_file() {
         let rules = [geosite_rule(true)];
         let dns = DnsConfig::default();
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             BackendType::Xray,
             &rules,
             &[],
@@ -3656,11 +3707,11 @@ mod tests {
         ));
         let geoip = [routing_rule(
             RuleMatch::GeoIp {
-                country_code: "ru".into(),
+                country_code: "RU".into(),
             },
             true,
         )];
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             BackendType::V2ray,
             &geoip,
             &[],
@@ -3715,7 +3766,7 @@ mod tests {
         let rules = [geosite_rule(true)];
         let subs = [profile_sub(true, vec![geosite_rule(true)], None)];
         let dns = geosite_dns(true, true);
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::SingBox,
             &rules,
             &subs,
@@ -3742,7 +3793,7 @@ mod tests {
             ),
         ];
         let dns = DnsConfig::default();
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::Xray,
             &rules,
             &[],
@@ -3756,7 +3807,7 @@ mod tests {
     fn missing_geodata_imported_profile_geo_rule() {
         let subs = [profile_sub(true, vec![geosite_rule(true)], None)];
         let dns = DnsConfig::default();
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             BackendType::Xray,
             &[],
             &subs,
@@ -3770,7 +3821,7 @@ mod tests {
     fn missing_geodata_ignores_disabled_and_inactive_rules() {
         let dns = DnsConfig::default();
         let disabled = [geosite_rule(false)];
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::Xray,
             &disabled,
             &[],
@@ -3779,7 +3830,7 @@ mod tests {
             false
         ));
         let inactive = [profile_sub(false, vec![geosite_rule(true)], None)];
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::Xray,
             &[],
             &inactive,
@@ -3788,7 +3839,7 @@ mod tests {
             false
         ));
         let disabled_profile = [profile_sub(true, vec![geosite_rule(false)], None)];
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::Xray,
             &[],
             &disabled_profile,
@@ -3798,7 +3849,7 @@ mod tests {
         ));
         let mut disabled_sub = profile_sub(true, vec![geosite_rule(true)], None);
         disabled_sub.enabled = false;
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::Xray,
             &[],
             &[disabled_sub],
@@ -3811,7 +3862,7 @@ mod tests {
     #[test]
     fn missing_geodata_custom_dns_geosite_rule() {
         let xray = BackendType::Xray;
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             xray,
             &[],
             &[],
@@ -3819,7 +3870,7 @@ mod tests {
             false,
             false
         ));
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             xray,
             &[],
             &[],
@@ -3827,7 +3878,7 @@ mod tests {
             false,
             false
         ));
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             xray,
             &[],
             &[],
@@ -3836,7 +3887,7 @@ mod tests {
             false
         ));
         let subs = [profile_sub(true, Vec::new(), Some(geosite_dns(true, true)))];
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             xray,
             &[],
             &subs,
@@ -3850,7 +3901,7 @@ mod tests {
     fn missing_geodata_both_files_present() {
         let rules = [geosite_rule(true)];
         let dns = geosite_dns(true, true);
-        assert!(!missing_geodata(
+        assert!(!geodata_missing(
             BackendType::Xray,
             &rules,
             &[],
@@ -3864,7 +3915,7 @@ mod tests {
     fn missing_geodata_one_file_missing() {
         let rules = [geosite_rule(true)];
         let dns = DnsConfig::default();
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             BackendType::Xray,
             &rules,
             &[],
@@ -3872,7 +3923,7 @@ mod tests {
             true,
             false
         ));
-        assert!(missing_geodata(
+        assert!(geodata_missing(
             BackendType::Xray,
             &rules,
             &[],

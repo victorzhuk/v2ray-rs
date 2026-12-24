@@ -67,22 +67,6 @@ fn geodata_needed<'a>(
         || subscriptions.any(subscription_needs_geodata)
 }
 
-/// v2ray and xray read `geoip:`/`geosite:` references from local .dat files and
-/// refuse to start without them; sing-box rule-sets are fetched per tag elsewhere.
-pub(crate) fn missing_geodata(
-    backend: BackendType,
-    rules: &[RoutingRule],
-    subscriptions: &[Subscription],
-    dns: &DnsConfig,
-    geoip_exists: bool,
-    geosite_exists: bool,
-) -> bool {
-    if backend == BackendType::SingBox || (geoip_exists && geosite_exists) {
-        return false;
-    }
-    geodata_needed(rules.iter(), subscriptions.iter(), dns)
-}
-
 pub(crate) fn check_connect_prerequisites(
     input: &ConnectPreflight<'_>,
 ) -> Result<PathBuf, PreflightFailure> {

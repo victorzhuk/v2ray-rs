@@ -811,12 +811,12 @@ fn select_detected_backend(
     detected_backends: &[DetectedBackend],
     preferred_path: Option<&std::path::Path>,
 ) -> Option<(BackendType, std::path::PathBuf)> {
-    if let Some(preferred_path) = preferred_path {
-        if let Some(backend) = detected_backends.iter().find(|backend| {
+    if let Some(preferred_path) = preferred_path
+        && let Some(backend) = detected_backends.iter().find(|backend| {
             backend.is_available() && backend.binary_path.as_path() == preferred_path
-        }) {
-            return Some((backend.backend_type, backend.binary_path.clone()));
-        }
+        })
+    {
+        return Some((backend.backend_type, backend.binary_path.clone()));
     }
     auto_selected_backend(detected_backends)
 }
