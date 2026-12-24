@@ -145,6 +145,62 @@ pub fn probe_batch_count(node_count: usize) -> usize {
     node_count.div_ceil(MAX_PROBE_BATCH_SIZE)
 }
 
+struct BatchOutcome {
+    report: RealDelayReport,
+    cleanup_failed: bool,
+}
+
+/// A probe backend whose stop could not confirm exit, together with the config
+/// file it was started with. The slot is retried before a later session may
+/// spawn another backend.
+struct PendingProbe {
+    runner: ProbeRunner,
+    _temp: tempfile::NamedTempFile,
+}
+
+static PENDING_PROBE: std::sync::Mutex<Option<PendingProbe>> = std::sync::Mutex::new(None);
+
+fn pending_slot() -> std::sync::MutexGuard<'static, Option<PendingProbe>> {
+    PENDING_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn retain_pending_probe(runner: ProbeRunner, temp: tempfile::NamedTempFile) {
+    *pending_slot() = Some(PendingProbe {
+        runner,
+        _temp: temp,
+    });
+}
+
+struct PendingReturn(Option<PendingProbe>);
+
+impl Drop for PendingReturn {
+    fn drop(&mut self) {
+        if let Some(pending) = self.0.take() {
+            *pending_slot() = Some(pending);
+        }
+    }
+}
+
+async fn cleanup_pending_probe() -> Result<(), ProbeError> {
+    let Some(pending) = pending_slot().take() else {
+        return Ok(());
+    };
+    let mut held = PendingReturn(Some(pending));
+    let result = held
+        .0
+        .as_mut()
+        .expect("pending probe present")
+        .runner
+        .stop()
+        .await;
+    if result.is_ok() {
+        held.0 = None;
+    }
+    result
+}
+
 struct ProbeSession {
     backend: BackendType,
     binary: PathBuf,
@@ -160,21 +216,44 @@ impl ProbeSession {
         // time, including the stop that releases its routes and ports.
         let _guard = REAL_DELAY_LOCK.lock().await;
 
+        if let Err(e) = cleanup_pending_probe().await {
+            return RealDelayReport::failed(
+                self.nodes.len(),
+                format!("failed to stop a previous probe backend: {e}"),
+            );
+        }
+
         let mut results = Vec::with_capacity(self.nodes.len());
         let mut egress = Vec::with_capacity(self.nodes.len());
         let mut verdicts = Vec::with_capacity(self.nodes.len());
         let mut diagnostic = None;
+        let mut cleanup_failed = false;
 
         for batch in self.nodes.chunks(MAX_PROBE_BATCH_SIZE) {
+            if cleanup_failed {
+                results.extend((0..batch.len()).map(|_| None));
+                egress.extend((0..batch.len()).map(|_| None));
+                verdicts.extend((0..batch.len()).map(|_| HashMap::new()));
+                continue;
+            }
             if matches!(cancelled.try_recv(), Err(TryRecvError::Closed)) {
                 break;
             }
-            let report = run_probe_batch(&self, batch, &mut cancelled).await;
-            results.extend(report.results);
-            egress.extend(report.egress);
-            verdicts.extend(report.verdicts);
-            if diagnostic.is_none() {
-                diagnostic = report.diagnostic;
+            let outcome = run_probe_batch(&self, batch, &mut cancelled).await;
+            let RealDelayReport {
+                results: batch_results,
+                egress: batch_egress,
+                verdicts: batch_verdicts,
+                diagnostic: batch_diagnostic,
+            } = outcome.report;
+            results.extend(batch_results);
+            egress.extend(batch_egress);
+            verdicts.extend(batch_verdicts);
+            if outcome.cleanup_failed {
+                diagnostic = batch_diagnostic;
+                cleanup_failed = true;
+            } else if diagnostic.is_none() {
+                diagnostic = batch_diagnostic;
             }
         }
 
@@ -230,26 +309,35 @@ async fn run_probe_batch(
     session: &ProbeSession,
     nodes: &[SubscriptionNode],
     cancelled: &mut oneshot::Receiver<()>,
-) -> RealDelayReport {
+) -> BatchOutcome {
     let len = nodes.len();
     if len == 0 {
-        return RealDelayReport {
-            results: Vec::new(),
-            egress: Vec::new(),
-            verdicts: Vec::new(),
-            diagnostic: None,
+        return BatchOutcome {
+            report: RealDelayReport {
+                results: Vec::new(),
+                egress: Vec::new(),
+                verdicts: Vec::new(),
+                diagnostic: None,
+            },
+            cleanup_failed: false,
         };
     }
 
     let Some(generator) = probe_generator_for(session.backend) else {
-        return RealDelayReport::failed(
-            len,
-            format!("Real Delay is not supported by {}", session.backend),
-        );
+        return BatchOutcome {
+            report: RealDelayReport::failed(
+                len,
+                format!("Real Delay is not supported by {}", session.backend),
+            ),
+            cleanup_failed: false,
+        };
     };
 
     let Some(ports) = pick_free_loopback_ports(len + 1) else {
-        return RealDelayReport::failed(len, "could not allocate loopback probe ports");
+        return BatchOutcome {
+            report: RealDelayReport::failed(len, "could not allocate loopback probe ports"),
+            cleanup_failed: false,
+        };
     };
     let mut ports = ports;
     let api_port = ports.remove(0);
@@ -268,7 +356,13 @@ async fn run_probe_batch(
     let config_json = match serde_json::to_vec_pretty(&config) {
         Ok(bytes) => bytes,
         Err(e) => {
-            return RealDelayReport::failed(len, format!("failed to serialize probe config: {e}"));
+            return BatchOutcome {
+                report: RealDelayReport::failed(
+                    len,
+                    format!("failed to serialize probe config: {e}"),
+                ),
+                cleanup_failed: false,
+            };
         }
     };
 
@@ -280,19 +374,31 @@ async fn run_probe_batch(
         Ok(mut f) => {
             use std::io::Write;
             if let Err(e) = f.write_all(&config_json) {
-                return RealDelayReport::failed(len, format!("failed to write probe config: {e}"));
+                return BatchOutcome {
+                    report: RealDelayReport::failed(
+                        len,
+                        format!("failed to write probe config: {e}"),
+                    ),
+                    cleanup_failed: false,
+                };
             }
             f
         }
         Err(e) => {
-            return RealDelayReport::failed(len, format!("failed to create probe config: {e}"));
+            return BatchOutcome {
+                report: RealDelayReport::failed(len, format!("failed to create probe config: {e}")),
+                cleanup_failed: false,
+            };
         }
     };
 
     let mut runner = ProbeRunner::new(session.binary.clone(), temp.path().to_path_buf(), api_port);
 
     if let Err(e) = runner.start().await {
-        return RealDelayReport::failed(len, format!("failed to start probe backend: {e}"));
+        return BatchOutcome {
+            report: RealDelayReport::failed(len, format!("failed to start probe backend: {e}")),
+            cleanup_failed: false,
+        };
     }
 
     let report = tokio::select! {
@@ -306,12 +412,36 @@ async fn run_probe_batch(
             len,
         ) => Some(report),
     };
-    let _ = runner.stop().await;
-    drop(temp);
-
-    match report {
+    let report = match report {
         Some(report) => report,
         None => RealDelayReport::failed(len, "probe session cancelled"),
+    };
+    let stop_result = runner.stop().await;
+    finish_probe_batch(report, stop_result, runner, temp)
+}
+
+fn finish_probe_batch(
+    report: RealDelayReport,
+    stop_result: Result<(), ProbeError>,
+    runner: ProbeRunner,
+    temp: tempfile::NamedTempFile,
+) -> BatchOutcome {
+    match stop_result {
+        Ok(()) => {
+            drop(temp);
+            BatchOutcome {
+                report,
+                cleanup_failed: false,
+            }
+        }
+        Err(e) => {
+            let len = report.results.len();
+            retain_pending_probe(runner, temp);
+            BatchOutcome {
+                report: RealDelayReport::failed(len, format!("failed to stop probe backend: {e}")),
+                cleanup_failed: true,
+            }
+        }
     }
 }
 
@@ -1089,6 +1219,142 @@ mod availability_tests {
             "unexpected kill errno: {err}"
         );
         drop(guard);
+    }
+
+    fn probe_process_reaped(pid: i32) -> bool {
+        let alive = unsafe { libc::kill(pid, 0) };
+        alive == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    fn test_node() -> SubscriptionNode {
+        SubscriptionNode::new(v2ray_rs_core::models::ProxyNode::Shadowsocks(
+            v2ray_rs_core::models::ShadowsocksConfig {
+                address: "ss.example.com".into(),
+                port: 8388,
+                method: "aes-256-gcm".into(),
+                password: "pw".into(),
+                remark: None,
+            },
+        ))
+    }
+
+    async fn start_sleeper_probe(
+        dir: &std::path::Path,
+    ) -> (ProbeRunner, tempfile::NamedTempFile, i32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let binary = dir.join("fake-backend");
+        std::fs::write(&binary, "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("real-delay-")
+            .suffix(".json")
+            .tempfile_in(dir)
+            .unwrap();
+        let mut runner = ProbeRunner::new(binary.clone(), temp.path().to_path_buf(), 1);
+        runner.start().await.unwrap();
+
+        let pid_file = dir.join("fake-backend.pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake backend never wrote its pid"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        (runner, temp, pid)
+    }
+
+    #[tokio::test]
+    async fn failed_stop_retains_probe_until_cleanup_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = REAL_DELAY_LOCK.lock().await;
+        let (runner, temp, pid) = start_sleeper_probe(dir.path()).await;
+        let temp_path = temp.path().to_path_buf();
+        let report = finalize_report(vec![Some(42)], vec![(None, HashMap::new())], None);
+        let stop_err = ProbeError::Wait(std::io::Error::other("injected cleanup failure"));
+
+        let outcome = finish_probe_batch(report, Err(stop_err), runner, temp);
+        assert!(outcome.cleanup_failed);
+        assert_eq!(outcome.report.results, vec![None]);
+        assert!(
+            outcome
+                .report
+                .diagnostic
+                .unwrap()
+                .contains("failed to stop probe backend")
+        );
+        assert!(
+            pending_slot().is_some(),
+            "failed stop must retain the probe"
+        );
+        assert!(
+            temp_path.exists(),
+            "failed stop must retain the config temp file"
+        );
+        assert!(!probe_process_reaped(pid));
+
+        cleanup_pending_probe().await.unwrap();
+        assert!(pending_slot().is_none());
+        assert!(!temp_path.exists(), "cleanup must drop the temp config");
+        assert!(probe_process_reaped(pid));
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn next_session_retries_cleanup_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = REAL_DELAY_LOCK.lock().await;
+        let (runner, temp, pid) = start_sleeper_probe(dir.path()).await;
+        let temp_path = temp.path().to_path_buf();
+        let report = finalize_report(vec![Some(42)], vec![(None, HashMap::new())], None);
+        let stop_err = ProbeError::Wait(std::io::Error::other("injected cleanup failure"));
+        let outcome = finish_probe_batch(report, Err(stop_err), runner, temp);
+        assert!(outcome.cleanup_failed);
+        drop(guard);
+
+        let marker = dir.path().join("second-started");
+        let binary = dir.path().join("second-backend");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\necho started > '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = AppPaths::for_profile_in(v2ray_rs_core::profile::AppProfile::Test, dir.path());
+        let node = test_node();
+        let report = measure_real_delay(
+            BackendType::Xray,
+            &binary,
+            &[&node],
+            &RealDelaySettings::default(),
+            &paths,
+        )
+        .await;
+
+        assert!(
+            marker.exists(),
+            "next session must run after the pending probe is reaped"
+        );
+        assert!(pending_slot().is_none());
+        assert!(!temp_path.exists());
+        assert!(probe_process_reaped(pid));
+        assert!(
+            report
+                .diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("probe backend")),
+            "unexpected diagnostic: {:?}",
+            report.diagnostic
+        );
     }
 }
 

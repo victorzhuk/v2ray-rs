@@ -38,6 +38,8 @@ pub struct ProbeRunner {
     config_path: PathBuf,
     api_port: u16,
     child: Option<Child>,
+    term_sent: bool,
+    kill_sent: bool,
 }
 
 impl ProbeRunner {
@@ -47,6 +49,8 @@ impl ProbeRunner {
             config_path,
             api_port,
             child: None,
+            term_sent: false,
+            kill_sent: false,
         }
     }
 
@@ -76,6 +80,8 @@ impl ProbeRunner {
         .await
         .map_err(ProbeError::Spawn)?;
         self.child = Some(child);
+        self.term_sent = false;
+        self.kill_sent = false;
         Ok(())
     }
 
@@ -111,23 +117,32 @@ impl ProbeRunner {
         }
     }
 
-    /// Stops the ephemeral backend: SIGTERM, then SIGKILL after 5 seconds.
+    /// Stops the ephemeral backend: SIGTERM once, then SIGKILL after 5 seconds.
+    /// A retry never signals a PID that was already signalled.
     pub async fn stop(&mut self) -> Result<(), ProbeError> {
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
-        if let Some(pid) = child.id() {
-            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
-        }
-        match tokio::time::timeout(STOP_TIMEOUT, child.wait()).await {
-            Ok(status) => {
-                status.map_err(ProbeError::Wait)?;
+        if !self.term_sent {
+            if let Some(pid) = child.id() {
+                let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
             }
-            Err(_) => {
-                child.kill().await.map_err(ProbeError::Wait)?;
-                child.wait().await.map_err(ProbeError::Wait)?;
+            self.term_sent = true;
+        }
+        if !self.kill_sent {
+            match tokio::time::timeout(STOP_TIMEOUT, child.wait()).await {
+                Ok(status) => {
+                    status.map_err(ProbeError::Wait)?;
+                    self.child = None;
+                    return Ok(());
+                }
+                Err(_) => {
+                    child.start_kill().map_err(ProbeError::Wait)?;
+                    self.kill_sent = true;
+                }
             }
         }
+        child.wait().await.map_err(ProbeError::Wait)?;
         self.child = None;
         Ok(())
     }
@@ -147,12 +162,14 @@ impl ProbeRunner {
 
 impl Drop for ProbeRunner {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
+        if let Some(child) = self.child.as_mut()
+            && !self.kill_sent
+        {
             if let Some(pid) = child.id() {
                 log::warn!("ProbeRunner dropped with live child (pid {pid}); sending SIGKILL");
-                let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
             }
             let _ = child.start_kill();
+            self.kill_sent = true;
         }
     }
 }
