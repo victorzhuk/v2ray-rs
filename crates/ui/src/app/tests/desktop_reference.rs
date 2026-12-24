@@ -211,3 +211,56 @@ fn foreign_owner_blocks_operator_cleanup_and_survives_failed_startup() {
     assert!(!desktop.request_cleanup_retry(true));
     assert_eq!(desktop.runner_gate(), (false, true, false));
 }
+
+#[test]
+fn foreign_owner_after_parked_tun_cleanup_allows_quit_and_blocks_connect() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.startup_recovery_pending = true;
+    let (_, notice) = complete_startup_recovery(&mut desktop, Err("refresh failed".into()));
+    assert!(matches!(notice, StartupRecoveryNotice::Failed(_)));
+    assert!(desktop.cleanup_pending);
+    let request = DeferredConnect::Plan(ConnectOrigin::User);
+    assert!(!desktop.admit_connect(&request, false));
+
+    desktop.tun_operator_in_flight = true;
+    let (continuation, notice) = complete_operator_recovery(
+        &mut desktop,
+        Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid: 42 }),
+    );
+    assert!(matches!(continuation, RecoveryContinuation::Await));
+    assert!(matches!(notice, OperatorRecoveryNotice::ForeignOwner(42)));
+    assert_eq!(desktop.foreign_tun_owner, Some(42));
+    assert!(!desktop.cleanup_pending);
+    assert!(desktop.cleanup_error.is_none());
+    assert!(!desktop.admit_connect(&request, false));
+    assert!(desktop.deferred_connect.is_none());
+
+    assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+    assert_eq!(
+        desktop.finish_quit(false, true),
+        QuitEffect::Proceed(QuitPlan::Exit)
+    );
+    assert_eq!(desktop.foreign_tun_owner, Some(42));
+}
+
+#[test]
+fn failed_operator_recovery_parks_latest_failure_before_quit() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.park_recovery("first failure");
+    desktop.tun_operator_in_flight = true;
+    let (continuation, notice) =
+        complete_operator_recovery(&mut desktop, Err("operator recovery failed".into()));
+
+    assert!(matches!(continuation, RecoveryContinuation::Await));
+    assert!(matches!(
+        notice,
+        OperatorRecoveryNotice::Failed(message) if message == "operator recovery failed"
+    ));
+    assert!(desktop.cleanup_pending);
+    assert!(desktop.cleanup_recovery);
+    assert_eq!(
+        desktop.cleanup_error.as_deref(),
+        Some("operator recovery failed")
+    );
+    assert!(!desktop.admit_connect(&DeferredConnect::Plan(ConnectOrigin::User), false));
+}

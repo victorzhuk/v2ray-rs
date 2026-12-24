@@ -74,6 +74,7 @@ impl Desktop {
         if self.exit_issued || self.waiting_for_persistence() {
             return QuitEffect::Proceed(QuitPlan::AwaitStopped);
         }
+        self.reconcile_foreign_journal_cleanup();
         if std::mem::take(&mut self.quit_flush_abandoned) || self.cleanup_pending {
             return QuitEffect::PresentRecovery;
         }
@@ -100,7 +101,16 @@ impl Desktop {
     }
 
     pub(crate) fn park_recovery(&mut self, detail: &str) {
-        self.record_cleanup_failure(detail, true);
+        self.record_cleanup_failure(detail, true, true);
+    }
+
+    pub(crate) fn park_local_cleanup(&mut self, detail: &str) {
+        self.record_cleanup_failure(detail, true, false);
+    }
+
+    pub(crate) fn confirm_foreign_owner(&mut self, pid: u32) {
+        self.foreign_tun_owner = Some(pid);
+        self.reconcile_foreign_journal_cleanup();
     }
 
     pub(crate) fn accept_cleanup_failure(
@@ -112,7 +122,7 @@ impl Desktop {
         if self.exit_issued || generation != self.connection_generation {
             return false;
         }
-        self.record_cleanup_failure(detail, recovery_required);
+        self.record_cleanup_failure(detail, recovery_required, false);
         true
     }
 
@@ -141,7 +151,8 @@ impl Desktop {
         {
             // The supervisor repeats the parked cleanup failure when its command
             // channel closes. A distinct terminal error can follow verified cleanup.
-            self.record_cleanup_failure(detail, true);
+            let journal_only = self.cleanup_journal_only;
+            self.record_cleanup_failure(detail, true, journal_only);
         } else {
             self.clear_cleanup_failure();
         }
@@ -150,7 +161,9 @@ impl Desktop {
     pub(crate) fn after_session_terminal(&self) -> RecoveryContinuation {
         if self.exit_issued || self.waiting_for_persistence() {
             RecoveryContinuation::Await
-        } else if self.cleanup_pending {
+        } else if self.cleanup_pending
+            && !(self.foreign_tun_owner.is_some() && self.cleanup_journal_only)
+        {
             RecoveryContinuation::PresentRecovery
         } else {
             RecoveryContinuation::FinishQuit
@@ -175,6 +188,7 @@ impl Desktop {
             self.foreign_tun_owner = None;
         } else {
             self.deferred_connect = None;
+            self.reconcile_foreign_journal_cleanup();
         }
 
         if self.pending_exit {
@@ -205,17 +219,30 @@ impl Desktop {
         self.persistence_flush.is_some() || self.settings_flush_wait.is_some()
     }
 
-    fn record_cleanup_failure(&mut self, detail: &str, recovery_required: bool) {
+    fn reconcile_foreign_journal_cleanup(&mut self) {
+        if self.foreign_tun_owner.is_some() && self.cleanup_journal_only {
+            self.clear_cleanup_failure();
+        }
+    }
+
+    fn record_cleanup_failure(
+        &mut self,
+        detail: &str,
+        recovery_required: bool,
+        journal_only: bool,
+    ) {
         self.quit_stop_in_flight = false;
         self.cleanup_retry_in_flight = false;
         self.cleanup_pending = true;
         self.cleanup_recovery = recovery_required;
+        self.cleanup_journal_only = journal_only;
         self.cleanup_error = Some(detail.to_owned());
     }
 
     fn clear_cleanup_failure(&mut self) {
         self.cleanup_pending = false;
         self.cleanup_recovery = false;
+        self.cleanup_journal_only = false;
         self.cleanup_error = None;
     }
 }
@@ -438,22 +465,42 @@ mod tests {
     }
 
     #[test]
-    fn foreign_owner_still_presents_a_local_cleanup_failure_on_quit() {
+    fn foreign_owner_still_presents_a_live_local_cleanup_failure_on_quit() {
         let mut desktop = Desktop::new(AppSettings::default());
         desktop.request_quit(false);
-        desktop.foreign_tun_owner = Some(42);
-        desktop.park_recovery("helper exited 1");
+        let generation = desktop.connection_generation;
+        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
+        desktop.confirm_foreign_owner(42);
         desktop.begin_tun_release();
         assert!(matches!(
             desktop.recovery_finished(RecoveryKind::Release, false),
             RecoveryContinuation::PresentRecovery
         ));
         assert!(desktop.cleanup_pending);
+        assert_eq!(desktop.cleanup_error.as_deref(), Some("cleanup failed"));
         assert_eq!(
             desktop.finish_quit(false, true),
             QuitEffect::PresentRecovery
         );
         assert!(!desktop.exit_issued);
+    }
+
+    #[test]
+    fn foreign_owner_reconciles_a_parked_journal_cleanup_on_quit() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        desktop.request_quit(false);
+        desktop.park_recovery("helper exited 1");
+        desktop.confirm_foreign_owner(42);
+
+        assert_eq!(desktop.foreign_tun_owner, Some(42));
+        assert!(!desktop.cleanup_pending);
+        assert!(desktop.cleanup_error.is_none());
+        assert_eq!(
+            desktop.finish_quit(false, true),
+            QuitEffect::Proceed(QuitPlan::Exit)
+        );
+        assert!(desktop.exit_issued);
+        assert_eq!(desktop.foreign_tun_owner, Some(42));
     }
 
     #[test]

@@ -619,7 +619,7 @@ impl App {
     }
 
     fn park_recovery(&mut self, detail: &str) {
-        self.desktop.park_recovery(detail);
+        self.desktop.park_local_cleanup(detail);
         self.present_recovery();
         self.sync_tray_snapshot();
     }
@@ -2136,6 +2136,7 @@ impl App {
             }
             AppMsg::ConfirmRecoverTunOperator => {
                 if let Some(pid) = self.desktop.foreign_tun_owner {
+                    self.desktop.confirm_foreign_owner(pid);
                     self.show_toast(&foreign_controller_notice(pid));
                     return;
                 }
@@ -2149,7 +2150,7 @@ impl App {
                 match self.operator_recovery_target() {
                     Ok((iface, _)) => show_recover_tun_dialog(&self.window, &iface, &sender),
                     Err(OperatorRecoveryTargetError::ForeignControllerAlive { pid }) => {
-                        self.desktop.foreign_tun_owner = Some(pid);
+                        self.desktop.confirm_foreign_owner(pid);
                         self.show_toast(&foreign_controller_notice(pid));
                     }
                     Err(OperatorRecoveryTargetError::InvalidInterface { iface }) => {
@@ -2161,6 +2162,7 @@ impl App {
             }
             AppMsg::RecoverTunOperator => {
                 if let Some(pid) = self.desktop.foreign_tun_owner {
+                    self.desktop.confirm_foreign_owner(pid);
                     self.show_toast(&foreign_controller_notice(pid));
                     return;
                 }
@@ -2208,25 +2210,18 @@ impl App {
                 });
             }
             AppMsg::TunOperatorRecovered(result) => {
-                let recovered = match result {
-                    Ok(OperatorRecoveryOutcome::Recovered) => {
-                        self.desktop.foreign_tun_owner = None;
+                let (continuation, notice) = complete_operator_recovery(&mut self.desktop, result);
+                match notice {
+                    OperatorRecoveryNotice::Recovered => {
                         self.show_toast("TUN routes recovered");
-                        true
                     }
-                    Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid }) => {
-                        self.desktop.foreign_tun_owner = Some(pid);
+                    OperatorRecoveryNotice::ForeignOwner(pid) => {
                         self.show_toast(&foreign_controller_notice(pid));
-                        false
                     }
-                    Err(error) => {
+                    OperatorRecoveryNotice::Failed(error) => {
                         self.show_toast(&error);
-                        false
                     }
-                };
-                let continuation = self
-                    .desktop
-                    .recovery_finished(RecoveryKind::Operator, recovered);
+                }
                 self.sync_tun_probe_gate();
                 self.sync_tray_snapshot();
                 self.apply_recovery_continuation(continuation, &sender);
@@ -2373,7 +2368,7 @@ impl App {
                         true
                     }
                     Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
-                        self.desktop.foreign_tun_owner = Some(pid);
+                        self.desktop.confirm_foreign_owner(pid);
                         self.show_toast(&foreign_controller_notice(pid));
                         false
                     }
@@ -2733,6 +2728,37 @@ enum StartupRecoveryNotice {
     Failed(String),
 }
 
+/// What the operator recovery handler must surface after resolving the outcome.
+enum OperatorRecoveryNotice {
+    Recovered,
+    ForeignOwner(u32),
+    Failed(String),
+}
+
+/// Resolves operator TUN recovery through the shared desktop transition so a
+/// foreign owner is recorded and the latest failure is parked before its toast.
+fn complete_operator_recovery(
+    desktop: &mut Desktop,
+    result: Result<OperatorRecoveryOutcome, String>,
+) -> (RecoveryContinuation, OperatorRecoveryNotice) {
+    let (recovered, notice) = match result {
+        Ok(OperatorRecoveryOutcome::Recovered) => {
+            desktop.foreign_tun_owner = None;
+            (true, OperatorRecoveryNotice::Recovered)
+        }
+        Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid }) => {
+            desktop.confirm_foreign_owner(pid);
+            (false, OperatorRecoveryNotice::ForeignOwner(pid))
+        }
+        Err(error) => {
+            desktop.park_recovery(&error);
+            (false, OperatorRecoveryNotice::Failed(error))
+        }
+    };
+    let continuation = desktop.recovery_finished(RecoveryKind::Operator, recovered);
+    (continuation, notice)
+}
+
 /// Resolves startup TUN recovery through the shared desktop transition so the
 /// gate clears, a foreign owner stays recorded, and failures park recovery.
 fn complete_startup_recovery(
@@ -2745,7 +2771,7 @@ fn complete_startup_recovery(
             (true, StartupRecoveryNotice::None)
         }
         Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
-            desktop.foreign_tun_owner = Some(pid);
+            desktop.confirm_foreign_owner(pid);
             (false, StartupRecoveryNotice::ForeignOwner(pid))
         }
         Err(message) => {
