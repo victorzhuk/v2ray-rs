@@ -6,7 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -33,7 +33,10 @@ use v2ray_rs_core::models::{
 use v2ray_rs_core::resolve::LatencySnapshot;
 use v2ray_rs_process::ProcessState;
 
-use crate::desktop::{ConnectOrigin, Desktop};
+use crate::desktop::{
+    ConnectOrigin, Desktop, LatencyWriteState, ProbeKind, ProbeSample, ProbeTarget,
+    current_probe_targets,
+};
 use crate::gpui_app::lifecycle::{BoundedLogView, WindowLifecycle};
 use crate::gpui_app::preferences::{DnsRuleMatchKind, RuleMatchKind, render_preferences_modal};
 use crate::gpui_app::theme;
@@ -633,6 +636,119 @@ impl ShellState {
         {
             node.last_latency_ms = latency_ms;
         }
+    }
+
+    pub(crate) fn apply_probe_results(
+        &mut self,
+        sub_id: Uuid,
+        targets: &[ProbeTarget],
+        kind: ProbeKind,
+        delays: &[(Uuid, Option<u64>)],
+        egress: &[(Uuid, Option<EgressSample>)],
+        verdicts: &[(Uuid, HashMap<String, VerdictRecord>)],
+        revision: u64,
+        latency_writes: &Arc<Mutex<LatencyWriteState>>,
+    ) -> Vec<(ConnectionNodeRef, ProbeSample)> {
+        let delay_by_id: HashMap<Uuid, Option<u64>> = delays.iter().copied().collect();
+        let egress_by_id: HashMap<Uuid, &EgressSample> = egress
+            .iter()
+            .filter_map(|(node_id, sample)| sample.as_ref().map(|sample| (*node_id, sample)))
+            .collect();
+        let verdicts_by_id: HashMap<Uuid, &HashMap<String, VerdictRecord>> = verdicts
+            .iter()
+            .map(|(node_id, map)| (*node_id, map))
+            .collect();
+        let mut accepted = Vec::new();
+        {
+            let Some(sub) = self.subscriptions.iter().find(|sub| sub.id == sub_id) else {
+                return Vec::new();
+            };
+            let mut writes = latency_writes.lock().unwrap();
+            for (_, target) in current_probe_targets(sub, targets) {
+                let Some(delay) = delay_by_id.get(&target.node_id).copied() else {
+                    continue;
+                };
+                let key = ConnectionNodeRef::Subscription {
+                    subscription_id: sub_id,
+                    node_id: target.node_id,
+                };
+                if !writes.accept(key, revision) {
+                    continue;
+                }
+                accepted.push((
+                    key,
+                    target.node_id,
+                    delay,
+                    egress_by_id.get(&target.node_id).cloned().cloned(),
+                    verdicts_by_id
+                        .get(&target.node_id)
+                        .map(|map| (*map).clone())
+                        .unwrap_or_default(),
+                ));
+            }
+        }
+        let mut samples = Vec::with_capacity(accepted.len());
+        for (key, node_id, delay, egress_sample, verdict_map) in accepted {
+            match kind {
+                ProbeKind::Latency => {
+                    self.apply_tcp_probe(key, delay);
+                    samples.push((key, ProbeSample::Tcp(delay)));
+                }
+                ProbeKind::RealDelay | ProbeKind::Availability => {
+                    if delay.is_none() {
+                        self.node_real_delay.remove(&key);
+                    }
+                    if let Some(node) = self
+                        .subscriptions
+                        .iter_mut()
+                        .find(|sub| sub.id == sub_id)
+                        .and_then(|sub| sub.nodes.iter_mut().find(|node| node.id == node_id))
+                    {
+                        node.last_real_delay_ms = delay;
+                    }
+                    if let Some(sample) = &egress_sample {
+                        self.node_egress.insert(key, sample.clone());
+                    }
+                    if !verdict_map.is_empty() {
+                        self.node_verdicts.insert(key, verdict_map.clone());
+                    }
+                    samples.push((
+                        key,
+                        ProbeSample::RealDelay {
+                            delay_ms: delay,
+                            egress: egress_sample,
+                            verdicts: verdict_map,
+                        },
+                    ));
+                }
+            }
+        }
+        samples
+    }
+
+    pub(crate) fn apply_manual_probe_result(
+        &mut self,
+        target: &ProbeTarget,
+        latency_ms: Option<u64>,
+        revision: u64,
+        latency_writes: &Arc<Mutex<LatencyWriteState>>,
+    ) -> Option<(ConnectionNodeRef, ProbeSample)> {
+        let current = self
+            .manual_nodes
+            .iter()
+            .find(|node| node.id == target.node_id)
+            .is_some_and(|node| target.matches_manual(node));
+        if !current {
+            return None;
+        }
+        let key = ConnectionNodeRef::Manual {
+            node_id: target.node_id,
+        };
+        if !latency_writes.lock().unwrap().accept(key, revision) {
+            return None;
+        }
+        self.apply_tcp_probe(key, latency_ms);
+        Some((key, ProbeSample::Tcp(latency_ms)))
     }
 
     pub fn hydrate_latency(&mut self, snapshot: &LatencySnapshot) {
@@ -5070,6 +5186,37 @@ mod tests {
         assert_eq!(verdict_sample.latency_ms, None);
         assert_eq!(verdict_sample.verdicts, verdicts);
         assert!(snapshot.get(only_ref).is_none());
+    }
+
+    #[test]
+    fn probe_result_for_an_edited_node_is_rejected() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::desktop::{LatencyWriteState, ProbeKind, probe_targets};
+
+        let node_id = Uuid::from_u128(400);
+        let (mut state, sub_id) =
+            state_with_subscription(vec![subscription_node(node_id, "Before", true)]);
+        let targets = probe_targets(&state.subscriptions[0].nodes);
+        let mut edited = proxy_node("After");
+        if let ProxyNode::Vless(config) = &mut edited {
+            config.port = 8443;
+        }
+        state.subscriptions[0].nodes[0].node = edited;
+        let writes = Arc::new(Mutex::new(LatencyWriteState::default()));
+        let revision = writes.lock().unwrap().next_revision();
+        let accepted = state.apply_probe_results(
+            sub_id,
+            &targets,
+            ProbeKind::RealDelay,
+            &[(node_id, Some(12))],
+            &[],
+            &[],
+            revision,
+            &writes,
+        );
+        assert!(accepted.is_empty());
+        assert_eq!(state.subscriptions[0].nodes[0].last_real_delay_ms, None);
     }
 
     #[test]

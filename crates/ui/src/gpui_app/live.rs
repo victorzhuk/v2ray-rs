@@ -43,9 +43,10 @@ use crate::desktop::tun_recovery::{
     recover_tun_session, retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    ConnectOrigin, ConnectPreflight, DeferredConnect, FlushDecision, MAX_AUTO_RECONNECTS,
-    PersistenceKind, PreflightFailure, QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation,
-    RecoveryKind, SessionFollowUp, SessionTarget, TUN_IPV6_DISABLED, check_connect_prerequisites,
+    ConnectOrigin, ConnectPreflight, DeferredConnect, FlushDecision, LatencyWriteState,
+    MAX_AUTO_RECONNECTS, PersistenceKind, PreflightFailure, ProbeKind, ProbeSample, ProbeTarget,
+    QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation, RecoveryKind, SessionFollowUp,
+    SessionTarget, TUN_IPV6_DISABLED, check_connect_prerequisites, probe_targets,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -93,11 +94,15 @@ enum UiEvent {
     },
     SubscriptionPinged {
         sub_id: Uuid,
-        latencies: Vec<(Uuid, ProxyNode, Option<u64>)>,
+        targets: Vec<ProbeTarget>,
+        revision: u64,
+        latencies: Vec<(Uuid, Option<u64>)>,
     },
     SubscriptionProbeFinished {
         sub_id: Uuid,
         is_availability: bool,
+        targets: Vec<ProbeTarget>,
+        revision: u64,
         delays: Vec<(Uuid, Option<u64>)>,
         egress: Vec<(Uuid, Option<EgressSample>)>,
         verdicts: Vec<(Uuid, HashMap<String, VerdictRecord>)>,
@@ -120,8 +125,8 @@ enum UiEvent {
         result: Result<(), String>,
     },
     ManualNodePinged {
-        node_id: Uuid,
-        probed: ProxyNode,
+        target: ProbeTarget,
+        revision: u64,
         latency_ms: Option<u64>,
     },
     PrivilegesFinished {
@@ -147,29 +152,6 @@ struct MainWindow {
 struct OpenWindowFailure {
     error: String,
     state: Box<ShellState>,
-}
-
-#[derive(Default)]
-struct LatencyWriteState {
-    revision: u64,
-    applied: HashMap<ConnectionNodeRef, u64>,
-}
-
-impl LatencyWriteState {
-    fn next_revision(&mut self) -> u64 {
-        self.revision = self.revision.wrapping_add(1);
-        self.revision
-    }
-
-    fn accept(&mut self, key: ConnectionNodeRef, revision: u64) -> bool {
-        let applied = self.applied.entry(key).or_insert(0);
-        if revision > *applied {
-            *applied = revision;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 struct LiveRuntime {
@@ -1530,16 +1512,23 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 };
                 shell.pinging_subs.insert(sub_id);
+                let targets = probe_targets(&sub.nodes);
+                let revision = live.next_latency_revision();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
                     let results = ping_nodes(&sub.nodes).await;
-                    let latencies: Vec<(Uuid, ProxyNode, Option<u64>)> = sub
+                    let latencies: Vec<(Uuid, Option<u64>)> = sub
                         .nodes
-                        .into_iter()
+                        .iter()
                         .zip(results)
-                        .map(|(n, ms)| (n.id, n.node, ms))
+                        .map(|(n, ms)| (n.id, ms))
                         .collect();
-                    let _ = ui_tx.send(UiEvent::SubscriptionPinged { sub_id, latencies });
+                    let _ = ui_tx.send(UiEvent::SubscriptionPinged {
+                        sub_id,
+                        targets,
+                        revision,
+                        latencies,
+                    });
                 });
             })
         },
@@ -1556,7 +1545,8 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 };
                 shell.real_delay_subs.insert(sub_id);
                 let paths = live.paths.clone();
-                let store = live.store.clone();
+                let targets = probe_targets(&sub.nodes);
+                let revision = live.next_latency_revision();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
                     let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
@@ -1568,7 +1558,6 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         &paths,
                     )
                     .await;
-                    let now = chrono::Utc::now();
                     let delays: Vec<(Uuid, Option<u64>)> = sub
                         .nodes
                         .iter()
@@ -1581,40 +1570,11 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         .zip(report.egress)
                         .map(|(n, eg)| (n.id, eg))
                         .collect();
-                    let d_store = delays.clone();
-                    let e_store = egress.clone();
-                    let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| {
-                            for (node_id, ms) in d_store {
-                                if let Some(ms) = ms {
-                                    snap.upsert_real_delay(
-                                        ConnectionNodeRef::Subscription {
-                                            subscription_id: sub_id,
-                                            node_id,
-                                        },
-                                        ms,
-                                        now,
-                                    );
-                                }
-                            }
-                            for (node_id, eg) in e_store {
-                                if let Some(eg) = eg {
-                                    snap.upsert_egress(
-                                        ConnectionNodeRef::Subscription {
-                                            subscription_id: sub_id,
-                                            node_id,
-                                        },
-                                        eg.address,
-                                        eg.location,
-                                        eg.checked_at,
-                                    );
-                                }
-                            }
-                        })
-                        .await;
                     let _ = ui_tx.send(UiEvent::SubscriptionProbeFinished {
                         sub_id,
                         is_availability: false,
+                        targets,
+                        revision,
                         delays,
                         egress,
                         verdicts: Vec::new(),
@@ -1637,7 +1597,8 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 };
                 shell.availability_subs.insert(sub_id);
                 let paths = live.paths.clone();
-                let store = live.store.clone();
+                let targets = probe_targets(&sub.nodes);
+                let revision = live.next_latency_revision();
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
                     let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
@@ -1651,7 +1612,6 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         services,
                     )
                     .await;
-                    let now = chrono::Utc::now();
                     let delays: Vec<(Uuid, Option<u64>)> = sub
                         .nodes
                         .iter()
@@ -1670,53 +1630,11 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         .zip(report.verdicts)
                         .map(|(n, v)| (n.id, v))
                         .collect();
-                    let d_store = delays.clone();
-                    let e_store = egress.clone();
-                    let v_store = verdicts.clone();
-                    let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| {
-                            for (node_id, ms) in d_store {
-                                if let Some(ms) = ms {
-                                    snap.upsert_real_delay(
-                                        ConnectionNodeRef::Subscription {
-                                            subscription_id: sub_id,
-                                            node_id,
-                                        },
-                                        ms,
-                                        now,
-                                    );
-                                }
-                            }
-                            for (node_id, eg) in e_store {
-                                if let Some(eg) = eg {
-                                    snap.upsert_egress(
-                                        ConnectionNodeRef::Subscription {
-                                            subscription_id: sub_id,
-                                            node_id,
-                                        },
-                                        eg.address,
-                                        eg.location,
-                                        eg.checked_at,
-                                    );
-                                }
-                            }
-                            for (node_id, map) in v_store {
-                                if !map.is_empty() {
-                                    snap.upsert_verdicts(
-                                        ConnectionNodeRef::Subscription {
-                                            subscription_id: sub_id,
-                                            node_id,
-                                        },
-                                        map,
-                                        now,
-                                    );
-                                }
-                            }
-                        })
-                        .await;
                     let _ = ui_tx.send(UiEvent::SubscriptionProbeFinished {
                         sub_id,
                         is_availability: true,
+                        targets,
+                        revision,
                         delays,
                         egress,
                         verdicts,
@@ -1733,7 +1651,11 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 };
                 let ui_tx = live.ui_tx.clone();
-                let probed = manual.node.clone();
+                let target = ProbeTarget {
+                    node_id: manual.id,
+                    connection: manual.node.clone(),
+                };
+                let revision = live.next_latency_revision();
                 live.rt.spawn(async move {
                     let synthetic = [SubscriptionNode {
                         id: manual.id,
@@ -1744,8 +1666,8 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     }];
                     let latency_ms = ping_nodes(&synthetic).await.into_iter().next().flatten();
                     let _ = ui_tx.send(UiEvent::ManualNodePinged {
-                        node_id,
-                        probed,
+                        target,
+                        revision,
                         latency_ms,
                     });
                 });
@@ -2052,6 +1974,52 @@ fn on_workspace_flushed(
         .desktop
         .workspace_barrier_resolved(kind, awaiting, error);
     apply_flush_decision(live, shell, cx, decision)
+}
+
+fn persist_probe_samples(live: &Arc<LiveRuntime>, samples: Vec<(ConnectionNodeRef, ProbeSample)>) {
+    if samples.is_empty() {
+        return;
+    }
+    let store = live.store.clone();
+    let ui_tx = live.ui_tx.clone();
+    live.rt.spawn(async move {
+        let receipt = store.enqueue_update_latency_snapshot(move |snapshot| {
+            let now = chrono::Utc::now();
+            for (key, sample) in samples {
+                match sample {
+                    ProbeSample::Tcp(latency_ms) => match latency_ms {
+                        Some(ms) => snapshot.upsert(key, ms, now),
+                        None => clear_tcp_signal(snapshot, key),
+                    },
+                    ProbeSample::RealDelay {
+                        delay_ms,
+                        egress,
+                        verdicts,
+                    } => {
+                        if let Some(ms) = delay_ms {
+                            snapshot.upsert_real_delay(key, ms, now);
+                        }
+                        if let Some(eg) = egress {
+                            snapshot.upsert_egress(key, eg.address, eg.location, eg.checked_at);
+                        }
+                        if !verdicts.is_empty() {
+                            snapshot.upsert_verdicts(key, verdicts, now);
+                        }
+                    }
+                }
+            }
+        });
+        let error = match receipt.await {
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some("workspace writer stopped".to_string()),
+        };
+        if let Some(err) = error {
+            let _ = ui_tx.send(UiEvent::Notice(
+                tr("Failed to save probe results: {err}").replace("{err}", &err),
+            ));
+        }
+    });
 }
 
 fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
@@ -2553,7 +2521,12 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 cx.notify();
             });
         }
-        UiEvent::SubscriptionPinged { sub_id, latencies } => {
+        UiEvent::SubscriptionPinged {
+            sub_id,
+            targets,
+            revision,
+            latencies,
+        } => {
             view.update(cx, |shell, cx| {
                 shell.state.pinging_subs.remove(&sub_id);
                 let Some(sub_name) = shell
@@ -2566,60 +2539,38 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     cx.notify();
                     return;
                 };
-                let total = latencies.len();
-                let mut valid = Vec::new();
-                let mut reachable = 0_usize;
-                for (node_id, probed, ms) in latencies {
-                    let known = shell
-                        .state
-                        .subscriptions
-                        .iter()
-                        .find(|s| s.id == sub_id)
-                        .and_then(|s| s.nodes.iter().find(|n| n.id == node_id))
-                        .is_some_and(|n| n.node == probed);
-                    if !known {
-                        continue;
-                    }
-                    let key = ConnectionNodeRef::Subscription {
-                        subscription_id: sub_id,
-                        node_id,
-                    };
-                    shell.state.apply_tcp_probe(key, ms);
-                    if ms.is_some() {
-                        reachable += 1;
-                    }
-                    valid.push((key, ms));
+                let total = targets.len();
+                let accepted = shell.state.apply_probe_results(
+                    sub_id,
+                    &targets,
+                    ProbeKind::Latency,
+                    &latencies,
+                    &[],
+                    &[],
+                    revision,
+                    &live.latency_writes,
+                );
+                if accepted.is_empty() {
+                    cx.notify();
+                    return;
                 }
-                let revision = live.next_latency_revision();
-                let latency_writes = Arc::clone(&live.latency_writes);
-                let store = live.store.clone();
-                live.rt.spawn(async move {
-                    let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| {
-                            let now = chrono::Utc::now();
-                            let mut writes = latency_writes.lock().unwrap();
-                            for (key, ms) in valid {
-                                if !writes.accept(key, revision) {
-                                    continue;
-                                }
-                                match ms {
-                                    Some(ms) => snap.upsert(key, ms, now),
-                                    None => clear_tcp_signal(snap, key),
-                                }
-                            }
-                        })
-                        .await;
-                });
+                let reachable = accepted
+                    .iter()
+                    .filter(|(_, sample)| matches!(sample, ProbeSample::Tcp(Some(_))))
+                    .count();
                 shell.state.status_notice = Some(format!(
                     "{sub_name}: {reachable}/{total} {}",
                     tr("nodes reachable")
                 ));
+                persist_probe_samples(live, accepted);
                 cx.notify();
             });
         }
         UiEvent::SubscriptionProbeFinished {
             sub_id,
             is_availability,
+            targets,
+            revision,
             delays,
             egress,
             verdicts,
@@ -2631,116 +2582,95 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 } else {
                     shell.state.real_delay_subs.remove(&sub_id);
                 }
-                if let Some(sub) = shell
+                let Some(sub_name) = shell
                     .state
                     .subscriptions
-                    .iter_mut()
-                    .find(|s| s.id == sub_id)
-                {
-                    let mut measured = 0_usize;
-                    for (node_id, ms) in &delays {
-                        if ms.is_none() {
-                            shell
-                                .state
-                                .node_real_delay
-                                .remove(&ConnectionNodeRef::Subscription {
-                                    subscription_id: sub_id,
-                                    node_id: *node_id,
-                                });
-                        }
-                        if let Some(node) = sub.nodes.iter_mut().find(|n| n.id == *node_id) {
-                            node.last_real_delay_ms = *ms;
-                            if ms.is_some() {
-                                measured += 1;
-                            }
-                        }
-                    }
-                    for (node_id, eg) in egress {
-                        if let Some(eg) = eg {
-                            shell.state.node_egress.insert(
-                                ConnectionNodeRef::Subscription {
-                                    subscription_id: sub_id,
-                                    node_id,
-                                },
-                                eg,
-                            );
-                        }
-                    }
-                    for (node_id, map) in verdicts {
-                        if !map.is_empty() {
-                            shell.state.node_verdicts.insert(
-                                ConnectionNodeRef::Subscription {
-                                    subscription_id: sub_id,
-                                    node_id,
-                                },
-                                map,
-                            );
-                        }
-                    }
-                    shell.state.status_notice = if let Some(diag) = diagnostic {
-                        Some(format!("{}: {diag}", sub.name))
-                    } else if is_availability {
-                        Some(format!(
-                            "{}: {measured}/{} {}",
-                            sub.name,
-                            delays.len(),
-                            tr("nodes checked")
-                        ))
-                    } else {
-                        Some(format!(
-                            "{}: {measured}/{} {}",
-                            sub.name,
-                            delays.len(),
-                            tr("real delays measured")
-                        ))
-                    };
-                }
-                cx.notify();
-            });
-        }
-        UiEvent::ManualNodePinged {
-            node_id,
-            probed,
-            latency_ms,
-        } => {
-            view.update(cx, |shell, cx| {
-                let Some(manual) = shell
-                    .state
-                    .manual_nodes
                     .iter()
-                    .find(|n| n.id == node_id)
-                    .cloned()
+                    .find(|s| s.id == sub_id)
+                    .map(|s| s.name.clone())
                 else {
                     cx.notify();
                     return;
                 };
-                if manual.node != probed {
+                let kind = if is_availability {
+                    ProbeKind::Availability
+                } else {
+                    ProbeKind::RealDelay
+                };
+                let total = targets.len();
+                let accepted = shell.state.apply_probe_results(
+                    sub_id,
+                    &targets,
+                    kind,
+                    &delays,
+                    &egress,
+                    &verdicts,
+                    revision,
+                    &live.latency_writes,
+                );
+                if accepted.is_empty() {
                     cx.notify();
                     return;
                 }
-                let key = ConnectionNodeRef::Manual { node_id };
-                shell.state.apply_tcp_probe(key, latency_ms);
-                let revision = live.next_latency_revision();
-                let latency_writes = Arc::clone(&live.latency_writes);
-                let store = live.store.clone();
-                live.rt.spawn(async move {
-                    let _ = store
-                        .enqueue_update_latency_snapshot(move |snap| {
-                            if !latency_writes.lock().unwrap().accept(key, revision) {
-                                return;
+                let measured = accepted
+                    .iter()
+                    .filter(|(_, sample)| {
+                        matches!(
+                            sample,
+                            ProbeSample::RealDelay {
+                                delay_ms: Some(_),
+                                ..
                             }
-                            match latency_ms {
-                                Some(ms) => snap.upsert(key, ms, chrono::Utc::now()),
-                                None => clear_tcp_signal(snap, key),
-                            }
-                        })
-                        .await;
-                });
-                let name = manual.node.remark().unwrap_or("Node").to_string();
+                        )
+                    })
+                    .count();
+                shell.state.status_notice = if let Some(diag) = diagnostic {
+                    Some(format!("{sub_name}: {diag}"))
+                } else if is_availability {
+                    Some(format!(
+                        "{sub_name}: {measured}/{total} {}",
+                        tr("nodes checked")
+                    ))
+                } else {
+                    Some(format!(
+                        "{sub_name}: {measured}/{total} {}",
+                        tr("real delays measured")
+                    ))
+                };
+                persist_probe_samples(live, accepted);
+                cx.notify();
+            });
+        }
+        UiEvent::ManualNodePinged {
+            target,
+            revision,
+            latency_ms,
+        } => {
+            view.update(cx, |shell, cx| {
+                let Some(name) = shell
+                    .state
+                    .manual_nodes
+                    .iter()
+                    .find(|n| n.id == target.node_id)
+                    .map(|manual| manual.node.remark().unwrap_or("Node").to_string())
+                else {
+                    cx.notify();
+                    return;
+                };
+                let Some(sample) = shell.state.apply_manual_probe_result(
+                    &target,
+                    latency_ms,
+                    revision,
+                    &live.latency_writes,
+                ) else {
+                    cx.notify();
+                    return;
+                };
                 shell.state.status_notice = Some(match latency_ms {
                     Some(ms) => format!("{name}: {ms}ms"),
                     None => format!("{name}: {}", tr("unreachable")),
                 });
+                persist_probe_samples(live, vec![sample]);
                 cx.notify();
             });
         }

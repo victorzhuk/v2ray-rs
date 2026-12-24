@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use uuid::Uuid;
-use v2ray_rs_core::models::{ProxyNode, Subscription, SubscriptionNode};
+use v2ray_rs_core::models::{
+    ConnectionNodeRef, EgressSample, ManualNode, ProxyNode, Subscription, SubscriptionNode,
+    VerdictRecord,
+};
 use v2ray_rs_subscription::same_connection;
 
 const MAX_PROBE_JOBS: usize = 32;
@@ -35,6 +38,46 @@ pub(crate) struct ProbeTarget {
 impl ProbeTarget {
     pub(crate) fn matches(&self, node: &SubscriptionNode) -> bool {
         self.node_id == node.id && same_connection(&self.connection, &node.node)
+    }
+
+    pub(crate) fn matches_manual(&self, node: &ManualNode) -> bool {
+        self.node_id == node.id && same_connection(&self.connection, &node.node)
+    }
+}
+
+/// An accepted probe result to persist in one snapshot transaction.
+#[derive(Clone, Debug)]
+pub(crate) enum ProbeSample {
+    Tcp(Option<u64>),
+    RealDelay {
+        delay_ms: Option<u64>,
+        egress: Option<EgressSample>,
+        verdicts: HashMap<String, VerdictRecord>,
+    },
+}
+
+/// Orders monotonic probe revisions so a late completion cannot overwrite a
+/// newer sample for the same node.
+#[derive(Default)]
+pub(crate) struct LatencyWriteState {
+    revision: u64,
+    applied: HashMap<ConnectionNodeRef, u64>,
+}
+
+impl LatencyWriteState {
+    pub(crate) fn next_revision(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1);
+        self.revision
+    }
+
+    pub(crate) fn accept(&mut self, key: ConnectionNodeRef, revision: u64) -> bool {
+        let applied = self.applied.entry(key).or_insert(0);
+        if revision > *applied {
+            *applied = revision;
+            true
+        } else {
+            false
+        }
     }
 }
 
