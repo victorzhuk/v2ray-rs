@@ -21,7 +21,6 @@ use crate::fetch::redirect_policy;
 use crate::observatory::{ObservatoryClient, ObservatoryError, ObservatoryStatus};
 use chrono::Utc;
 use serde_json::Value;
-use std::time::Instant;
 use v2ray_rs_core::config::{
     egress_inbound_ports, generate_clash_api_secret, pick_free_loopback_ports, probe_generator_for,
     probe_tag,
@@ -590,7 +589,7 @@ where
     Fut: std::future::Future<Output = Result<Vec<ObservatoryStatus>, ObservatoryError>> + Send,
 {
     // Minimum 2-second polling window
-    let deadline = Instant::now()
+    let deadline = tokio::time::Instant::now()
         + Duration::from_millis(u64::from(timeout_ms).saturating_add(1500).max(2000));
     let poll_interval = Duration::from_millis(300);
 
@@ -599,7 +598,13 @@ where
     let mut had_grpc_error = false;
 
     loop {
-        let query_result = query_fn().await;
+        let query_result = match tokio::time::timeout_at(deadline, query_fn()).await {
+            Ok(result) => result,
+            Err(_) => {
+                had_grpc_error = true;
+                break;
+            }
+        };
 
         match query_result {
             Ok(statuses) => {
@@ -630,11 +635,12 @@ where
             }
         }
 
-        if Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             break;
         }
 
-        tokio::time::sleep(poll_interval).await;
+        tokio::time::sleep_until((now + poll_interval).min(deadline)).await;
     }
 
     // Produce diagnostic if we got zero results and had gRPC errors
@@ -1571,6 +1577,41 @@ mod tests {
         assert!(
             elapsed.as_millis() >= 1900,
             "Minimum deadline guard failed: elapsed only {}ms",
+            elapsed.as_millis()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_past_the_deadline_is_cut() {
+        let start = tokio::time::Instant::now();
+        let query_fn = || async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok::<Vec<ObservatoryStatus>, ObservatoryError>(Vec::new())
+        };
+
+        let result = observatory_delays_with_query(1, 301, query_fn).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(result.results, vec![None]);
+        assert!(
+            elapsed < Duration::from_millis(2900),
+            "poll was not cut at the deadline: elapsed {}ms",
+            elapsed.as_millis()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_sleep_is_clamped_to_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let query_fn = || async { Ok::<Vec<ObservatoryStatus>, ObservatoryError>(Vec::new()) };
+
+        let result = observatory_delays_with_query(1, 301, query_fn).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(result.results, vec![None]);
+        assert!(
+            elapsed < Duration::from_millis(2100),
+            "sleep overran the deadline: elapsed {}ms",
             elapsed.as_millis()
         );
     }
