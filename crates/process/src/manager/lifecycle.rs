@@ -330,10 +330,7 @@ impl ProcessManager {
             err => err,
         };
         match started {
-            Ok(()) => {
-                self.state.transition(ProcessState::Running, connection)?;
-                Ok(())
-            }
+            Ok(()) => self.publish_running(connection).await,
             Err(e) => {
                 let _ = self
                     .state
@@ -485,8 +482,27 @@ impl ProcessManager {
     pub(super) async fn respawn(&mut self) -> Result<(), ProcessError> {
         self.launch().await?;
         self.wait_ready().await?;
-        self.state
-            .transition(ProcessState::Running, self.current_connection.clone())?;
+        self.publish_running(self.current_connection.clone()).await
+    }
+
+    /// Publish `Running` only while the owned child still lives: a backend
+    /// that exited between the last readiness poll and here would otherwise
+    /// be reported as ready until its exit is noticed.
+    pub(super) async fn publish_running(
+        &mut self,
+        connection: Option<ConnectionMetadata>,
+    ) -> Result<(), ProcessError> {
+        let exited = match self.child.as_mut().map(Child::try_wait) {
+            Some(Ok(status)) => status,
+            Some(Err(err)) => return Err(ProcessError::Wait(err)),
+            None => None,
+        };
+        if let Some(status) = exited {
+            self.cleanup_after_exit().await;
+            self.write_exit_record(false, StopReason::StartFailed.as_str(), Some(&status));
+            return Err(ProcessError::ExitedBeforeReady(self.exit_reason(&status)));
+        }
+        self.state.transition(ProcessState::Running, connection)?;
         Ok(())
     }
 

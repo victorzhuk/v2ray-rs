@@ -3335,3 +3335,27 @@ async fn second_start_on_a_running_manager_is_rejected() {
     assert_eq!(read_lines(&marker).len(), 1);
     mgr.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn publish_running_rejects_an_exited_child() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exit 0\n");
+    mgr.child = Some(mgr.try_spawn().await.unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if mgr.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "child did not exit in time");
+        sleep(Duration::from_millis(10)).await;
+    }
+    mgr.state.transition(ProcessState::Starting, None).unwrap();
+
+    let result = mgr.publish_running(None).await;
+    assert!(
+        matches!(result, Err(ProcessError::ExitedBeforeReady(_))),
+        "expected ExitedBeforeReady, got {result:?}"
+    );
+    assert!(mgr.child.is_none());
+    assert_eq!(mgr.state(), ProcessState::Starting);
+}
