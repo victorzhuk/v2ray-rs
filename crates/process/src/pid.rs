@@ -300,7 +300,19 @@ pub struct PidOwnershipRecord {
     pub start_time_ticks: u64,
 }
 
-fn atomic_write_0600(path: &Path, payload: &[u8]) -> io::Result<()> {
+pub(crate) struct PreparedPidRecord {
+    path: PathBuf,
+    temp: tempfile::NamedTempFile,
+}
+
+impl PreparedPidRecord {
+    pub(crate) fn commit(self) -> io::Result<()> {
+        self.temp.persist(&self.path).map_err(|err| err.error)?;
+        Ok(())
+    }
+}
+
+fn prepare_write_0600(path: &Path, payload: &[u8]) -> io::Result<PreparedPidRecord> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
@@ -316,8 +328,10 @@ fn atomic_write_0600(path: &Path, payload: &[u8]) -> io::Result<()> {
     tmp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|err| err.error)?;
-    Ok(())
+    Ok(PreparedPidRecord {
+        path: path.to_path_buf(),
+        temp: tmp,
+    })
 }
 
 const MAX_PID_FILE_BYTES: u64 = 64 * 1024;
@@ -345,7 +359,12 @@ impl PidFile {
         Self { path }
     }
 
-    pub fn write(&self, pid: u32, binary_path: &Path, config_path: &Path) -> io::Result<()> {
+    pub(crate) fn prepare(
+        &self,
+        pid: u32,
+        binary_path: &Path,
+        config_path: &Path,
+    ) -> io::Result<PreparedPidRecord> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -359,9 +378,11 @@ impl PidFile {
 
         let payload = serde_json::to_vec_pretty(&record)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        atomic_write_0600(&self.path, &payload)?;
+        prepare_write_0600(&self.path, &payload)
+    }
 
-        Ok(())
+    pub fn write(&self, pid: u32, binary_path: &Path, config_path: &Path) -> io::Result<()> {
+        self.prepare(pid, binary_path, config_path)?.commit()
     }
 
     pub fn read(&self) -> io::Result<Option<PidOwnershipRecord>> {

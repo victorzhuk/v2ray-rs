@@ -3555,6 +3555,69 @@ async fn cancelled_launch_keeps_child_until_late_pid_write_settles() {
 }
 
 #[tokio::test]
+async fn dropped_manager_late_pid_writer_cannot_overwrite_replacement() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let pid_path = dir.path().join("backend.pid");
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    mgr.pid_record_hook = Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+    }));
+
+    let mut start = Box::pin(mgr.start());
+    let polled = tokio::time::timeout(Duration::from_millis(100), &mut start).await;
+    assert!(polled.is_err(), "start must wait for the pid record write");
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pid record preparation must start");
+    drop(start);
+
+    let temp_path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            !matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("backend" | "config.json")
+            )
+        })
+        .expect("the worker must prepare a temporary pid record");
+
+    let replacement_pid = std::process::id();
+    crate::pid::PidFile::new(pid_path.clone())
+        .write(
+            replacement_pid,
+            Path::new("/replacement/bin"),
+            Path::new("/replacement/config.json"),
+        )
+        .unwrap();
+
+    drop(mgr);
+    release_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while temp_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the detached pid writer did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let record = crate::pid::PidFile::new(pid_path)
+        .read()
+        .unwrap()
+        .expect("the replacement pid record must remain");
+    assert_eq!(record.pid, replacement_pid);
+}
+
+#[tokio::test]
 async fn wait_and_handle_exit_errors_when_restart_retains_child() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut mgr = manager_for(&dir, "exec sleep 30\n");

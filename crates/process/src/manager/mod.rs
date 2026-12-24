@@ -15,8 +15,7 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 use crate::antidpi::{ANTIDPI_READY_TIMEOUT, AntiDpiRuntime, EngineExit};
-use crate::pid::PidFile;
-use crate::pid::{PinnedProcess, confirm_exit_by_pidfd};
+use crate::pid::{PidFile, PinnedProcess, PreparedPidRecord, confirm_exit_by_pidfd};
 use crate::spawn::{MAX_LOG_LINE_BYTES, read_bounded_line};
 use crate::state::{ProcessEvent, ProcessState, StateManager, TransitionError};
 use crate::tun::{HelperRun, TunRuntime};
@@ -340,7 +339,7 @@ pub struct ProcessManager {
 /// A pid ownership record write still in flight for a launched child.
 struct PendingPidRecord {
     pid: u32,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    task: tokio::task::JoinHandle<std::io::Result<PreparedPidRecord>>,
 }
 
 /// Live anti-DPI engine child, owned by its monitor task. The manager holds
@@ -627,6 +626,12 @@ impl ProcessManager {
     /// retried into a clean report, and no replacement engine may start.
     pub fn requires_operator_recovery(&self) -> bool {
         self.antidpi_exit_unverified
+    }
+
+    /// True while a spawned child handle is still owned, including a failed
+    /// start that retained its child for a confirmed stop.
+    pub fn has_child(&self) -> bool {
+        self.child.is_some()
     }
 
     /// Reports whether a TUN runtime is attached, not whether routes are up.

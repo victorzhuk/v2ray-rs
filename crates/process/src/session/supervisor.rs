@@ -738,10 +738,11 @@ pub(super) fn spawn_with(
                     }
                 }
                 Err(e) => {
-                    if e.is_host_level() {
-                        // A host-level failure blocks every candidate, so
-                        // failover is over: tear down what is parked and
-                        // report the host error itself, not a summary.
+                    if e.is_host_level() || mgr.has_child() {
+                        // A host-level failure blocks every candidate, and a
+                        // failed start that still owns its child cannot launch
+                        // a replacement. Failover is over: tear down what is
+                        // parked and report this error itself, not a summary.
                         let mut pending = Vec::new();
                         stop_or_park(mgr, StopReason::StartFailed, &mut pending).await;
                         if let Some(failed) = parked.take() {

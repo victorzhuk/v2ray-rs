@@ -668,11 +668,12 @@ impl ProcessManager {
             #[cfg(test)]
             let hook = self.pid_record_hook.clone();
             let task = tokio::task::spawn_blocking(move || {
+                let prepared = pid_file.prepare(pid, &binary_path, &config_path);
                 #[cfg(test)]
                 if let Some(hook) = hook {
                     hook();
                 }
-                pid_file.write(pid, &binary_path, &config_path)
+                prepared
             });
             self.pending_pid_record = Some(PendingPidRecord { pid, task });
             self.settle_pid_record().await;
@@ -972,7 +973,13 @@ impl ProcessManager {
             return;
         };
         match result {
-            Ok(Ok(())) => self.owned_pid = Some(pending.pid),
+            Ok(Ok(prepared)) => match prepared.commit() {
+                Ok(()) => self.owned_pid = Some(pending.pid),
+                Err(err) => {
+                    log::warn!("failed to write pid ownership record: {err}");
+                    self.owned_pid = None;
+                }
+            },
             Ok(Err(err)) => {
                 log::warn!("failed to write pid ownership record: {err}");
                 self.owned_pid = None;

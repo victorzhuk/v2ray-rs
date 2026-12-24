@@ -685,6 +685,45 @@ exec sleep 30"#,
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_start_retained_child_stops_without_replacement() {
+    let stub = stub(
+        r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0
+[ "$1" = check ] && exit 0
+exec sleep 30"#,
+    );
+    let (_listener, settings) = ready_singbox_settings();
+    let configured = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let configured_for_mgr = std::sync::Arc::clone(&configured);
+    let (_handle, mut rx) = connect_with(
+        &stub,
+        settings,
+        vec![candidate("203.0.113.1"), candidate("203.0.113.2")],
+        move |mut mgr| {
+            if configured_for_mgr.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                mgr.fail_after_spawn = true;
+            }
+            mgr
+        },
+    );
+
+    let error = loop {
+        let (state, connection) = next_state(&mut rx.control).await;
+        match state {
+            ProcessState::Error(msg) => break msg,
+            ProcessState::Running => panic!("a replacement candidate started: {connection:?}"),
+            other => assert!(relays(&other), "failover reported {other:?}"),
+        }
+    };
+    assert!(error.contains("injected failure after spawn"), "{error}");
+    assert_eq!(
+        configured.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a replacement candidate was configured"
+    );
+    assert_nothing_after_terminal(&mut rx.control).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn last_candidate_failure_reports_one_error() {
     let stub = stub(
         r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0; [ "$1" = check ] && { grep -q 203.0.113.3 "$3" && exit 1; exit 0; }; grep -q 203.0.113.1 "$3" && exit 1; exec sleep 30"#,
