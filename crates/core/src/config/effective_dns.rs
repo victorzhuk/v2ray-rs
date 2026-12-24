@@ -2009,10 +2009,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             domestic.scope,
-            DnsScope::Domains(vec![
-                "geosite-geolocation-!cn".into(),
-                "domain:cn".into(),
-            ])
+            DnsScope::Domains(vec!["geosite-geolocation-!cn".into(), "domain:cn".into(),])
         );
     }
 
