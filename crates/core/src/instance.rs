@@ -123,18 +123,23 @@ pub fn reset_instance(
         return Err(InstanceError::ResetProductionDenied);
     }
 
-    remove_dir_contents(paths.config_dir())?;
-    remove_dir_contents(paths.data_dir())?;
-    remove_dir_contents(paths.cache_dir())?;
-    remove_dir_contents(paths.runtime_dir())?;
-    remove_dir_contents(paths.state_dir())?;
+    let keep_runtime = lock_files(paths);
+
+    remove_dir_contents(paths.config_dir(), &[])?;
+    remove_dir_contents(paths.data_dir(), &[])?;
+    remove_dir_contents(paths.cache_dir(), &[])?;
+    remove_dir_contents(paths.runtime_dir(), &keep_runtime)?;
+    remove_dir_contents(paths.state_dir(), &[])?;
 
     paths.ensure_dirs()?;
 
     Ok(())
 }
 
-fn remove_dir_contents(dir: &std::path::Path) -> Result<(), InstanceError> {
+fn remove_dir_contents(
+    dir: &std::path::Path,
+    keep: &[std::path::PathBuf],
+) -> Result<(), InstanceError> {
     if !dir.exists() {
         return Ok(());
     }
@@ -142,6 +147,9 @@ fn remove_dir_contents(dir: &std::path::Path) -> Result<(), InstanceError> {
     for entry in std_fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        if keep.iter().any(|kept| kept == &path) {
+            continue;
+        }
         if path.is_dir() {
             std_fs::remove_dir_all(&path)?;
         } else {
@@ -158,10 +166,21 @@ pub struct InstanceLock {
 
 impl InstanceLock {
     pub fn acquire(paths: &AppPaths) -> Result<Self, InstanceError> {
-        let path = paths.instance_lock_path();
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        if let Some(parent) = path.parent() {
-            crate::persistence::create_dir_with_permissions(parent)?;
+        let path = paths.instance_lock_path();
+        let parent = path
+            .parent()
+            .ok_or_else(|| InstanceError::UnsafeRuntimeDir(path.clone()))?;
+        crate::persistence::create_dir_with_permissions(parent)?;
+
+        let dir_meta = std_fs::symlink_metadata(parent)?;
+        let dir_meta_ok = dir_meta.file_type().is_dir()
+            && !dir_meta.file_type().is_symlink()
+            && dir_meta.uid() == nix::unistd::geteuid().as_raw()
+            && dir_meta.mode() & 0o022 == 0;
+        if !dir_meta_ok {
+            return Err(InstanceError::UnsafeRuntimeDir(parent.to_path_buf()));
         }
 
         let file = std_fs::OpenOptions::new()
@@ -169,7 +188,17 @@ impl InstanceLock {
             .truncate(false)
             .read(true)
             .write(true)
+            .mode(0o600)
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_CLOEXEC).bits())
             .open(&path)?;
+
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() || meta.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(InstanceError::UnsafeLockFile(path));
+        }
+        if meta.mode() & 0o077 != 0 {
+            file.set_permissions(std_fs::Permissions::from_mode(0o600))?;
+        }
 
         let guard = LockGuard::acquire(file).map_err(|e| {
             if let InstanceError::LockHeld { .. } = e {
@@ -193,10 +222,16 @@ impl InstanceLock {
 }
 
 /// Companion beside the lock file carrying the holder's pid.
-fn holder_pid_path(lock_path: &std::path::Path) -> std::path::PathBuf {
+pub fn holder_pid_path(lock_path: &std::path::Path) -> std::path::PathBuf {
     let mut path = lock_path.to_path_buf();
     path.as_mut_os_string().push(".pid");
     path
+}
+
+pub fn lock_files(paths: &AppPaths) -> [std::path::PathBuf; 2] {
+    let lock = paths.instance_lock_path();
+    let holder = holder_pid_path(&lock);
+    [lock, holder]
 }
 
 /// Best effort at acquire: flock already guarantees exclusivity, so a failed
@@ -260,6 +295,13 @@ pub enum InstanceError {
     LockHeld { pid: Option<u32>, profile: String },
     #[error("refusing to reset production profile without --i-understand")]
     ResetProductionDenied,
+    #[error(
+        "runtime directory {} is not owned by the current user or is writable by group or others",
+        .0.display()
+    )]
+    UnsafeRuntimeDir(std::path::PathBuf),
+    #[error("instance lock {} is not an owner-only regular file", .0.display())]
+    UnsafeLockFile(std::path::PathBuf),
 }
 
 #[cfg(test)]
@@ -475,6 +517,62 @@ mod tests {
         }
 
         drop(lock);
+    }
+
+    #[test]
+    fn lock_file_is_owner_only_and_not_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+
+        let _lock = InstanceLock::acquire(&paths).unwrap();
+
+        let meta = std_fs::symlink_metadata(paths.instance_lock_path()).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn acquire_refuses_a_symlinked_lock_file() {
+        let (tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let target = tmp.path().join("target");
+        std_fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, paths.instance_lock_path()).unwrap();
+
+        let err = InstanceLock::acquire(&paths)
+            .err()
+            .expect("symlinked lock file must be refused");
+        assert!(matches!(err, InstanceError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn acquire_refuses_a_group_writable_runtime_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        std_fs::set_permissions(paths.runtime_dir(), std_fs::Permissions::from_mode(0o770))
+            .unwrap();
+
+        let err = InstanceLock::acquire(&paths)
+            .err()
+            .expect("group-writable runtime dir must be refused");
+        assert!(matches!(err, InstanceError::UnsafeRuntimeDir(_)), "{err:?}");
+    }
+
+    #[test]
+    fn reset_keeps_the_held_lock_files() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let _lock = InstanceLock::acquire(&paths).unwrap();
+
+        reset_instance(&paths, &AppProfile::Test, false).unwrap();
+
+        for path in lock_files(&paths) {
+            assert!(path.exists(), "{} must survive reset", path.display());
+        }
     }
 
     #[test]
