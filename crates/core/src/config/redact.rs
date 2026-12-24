@@ -2,10 +2,6 @@ use serde_json::Value;
 
 const REDACTED: &str = "********";
 
-const SENSITIVE_KEYS: &[&str] = &[
-    "id", "uuid", "password", "short_id", "shortid", "secret", "token", "api_key", "auth",
-];
-
 const SAFE_HEADERS: &[&str] = &[
     "host",
     "user-agent",
@@ -27,12 +23,12 @@ fn redact_value(value: Value) -> Value {
             map.into_iter()
                 .map(|(key, child)| {
                     let normalized = key.to_ascii_lowercase();
-                    if SENSITIVE_KEYS.contains(&normalized.as_str()) {
+                    if is_sensitive_key(&normalized) {
                         (key, Value::String(REDACTED.to_owned()))
-                    } else if normalized == "headers" {
+                    } else if is_header_map_key(&normalized) {
                         (key, redact_headers(child))
-                    } else if matches!(key.as_str(), "server" | "address") {
-                        (key, redact_dns_address(child))
+                    } else if matches!(normalized.as_str(), "server" | "address") {
+                        (key, redact_address_value(child))
                     } else {
                         (key, redact_value(child))
                     }
@@ -44,14 +40,48 @@ fn redact_value(value: Value) -> Value {
     }
 }
 
+fn is_sensitive_key(normalized: &str) -> bool {
+    let compact: String = normalized
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "id" | "uuid" | "pass" | "credential" | "credentials"
+    ) {
+        return true;
+    }
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+        "authorization",
+        "cookie",
+        "auth",
+        "psk",
+        "shortid",
+    ]
+    .iter()
+    .any(|alias| compact.ends_with(alias))
+}
+
+fn is_header_map_key(normalized: &str) -> bool {
+    normalized.ends_with("header") || normalized.ends_with("headers")
+}
+
 fn redact_headers(value: Value) -> Value {
     let Value::Object(map) = value else {
-        return value;
+        return Value::String(REDACTED.to_owned());
     };
     Value::Object(
         map.into_iter()
             .map(|(key, child)| {
-                if SAFE_HEADERS.contains(&key.to_ascii_lowercase().as_str()) {
+                let normalized = key.to_ascii_lowercase();
+                if SAFE_HEADERS.contains(&normalized.as_str()) && child.is_string() {
                     (key, child)
                 } else {
                     (key, Value::String(REDACTED.to_owned()))
@@ -61,39 +91,42 @@ fn redact_headers(value: Value) -> Value {
     )
 }
 
-/// Masks non-default path and query components of DoH/H3 server URLs while
-/// keeping the host visible.
-fn redact_dns_address(value: Value) -> Value {
-    let Value::String(address) = value else {
-        return value;
-    };
-    let Ok(url) = url::Url::parse(&address) else {
-        return Value::String(address);
+/// Masks credentials, non-default path, query, and fragment in server URLs
+/// while keeping normal addresses and the host visible.
+fn redact_address_value(value: Value) -> Value {
+    match value {
+        Value::String(address) => Value::String(redact_address_string(&address)),
+        Value::Object(map) => redact_value(Value::Object(map)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_address_value).collect()),
+        other => other,
+    }
+}
+
+fn redact_address_string(address: &str) -> String {
+    let Ok(mut url) = url::Url::parse(address) else {
+        return address.to_owned();
     };
     let has_userinfo = !url.username().is_empty() || url.password().is_some();
-    if !matches!(url.scheme(), "https" | "h3") {
-        if !has_userinfo {
-            return Value::String(address);
-        }
-        let mut masked = url.clone();
-        masked.set_username("").ok();
-        masked.set_password(None).ok();
-        return Value::String(masked.to_string());
-    }
     let default_path = matches!(url.path(), "" | "/" | "/dns-query");
-    if default_path && url.query().is_none() && !has_userinfo {
-        return Value::String(address);
+    let has_query = url.query().is_some();
+    let has_fragment = url.fragment().is_some();
+    if default_path && !has_query && !has_fragment && !has_userinfo {
+        return address.to_owned();
     }
-    let mut masked = url.clone();
-    masked.set_username("").ok();
-    masked.set_password(None).ok();
+    if has_userinfo {
+        url.set_password(None).ok();
+        url.set_username("").ok();
+    }
     if !default_path {
-        masked.set_path(&format!("/{REDACTED}"));
+        url.set_path(&format!("/{REDACTED}"));
     }
-    if url.query().is_some() {
-        masked.set_query(None);
+    if has_query {
+        url.set_query(None);
     }
-    Value::String(masked.to_string())
+    if has_fragment {
+        url.set_fragment(None);
+    }
+    url.to_string()
 }
 
 #[cfg(test)]
@@ -301,5 +334,134 @@ mod tests {
         assert!(!out.contains("array_short_id"));
         assert!(out.contains("top-pbk"));
         assert!(out.contains("top-Pbk"));
+    }
+
+    #[test]
+    fn redacts_header_suffix_maps_and_non_object_headers() {
+        let raw = r#"{
+            "Header": {"Host": "h1", "X-Custom": "v1"},
+            "requestHeaders": {"Authorization": "Bearer req"},
+            "Response_Headers": {"Set-Cookie": "sid=resp"},
+            "headers": "raw-header-secret",
+            "x-header": ["raw-array-secret"]
+        }"#;
+        let out = redact_json(raw).unwrap();
+        assert!(out.contains("\"Host\": \"h1\""), "{out}");
+        for secret in [
+            "v1",
+            "Bearer req",
+            "sid=resp",
+            "raw-header-secret",
+            "raw-array-secret",
+        ] {
+            assert!(!out.contains(secret), "secret kept: {secret}");
+        }
+    }
+
+    #[test]
+    fn redacts_nested_secrets_under_safe_headers_and_server_address() {
+        let raw = r#"{
+            "headers": {
+                "Host": {"password": "nested-header-pass"},
+                "User-Agent": ["nested-header-agent"]
+            },
+            "Server": {
+                "address": "https://u:p@dns.example/private?q=1#frag",
+                "password": "nested-server-pass"
+            },
+            "address": [
+                {"Authorization": "Bearer nested-array-token"},
+                "https://u2:p2@dns2.example/dns-query"
+            ]
+        }"#;
+        let out = redact_json(raw).unwrap();
+        for secret in [
+            "nested-header-pass",
+            "nested-header-agent",
+            "nested-server-pass",
+            "u:p@",
+            "private",
+            "q=1",
+            "frag",
+            "Bearer nested-array-token",
+            "u2:p2@",
+        ] {
+            assert!(!out.contains(secret), "secret kept: {secret}");
+        }
+        assert!(out.contains("dns.example"), "{out}");
+        assert!(out.contains("dns2.example"), "{out}");
+    }
+
+    #[test]
+    fn redacts_credential_aliases_and_server_address_casing() {
+        let raw = r#"{
+            "Authorization": "Bearer auth-secret",
+            "Cookie": "session=cookie-secret",
+            "private_key": "private-key-secret",
+            "passwd": "passwd-secret",
+            "psk": "psk-secret",
+            "X-Api-Key": "api-key-secret",
+            "Server": "tls://u:p@dns.example/private?token=1#frag",
+            "Address": "http://u2:p2@dns2.example/custom?key=2#frag2",
+            "public_key": "keep-public-key"
+        }"#;
+        let out = redact_json(raw).unwrap();
+        for secret in [
+            "Bearer auth-secret",
+            "session=cookie-secret",
+            "private-key-secret",
+            "passwd-secret",
+            "psk-secret",
+            "api-key-secret",
+            "u:p@",
+            "token=1",
+            "/private",
+            "frag",
+            "u2:p2@",
+            "key=2",
+            "custom",
+            "frag2",
+        ] {
+            assert!(!out.contains(secret), "secret kept: {secret}");
+        }
+        assert!(out.contains("dns.example"), "{out}");
+        assert!(out.contains("dns2.example"), "{out}");
+        assert!(out.contains("keep-public-key"), "{out}");
+    }
+
+    #[test]
+    fn redacts_url_components_across_schemes_and_preserves_normal_addresses() {
+        let raw = r#"{
+            "items": [
+                {"address": "http://u:p@dns.example/custom?token=1#frag1"},
+                {"address": "tls://u2:p2@dns2.example:853/dns-query?token=2#frag2"},
+                {"address": "quic://u3:p3@dns3.example/private#frag3"},
+                {"address": "https://dns4.example/dns-query"},
+                {"address": "https://dns5.example/dns-query#frag5"},
+                {"address": "1.1.1.1"},
+                {"address": "[2606:4700:4700::1111]"},
+                {"address": "dns.example.com"},
+                {"address": "tcp://1.1.1.1:53"},
+                {"address": "tls://dns6.example"}
+            ]
+        }"#;
+        let out = redact_json(raw).unwrap();
+        for secret in [
+            "u:p@", "custom", "token=1", "frag1", "u2:p2@", "token=2", "frag2", "u3:p3@",
+            "private", "frag3", "frag5",
+        ] {
+            assert!(!out.contains(secret), "secret kept: {secret}");
+        }
+        for normal in [
+            "https://dns4.example/dns-query",
+            "https://dns5.example/dns-query",
+            "1.1.1.1",
+            "[2606:4700:4700::1111]",
+            "dns.example.com",
+            "tcp://1.1.1.1:53",
+            "tls://dns6.example",
+        ] {
+            assert!(out.contains(normal), "normal address lost: {normal}\n{out}");
+        }
     }
 }
