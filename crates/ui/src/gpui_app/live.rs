@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,7 +62,8 @@ use crate::gpui_app::workflows::{
 use crate::i18n::tr;
 use crate::platform;
 use crate::platform::dbus_activation::{
-    PrimaryActivationService, status_notifier_host_registered, try_activate_running_instance,
+    ActivationEvent, PrimaryActivationService, status_notifier_host_registered,
+    try_activate_running_instance,
 };
 use crate::workspace::{SettingsBaseline, WorkspaceStore};
 
@@ -69,7 +71,7 @@ enum UiEvent {
     Session(u64, SessionEvent),
     LogsPaint,
     TrayWake,
-    ActivateWindow(Option<String>),
+    ActivateWindow,
     QuitSignal,
     WorkspaceFlushed {
         kind: PersistenceKind,
@@ -182,6 +184,8 @@ struct LiveRuntime {
     geodata_service: Mutex<Option<GeodataRefreshService>>,
     main_window: Arc<Mutex<Option<MainWindow>>>,
     latency_writes: Arc<Mutex<LatencyWriteState>>,
+    activation_token: Arc<Mutex<Option<String>>>,
+    activation_pending: Arc<AtomicBool>,
     app_id: String,
 }
 
@@ -645,7 +649,9 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
-    let (activation_tx, mut activation_rx) = mpsc::unbounded_channel();
+    let (activation_tx, mut activation_rx) = mpsc::channel::<ActivationEvent>(1);
+    let activation_token = Arc::new(Mutex::new(None::<String>));
+    let activation_pending = Arc::new(AtomicBool::new(false));
     let activation_service = if !ctx.overrides.has_directory_overrides() {
         match rt.block_on(PrimaryActivationService::register(
             &ctx.app_id,
@@ -663,9 +669,14 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     if activation_service.is_some() {
         let tx = ui_tx.clone();
+        let latest = Arc::clone(&activation_token);
+        let pending = Arc::clone(&activation_pending);
         rt.spawn(async move {
             while let Some(event) = activation_rx.recv().await {
-                let _ = tx.send(UiEvent::ActivateWindow(event.activation_token));
+                *latest.lock().unwrap() = event.activation_token;
+                if !pending.swap(true, Ordering::AcqRel) {
+                    let _ = tx.send(UiEvent::ActivateWindow);
+                }
             }
         });
     }
@@ -749,6 +760,8 @@ pub fn run_production_gpui() -> Result<(), String> {
         geodata_service: Mutex::new(None),
         main_window: Arc::new(Mutex::new(None)),
         latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
+        activation_token,
+        activation_pending,
         app_id: ctx.app_id.clone(),
     });
 
@@ -797,14 +810,21 @@ pub fn run_production_gpui() -> Result<(), String> {
     }
 
     // Background subscription auto-update ticker (checks overdue subscriptions every 15m).
-    {
+    let (ticker_shutdown_tx, mut ticker_shutdown) = watch::channel(false);
+    let ticker_handle = {
         let store_auto = store.clone();
         let ui_tx_auto = ui_tx.clone();
         rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::select! {
+                _ = ticker_shutdown.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
             let mut ticker = tokio::time::interval(Duration::from_secs(900));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker_shutdown.changed() => return,
+                    _ = ticker.tick() => {}
+                }
                 let Ok(settings) = store_auto.load_settings() else {
                     continue;
                 };
@@ -818,9 +838,10 @@ pub fn run_production_gpui() -> Result<(), String> {
                     continue;
                 }
                 let svc = SubscriptionService::new();
-                let outcomes = svc
-                    .refresh_all_overdue(subs, settings.subscription_update_interval_secs)
-                    .await;
+                let outcomes = tokio::select! {
+                    _ = ticker_shutdown.changed() => return,
+                    outcomes = svc.refresh_all_overdue(subs, settings.subscription_update_interval_secs) => outcomes,
+                };
                 for (sub_id, res) in outcomes {
                     match res {
                         Ok((updated, _)) => {
@@ -840,8 +861,8 @@ pub fn run_production_gpui() -> Result<(), String> {
                     }
                 }
             }
-        });
-    }
+        })
+    };
 
     let mut state = ShellState::new(startup_settings.clone());
     state.desktop.startup_recovery_pending = true;
@@ -931,6 +952,9 @@ pub fn run_production_gpui() -> Result<(), String> {
             })
             .detach();
         });
+
+    ticker_shutdown_tx.send_replace(true);
+    let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(5), ticker_handle));
 
     if let Some(handle) = tray_handle {
         rt.block_on(handle.shutdown());
@@ -2048,6 +2072,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 if update.replace {
                     shell.state.clear_logs();
                 }
+                shell.state.logs.dropped_total += update.dropped as usize;
                 if !update.lines.is_empty() {
                     shell.state.append_log_batch(update.lines);
                 }
@@ -2248,7 +2273,11 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
             }
         }
-        UiEvent::ActivateWindow(token) => present_main_window(live, token, cx),
+        UiEvent::ActivateWindow => {
+            live.activation_pending.store(false, Ordering::Release);
+            let token = live.activation_token.lock().unwrap().take();
+            present_main_window(live, token, cx);
+        }
         UiEvent::QuitSignal => {
             view.update(cx, |shell, cx| {
                 let outcome = shell
@@ -2793,6 +2822,8 @@ mod tests {
             geodata_service: Mutex::new(None),
             main_window: Arc::new(Mutex::new(None)),
             latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
+            activation_token: Arc::new(Mutex::new(None)),
+            activation_pending: Arc::new(AtomicBool::new(false)),
             app_id: "com.github.v2ray-rs.test".to_string(),
         })
     }

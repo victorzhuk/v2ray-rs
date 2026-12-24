@@ -281,23 +281,31 @@ mod tests {
     }
 
     #[test]
-    fn clear_logs_preserves_persisted_diagnostics_and_handles_burst_with_control() {
+    fn clear_logs_preserves_drop_accounting_and_handles_burst_with_control() {
         let mut state = build_fixture_state();
         state.logs.set_running(true);
+        let initial_appended = state.logs.total_appended;
+        let initial_dropped = state.logs.dropped_total;
         state.append_log_batch((0..10_001).map(|i| format!("burst-{i}")).collect());
         assert_eq!(state.logs.len(), MAX_LOG_LINES);
+        assert_eq!(state.logs.total_appended, initial_appended + 10_001);
+        assert_eq!(
+            state.logs.dropped_total,
+            initial_dropped + initial_appended + 10_001 - MAX_LOG_LINES
+        );
         assert_eq!(state.logs.last(), Some("burst-10000"));
-        assert!(state.persisted_log_lines.len() >= 10_001);
 
         // Simultaneous control action during burst works without losing state.
         state.toggle_source_tab(SourceTab::Nodes);
         assert_eq!(state.active_tab, SourceTab::Nodes);
 
-        // Clear view -> persisted diagnostics stay intact.
-        let persisted_before = state.persisted_log_lines.len();
+        // Clear view -> drop accounting stays intact.
+        let appended_before = state.logs.total_appended;
+        let dropped_before = state.logs.dropped_total;
         state.clear_logs();
         assert!(state.logs.is_empty());
-        assert_eq!(state.persisted_log_lines.len(), persisted_before);
+        assert_eq!(state.logs.total_appended, appended_before);
+        assert_eq!(state.logs.dropped_total, dropped_before);
     }
 
     #[tokio::test]
@@ -306,7 +314,7 @@ mod tests {
             return;
         }
         let app_id = format!("com.github.v2ray-rs.test-{}", std::process::id());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let primary = PrimaryActivationService::register(&app_id, tx)
             .await
             .expect("register primary activation service");

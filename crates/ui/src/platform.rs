@@ -461,7 +461,7 @@ pub(crate) mod dbus_activation {
     }
 
     struct FreedesktopApplication {
-        tx: mpsc::UnboundedSender<ActivationEvent>,
+        tx: mpsc::Sender<ActivationEvent>,
     }
 
     #[zbus::interface(name = "org.freedesktop.Application")]
@@ -472,7 +472,7 @@ pub(crate) mod dbus_activation {
                 .or_else(|| platform_data.get("desktop-startup-id"))
                 .and_then(|v| <&str>::try_from(v).ok())
                 .map(str::to_owned);
-            let _ = self.tx.send(ActivationEvent {
+            let _ = self.tx.try_send(ActivationEvent {
                 activation_token: token,
             });
         }
@@ -502,7 +502,7 @@ pub(crate) mod dbus_activation {
     impl PrimaryActivationService {
         pub(crate) async fn register(
             app_id: &str,
-            tx: mpsc::UnboundedSender<ActivationEvent>,
+            tx: mpsc::Sender<ActivationEvent>,
         ) -> Result<Self, String> {
             let object_path = dbus_object_path_for_app_id(app_id);
             let register = async {

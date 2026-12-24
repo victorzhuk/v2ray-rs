@@ -300,6 +300,7 @@ pub struct BoundedLogView {
     lines: std::collections::VecDeque<String>,
     pub running: bool,
     pub total_appended: usize,
+    pub dropped_total: usize,
 }
 
 impl BoundedLogView {
@@ -307,6 +308,7 @@ impl BoundedLogView {
         for line in batch {
             if self.lines.len() == MAX_LOG_LINES {
                 self.lines.pop_front();
+                self.dropped_total += 1;
             }
             self.lines.push_back(line);
             self.total_appended += 1;
@@ -502,6 +504,15 @@ mod tests {
             lc.on_quit_signal(&mut desktop, true),
             SignalOutcome::ForceExit
         );
+    }
+
+    #[test]
+    fn view_reports_dropped_lines_at_capacity() {
+        let mut logs = BoundedLogView::default();
+        logs.append_batch((0..MAX_LOG_LINES + 5).map(|i| i.to_string()));
+        assert_eq!(logs.len(), MAX_LOG_LINES);
+        assert_eq!(logs.dropped_total, 5);
+        assert_eq!(logs.first(), Some("5"));
     }
 
     #[test]

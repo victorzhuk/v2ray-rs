@@ -17,6 +17,7 @@ struct LogTail {
     generation: Option<u64>,
     lines: VecDeque<String>,
     unsent: usize,
+    dropped: u64,
     reset: bool,
     paint_pending: bool,
 }
@@ -24,6 +25,7 @@ struct LogTail {
 pub(crate) struct LogUpdate {
     pub(crate) replace: bool,
     pub(crate) lines: Vec<String>,
+    pub(crate) dropped: u64,
 }
 
 impl LogDelivery {
@@ -36,18 +38,20 @@ impl LogDelivery {
         !std::mem::replace(&mut tail.paint_pending, true)
     }
 
-    fn append(&self, generation: u64, lines: Vec<String>) -> bool {
+    fn append(&self, generation: u64, lines: Vec<String>, dropped: u64) -> bool {
         let mut tail = self.0.lock().unwrap();
-        if tail.generation != Some(generation) || lines.is_empty() {
+        if tail.generation != Some(generation) || (lines.is_empty() && dropped == 0) {
             return false;
         }
         tail.unsent = (tail.unsent + lines.len()).min(MAX_LOG_LINES);
         for line in lines {
             if tail.lines.len() == MAX_LOG_LINES {
                 tail.lines.pop_front();
+                tail.dropped += 1;
             }
             tail.lines.push_back(line);
         }
+        tail.dropped += dropped;
         !std::mem::replace(&mut tail.paint_pending, true)
     }
 
@@ -61,8 +65,13 @@ impl LogDelivery {
             .skip(tail.lines.len() - unsent)
             .cloned()
             .collect();
+        let dropped = std::mem::take(&mut tail.dropped);
         tail.paint_pending = false;
-        LogUpdate { replace, lines }
+        LogUpdate {
+            replace,
+            lines,
+            dropped,
+        }
     }
 
     pub(crate) fn clear(&self) {
@@ -374,7 +383,7 @@ impl ServiceRunner {
                     },
                     batch = rx.logs.recv(), if logs_open => match batch {
                         Some(batch) => {
-                            if runner.logs.append(batch.generation, batch.lines) {
+                            if runner.logs.append(batch.generation, batch.lines, 0) {
                                 paint();
                             }
                         }
@@ -565,6 +574,16 @@ mod tests {
         assert_eq!(paint_rx.try_recv(), Ok(()));
         let update = logs.take_update();
         assert_eq!(update.lines, ["final log"]);
+    }
+
+    #[test]
+    fn lane_drops_reach_the_view_update() {
+        let delivery = LogDelivery::default();
+        assert!(delivery.begin(1));
+        assert!(!delivery.append(1, vec!["first".into()], 7));
+        let update = delivery.take_update();
+        assert_eq!(update.dropped, 7);
+        assert_eq!(delivery.take_update().dropped, 0);
     }
 
     #[tokio::test]

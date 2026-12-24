@@ -189,7 +189,6 @@ pub struct ShellState {
     pub status_notice: Option<String>,
     pub discard_confirmed: bool,
     pub discard_in_flight: bool,
-    pub persisted_log_lines: Vec<String>,
     pub detected_backends: Vec<DetectedBackend>,
     pub tun_net_admin_ready: bool,
     pub antidpi_caps_ready: bool,
@@ -273,7 +272,6 @@ impl ShellState {
             status_notice: None,
             discard_confirmed: false,
             discard_in_flight: false,
-            persisted_log_lines: Vec::new(),
             detected_backends: Vec::new(),
             tun_net_admin_ready: false,
             antidpi_caps_ready: false,
@@ -437,7 +435,6 @@ impl ShellState {
     }
 
     pub fn append_log_batch(&mut self, batch: Vec<String>) {
-        self.persisted_log_lines.extend(batch.iter().cloned());
         self.logs.append_batch(batch);
     }
 
@@ -4286,6 +4283,7 @@ impl ShellView {
             .map_or(total_logs, |indices| indices.len());
 
         let total_appended = self.state.logs.total_appended;
+        let dropped_total = self.state.logs.dropped_total;
         let appended = total_appended != self.last_log_total.get();
         self.last_log_total.set(total_appended);
         let shown_changed = shown_count != self.last_log_shown.get();
@@ -4317,13 +4315,28 @@ impl ShellView {
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        Label::new(if log_query.is_empty() {
-                            format!("{} ({total_logs})", tr("Logs"))
-                        } else {
-                            format!("{} ({shown_count}/{total_logs})", tr("Logs"))
-                        })
-                        .text_xs()
-                        .text_color(muted),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new(if log_query.is_empty() {
+                                    format!("{} ({total_logs})", tr("Logs"))
+                                } else {
+                                    format!("{} ({shown_count}/{total_logs})", tr("Logs"))
+                                })
+                                .text_xs()
+                                .text_color(muted),
+                            )
+                            .when(dropped_total > 0, |row| {
+                                row.child(
+                                    Label::new(
+                                        tr("{n} lines dropped")
+                                            .replace("{n}", &dropped_total.to_string()),
+                                    )
+                                    .text_xs()
+                                    .text_color(muted),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
