@@ -185,9 +185,12 @@ impl Engine {
         queue
             .bind(queue_num)
             .map_err(|e| crate::error::Error::Queue(e.to_string()))?;
-        queue.set_fail_open(queue_num, true).map_err(|e| {
-            crate::error::Error::Queue(format!("cannot enable fail-open on queue {queue_num}: {e}"))
-        })?;
+        if let Err(e) = queue.set_fail_open(queue_num, true) {
+            let _ = queue.unbind(queue_num);
+            return Err(crate::error::Error::Queue(format!(
+                "cannot enable fail-open on queue {queue_num}: {e}"
+            )));
+        }
         publish_ready(queue_num)?;
         queue.set_nonblocking(true);
         log::info!("engine: listening on queue {queue_num}");

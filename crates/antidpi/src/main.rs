@@ -308,8 +308,8 @@ fn run_verified_engine(
     controller: &Option<state::ProcessIdentity>,
 ) -> Result<()> {
     let guard = fw::verify_active_for_run(queue, session, controller.as_ref(), require_journal)?;
-    // Signal-driven teardown: SIGINT/SIGTERM flip the flag; the queue loop
-    // polls it. A lost controller counts as shutdown too.
+    // Signal-driven teardown: SIGINT, SIGTERM, and SIGHUP flip the flag; the
+    // queue loop polls it. A lost controller counts as shutdown too.
     unsafe {
         set_signal_handlers();
     }
@@ -337,6 +337,37 @@ fn run_verified_engine(
             Ok(())
         },
     )
+}
+
+struct InstalledRules {
+    owner: state::ProcessIdentity,
+    session: uuid::Uuid,
+    armed: bool,
+}
+
+impl InstalledRules {
+    fn arm(owner: state::ProcessIdentity, session: uuid::Uuid) -> Self {
+        Self {
+            owner,
+            session,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InstalledRules {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(e) = fw::remove(self.owner.clone(), Some(self.session)) {
+            log::error!("rule removal on exit failed: {e}");
+        }
+    }
 }
 
 fn cmd_run(
@@ -373,7 +404,11 @@ fn cmd_run(
             log::warn!("kernel prerequisite {key}={want} is unmet; continuing without writing it");
         }
         let owner_pid = owner.pid;
+        unsafe {
+            set_signal_handlers();
+        }
         fw::install(queue, fw::DEFAULT_FWMARK, owner.clone(), session)?;
+        let mut installed = InstalledRules::arm(owner.clone(), session);
         log::info!("rules installed (owner pid {owner_pid})");
         // A post-install failure must not leave the just-installed rules
         // behind: remove once, naming both causes when removal also fails.
@@ -388,6 +423,7 @@ fn cmd_run(
         );
         return match outcome {
             Ok(()) => {
+                installed.disarm();
                 match fw::remove(owner, Some(session)) {
                     Ok(true) => log::info!("rules removed"),
                     Ok(false) => log::info!("no state recorded; nothing to remove"),
@@ -395,12 +431,15 @@ fn cmd_run(
                 }
                 Ok(())
             }
-            Err(e) => match fw::remove(owner, Some(session)) {
-                Ok(_) => Err(e),
-                Err(re) => Err(Error::Firewall(format!(
-                    "{e} and rule removal failed: {re}"
-                ))),
-            },
+            Err(e) => {
+                installed.disarm();
+                match fw::remove(owner, Some(session)) {
+                    Ok(_) => Err(e),
+                    Err(re) => Err(Error::Firewall(format!(
+                        "{e} and rule removal failed: {re}"
+                    ))),
+                }
+            }
         };
     }
     run_verified_engine(
@@ -420,12 +459,13 @@ extern "C" fn on_signal(_: libc::c_int) {
     SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// SIGINT/SIGTERM only flip the shutdown flag; the queue loop polls it.
+/// SIGINT, SIGTERM, and SIGHUP only flip the shutdown flag; the queue loop polls it.
 unsafe fn set_signal_handlers() {
     unsafe {
         let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGINT, h);
         libc::signal(libc::SIGTERM, h);
+        libc::signal(libc::SIGHUP, h);
     }
 }
 
