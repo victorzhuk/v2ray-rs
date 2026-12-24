@@ -39,6 +39,7 @@ use crate::gpui_app::preferences::{DnsRuleMatchKind, RuleMatchKind, render_prefe
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::{DnsDetourChoice, SourcesWorkflow};
 use crate::i18n::tr;
+use crate::workspace::SettingsBaseline;
 
 gpui_kit::actions!(
     v2ray_rs_ui,
@@ -236,6 +237,10 @@ pub struct ShellState {
     pub dns_revision: u64,
     pub preferences_feedback: Option<String>,
     pub preferences_error: Option<String>,
+    pub committed_settings: AppSettings,
+    pub settings_baseline: SettingsBaseline,
+    pub pending_feedback: HashMap<u64, String>,
+    pub inputs_stale: bool,
     pub confirming_operator_recovery: bool,
     pub missing_geodata_notice: bool,
     pub downloading_geodata: bool,
@@ -243,7 +248,9 @@ pub struct ShellState {
 
 impl ShellState {
     pub fn new(settings: AppSettings) -> Self {
-        let mut desktop = Desktop::new(settings);
+        let mut desktop = Desktop::new(settings.clone());
+        let committed_settings = settings;
+        let settings_baseline = SettingsBaseline::new(&committed_settings);
         desktop.has_active_nodes = true;
         Self {
             desktop,
@@ -314,6 +321,10 @@ impl ShellState {
             dns_revision: 0,
             preferences_feedback: None,
             preferences_error: None,
+            committed_settings,
+            settings_baseline,
+            pending_feedback: HashMap::new(),
+            inputs_stale: false,
             confirming_operator_recovery: false,
             missing_geodata_notice: false,
             downloading_geodata: false,
@@ -392,6 +403,7 @@ impl ShellState {
         self.menu_open = false;
         self.preferences_feedback = None;
         self.preferences_error = None;
+        self.settings_baseline = SettingsBaseline::new(&self.committed_settings);
         self.modal = ModalView::Preferences(section);
     }
 
@@ -462,6 +474,8 @@ impl ShellState {
 
     pub fn confirm_settings_repair(&mut self) {
         self.desktop.settings = AppSettings::default();
+        self.committed_settings = self.desktop.settings.clone();
+        self.settings_baseline = SettingsBaseline::new(&self.committed_settings);
         self.repair_error = None;
         if self.routing_repair_error.is_none() {
             self.surface = PrimarySurface::Workspace;
@@ -476,6 +490,66 @@ impl ShellState {
             self.surface = PrimarySurface::Workspace;
         }
         self.status_notice = Some(tr("Routing rules reset to defaults"));
+    }
+
+    fn keep_newer_last_success(next: &mut AppSettings, current: &AppSettings) {
+        let preserve = match (&current.last_success, &next.last_success) {
+            (Some(current), Some(next)) => current.connected_at > next.connected_at,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if preserve {
+            next.last_success = current.last_success.clone();
+        }
+    }
+
+    /// Reconciles one committed settings receipt. Returns true when the
+    /// transaction succeeded and dependents of the committed settings should
+    /// refresh.
+    pub fn on_settings_saved(
+        &mut self,
+        seq: u64,
+        result: Result<Arc<AppSettings>, String>,
+    ) -> bool {
+        self.desktop.finish_settings_write(seq);
+        let has_newer_pending = self
+            .desktop
+            .settings_writes_in_flight
+            .last()
+            .is_some_and(|&pending| pending > seq);
+        match result {
+            Ok(committed) => {
+                self.desktop.note_settings_saved(seq);
+                let feedback = self.pending_feedback.remove(&seq).unwrap_or_default();
+                if seq == self.desktop.settings_saved_seq {
+                    self.committed_settings = (*committed).clone();
+                    if !feedback.is_empty() {
+                        self.preferences_feedback = Some(feedback);
+                    }
+                    if !has_newer_pending {
+                        let mut adopted = (*committed).clone();
+                        Self::keep_newer_last_success(&mut adopted, &self.desktop.settings);
+                        self.desktop.adopt_committed_settings(seq, &adopted);
+                    }
+                    self.preferences_error = None;
+                }
+                true
+            }
+            Err(err) => {
+                let failed_latest = self.desktop.note_settings_failed(seq, &err);
+                self.pending_feedback.remove(&seq);
+                if failed_latest && !has_newer_pending {
+                    let mut restored = self.committed_settings.clone();
+                    Self::keep_newer_last_success(&mut restored, &self.desktop.settings);
+                    self.desktop.settings = restored;
+                    self.preferences_error =
+                        Some(format!("{}: {err}", tr("Failed to save settings")));
+                    self.preferences_feedback = None;
+                    self.inputs_stale = true;
+                }
+                false
+            }
+        }
     }
 
     pub fn moves_blocked(&self) -> bool {
@@ -1004,7 +1078,7 @@ impl ShellState {
 pub type StateCallback = Box<dyn Fn(&mut ShellState) + 'static>;
 pub type ConnectNodeCallback =
     Box<dyn Fn(&mut ShellState, ConnectionNodeRef, ConnectOrigin) + 'static>;
-pub type SaveSettingsCallback = Box<dyn Fn(&mut ShellState, AppSettings) + 'static>;
+pub type SaveSettingsCallback = Box<dyn Fn(&mut ShellState, AppSettings, u64) + 'static>;
 pub type UuidCallback = Box<dyn Fn(&mut ShellState, Uuid) + 'static>;
 pub type StringCallback = Box<dyn Fn(&mut ShellState, String) + 'static>;
 pub type BackendCallback = Box<dyn Fn(&mut ShellState, BackendType) + 'static>;
@@ -1051,8 +1125,8 @@ impl Default for ShellCallbacks {
             on_retry_cleanup: Box::new(|_| {}),
             on_reset_settings: Box::new(|state| state.confirm_settings_repair()),
             on_reset_routing_rules: Box::new(|state| state.confirm_routing_repair()),
-            on_save_settings: Box::new(|state, settings| {
-                state.desktop.settings = settings;
+            on_save_settings: Box::new(|state, settings, seq| {
+                state.on_settings_saved(seq, Ok(Arc::new(settings)));
             }),
             on_save_subscriptions: Box::new(|_| {}),
             on_save_manual_nodes: Box::new(|_| {}),
@@ -1590,12 +1664,21 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if settings.antidpi.queue == 0 {
+            self.state.preferences_feedback = None;
+            self.state.preferences_error = Some(tr("Queue number must be 1..=65535"));
+            cx.notify();
+            return;
+        }
         let appearance_changed = self.state.desktop.settings.appearance != settings.appearance;
         self.state.desktop.settings = settings.clone();
         if appearance_changed {
             theme::apply_theme_preference(&settings.appearance, Some(window), cx);
         }
-        (self.callbacks.on_save_settings)(&mut self.state, settings);
+        let seq = self.state.desktop.begin_settings_write();
+        let feedback = self.state.preferences_feedback.take().unwrap_or_default();
+        self.state.pending_feedback.insert(seq, feedback);
+        (self.callbacks.on_save_settings)(&mut self.state, settings, seq);
         cx.notify();
     }
 
@@ -4670,9 +4753,15 @@ impl Focusable for ShellView {
 }
 
 impl Render for ShellView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
+
+        if self.state.inputs_stale {
+            self.inputs
+                .sync_from_settings(&self.state.desktop.settings, window, cx);
+            self.state.inputs_stale = false;
+        }
 
         if let Some(modal) = self.render_modal(cx) {
             return v_flex()
@@ -5031,6 +5120,24 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(node_ids(&state), vec![second, third, first]);
+    }
+
+    #[test]
+    fn failed_edit_restores_the_last_committed_settings() {
+        let mut state = ShellState::new(AppSettings::default());
+        let committed = state.desktop.settings.clone();
+        let seq = state.desktop.begin_settings_write();
+        state.desktop.settings.http_port = committed.http_port.wrapping_add(1);
+        state.preferences_feedback = Some("Port saved".to_string());
+
+        assert!(!state.on_settings_saved(seq, Err("disk full".to_string())));
+        assert_eq!(state.desktop.settings, committed);
+        assert_eq!(
+            state.preferences_error.as_deref(),
+            Some("Failed to save settings: disk full")
+        );
+        assert!(state.preferences_feedback.is_none());
+        assert!(state.inputs_stale);
     }
 
     #[test]

@@ -101,6 +101,10 @@ enum UiEvent {
         revision: u64,
         result: Result<Arc<Vec<Subscription>>, String>,
     },
+    SettingsSaved {
+        seq: u64,
+        result: Result<Arc<AppSettings>, String>,
+    },
     ManualNodesSaved {
         revision: u64,
         result: Result<Arc<Vec<ManualNode>>, String>,
@@ -1195,21 +1199,17 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_save_settings: {
             let live = Arc::clone(&live);
-            Box::new(move |shell, settings| {
-                shell.desktop.settings = settings.clone();
-                let (tun_ready, antidpi_ready) = live.probe_capabilities(&settings);
-                shell.tun_net_admin_ready = tun_ready;
-                shell.antidpi_caps_ready = antidpi_ready;
-                live.update_restart_banner(shell);
-                live.refresh_config_preview(shell);
-                live.sync_geodata_refresh(shell);
-                let store = live.store.clone();
+            Box::new(move |shell, settings, seq| {
+                let baseline = shell.settings_baseline.clone();
+                let receipt = live.store.enqueue_preferences(baseline, settings);
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
-                    if let Ok(Err(err)) = store.enqueue_save_settings(settings).await {
-                        let _ =
-                            ui_tx.send(UiEvent::Notice(format!("Failed to save settings: {err}")));
-                    }
+                    let result = match receipt.await {
+                        Ok(Ok(committed)) => Ok(committed),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("workspace writer stopped".to_string()),
+                    };
+                    let _ = ui_tx.send(UiEvent::SettingsSaved { seq, result });
                 });
             })
         },
@@ -2088,6 +2088,9 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     Ok(settings) => {
                         shell.state.complete_discard(Ok(()));
                         shell.state.desktop.settings = settings;
+                        shell.state.committed_settings = shell.state.desktop.settings.clone();
+                        shell.state.settings_baseline =
+                            SettingsBaseline::new(&shell.state.committed_settings);
                         shell.state.manual_nodes = snapshot.restore_manual_nodes();
                         shell.state.subscriptions = snapshot.restore_subscriptions();
                         shell.state.routing_rules = snapshot.routing;
@@ -2217,6 +2220,20 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         shell.state.status_notice =
                             Some(format!("{}: {err}", tr("Subscription refresh failed")));
                     }
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::SettingsSaved { seq, result } => {
+            view.update(cx, |shell, cx| {
+                if shell.state.on_settings_saved(seq, result) {
+                    let (tun_ready, antidpi_ready) =
+                        live.probe_capabilities(&shell.state.desktop.settings);
+                    shell.state.tun_net_admin_ready = tun_ready;
+                    shell.state.antidpi_caps_ready = antidpi_ready;
+                    live.refresh_config_preview(&mut shell.state);
+                    live.update_restart_banner(&mut shell.state);
+                    live.sync_geodata_refresh(&shell.state);
                 }
                 cx.notify();
             });

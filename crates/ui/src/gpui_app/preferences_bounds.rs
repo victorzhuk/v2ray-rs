@@ -472,9 +472,9 @@ fn with_dns_scene(
     let saves = Rc::new(Cell::new(0));
     let mut callbacks = fixture_callbacks();
     let callback_saves = saves.clone();
-    callbacks.on_save_settings = Box::new(move |state, settings| {
+    callbacks.on_save_settings = Box::new(move |state, settings, seq| {
         callback_saves.set(callback_saves.get() + 1);
-        state.desktop.settings = settings;
+        state.on_settings_saved(seq, Ok(std::sync::Arc::new(settings)));
     });
     let slot = view_slot.clone();
     let handle: WindowHandle<Root> =

@@ -5309,7 +5309,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                         .parse::<u16>()
                                     else {
                                         this.state.preferences_error =
-                                            Some(tr("Queue number must be 0..=65535"));
+                                            Some(tr("Queue number must be 1..=65535"));
                                         cx.notify();
                                         return;
                                     };
