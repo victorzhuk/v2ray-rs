@@ -129,6 +129,8 @@ fn parse_rotation(s: &str) -> Result<Rotation> {
 /// Upper bound for a hostlist: 4 MiB, plus one detection byte so an
 /// oversized file is rejected instead of silently truncated.
 const HOSTLIST_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const HOSTLIST_MAX_ENTRIES: usize = 10_000;
+const HOSTLIST_MAX_LINE_BYTES: usize = 253;
 
 fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
     use std::io::Read;
@@ -153,12 +155,24 @@ fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
     }
     let data = String::from_utf8(data)
         .map_err(|_| Error::Strategy("hostlist is not valid UTF-8".into()))?;
-    Ok(data
+    let lines: Vec<String> = data
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(str::to_string)
-        .collect())
+        .collect();
+    if lines.iter().any(|l| l.len() > HOSTLIST_MAX_LINE_BYTES) {
+        return Err(Error::Strategy(format!(
+            "hostlist line exceeds {HOSTLIST_MAX_LINE_BYTES} bytes"
+        )));
+    }
+    if lines.len() > HOSTLIST_MAX_ENTRIES {
+        return Err(Error::Strategy(format!(
+            "hostlist has more than {HOSTLIST_MAX_ENTRIES} entries"
+        )));
+    }
+    inline_domains::normalize_inline_domains(&lines)
+        .map_err(|e| Error::Strategy(format!("hostlist {path:?}: {e}")))
 }
 
 /// Validate strategies and both domain sources before any kernel mutation.
@@ -740,6 +754,51 @@ mod tests {
     }
 
     #[test]
+    fn hostlist_rejects_a_line_that_is_not_a_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "not a domain!!\n").unwrap();
+        let filter = HostFilter {
+            file: Some(hosts),
+            ..HostFilter::default()
+        };
+        let err = validate_inputs(&[], &filter).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("hostlist"), "{text}");
+        assert!(text.contains("Inline domain 1"), "{text}");
+    }
+
+    #[test]
+    fn hostlist_rejects_more_than_10000_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        let mut body = String::new();
+        for _ in 0..=10_000 {
+            body.push_str("a.com\n");
+        }
+        std::fs::write(&hosts, body).unwrap();
+        let filter = HostFilter {
+            file: Some(hosts),
+            ..HostFilter::default()
+        };
+        let err = validate_inputs(&[], &filter).unwrap_err();
+        assert!(err.to_string().contains("10000"), "{err}");
+    }
+
+    #[test]
+    fn hostlist_rejects_an_overlong_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, vec![b'a'; 300]).unwrap();
+        let filter = HostFilter {
+            file: Some(hosts),
+            ..HostFilter::default()
+        };
+        let err = validate_inputs(&[], &filter).unwrap_err();
+        assert!(err.to_string().contains("253"), "{err}");
+    }
+
+    #[test]
     fn oversized_hostlist_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let hosts = dir.path().join("hosts");
@@ -751,7 +810,7 @@ mod tests {
     fn exactly_four_mebibytes_of_hostlist_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let hosts = dir.path().join("hosts");
-        std::fs::write(&hosts, vec![b'a'; 4 * 1024 * 1024]).unwrap();
+        std::fs::write(&hosts, "#\n".repeat(2 * 1024 * 1024)).unwrap();
         assert!(load_hosts(&hosts).is_ok());
     }
 
