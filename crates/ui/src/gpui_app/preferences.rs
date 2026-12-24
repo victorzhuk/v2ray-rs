@@ -531,6 +531,18 @@ pub(crate) fn complete_routing_save(
     }
 }
 
+pub(crate) fn invalidate_routing_saves(cx: &mut App, routing: &RoutingRuleSet) {
+    if !cx.has_global::<RoutingPrefsState>() {
+        return;
+    }
+    let workflow = &mut cx.global_mut::<RoutingPrefsState>().workflow;
+    workflow.routing = routing.clone();
+    workflow.committed_routing = routing.clone();
+    workflow.pending_routing_saves.clear();
+    workflow.routing_clear_pending = None;
+    workflow.routing_revision = workflow.routing_revision.wrapping_add(1);
+}
+
 fn save_routing_rules(view: &mut ShellView, cx: &mut Context<ShellView>) {
     sync_routing_prefs(cx, &view.state.routing_rules);
     let (revision, snapshot) = cx

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +92,7 @@ enum UiEvent {
     AutoReconnectFire(u32),
     SubscriptionRefreshed {
         sub_id: Uuid,
+        revision: u64,
         result: Result<(usize, Arc<Vec<Subscription>>), String>,
     },
     SubscriptionPinged {
@@ -170,6 +171,7 @@ struct LiveRuntime {
     main_window: Arc<Mutex<Option<MainWindow>>>,
     routing_completions: Mutex<HashMap<u64, (u64, Result<(), String>)>>,
     latency_writes: Arc<Mutex<LatencyWriteState>>,
+    subscriptions_save_revision: Arc<AtomicU64>,
     activation_token: Arc<Mutex<Option<String>>>,
     activation_pending: Arc<AtomicBool>,
     app_id: String,
@@ -733,6 +735,7 @@ pub fn run_production_gpui() -> Result<(), String> {
         main_window: Arc::new(Mutex::new(None)),
         routing_completions: Mutex::new(HashMap::new()),
         latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
+        subscriptions_save_revision: Arc::new(AtomicU64::new(0)),
         activation_token,
         activation_pending,
         app_id: ctx.app_id.clone(),
@@ -789,6 +792,7 @@ pub fn run_production_gpui() -> Result<(), String> {
     let ticker_handle = {
         let store_auto = store.clone();
         let ui_tx_auto = ui_tx.clone();
+        let revision_auto = Arc::clone(&live.subscriptions_save_revision);
         rt.spawn(async move {
             tokio::select! {
                 _ = ticker_shutdown.changed() => return,
@@ -813,6 +817,7 @@ pub fn run_production_gpui() -> Result<(), String> {
                     continue;
                 }
                 let svc = SubscriptionService::new();
+                let refresh_revision = revision_auto.load(Ordering::Acquire);
                 let outcomes = tokio::select! {
                     _ = ticker_shutdown.changed() => return,
                     outcomes = svc.refresh_all_overdue(subs, settings.subscription_update_interval_secs) => outcomes,
@@ -827,8 +832,11 @@ pub fn run_production_gpui() -> Result<(), String> {
                                 expected_source,
                             )
                             .await;
-                            let _ =
-                                ui_tx_auto.send(UiEvent::SubscriptionRefreshed { sub_id, result });
+                            let _ = ui_tx_auto.send(UiEvent::SubscriptionRefreshed {
+                                sub_id,
+                                revision: refresh_revision,
+                                result,
+                            });
                         }
                         Err(err) => {
                             log::warn!("auto-update subscription {sub_id} failed: {err}");
@@ -1343,6 +1351,8 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
                 let (revision, subs) = shell.begin_subscriptions_save();
+                live.subscriptions_save_revision
+                    .store(revision, Ordering::Release);
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
@@ -1485,6 +1495,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 };
                 shell.refreshing_subs.insert(sub_id);
+                let revision = shell.subscriptions_save_revision;
                 let ui_tx = live.ui_tx.clone();
                 let store = live.store.clone();
                 live.rt.spawn(async move {
@@ -1495,7 +1506,11 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         }
                         Err(err) => Err(err.to_string()),
                     };
-                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed { sub_id, result });
+                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed {
+                        sub_id,
+                        revision,
+                        result,
+                    });
                 });
             })
         },
@@ -1765,9 +1780,17 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             Box::new(move |shell, backend| {
                 shell.complete_onboarding(backend);
                 let settings = shell.desktop.settings.clone();
-                let store = live.store.clone();
+                let baseline = shell.settings_baseline.clone();
+                let seq = shell.desktop.begin_settings_write();
+                let receipt = live.store.enqueue_preferences(baseline, settings);
+                let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
-                    let _ = store.enqueue_save_settings(settings).await;
+                    let result = match receipt.await {
+                        Ok(Ok(committed)) => Ok(committed),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("workspace writer stopped".to_string()),
+                    };
+                    let _ = ui_tx.send(UiEvent::SettingsSaved { seq, result });
                 });
             })
         },
@@ -2009,6 +2032,9 @@ fn apply_routing_saved(
         finish_routing_completion(live, shell, completion);
         return false;
     };
+    if !shell.desktop.routing_writes_in_flight.contains(&seq) {
+        return false;
+    }
     live.routing_completions
         .lock()
         .unwrap()
@@ -2422,7 +2448,14 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         shell.state.manual_nodes = snapshot.restore_manual_nodes();
                         shell.state.subscriptions = snapshot.restore_subscriptions();
                         shell.state.routing_rules = snapshot.routing;
-                        shell.state.sync_save_baselines();
+                        shell.state.invalidate_pending_receipts();
+                        live.routing_completions.lock().unwrap().clear();
+                        live.subscriptions_save_revision
+                            .store(shell.state.subscriptions_save_revision, Ordering::Release);
+                        crate::gpui_app::preferences::invalidate_routing_saves(
+                            cx,
+                            &shell.state.routing_rules,
+                        );
                         shell.state.recompute_active_nodes();
                         shell.state.bump_collection_revision();
                         live.refresh_config_preview(&mut shell.state);
@@ -2500,9 +2533,19 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
             });
         }
-        UiEvent::SubscriptionRefreshed { sub_id, result } => {
+        UiEvent::SubscriptionRefreshed {
+            sub_id,
+            revision,
+            result,
+        } => {
             view.update(cx, |shell, cx| {
                 shell.state.refreshing_subs.remove(&sub_id);
+                if revision != shell.state.subscriptions_save_revision
+                    || shell.state.pending_subscriptions_save.is_some()
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((count, committed)) => {
                         let Some(updated) = committed.iter().find(|s| s.id == sub_id).cloned()
@@ -2537,11 +2580,12 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         }
                         shell.state.recompute_active_nodes();
                         shell.state.bump_collection_revision();
-                        if shell.state.pending_subscriptions_save.is_none() {
-                            shell.state.committed_subscriptions = (*committed).clone();
-                            shell.state.sources.committed_subscriptions =
-                                shell.state.committed_subscriptions.clone();
-                        }
+                        shell.state.committed_subscriptions = (*committed).clone();
+                        shell.state.sources.committed_subscriptions =
+                            shell.state.committed_subscriptions.clone();
+                        shell.state.subscriptions_committed_revision =
+                            shell.state.subscriptions_committed_revision.max(revision);
+                        shell.state.subscriptions_rolled_back = false;
                         live.refresh_config_preview(&mut shell.state);
                         shell.state.status_notice =
                             Some(format!("{name}: {count} {}", tr("nodes updated")));
@@ -2576,10 +2620,10 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             view.update(cx, |shell, cx| {
                 let error = result.as_ref().err().cloned();
                 let rolled_back = shell.state.on_subscriptions_saved(revision, result);
-                if let Some(err) = error {
-                    shell.state.status_notice = Some(err);
-                }
                 if rolled_back {
+                    if let Some(err) = error {
+                        shell.state.status_notice = Some(err);
+                    }
                     live.refresh_config_preview(&mut shell.state);
                     live.update_restart_banner(&mut shell.state);
                 }
@@ -2590,10 +2634,10 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             view.update(cx, |shell, cx| {
                 let error = result.as_ref().err().cloned();
                 let rolled_back = shell.state.on_manual_nodes_saved(revision, result);
-                if let Some(err) = error {
-                    shell.state.status_notice = Some(err);
-                }
                 if rolled_back {
+                    if let Some(err) = error {
+                        shell.state.status_notice = Some(err);
+                    }
                     live.refresh_config_preview(&mut shell.state);
                     live.update_restart_banner(&mut shell.state);
                 }
@@ -2834,9 +2878,16 @@ mod tests {
     use v2ray_rs_core::profile::AppProfile;
 
     fn test_live(paths: AppPaths, rt: tokio::runtime::Handle) -> Arc<LiveRuntime> {
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        test_live_with_ui(paths, rt).0
+    }
+
+    fn test_live_with_ui(
+        paths: AppPaths,
+        rt: tokio::runtime::Handle,
+    ) -> (Arc<LiveRuntime>, mpsc::UnboundedReceiver<UiEvent>) {
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let (snapshot_tx, _snapshot_rx) = watch::channel(TraySnapshot::initial());
-        Arc::new(LiveRuntime {
+        let live = Arc::new(LiveRuntime {
             rt,
             store: WorkspaceStore::new(paths.clone()),
             paths,
@@ -2849,10 +2900,58 @@ mod tests {
             main_window: Arc::new(Mutex::new(None)),
             routing_completions: Mutex::new(HashMap::new()),
             latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
+            subscriptions_save_revision: Arc::new(AtomicU64::new(0)),
             activation_token: Arc::new(Mutex::new(None)),
             activation_pending: Arc::new(AtomicBool::new(false)),
             app_id: "com.github.v2ray-rs.test".to_string(),
-        })
+        });
+        (live, ui_rx)
+    }
+
+    #[test]
+    fn onboarding_persists_through_a_settings_receipt() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (live, mut ui_rx) = test_live_with_ui(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+        {
+            let _guard = rt.enter();
+            (callbacks.on_complete_onboarding)(&mut shell, BackendType::SingBox);
+        }
+
+        let event = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), ui_rx.recv()).await })
+            .expect("onboarding receipt arrives")
+            .expect("event channel stays open");
+        let UiEvent::SettingsSaved { seq, result } = event else {
+            panic!("onboarding must publish a settings receipt");
+        };
+        let committed = result.expect("onboarding commits");
+        assert!(committed.onboarding_complete);
+        assert_eq!(committed.backend.backend_type, BackendType::SingBox);
+        assert!(shell.on_settings_saved(seq, Ok(committed)));
+        assert!(shell.committed_settings.onboarding_complete);
+        assert_eq!(
+            shell.settings_baseline.current().backend.backend_type,
+            BackendType::SingBox
+        );
+
+        let mut edited = shell.committed_settings.clone();
+        edited.tcp_keepalive_secs = edited.tcp_keepalive_secs.wrapping_add(11);
+        let receipt = live
+            .store
+            .enqueue_preferences(shell.settings_baseline.clone(), edited.clone());
+        let saved = rt
+            .block_on(receipt)
+            .expect("workspace writer answers")
+            .expect("the first preferences edit matches the onboarding baseline");
+        assert_eq!(saved.tcp_keepalive_secs, edited.tcp_keepalive_secs);
     }
 
     #[test]

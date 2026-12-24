@@ -36,6 +36,10 @@ impl SettingsBaseline {
     pub(crate) fn restore(&self, settings: &AppSettings) {
         *self.0.lock().unwrap() = settings.clone();
     }
+
+    pub(crate) fn current(&self) -> AppSettings {
+        self.0.lock().unwrap().clone()
+    }
 }
 
 pub(crate) fn keep_last_success(mut incoming: AppSettings, current: &AppSettings) -> AppSettings {
@@ -813,6 +817,7 @@ impl WorkspaceStore {
             let current = committed_settings(snapshot, paths)?;
             let expected = baseline.0.lock().unwrap().clone();
             if keep_last_success(expected, &current) != *current {
+                baseline.restore(&current);
                 return Err(PersistenceError::InvalidSettings(
                     "Settings changed in another dialog. Review the saved values and retry.".into(),
                 ));
@@ -1169,6 +1174,30 @@ mod tests {
         settings.last_success = Some(history);
         assert_eq!(*saved, settings);
         assert_eq!(store.load_settings().unwrap(), settings);
+    }
+
+    #[test]
+    fn baseline_conflict_receipt_updates_the_shared_baseline() {
+        let (_tmp, store) = store();
+        let original = store.load_settings().unwrap();
+        let mut external = original.clone();
+        external.http_port = original.http_port.wrapping_add(3);
+        commit(store.enqueue_save_settings(external.clone()));
+
+        let baseline = crate::workspace::SettingsBaseline::new(&original);
+        let mut edited = original.clone();
+        edited.antidpi.queue = 1234;
+        let receipt = store.enqueue_preferences(baseline.clone(), edited.clone());
+        let error = wait_for_receipt(receipt).unwrap_err().to_string();
+        assert!(
+            error.contains("Settings changed in another dialog"),
+            "{error}"
+        );
+        assert_eq!(baseline.current(), external);
+
+        edited.antidpi.queue = 1235;
+        commit(store.enqueue_preferences(baseline, edited));
+        assert_eq!(store.load_settings().unwrap().antidpi.queue, 1235);
     }
 
     #[test]

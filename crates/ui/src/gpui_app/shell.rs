@@ -226,11 +226,13 @@ pub struct ShellState {
     pub subscriptions_save_revision: u64,
     pub pending_subscriptions_save: Option<u64>,
     pub pending_subscription_saves: HashMap<u64, Vec<Subscription>>,
+    pub subscriptions_rolled_back: bool,
     pub committed_manual_nodes: Vec<ManualNode>,
     pub manual_nodes_committed_revision: u64,
     pub manual_nodes_save_revision: u64,
     pub pending_manual_nodes_save: Option<u64>,
     pub pending_manual_nodes_saves: HashMap<u64, Vec<ManualNode>>,
+    pub manual_nodes_rolled_back: bool,
     pub last_save_error: Option<String>,
     pub add_rule_match_kind: RuleMatchKind,
     pub add_rule_action: RuleAction,
@@ -309,11 +311,13 @@ impl ShellState {
             subscriptions_save_revision: 0,
             pending_subscriptions_save: None,
             pending_subscription_saves: HashMap::new(),
+            subscriptions_rolled_back: false,
             committed_manual_nodes: Vec::new(),
             manual_nodes_committed_revision: 0,
             manual_nodes_save_revision: 0,
             pending_manual_nodes_save: None,
             pending_manual_nodes_saves: HashMap::new(),
+            manual_nodes_rolled_back: false,
             last_save_error: None,
             add_rule_match_kind: RuleMatchKind::Domain,
             add_rule_action: RuleAction::Proxy,
@@ -540,14 +544,22 @@ impl ShellState {
                         Self::keep_newer_last_success(&mut adopted, &self.desktop.settings);
                         self.desktop.adopt_committed_settings(seq, &adopted);
                     }
-                    self.preferences_error = None;
+                    if self.desktop.settings_save_error.is_none() {
+                        self.preferences_error = None;
+                    }
+                    true
+                } else {
+                    false
                 }
-                true
             }
             Err(err) => {
                 let failed_latest = self.desktop.note_settings_failed(seq, &err);
                 self.pending_feedback.remove(&seq);
                 if failed_latest && !has_newer_pending {
+                    let durable = self.settings_baseline.current();
+                    if durable != self.committed_settings {
+                        self.committed_settings = durable;
+                    }
                     let mut restored = self.committed_settings.clone();
                     Self::keep_newer_last_success(&mut restored, &self.desktop.settings);
                     self.desktop.settings = restored;
@@ -858,10 +870,28 @@ impl ShellState {
         self.pending_manual_nodes_saves.clear();
         self.pending_subscriptions_save = None;
         self.pending_manual_nodes_save = None;
+        self.subscriptions_rolled_back = false;
+        self.manual_nodes_rolled_back = false;
         self.sources.subscriptions = self.subscriptions.clone();
         self.sources.committed_subscriptions = self.subscriptions.clone();
         self.sources.manual_nodes = self.manual_nodes.clone();
         self.sources.expanded_subs = self.expanded_subs.clone();
+    }
+
+    pub fn invalidate_pending_receipts(&mut self) {
+        self.desktop.settings_saved_seq = self
+            .desktop
+            .settings_saved_seq
+            .max(self.desktop.settings_seq.wrapping_add(1));
+        self.desktop.settings_save_error = None;
+        self.pending_feedback.clear();
+        self.preferences_error = None;
+        self.desktop.routing_writes_in_flight.clear();
+        self.desktop.pending_routing = None;
+        self.desktop.routing_save_error = None;
+        self.subscriptions_save_revision = self.subscriptions_save_revision.wrapping_add(1);
+        self.manual_nodes_save_revision = self.manual_nodes_save_revision.wrapping_add(1);
+        self.sync_save_baselines();
     }
 
     fn sync_sources_workflow(&mut self) {
@@ -894,26 +924,39 @@ impl ShellState {
         revision: u64,
         result: Result<Arc<Vec<Subscription>>, String>,
     ) -> bool {
-        let Some(_snapshot) = self.pending_subscription_saves.remove(&revision) else {
-            return false;
-        };
-        if self.pending_subscriptions_save != Some(revision) {
+        if self.pending_subscription_saves.remove(&revision).is_none() {
             return false;
         }
-        self.pending_subscriptions_save = None;
+        let has_newer_pending = self
+            .pending_subscription_saves
+            .keys()
+            .any(|&pending| pending > revision);
+        self.pending_subscriptions_save = self.pending_subscription_saves.keys().copied().max();
         match result {
             Ok(committed) => {
-                self.last_save_error = None;
+                if revision == self.subscriptions_save_revision {
+                    self.last_save_error = None;
+                }
                 if revision >= self.subscriptions_committed_revision {
                     self.committed_subscriptions = (*committed).clone();
                     self.sources.committed_subscriptions = self.committed_subscriptions.clone();
                     self.subscriptions_committed_revision = revision;
+                    if !has_newer_pending && self.subscriptions_rolled_back {
+                        self.subscriptions = self.committed_subscriptions.clone();
+                        self.subscriptions_rolled_back = false;
+                        self.recompute_active_nodes();
+                        self.bump_collection_revision();
+                    }
                 }
                 false
             }
             Err(err) => {
+                if revision < self.subscriptions_committed_revision || has_newer_pending {
+                    return false;
+                }
                 self.last_save_error = Some(err);
                 self.subscriptions = self.committed_subscriptions.clone();
+                self.subscriptions_rolled_back = true;
                 self.recompute_active_nodes();
                 self.bump_collection_revision();
                 true
@@ -936,26 +979,41 @@ impl ShellState {
         revision: u64,
         result: Result<Arc<Vec<ManualNode>>, String>,
     ) -> bool {
-        let Some(_snapshot) = self.pending_manual_nodes_saves.remove(&revision) else {
-            return false;
-        };
-        if self.pending_manual_nodes_save != Some(revision) {
+        if self.pending_manual_nodes_saves.remove(&revision).is_none() {
             return false;
         }
-        self.pending_manual_nodes_save = None;
+        let has_newer_pending = self
+            .pending_manual_nodes_saves
+            .keys()
+            .any(|&pending| pending > revision);
+        self.pending_manual_nodes_save = self.pending_manual_nodes_saves.keys().copied().max();
         match result {
             Ok(committed) => {
-                self.last_save_error = None;
+                if revision == self.manual_nodes_save_revision {
+                    self.last_save_error = None;
+                }
                 if revision >= self.manual_nodes_committed_revision {
                     self.committed_manual_nodes = (*committed).clone();
-                    self.sources.manual_nodes = self.committed_manual_nodes.clone();
                     self.manual_nodes_committed_revision = revision;
+                    if !has_newer_pending {
+                        self.sources.manual_nodes = self.committed_manual_nodes.clone();
+                        if self.manual_nodes_rolled_back {
+                            self.manual_nodes = self.committed_manual_nodes.clone();
+                            self.manual_nodes_rolled_back = false;
+                            self.recompute_active_nodes();
+                            self.bump_collection_revision();
+                        }
+                    }
                 }
                 false
             }
             Err(err) => {
+                if revision < self.manual_nodes_committed_revision || has_newer_pending {
+                    return false;
+                }
                 self.last_save_error = Some(err);
                 self.manual_nodes = self.committed_manual_nodes.clone();
+                self.manual_nodes_rolled_back = true;
                 self.recompute_active_nodes();
                 self.bump_collection_revision();
                 true
@@ -5066,8 +5124,8 @@ mod tests {
     use uuid::Uuid;
     use v2ray_rs_core::geo_probe::AvailabilityVerdict;
     use v2ray_rs_core::models::{
-        AppSettings, ConnectionNodeRef, ProxyNode, Subscription, SubscriptionNode, VerdictRecord,
-        VlessConfig,
+        AppSettings, ConnectionNodeRef, ManualNode, ProxyNode, Subscription, SubscriptionNode,
+        VerdictRecord, VlessConfig,
     };
     use v2ray_rs_core::resolve::LatencySnapshot;
 
@@ -5414,6 +5472,162 @@ mod tests {
         older[0].name = "older".to_string();
         assert!(!state.on_subscriptions_saved(older_revision, Ok(std::sync::Arc::new(older))));
         assert_eq!(state.committed_subscriptions, newer);
+    }
+
+    #[test]
+    fn failed_edit_keeps_a_newer_error_on_older_receipt_success() {
+        let mut state = ShellState::new(AppSettings::default());
+        let committed = state.desktop.settings.clone();
+        let older = state.desktop.begin_settings_write();
+        let newer = state.desktop.begin_settings_write();
+        let mut saved = committed.clone();
+        saved.http_port = committed.http_port.wrapping_add(2);
+        state.desktop.settings.http_port = committed.http_port.wrapping_add(1);
+
+        assert!(!state.on_settings_saved(newer, Err("disk full".to_string())));
+        assert_eq!(state.desktop.settings, committed);
+        assert!(state.on_settings_saved(older, Ok(std::sync::Arc::new(saved.clone()))));
+        assert_eq!(state.committed_settings, saved);
+        assert_eq!(state.desktop.settings, saved);
+        assert_eq!(
+            state.preferences_error.as_deref(),
+            Some("Failed to save settings: disk full")
+        );
+    }
+
+    #[test]
+    fn failed_edit_resyncs_after_a_baseline_conflict() {
+        let mut state = ShellState::new(AppSettings::default());
+        let stale = state.committed_settings.clone();
+        let mut external = stale.clone();
+        external.http_port = stale.http_port.wrapping_add(5);
+        state.desktop.settings = external.clone();
+        state.settings_baseline.restore(&external);
+        let seq = state.desktop.begin_settings_write();
+        state.desktop.settings.http_port = external.http_port.wrapping_add(1);
+
+        assert!(
+            !state.on_settings_saved(seq, Err("Settings changed in another dialog.".to_string()))
+        );
+        assert_eq!(state.committed_settings, external);
+        assert_eq!(state.desktop.settings, external);
+        assert!(state.preferences_error.is_some());
+    }
+
+    #[test]
+    fn earlier_ok_receipt_preserves_a_newer_draft_and_advances_the_baseline() {
+        let (mut state, _) =
+            state_with_subscription(vec![subscription_node(Uuid::from_u128(50), "v1", true)]);
+        state.subscriptions[0].name = "one".to_string();
+        state.sync_save_baselines();
+        let (older_revision, one) = state.begin_subscriptions_save();
+        state.subscriptions[0].name = "two".to_string();
+        let (newer_revision, _) = state.begin_subscriptions_save();
+
+        assert!(
+            !state.on_subscriptions_saved(older_revision, Ok(std::sync::Arc::new(one.clone())))
+        );
+        assert_eq!(state.committed_subscriptions, one);
+        assert_eq!(state.subscriptions_committed_revision, older_revision);
+        assert_eq!(state.subscriptions[0].name, "two");
+        assert_eq!(state.pending_subscriptions_save, Some(newer_revision));
+
+        assert!(state.on_subscriptions_saved(newer_revision, Err("disk full".to_string())));
+        assert_eq!(state.subscriptions, one);
+        assert_eq!(state.last_save_error.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn newer_failure_receipt_before_earlier_success_restores_the_durable_collection() {
+        let (mut state, _) =
+            state_with_subscription(vec![subscription_node(Uuid::from_u128(51), "v1", true)]);
+        state.subscriptions[0].name = "base".to_string();
+        state.sync_save_baselines();
+        state.subscriptions[0].name = "one".to_string();
+        let (older_revision, one) = state.begin_subscriptions_save();
+        state.subscriptions[0].name = "two".to_string();
+        let (newer_revision, _) = state.begin_subscriptions_save();
+
+        assert!(state.on_subscriptions_saved(newer_revision, Err("disk full".to_string())));
+        assert_eq!(state.subscriptions[0].name, "base");
+
+        assert!(
+            !state.on_subscriptions_saved(older_revision, Ok(std::sync::Arc::new(one.clone())))
+        );
+        assert_eq!(state.committed_subscriptions, one);
+        assert_eq!(state.subscriptions, one);
+        assert_eq!(state.last_save_error.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn manual_node_receipt_restores_the_durable_collection_after_failure() {
+        let mut state = ShellState::new(AppSettings::default());
+        state.manual_nodes.push(ManualNode::new(proxy_node("base")));
+        state.sync_save_baselines();
+        state.manual_nodes[0].node = proxy_node("one");
+        let (older_revision, one) = state.begin_manual_nodes_save();
+        state.manual_nodes[0].node = proxy_node("two");
+        let (newer_revision, _) = state.begin_manual_nodes_save();
+
+        assert!(!state.on_manual_nodes_saved(older_revision, Ok(std::sync::Arc::new(one.clone()))));
+        assert_eq!(state.committed_manual_nodes, one);
+        assert_eq!(state.manual_nodes[0].node, proxy_node("two"));
+        assert!(state.on_manual_nodes_saved(newer_revision, Err("disk full".to_string())));
+        assert_eq!(state.manual_nodes, one);
+        assert_eq!(state.committed_manual_nodes, one);
+    }
+
+    #[test]
+    fn discard_invalidates_obsolete_receipts() {
+        let mut state = ShellState::new(AppSettings::default());
+        let mut old_sub = Subscription::new_from_file("Test", "test.txt");
+        old_sub.name = "old".to_string();
+        state.subscriptions.push(old_sub);
+        state.sync_save_baselines();
+        let older_settings = state.desktop.begin_settings_write();
+        let newer_settings = state.desktop.begin_settings_write();
+        let (subscriptions_revision, _) = state.begin_subscriptions_save();
+        let (manual_revision, _) = state.begin_manual_nodes_save();
+        let routing_seq = state.desktop.begin_routing_write();
+
+        let restored = AppSettings {
+            http_port: AppSettings::default().http_port.wrapping_add(7),
+            ..AppSettings::default()
+        };
+        state.desktop.settings = restored.clone();
+        state.committed_settings = restored.clone();
+        state.settings_baseline = crate::workspace::SettingsBaseline::new(&restored);
+        state.subscriptions[0].name = "restored".to_string();
+        state.invalidate_pending_receipts();
+
+        assert!(state.pending_subscription_saves.is_empty());
+        assert!(state.pending_manual_nodes_saves.is_empty());
+        assert!(state.desktop.routing_writes_in_flight.is_empty());
+        assert!(
+            state
+                .desktop
+                .routing_writes_in_flight
+                .get(&routing_seq)
+                .is_none()
+        );
+
+        assert!(!state.on_settings_saved(
+            older_settings,
+            Ok(std::sync::Arc::new(AppSettings::default()))
+        ));
+        assert!(!state.on_settings_saved(newer_settings, Err("stale".to_string())));
+        assert_eq!(state.committed_settings, restored);
+        assert_eq!(state.desktop.settings, restored);
+        assert!(state.preferences_error.is_none());
+
+        let mut stale = state.subscriptions.clone();
+        stale[0].name = "stale".to_string();
+        assert!(
+            !state.on_subscriptions_saved(subscriptions_revision, Ok(std::sync::Arc::new(stale)))
+        );
+        assert_eq!(state.subscriptions[0].name, "restored");
+        assert!(!state.on_manual_nodes_saved(manual_revision, Err("stale".to_string())));
+        assert!(state.manual_nodes.is_empty());
     }
 
     #[test]
