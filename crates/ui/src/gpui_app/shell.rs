@@ -1876,6 +1876,7 @@ impl ShellView {
                                     Button::new("banner-apply-restart")
                                         .primary()
                                         .small()
+                                        .disabled(!self.state.desktop.can_restart())
                                         .label(tr("Apply & Restart"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             (this.callbacks.on_apply_restart)(&mut this.state);

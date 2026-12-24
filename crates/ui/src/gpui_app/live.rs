@@ -44,7 +44,7 @@ use crate::desktop::tun_recovery::{
 use crate::desktop::{
     ConnectOrigin, ConnectPreflight, DeferredConnect, FlushDecision, MAX_AUTO_RECONNECTS,
     PersistenceKind, PreflightFailure, QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation,
-    RecoveryKind, SessionFollowUp, TUN_IPV6_DISABLED, check_connect_prerequisites,
+    RecoveryKind, SessionFollowUp, SessionTarget, TUN_IPV6_DISABLED, check_connect_prerequisites,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -1203,7 +1203,10 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         on_apply_restart: {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
-                live.start_connection(shell, shell.active_node, ConnectOrigin::Restart);
+                if !shell.desktop.can_restart() {
+                    return;
+                }
+                live.flush_workspace(shell, PersistenceKind::Restart);
             })
         },
         on_discard_restart: {
@@ -1924,6 +1927,12 @@ fn apply_flush_decision(
         }
         FlushDecision::Quit => finish_quit(live, shell, cx),
         FlushDecision::Restart => {
+            if let Some(node) = shell.active_node {
+                shell.desktop.session_target = Some(SessionTarget {
+                    node,
+                    established: true,
+                });
+            }
             live.stop_connection(shell, StopReason::ApplyRestart);
             false
         }
@@ -2830,5 +2839,110 @@ mod tests {
                 .as_deref()
                 .is_some_and(|notice| notice.contains("Failed to save settings"))
         );
+    }
+
+    #[gpui_kit::test]
+    fn restart_waits_for_the_barrier_then_stops(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let generation = shell.desktop.begin_session();
+        let node = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::from_u128(9),
+        };
+        shell.active_node = Some(node);
+        shell.desktop.process_state = ProcessState::Running;
+        shell.desktop.restart_required = true;
+
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let stop_reasons = Arc::clone(&reasons);
+        let _events = live
+            .runner
+            .session_events(&live.rt, generation, || {}, |_, _| {});
+        live.runner.set_stop_handler(generation, move |reason| {
+            stop_reasons.lock().unwrap().push(reason);
+            Ok(())
+        });
+
+        let seq = shell.desktop.begin_settings_write();
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+        (callbacks.on_apply_restart)(&mut shell);
+
+        assert_eq!(
+            shell.desktop.persistence_flush,
+            Some(PersistenceKind::Restart),
+            "Apply & Restart must wait for the writer barrier"
+        );
+        assert!(
+            reasons.lock().unwrap().is_empty(),
+            "Apply & Restart must not stop before the barrier resolves"
+        );
+
+        let now = cx.update(|cx| {
+            on_workspace_flushed(
+                &live,
+                &mut shell,
+                cx,
+                PersistenceKind::Restart,
+                Some(seq),
+                None,
+            )
+        });
+        assert!(!now);
+        assert_eq!(
+            shell
+                .desktop
+                .settings_flush_wait
+                .as_ref()
+                .map(|wait| wait.kind),
+            Some(PersistenceKind::Restart),
+            "restart waits for an in-flight settings write"
+        );
+        assert!(
+            reasons.lock().unwrap().is_empty(),
+            "restart must not stop while the settings write is unresolved"
+        );
+
+        shell.desktop.finish_settings_write(seq);
+        shell.desktop.note_settings_saved(seq);
+        let decision = shell.desktop.resume_deferred_flush();
+        assert_eq!(decision, FlushDecision::Restart);
+        assert!(!cx.update(|cx| apply_flush_decision(&live, &mut shell, cx, decision)));
+
+        assert_eq!(*reasons.lock().unwrap(), vec![StopReason::ApplyRestart]);
+        assert!(shell.desktop.reconnect_pending);
+        assert!(!shell.desktop.restart_required);
+        assert_eq!(shell.desktop.process_state, ProcessState::Stopping);
+        assert_eq!(
+            shell.desktop.session_target,
+            Some(crate::desktop::SessionTarget {
+                node,
+                established: true,
+            })
+        );
+
+        let change = shell
+            .desktop
+            .session_state(generation, &ProcessState::Stopped, None)
+            .expect("current terminal event is accepted");
+        assert!(change.stopped);
+        let continuation = shell
+            .desktop
+            .session_continuation(&ProcessState::Stopped, change.was_stopping);
+        assert!(!continuation.regenerate);
+        assert!(matches!(
+            continuation.follow_up,
+            Some(SessionFollowUp::Connect(DeferredConnect::Node(
+                target,
+                ConnectOrigin::Restart,
+            ))) if target == node
+        ));
     }
 }
