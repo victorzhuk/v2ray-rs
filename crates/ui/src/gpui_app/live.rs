@@ -213,8 +213,8 @@ impl LiveRuntime {
             latency,
         )
         .with_real_delay_for_lowest_latency(settings.real_delay.use_for_lowest_latency);
-        let candidates = planner.plan(&shell.subscriptions, &shell.manual_nodes);
-        let Some(first) = candidates.first() else {
+        let Some(first) = planner.preview_candidate(&shell.subscriptions, &shell.manual_nodes)
+        else {
             let msg = tr("No enabled proxy nodes to generate configuration.");
             shell.config_preview_json = msg.clone();
             shell.config_preview_redacted = msg;
@@ -2742,6 +2742,7 @@ mod tests {
     use crate::gpui_app::lifecycle::WindowPhase;
     use gpui_kit::TestAppContext;
     use tempfile::TempDir;
+    use v2ray_rs_core::models::{AutoResolveStrategy, VlessConfig};
     use v2ray_rs_core::profile::AppProfile;
 
     fn test_live(paths: AppPaths, rt: tokio::runtime::Handle) -> Arc<LiveRuntime> {
@@ -2763,6 +2764,75 @@ mod tests {
             activation_pending: Arc::new(AtomicBool::new(false)),
             app_id: "com.github.v2ray-rs.test".to_string(),
         })
+    }
+
+    #[test]
+    fn preview_uses_one_candidate() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let sub_id = Uuid::from_u128(1);
+        let first_id = Uuid::from_u128(2);
+        let second_id = Uuid::from_u128(3);
+        let node = |id: Uuid, address: &str, remark: &str| {
+            ProxyNode::Vless(VlessConfig {
+                address: address.into(),
+                port: 443,
+                uuid: id.to_string(),
+                encryption: None,
+                flow: None,
+                transport: Default::default(),
+                tls: None,
+                remark: Some(remark.into()),
+            })
+        };
+        let mut sub = Subscription::new_from_url("Provider", "https://example.com/sub");
+        sub.id = sub_id;
+        sub.nodes = vec![
+            SubscriptionNode::with_id(first_id, node(first_id, "203.0.113.2", "First"), true),
+            SubscriptionNode::with_id(second_id, node(second_id, "203.0.113.3", "Second"), true),
+        ];
+
+        let mut settings = AppSettings::default();
+        settings.auto_resolve_strategy = AutoResolveStrategy::LastSuccessful;
+        settings.last_success = Some(LastSuccessMetadata {
+            node_ref: ConnectionNodeRef::Subscription {
+                subscription_id: sub_id,
+                node_id: second_id,
+            },
+            connected_at: chrono::Utc::now(),
+        });
+        let mut shell = ShellState::new(settings);
+        shell.subscriptions = vec![sub];
+        shell.manual_nodes = vec![ManualNode::with_id(
+            Uuid::from_u128(4),
+            node(Uuid::from_u128(4), "203.0.113.4", "Disabled"),
+            false,
+        )];
+
+        live.refresh_config_preview(&mut shell);
+
+        assert!(
+            shell.config_preview_json.contains("203.0.113.3"),
+            "preview must use the winning candidate: {}",
+            shell.config_preview_json
+        );
+        assert!(
+            !shell.config_preview_json.contains("203.0.113.2"),
+            "preview must not include another enabled candidate: {}",
+            shell.config_preview_json
+        );
+        assert!(
+            !shell.config_preview_json.contains("203.0.113.4"),
+            "preview must skip disabled nodes: {}",
+            shell.config_preview_json
+        );
     }
 
     #[gpui_kit::test]
