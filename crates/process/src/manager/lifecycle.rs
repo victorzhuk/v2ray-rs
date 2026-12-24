@@ -354,8 +354,12 @@ impl ProcessManager {
             Ok(()) => self.wait_ready().await,
             err => err,
         };
-        match started {
+        let started = match started {
             Ok(()) => self.publish_running(connection).await,
+            err => err,
+        };
+        match started {
+            Ok(()) => Ok(()),
             Err(e) => {
                 let _ = self
                     .state
@@ -479,8 +483,8 @@ impl ProcessManager {
         let status = match child.wait().await {
             Ok(status) => status,
             Err(err) => {
-                self.cleanup_after_exit().await;
-                self.write_exit_record(false, CRASH_REASON, None);
+                // An unconfirmed exit keeps the child handle and the PID
+                // record so a stop can retry and confirm the process is gone.
                 let error = ProcessError::Wait(err);
                 let _ = self
                     .state
@@ -1026,6 +1030,13 @@ impl ProcessManager {
                     log::warn!("{msg}");
                     self.record_crash();
                     failed_relaunches += 1;
+                    // A failed respawn that still owns its child cannot be
+                    // retried without overwriting that handle: give up and
+                    // keep the retained ownership for a confirmed stop.
+                    if self.child.is_some() {
+                        let _ = self.state.transition(ProcessState::Error(msg), None);
+                        return;
+                    }
                 }
             }
         }

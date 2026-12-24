@@ -827,7 +827,30 @@ pub(super) fn spawn_with(
                         finish_or_retry_cleanup(pending, &mut orphaned, generation, &mut cmd_rx, &sender, ProcessState::Stopped).await;
                         return;
                     }
-                    _ = mgr.wait_and_handle_exit() => {
+                    waited = mgr.wait_and_handle_exit() => {
+                        if let Err(err) = waited {
+                            // Exit unconfirmed: the manager still owns its
+                            // child and rules, so tear it down through the
+                            // parking path instead of failing over beneath a
+                            // possibly live backend.
+                            halt(forwarders).await;
+                            let mut pending = Vec::new();
+                            stop_or_park(mgr, StopReason::UserStop, &mut pending).await;
+                            if let Some(failed) = parked.take() {
+                                stop_or_park(failed, StopReason::UserStop, &mut pending)
+                                    .await;
+                            }
+                            finish_or_retry_cleanup(
+                                pending,
+                                &mut orphaned,
+                                generation,
+                                &mut cmd_rx,
+                                &sender,
+                                ProcessState::Error(err.to_string()),
+                            )
+                            .await;
+                            return;
+                        }
                         // The manager restarts in place on an unexpected exit; if
                         // it came back Running keep supervising. A crash give-up
                         // (Error) falls through to the next candidate; anything

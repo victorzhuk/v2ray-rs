@@ -3415,3 +3415,88 @@ async fn publish_running_rejects_an_exited_child() {
     assert!(mgr.child.is_none());
     assert_eq!(mgr.state(), ProcessState::Starting);
 }
+
+#[tokio::test]
+async fn wait_error_retains_child_and_pid_record() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    mgr.start().await.unwrap();
+    let pid = mgr.child.as_ref().unwrap().id().expect("child pid");
+    kill(Pid::from_raw(pid as i32), Signal::SIGKILL).unwrap();
+    // Reap the child outside tokio so its wait reports an unconfirmed exit.
+    nix::sys::wait::waitpid(Pid::from_raw(pid as i32), None).unwrap();
+
+    let result = mgr.wait_and_handle_exit().await;
+    assert!(matches!(result, Err(ProcessError::Wait(_))), "{result:?}");
+    assert!(
+        mgr.child.is_some(),
+        "an unconfirmed exit must keep the child handle"
+    );
+    assert!(
+        dir.path().join("backend.pid").exists(),
+        "an unconfirmed exit must keep the pid record"
+    );
+    assert!(matches!(mgr.state(), ProcessState::Error(_)));
+}
+
+#[tokio::test]
+async fn failed_respawn_retaining_child_ends_recovery() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    mgr.start().await.unwrap();
+    mgr.restart_delay = Duration::from_millis(20);
+    mgr.antidpi_exit_unverified = true;
+    let status = std::process::Command::new("true").status().unwrap();
+
+    mgr.handle_unexpected_exit(status).await;
+
+    match mgr.state() {
+        ProcessState::Error(msg) => {
+            assert!(msg.contains("restart failed"), "{msg}");
+            assert!(!msg.contains("consecutive failed restarts"), "{msg}");
+            assert!(!msg.contains("crashes within"), "{msg}");
+        }
+        other => panic!("expected Error state, got {other:?}"),
+    }
+    assert_eq!(mgr.crash_times.len(), 2);
+    assert!(
+        mgr.child.is_some(),
+        "the retained child must stay owned for a confirmed stop"
+    );
+    assert!(dir.path().join("backend.pid").exists());
+}
+
+#[tokio::test]
+async fn start_final_readiness_failure_reaches_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let marker = dir.path().join("spawned");
+    let helper_body = format!(
+        "[ \"$1\" = xray-up ] && {{ while [ ! -e {marker} ]; do sleep 0.01; done; sleep 0.3; }}\nexit 0\n",
+        marker = marker.display()
+    );
+    let (helper, calls) = stub_helper(dir.path(), &helper_body);
+    let mut mgr = manager_for(
+        &dir,
+        &format!("echo spawned > {}\nexit 0\n", marker.display()),
+    )
+    .with_tun(Some(xray_on_lo(helper.clone())))
+    .with_host_probe(HostProbe {
+        getcap: stub_getcap(dir.path()),
+        helper,
+        helper_access: Some(crate::tun::HelperAccess::Ready),
+    });
+
+    let result = mgr.start().await;
+    assert!(
+        matches!(result, Err(ProcessError::ExitedBeforeReady(_))),
+        "expected ExitedBeforeReady, got {result:?}"
+    );
+    assert!(
+        matches!(mgr.state(), ProcessState::Error(_)),
+        "a final readiness failure must land in Error, got {:?}",
+        mgr.state()
+    );
+    assert!(mgr.child.is_none());
+    assert!(!dir.path().join("backend.pid").exists());
+    assert!(read_lines(&calls).iter().any(|line| line == "xray-up"));
+}
