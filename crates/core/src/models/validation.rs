@@ -4,7 +4,7 @@ use ipnet::IpNet;
 use thiserror::Error;
 use uuid::Uuid;
 
-#[derive(Debug, Error, PartialEq)]
+#[derive(Error, PartialEq)]
 pub enum ValidationError {
     #[error("invalid country code: {0}")]
     InvalidCountryCode(String),
@@ -44,7 +44,7 @@ pub enum ValidationError {
     DuplicateProxyPort(u16),
     #[error("tcp_keepalive_secs must be between 0 and {max}, got {0}", max = super::AppSettings::MAX_TCP_KEEPALIVE_SECS)]
     InvalidTcpKeepalive(u32),
-    #[error("invalid test URL: {0} (must be an http:// or https:// URL)")]
+    #[error("invalid test URL (must be an http:// or https:// URL)")]
     InvalidTestUrl(String),
     #[error("invalid tun interface name: {0}")]
     InvalidTunInterface(String),
@@ -64,6 +64,63 @@ pub enum ValidationError {
     InvalidProcessName(String),
     #[error("invalid anti-DPI configuration: {0}")]
     InvalidAntiDpiConfig(String),
+}
+
+impl std::fmt::Debug for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCountryCode(v) => f.debug_tuple("InvalidCountryCode").field(v).finish(),
+            Self::InvalidIpCidr(v) => f.debug_tuple("InvalidIpCidr").field(v).finish(),
+            Self::InvalidDomainPattern(v) => {
+                f.debug_tuple("InvalidDomainPattern").field(v).finish()
+            }
+            Self::InvalidDomainSuffix(v) => f.debug_tuple("InvalidDomainSuffix").field(v).finish(),
+            Self::InvalidDomainKeyword(v) => {
+                f.debug_tuple("InvalidDomainKeyword").field(v).finish()
+            }
+            Self::WildcardDomainKeyword(v) => {
+                f.debug_tuple("WildcardDomainKeyword").field(v).finish()
+            }
+            Self::WildcardDomainFull(v) => f.debug_tuple("WildcardDomainFull").field(v).finish(),
+            Self::InvalidGeoSiteCategory(v) => {
+                f.debug_tuple("InvalidGeoSiteCategory").field(v).finish()
+            }
+            Self::InvalidProtocolName(v) => f.debug_tuple("InvalidProtocolName").field(v).finish(),
+            Self::InvalidPortSpec(v) => f.debug_tuple("InvalidPortSpec").field(v).finish(),
+            Self::InvalidNetworkSpec(v) => f.debug_tuple("InvalidNetworkSpec").field(v).finish(),
+            Self::IndexOutOfBounds(v) => f.debug_tuple("IndexOutOfBounds").field(v).finish(),
+            Self::DuplicateRuleId(v) => f.debug_tuple("DuplicateRuleId").field(v).finish(),
+            Self::InvalidListenAddress(v) => {
+                f.debug_tuple("InvalidListenAddress").field(v).finish()
+            }
+            Self::InvalidProxyPort(v) => f.debug_tuple("InvalidProxyPort").field(v).finish(),
+            Self::DuplicateProxyPort(v) => f.debug_tuple("DuplicateProxyPort").field(v).finish(),
+            Self::InvalidTcpKeepalive(v) => f.debug_tuple("InvalidTcpKeepalive").field(v).finish(),
+            Self::InvalidTestUrl(_) => f.write_str("InvalidTestUrl(<redacted>)"),
+            Self::InvalidTunInterface(v) => f.debug_tuple("InvalidTunInterface").field(v).finish(),
+            Self::InvalidTunMtu(v) => f.debug_tuple("InvalidTunMtu").field(v).finish(),
+            Self::TooManyExcludedRoutes(v) => {
+                f.debug_tuple("TooManyExcludedRoutes").field(v).finish()
+            }
+            Self::ExcludeRouteCoversAll(v) => {
+                f.debug_tuple("ExcludeRouteCoversAll").field(v).finish()
+            }
+            Self::InvalidTunAddressFamily {
+                field,
+                expected,
+                value,
+            } => f
+                .debug_struct("InvalidTunAddressFamily")
+                .field("field", field)
+                .field("expected", expected)
+                .field("value", value)
+                .finish(),
+            Self::InvalidProcessName(v) => f.debug_tuple("InvalidProcessName").field(v).finish(),
+            Self::InvalidAntiDpiConfig(v) => {
+                f.debug_tuple("InvalidAntiDpiConfig").field(v).finish()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +805,19 @@ mod tests {
                 "expected invalid test URL: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_test_url_hides_secret_bearing_url() {
+        let url = "https://alice:hunter2@probe.example/generate_204";
+        let err = validate_test_url(url).unwrap_err();
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("alice"), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("probe.example"), "{text}");
+        }
+        assert!(err.to_string().contains("test URL"));
+        assert!(format!("{err:?}").contains("InvalidTestUrl"));
     }
 
     #[test]

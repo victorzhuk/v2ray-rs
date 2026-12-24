@@ -465,6 +465,9 @@ impl DnsConfig {
             if server.tag.is_empty() {
                 return Err(DnsValidationError::EmptyServerTag);
             }
+            if server.tag.chars().any(char::is_control) {
+                return Err(DnsValidationError::ControlServerTag);
+            }
             if RESERVED_SERVER_TAGS.contains(&server.tag.as_str()) {
                 return Err(DnsValidationError::ReservedServerTag(server.tag.clone()));
             }
@@ -484,6 +487,9 @@ impl DnsConfig {
         self.validate_client_subnet_and_hosts()?;
 
         for rule in &self.rules {
+            if rule.server_tag.chars().any(char::is_control) {
+                return Err(DnsValidationError::ControlServerTag);
+            }
             if !tags.contains(&rule.server_tag) {
                 return Err(DnsValidationError::InvalidRuleServerTag(
                     rule.server_tag.clone(),
@@ -559,30 +565,54 @@ impl DnsConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DnsValidationError {
     #[error("dns enabled but no servers configured")]
     NoServers,
-    #[error("duplicate server tag: {0}")]
+    #[error("duplicate server tag")]
     DuplicateServerTag(String),
     #[error("empty DNS server tag")]
     EmptyServerTag,
-    #[error("DNS server tag is reserved for generated entries: {0}")]
+    #[error("DNS server tag contains control characters")]
+    ControlServerTag,
+    #[error("DNS server tag is reserved for generated entries")]
     ReservedServerTag(String),
     #[error("invalid DNS server address")]
     InvalidServerAddress(String),
-    #[error("invalid DNS server port 0 for server: {0}")]
+    #[error("invalid DNS server port 0")]
     InvalidServerPort(String),
-    #[error("invalid DNS rule matcher: {0}")]
+    #[error("invalid DNS rule matcher")]
     InvalidRuleMatch(String),
-    #[error("invalid DNS host override: {0}")]
+    #[error("invalid DNS host override")]
     InvalidHostOverride(String),
-    #[error("invalid client_subnet IP: {0}")]
+    #[error("invalid client_subnet IP")]
     InvalidClientSubnet(String),
-    #[error("DNS rule references non-existent server tag: {0}")]
+    #[error("DNS rule references non-existent server tag")]
     InvalidRuleServerTag(String),
-    #[error("invalid FakeIP CIDR for {field}: {value}")]
+    #[error("invalid FakeIP CIDR for {field}")]
     InvalidFakeIpCidr { field: String, value: String },
+}
+
+impl std::fmt::Debug for DnsValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoServers => f.write_str("NoServers"),
+            Self::DuplicateServerTag(_) => f.write_str("DuplicateServerTag(<redacted>)"),
+            Self::EmptyServerTag => f.write_str("EmptyServerTag"),
+            Self::ControlServerTag => f.write_str("ControlServerTag"),
+            Self::ReservedServerTag(_) => f.write_str("ReservedServerTag(<redacted>)"),
+            Self::InvalidServerAddress(_) => f.write_str("InvalidServerAddress(<redacted>)"),
+            Self::InvalidServerPort(_) => f.write_str("InvalidServerPort(<redacted>)"),
+            Self::InvalidRuleMatch(_) => f.write_str("InvalidRuleMatch(<redacted>)"),
+            Self::InvalidHostOverride(_) => f.write_str("InvalidHostOverride(<redacted>)"),
+            Self::InvalidClientSubnet(_) => f.write_str("InvalidClientSubnet(<redacted>)"),
+            Self::InvalidRuleServerTag(_) => f.write_str("InvalidRuleServerTag(<redacted>)"),
+            Self::InvalidFakeIpCidr { field, .. } => f
+                .debug_struct("InvalidFakeIpCidr")
+                .field("field", field)
+                .finish(),
+        }
+    }
 }
 
 fn format_host(address: &str) -> String {
@@ -1208,6 +1238,212 @@ server_tag = "google"
             cfg.validate().unwrap_err(),
             DnsValidationError::InvalidServerPort("remote".to_string())
         );
+    }
+
+    #[test]
+    fn validate_rejects_control_characters_in_dns_tags() {
+        for tag in ["remote\ntag", "remote\0tag", "tag\x1b"] {
+            let cfg = DnsConfig {
+                enabled: true,
+                servers: vec![DnsServerConfig {
+                    tag: tag.to_string(),
+                    protocol: DnsProtocol::Udp,
+                    address: "1.1.1.1".to_string(),
+                    port: None,
+                    detour: None,
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                cfg.validate().unwrap_err(),
+                DnsValidationError::ControlServerTag
+            );
+        }
+
+        let cfg = DnsConfig {
+            enabled: true,
+            servers: vec![DnsServerConfig {
+                tag: "remote".to_string(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".to_string(),
+                port: None,
+                detour: None,
+            }],
+            rules: vec![DnsRule {
+                match_condition: DnsRuleMatch::GeoSite {
+                    category: "cn".to_string(),
+                },
+                server_tag: "remote\nrule".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            DnsValidationError::ControlServerTag
+        );
+    }
+
+    #[test]
+    fn dns_validation_errors_hide_raw_input_and_preserve_field() {
+        let address = "https://alice:hunter2@doh.example/dns-query?token=topsecret";
+        let cfg = DnsConfig {
+            enabled: true,
+            servers: vec![DnsServerConfig {
+                tag: "remote".to_string(),
+                protocol: DnsProtocol::Doh,
+                address: address.to_string(),
+                port: None,
+                detour: None,
+            }],
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, DnsValidationError::InvalidServerAddress(_)));
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("alice"), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("doh.example"), "{text}");
+            assert!(!text.contains("topsecret"), "{text}");
+        }
+        assert!(err.to_string().contains("address"));
+        assert!(format!("{err:?}").contains("InvalidServerAddress"));
+
+        let port_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![DnsServerConfig {
+                tag: "secret-port-tag".to_string(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".to_string(),
+                port: Some(0),
+                detour: None,
+            }],
+            ..Default::default()
+        };
+        let port_err = port_cfg.validate().unwrap_err();
+        assert_eq!(
+            port_err,
+            DnsValidationError::InvalidServerPort("secret-port-tag".to_string())
+        );
+        assert!(!port_err.to_string().contains("secret-port-tag"));
+        assert!(!format!("{port_err:?}").contains("secret-port-tag"));
+        assert!(port_err.to_string().contains("port"));
+
+        let duplicate_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![
+                DnsServerConfig {
+                    tag: "secret-duplicate-tag".to_string(),
+                    protocol: DnsProtocol::Udp,
+                    address: "1.1.1.1".to_string(),
+                    port: None,
+                    detour: None,
+                },
+                DnsServerConfig {
+                    tag: "secret-duplicate-tag".to_string(),
+                    protocol: DnsProtocol::Udp,
+                    address: "8.8.8.8".to_string(),
+                    port: None,
+                    detour: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let duplicate_err = duplicate_cfg.validate().unwrap_err();
+        assert!(!duplicate_err.to_string().contains("secret-duplicate-tag"));
+        assert!(!format!("{duplicate_err:?}").contains("secret-duplicate-tag"));
+        assert!(duplicate_err.to_string().contains("tag"));
+
+        let reserved_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![DnsServerConfig {
+                tag: "hosts".to_string(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".to_string(),
+                port: None,
+                detour: None,
+            }],
+            ..Default::default()
+        };
+        let reserved_err = reserved_cfg.validate().unwrap_err();
+        assert_eq!(
+            reserved_err,
+            DnsValidationError::ReservedServerTag("hosts".to_string())
+        );
+        assert!(!reserved_err.to_string().contains("hosts"));
+        assert!(!format!("{reserved_err:?}").contains("hosts"));
+        assert!(reserved_err.to_string().contains("reserved"));
+
+        let rule_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![server("1.1.1.1", None)],
+            rules: vec![DnsRule {
+                match_condition: DnsRuleMatch::GeoSite {
+                    category: "cn".to_string(),
+                },
+                server_tag: "secret-rule-tag".to_string(),
+            }],
+            ..Default::default()
+        };
+        let rule_err = rule_cfg.validate().unwrap_err();
+        assert!(!rule_err.to_string().contains("secret-rule-tag"));
+        assert!(!format!("{rule_err:?}").contains("secret-rule-tag"));
+        assert!(rule_err.to_string().contains("tag"));
+
+        let rule_value_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![server("1.1.1.1", None)],
+            rules: vec![DnsRule {
+                match_condition: DnsRuleMatch::DomainFull {
+                    domain: "*.secret-rule-value.example".to_string(),
+                },
+                server_tag: "domestic".to_string(),
+            }],
+            ..Default::default()
+        };
+        let rule_value_err = rule_value_cfg.validate().unwrap_err();
+        assert!(!rule_value_err.to_string().contains("secret-rule-value"));
+        assert!(!format!("{rule_value_err:?}").contains("secret-rule-value"));
+        assert!(rule_value_err.to_string().contains("matcher"));
+
+        let host_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![server("1.1.1.1", None)],
+            hosts: vec![HostOverride {
+                domain: "secret-host.example".to_string(),
+                ip: "secret-host-ip".to_string(),
+            }],
+            ..Default::default()
+        };
+        let host_err = host_cfg.validate().unwrap_err();
+        assert!(!host_err.to_string().contains("secret-host"));
+        assert!(!format!("{host_err:?}").contains("secret-host"));
+        assert!(host_err.to_string().contains("host override"));
+
+        let subnet_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![server("1.1.1.1", None)],
+            client_subnet: Some("secret-subnet".to_string()),
+            ..Default::default()
+        };
+        let subnet_err = subnet_cfg.validate().unwrap_err();
+        assert!(!subnet_err.to_string().contains("secret-subnet"));
+        assert!(!format!("{subnet_err:?}").contains("secret-subnet"));
+        assert!(subnet_err.to_string().contains("client_subnet"));
+
+        let fakeip_cfg = DnsConfig {
+            enabled: true,
+            servers: vec![server("1.1.1.1", None)],
+            fakeip: FakeIpConfig {
+                enabled: true,
+                inet4_range: "secret-inet4".to_string(),
+                inet6_range: "fc00::/18".to_string(),
+            },
+            ..Default::default()
+        };
+        let fakeip_err = fakeip_cfg.validate().unwrap_err();
+        assert!(!fakeip_err.to_string().contains("secret-inet4"));
+        assert!(!format!("{fakeip_err:?}").contains("secret-inet4"));
+        assert!(fakeip_err.to_string().contains("inet4_range"));
     }
 
     #[test]
