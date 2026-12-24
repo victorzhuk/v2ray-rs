@@ -570,7 +570,7 @@ fn reset_settings_job()
 -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<AppSettings>> + Send + 'static
 {
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
-        remove_if_exists(paths.settings_path()).map_err(PersistenceError::from)?;
+        move_aside(paths.settings_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(AppSettings::default());
         publish(snapshot, |state| {
             state.settings = Some(Cached::Loaded(committed.clone()))
@@ -606,12 +606,13 @@ fn reset_manual_nodes_job()
     }
 }
 
-/// Routing reset rewrites an empty rule set instead of unlinking the file; the
-/// existing contract keeps the file present after the reset.
+/// Routing reset preserves an unreadable file aside before it rewrites an empty
+/// rule set; the existing contract keeps the file present after the reset.
 fn reset_routing_rules_job()
 -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<RoutingRuleSet>> + Send + 'static
 {
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
+        move_aside(paths.routing_rules_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(RoutingRuleSet::new());
         persistence::save_routing_rules(paths, &committed)?;
         publish(snapshot, |state| {
@@ -988,6 +989,42 @@ fn remove_if_exists(path: std::path::PathBuf) -> Result<(), std::io::Error> {
     }
 }
 
+/// Renames a damaged file to `<name>.corrupt` before a reset replaces it.
+/// An existing backup is never overwritten: later resets use the next free
+/// numeric suffix.
+fn move_aside(path: std::path::PathBuf) -> Result<(), std::io::Error> {
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(std::io::Error::other(format!(
+                "cannot move directory {} aside",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("backup path has no file name"))?;
+    let mut suffix = 0u32;
+    loop {
+        let mut backup_name = file_name.to_os_string();
+        backup_name.push(".corrupt");
+        if suffix > 0 {
+            backup_name.push(format!(".{suffix}"));
+        }
+        let backup = path.with_file_name(backup_name);
+        match std::fs::symlink_metadata(&backup) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return std::fs::rename(&path, &backup);
+            }
+            Ok(_) => suffix += 1,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,6 +1372,54 @@ mod tests {
             .load_routing_rules()
             .unwrap();
         assert!(reloaded.rules().is_empty());
+    }
+
+    #[test]
+    fn reset_keeps_the_unreadable_file_aside() {
+        let (_tmp, store) = store();
+        let paths = store.paths();
+        let settings_path = paths.settings_path();
+        let routing_path = paths.routing_rules_path();
+        std::fs::write(&settings_path, b"{broken").unwrap();
+        std::fs::write(&routing_path, b"{corrupt json").unwrap();
+
+        commit(store.enqueue_reset_settings());
+        commit(store.enqueue_reset_routing_rules());
+
+        assert!(!settings_path.exists());
+        assert!(
+            persistence::load_routing_rules(paths)
+                .unwrap()
+                .rules()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(paths.config_dir().join("settings.toml.corrupt")).unwrap(),
+            b"{broken"
+        );
+        assert_eq!(
+            std::fs::read(paths.data_dir().join("routing_rules.json.corrupt")).unwrap(),
+            b"{corrupt json"
+        );
+
+        std::fs::write(&settings_path, b"{second broken").unwrap();
+        commit(store.enqueue_reset_settings());
+        assert_eq!(
+            std::fs::read(paths.config_dir().join("settings.toml.corrupt")).unwrap(),
+            b"{broken"
+        );
+        let backups: Vec<Vec<u8>> = std::fs::read_dir(paths.config_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("settings.toml.corrupt"))
+            })
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        assert!(backups.contains(&b"{second broken".to_vec()));
     }
 
     #[test]

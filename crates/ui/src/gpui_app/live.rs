@@ -800,6 +800,9 @@ pub fn run_production_gpui() -> Result<(), String> {
     }
     if let Ok(rules) = &warm.routing_rules {
         state.routing_rules = (**rules).clone();
+    } else if let Err(err) = &warm.routing_rules {
+        log::warn!("load routing rules during startup: {err}");
+        state.routing_repair_error = Some(err.to_string());
     }
     state.custom_presets =
         v2ray_rs_core::persistence::load_custom_presets(&ctx.paths).unwrap_or_default();
@@ -817,6 +820,8 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     if let Some(err) = repair_error {
         state.repair_error = Some(err);
+    }
+    if state.repair_error.is_some() || state.routing_repair_error.is_some() {
         state.surface = PrimarySurface::SettingsRepair;
     } else if !startup_settings.onboarding_complete {
         state.surface = PrimarySurface::Onboarding;
@@ -1115,8 +1120,37 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
                 let receipt = live.store.enqueue_reset_settings();
-                if let Ok(Ok(_)) = live.rt.block_on(receipt) {
-                    shell.confirm_settings_repair();
+                match live.rt.block_on(receipt) {
+                    Ok(Ok(_)) => shell.confirm_settings_repair(),
+                    Ok(Err(err)) => {
+                        shell.status_notice =
+                            Some(format!("{}: {err}", tr("Failed to reset settings")));
+                    }
+                    Err(_) => {
+                        shell.status_notice = Some(format!(
+                            "{}: workspace writer stopped",
+                            tr("Failed to reset settings")
+                        ));
+                    }
+                }
+            })
+        },
+        on_reset_routing_rules: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                let receipt = live.store.enqueue_reset_routing_rules();
+                match live.rt.block_on(receipt) {
+                    Ok(Ok(_)) => shell.confirm_routing_repair(),
+                    Ok(Err(err)) => {
+                        shell.status_notice =
+                            Some(format!("{}: {err}", tr("Failed to reset routing rules")));
+                    }
+                    Err(_) => {
+                        shell.status_notice = Some(format!(
+                            "{}: workspace writer stopped",
+                            tr("Failed to reset routing rules")
+                        ));
+                    }
                 }
             })
         },
@@ -1211,6 +1245,12 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 false,
             )));
             Box::new(move |shell| {
+                if shell.routing_repair_error.is_some() {
+                    shell.preferences_error = Some(tr(
+                        "Routing rules could not be loaded. Reset them before saving.",
+                    ));
+                    return;
+                }
                 let (revision, rules) = crate::gpui_app::preferences::take_routing_save_request()
                     .unwrap_or_else(|| (0, shell.routing_rules.clone()));
                 live.update_restart_banner(shell);

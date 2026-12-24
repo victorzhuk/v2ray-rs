@@ -183,6 +183,7 @@ pub struct ShellState {
     pub config_preview_redacted: String,
     pub config_preview_path: String,
     pub repair_error: Option<String>,
+    pub routing_repair_error: Option<String>,
     pub status_notice: Option<String>,
     pub discard_confirmed: bool,
     pub persisted_log_lines: Vec<String>,
@@ -257,6 +258,7 @@ impl ShellState {
             config_preview_redacted: "{}".to_string(),
             config_preview_path: "/run/v2ray-rs/generated/xray.json".to_string(),
             repair_error: None,
+            routing_repair_error: None,
             status_notice: None,
             discard_confirmed: false,
             persisted_log_lines: Vec::new(),
@@ -441,8 +443,19 @@ impl ShellState {
     pub fn confirm_settings_repair(&mut self) {
         self.desktop.settings = AppSettings::default();
         self.repair_error = None;
-        self.surface = PrimarySurface::Workspace;
+        if self.routing_repair_error.is_none() {
+            self.surface = PrimarySurface::Workspace;
+        }
         self.status_notice = Some(tr("Settings reset to defaults"));
+    }
+
+    pub fn confirm_routing_repair(&mut self) {
+        self.routing_rules = RoutingRuleSet::new();
+        self.routing_repair_error = None;
+        if self.repair_error.is_none() {
+            self.surface = PrimarySurface::Workspace;
+        }
+        self.status_notice = Some(tr("Routing rules reset to defaults"));
     }
 
     pub fn moves_blocked(&self) -> bool {
@@ -979,6 +992,7 @@ pub struct ShellCallbacks {
     pub on_discard_restart: StateCallback,
     pub on_retry_cleanup: StateCallback,
     pub on_reset_settings: StateCallback,
+    pub on_reset_routing_rules: StateCallback,
     pub on_save_settings: SaveSettingsCallback,
     pub on_save_subscriptions: StateCallback,
     pub on_save_manual_nodes: StateCallback,
@@ -1009,6 +1023,7 @@ impl Default for ShellCallbacks {
             on_discard_restart: Box::new(|state| state.request_discard_restart()),
             on_retry_cleanup: Box::new(|_| {}),
             on_reset_settings: Box::new(|state| state.confirm_settings_repair()),
+            on_reset_routing_rules: Box::new(|state| state.confirm_routing_repair()),
             on_save_settings: Box::new(|state, settings| {
                 state.desktop.settings = settings;
             }),
@@ -2005,11 +2020,13 @@ impl ShellView {
     }
 
     fn render_settings_repair(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let detail = self
-            .state
-            .repair_error
-            .clone()
-            .unwrap_or_else(|| tr("settings.toml could not be parsed"));
+        let settings_error = self.state.repair_error.clone().or_else(|| {
+            self.state
+                .routing_repair_error
+                .is_none()
+                .then(|| tr("settings.toml could not be parsed"))
+        });
+        let routing_error = self.state.routing_repair_error.clone();
         v_flex()
             .id("settings-repair-view")
             .size_full()
@@ -2017,23 +2034,45 @@ impl ShellView {
             .overflow_y_scrollbar()
             .p_6()
             .gap_4()
-            .child(
-                Label::new(tr("Settings file is damaged"))
-                    .text_lg()
-                    .font_semibold(),
-            )
-            .child(Label::new(detail))
-            .child(
-                Button::new("repair-reset-settings")
-                    .danger()
-                    .label(tr("Reset Settings to Defaults"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        (this.callbacks.on_reset_settings)(&mut this.state);
-                        this.inputs
-                            .sync_from_settings(&this.state.desktop.settings, window, cx);
-                        cx.notify();
-                    })),
-            )
+            .when_some(settings_error, |col, detail| {
+                col.child(
+                    Label::new(tr("Settings file is damaged"))
+                        .text_lg()
+                        .font_semibold(),
+                )
+                .child(Label::new(detail))
+                .child(
+                    Button::new("repair-reset-settings")
+                        .danger()
+                        .label(tr("Reset Settings to Defaults"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            (this.callbacks.on_reset_settings)(&mut this.state);
+                            this.inputs.sync_from_settings(
+                                &this.state.desktop.settings,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(routing_error, |col, detail| {
+                col.child(
+                    Label::new(tr("Routing rules file is damaged"))
+                        .text_lg()
+                        .font_semibold(),
+                )
+                .child(Label::new(detail))
+                .child(
+                    Button::new("repair-reset-routing-rules")
+                        .danger()
+                        .label(tr("Reset routing rules"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            (this.callbacks.on_reset_routing_rules)(&mut this.state);
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     fn render_sources_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
