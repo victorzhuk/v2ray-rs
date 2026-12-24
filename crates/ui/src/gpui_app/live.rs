@@ -52,7 +52,7 @@ use crate::desktop::{
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
-    CloseDecision, OpenDecision, ReopenFailureDecision, SignalOutcome,
+    CloseDecision, OpenDecision, ReopenFailureDecision, SignalOutcome, WindowPhase,
 };
 use crate::gpui_app::shell::{
     self, PrimarySurface, ProbeInputs, ShellCallbacks, ShellState, ShellView, clear_tcp_signal,
@@ -1077,6 +1077,9 @@ fn present_main_window(
         log::warn!("present requested before any main window opened");
         return;
     };
+    if main.view.update(cx, |shell, _| shell.state.lifecycle.phase) == WindowPhase::Quitting {
+        return;
+    }
     if main
         .handle
         .update(cx, |_, window, _| window.activate_window())
@@ -2427,8 +2430,12 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
                         false
                     }
-                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => true,
+                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => {
+                        shell.state.desktop.foreign_tun_owner = None;
+                        true
+                    }
                     Err(message) => {
+                        shell.state.desktop.park_recovery(&message);
                         shell.state.status_notice = Some(message);
                         false
                     }
@@ -2447,7 +2454,10 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         UiEvent::StartupRecoveryFinished(outcome) => {
             view.update(cx, |shell, cx| {
                 let recovered = match outcome {
-                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => true,
+                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => {
+                        shell.state.desktop.foreign_tun_owner = None;
+                        true
+                    }
                     Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
                         shell.state.desktop.foreign_tun_owner = Some(pid);
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
@@ -2508,6 +2518,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             view.update(cx, |shell, cx| {
                 let recovered = match result {
                     Ok(OperatorRecoveryOutcome::Recovered) => {
+                        shell.state.desktop.foreign_tun_owner = None;
                         shell.state.status_notice =
                             Some(tr("TUN operator recovery completed cleanly"));
                         true
@@ -2518,8 +2529,9 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         false
                     }
                     Err(err) => {
-                        shell.state.status_notice =
-                            Some(format!("{}: {err}", tr("Operator recovery failed")));
+                        let message = format!("{}: {err}", tr("Operator recovery failed"));
+                        shell.state.desktop.park_recovery(&message);
+                        shell.state.status_notice = Some(message);
                         false
                     }
                 };

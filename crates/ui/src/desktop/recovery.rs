@@ -88,7 +88,7 @@ impl Desktop {
         let plan = quit_plan_with_recovery(
             has_handle,
             &self.process_state,
-            marker_present,
+            marker_present && self.foreign_tun_owner.is_none(),
             self.tun_recovery_busy(),
         );
         match plan {
@@ -172,12 +172,13 @@ impl Desktop {
         }
         if recovered {
             self.clear_cleanup_failure();
+            self.foreign_tun_owner = None;
         } else {
             self.deferred_connect = None;
         }
 
         if self.pending_exit {
-            if recovered {
+            if recovered || self.foreign_tun_owner.is_some() {
                 self.after_session_terminal()
             } else {
                 self.quit_flush_abandoned = self.waiting_for_persistence();
@@ -411,6 +412,80 @@ mod tests {
         startup.startup_recovery_pending = true;
         assert!(!startup.begin_tun_release());
         assert!(!startup.begin_tun_operator_recovery());
+    }
+
+    #[test]
+    fn foreign_owner_quit_exits_without_releasing_or_presenting_recovery() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        desktop.startup_recovery_pending = true;
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+        assert_eq!(
+            desktop.finish_quit(false, true),
+            QuitEffect::Proceed(QuitPlan::AwaitStopped)
+        );
+
+        desktop.foreign_tun_owner = Some(42);
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Startup, false),
+            RecoveryContinuation::FinishQuit
+        ));
+        assert_eq!(
+            desktop.finish_quit(false, true),
+            QuitEffect::Proceed(QuitPlan::Exit)
+        );
+        assert!(desktop.exit_issued);
+        assert_eq!(desktop.foreign_tun_owner, Some(42));
+    }
+
+    #[test]
+    fn foreign_owner_still_presents_a_local_cleanup_failure_on_quit() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        desktop.request_quit(false);
+        desktop.foreign_tun_owner = Some(42);
+        desktop.park_recovery("helper exited 1");
+        desktop.begin_tun_release();
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Release, false),
+            RecoveryContinuation::PresentRecovery
+        ));
+        assert!(desktop.cleanup_pending);
+        assert_eq!(
+            desktop.finish_quit(false, true),
+            QuitEffect::PresentRecovery
+        );
+        assert!(!desktop.exit_issued);
+    }
+
+    #[test]
+    fn verified_clean_recovery_clears_stale_foreign_owner() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let request = DeferredConnect::Plan(ConnectOrigin::User);
+        desktop.foreign_tun_owner = Some(9);
+        assert!(!desktop.admit_connect(&request, false));
+
+        assert!(desktop.begin_tun_release());
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Release, true),
+            RecoveryContinuation::Await
+        ));
+        assert_eq!(desktop.foreign_tun_owner, None);
+        assert!(desktop.admit_connect(&request, false));
+    }
+
+    #[test]
+    fn local_recovery_failure_keeps_presenting_cleanup_on_quit() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        desktop.request_quit(false);
+        desktop.tun_release_in_flight = true;
+        desktop.park_recovery("helper exited 1");
+
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Release, false),
+            RecoveryContinuation::PresentRecovery
+        ));
+        assert!(desktop.cleanup_pending);
+        assert_eq!(desktop.finish_quit(true, true), QuitEffect::PresentRecovery);
+        assert!(!desktop.exit_issued);
     }
 
     #[test]

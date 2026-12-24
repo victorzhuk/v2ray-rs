@@ -174,6 +174,9 @@ impl WindowLifecycle {
 
     /// Handles "Open Main Window" from tray, D-Bus `Activate`, or tray host loss.
     pub fn request_present(&mut self, activation_token: Option<String>) -> OpenDecision {
+        if self.phase == WindowPhase::Quitting {
+            return OpenDecision::IgnoreQuitting;
+        }
         if let Some(token) = &activation_token {
             self.pending_activation = Some(token.clone());
         }
@@ -185,7 +188,7 @@ impl WindowLifecycle {
                 self.reopen_retry_used = false;
                 OpenDecision::SpawnOpenWindow(self.pending_activation.take())
             }
-            WindowPhase::Quitting => OpenDecision::IgnoreQuitting,
+            WindowPhase::Quitting => unreachable!("quitting was handled above"),
         }
     }
 
@@ -206,6 +209,9 @@ impl WindowLifecycle {
     /// Marks presentation complete when the existing window handle accepts
     /// activation without being recreated.
     pub fn on_window_activated(&mut self) {
+        if self.phase == WindowPhase::Quitting {
+            return;
+        }
         self.phase = WindowPhase::Visible;
         self.reopen_retry_used = false;
         self.pending_activation = None;
@@ -635,6 +641,39 @@ mod tests {
             OpenDecision::CoalesceInFlight
         );
         assert_eq!(lc.pending_activation.as_deref(), Some("renewed"));
+    }
+
+    #[test]
+    fn activation_during_quitting_is_ignored_without_retaining_a_token() {
+        let desktop = Desktop::new(AppSettings::default());
+        let mut lc = WindowLifecycle::new(false, false, false);
+        assert_eq!(
+            lc.on_close_requested(&desktop, false),
+            CloseDecision::StartQuit
+        );
+        assert_eq!(lc.phase, WindowPhase::Quitting);
+
+        assert_eq!(
+            lc.request_present(Some("late-token".into())),
+            OpenDecision::IgnoreQuitting
+        );
+        assert_eq!(lc.phase, WindowPhase::Quitting);
+        assert!(lc.pending_activation.is_none());
+        assert_eq!(
+            lc.on_close_requested(&desktop, false),
+            CloseDecision::StartQuit
+        );
+
+        lc.on_window_activated();
+        assert_eq!(lc.phase, WindowPhase::Quitting);
+
+        assert_eq!(
+            lc.present_for_recovery(),
+            OpenDecision::SpawnOpenWindow(None)
+        );
+        assert_eq!(lc.phase, WindowPhase::Opening);
+        lc.on_window_opened();
+        assert_eq!(lc.phase, WindowPhase::Visible);
     }
 
     #[test]
