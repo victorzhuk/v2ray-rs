@@ -36,7 +36,7 @@ use crate::desktop::{ConnectOrigin, Desktop};
 use crate::gpui_app::lifecycle::{BoundedLogView, WindowLifecycle};
 use crate::gpui_app::preferences::{DnsRuleMatchKind, RuleMatchKind, render_preferences_modal};
 use crate::gpui_app::theme;
-use crate::gpui_app::workflows::{DnsDetourChoice, SourcesWorkflow, strip_v2raytun_import_prefix};
+use crate::gpui_app::workflows::{DnsDetourChoice, SourcesWorkflow};
 use crate::i18n::tr;
 
 gpui_kit::actions!(
@@ -2255,7 +2255,7 @@ impl ShellView {
                             .label(tr("Add"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let name = this.inputs.sub_name.read(cx).value().trim().to_string();
-                                let raw_url = strip_v2raytun_import_prefix(
+                                let raw_url = crate::desktop::decode_import_link(
                                     this.inputs.sub_url.read(cx).value().trim(),
                                 );
                                 if raw_url.is_empty() {
@@ -2380,7 +2380,7 @@ impl ShellView {
                                     .value()
                                     .trim()
                                     .to_string();
-                                let raw_url = strip_v2raytun_import_prefix(
+                                let raw_url = crate::desktop::decode_import_link(
                                     this.inputs.edit_sub_url.read(cx).value().trim(),
                                 );
                                 if name.is_empty() || raw_url.is_empty() {

@@ -164,18 +164,6 @@ pub fn parse_bypass_argv(input: &str) -> Result<Vec<String>, ArgvParseError> {
     Ok(args)
 }
 
-/// Strips the `v2raytun://import/` deep-link prefix shared by onboarding and
-/// subscription import dialogs.
-pub fn strip_v2raytun_import_prefix(input: &str) -> String {
-    let trimmed = input.trim();
-    for prefix in ["v2raytun://import/", "V2RAYTUN://IMPORT/"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return rest.trim().to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsDetourChoice {
     Default,
@@ -825,7 +813,7 @@ impl OnboardingWorkflow {
     }
 
     pub fn normalized_import_url(&self) -> Option<String> {
-        let stripped = strip_v2raytun_import_prefix(&self.import_url_input);
+        let stripped = crate::desktop::decode_import_link(&self.import_url_input);
         (!stripped.is_empty()).then_some(stripped)
     }
 

@@ -8,6 +8,7 @@ use v2ray_rs_core::resolve::ConnectionCandidate;
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_process::{ProcessState, StopReason, session::Health};
 
+mod import_link;
 mod intents;
 mod persistence;
 mod probes;
@@ -17,6 +18,7 @@ pub(crate) mod runner;
 mod session;
 pub(crate) mod tun_recovery;
 
+pub(crate) use import_link::decode_import_link;
 pub(crate) use intents::*;
 pub(crate) use persistence::{FlushDecision, RoutingDraft, RoutingEdit};
 pub(crate) use probes::*;
