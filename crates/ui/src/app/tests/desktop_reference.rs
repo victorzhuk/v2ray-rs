@@ -32,8 +32,9 @@ async fn direct_target_retries_then_waits_for_cleanup_before_quit() {
         QuitPlan::Stop
     );
     assert!(cleanup_blocks_new_session(true));
-    assert!(cleanup_retry_available(true, true, false));
-    assert!(!cleanup_retry_available(true, true, true));
+    assert!(cleanup_retry_available(true, true, false, false));
+    assert!(!cleanup_retry_available(true, true, true, false));
+    assert!(!cleanup_retry_available(true, true, false, true));
     assert!(!auto_reconnect_allowed(true, 0));
     assert_eq!(quit_plan(false, &stopped, false), QuitPlan::Exit);
 }

@@ -78,6 +78,8 @@ pub(crate) struct Desktop {
     pub(crate) exit_issued: bool,
     pub(crate) quit_stop_in_flight: bool,
     pub(crate) cleanup_retry_in_flight: bool,
+    pub(crate) startup_recovery_pending: bool,
+    pub(crate) foreign_tun_owner: Option<u32>,
 }
 
 impl Desktop {
@@ -141,6 +143,8 @@ impl Desktop {
             exit_issued: false,
             quit_stop_in_flight: false,
             cleanup_retry_in_flight: false,
+            startup_recovery_pending: false,
+            foreign_tun_owner: None,
         }
     }
 }

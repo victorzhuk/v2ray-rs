@@ -73,8 +73,9 @@ pub(crate) fn cleanup_retry_available(
     cleanup_pending: bool,
     has_handle: bool,
     recovery_required: bool,
+    foreign_owner: bool,
 ) -> bool {
-    cleanup_pending && has_handle && !recovery_required
+    cleanup_pending && has_handle && !recovery_required && !foreign_owner
 }
 
 /// While a failed cleanup owns the UI, its error text is the banner's

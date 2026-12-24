@@ -93,7 +93,12 @@ impl Desktop {
     pub(crate) fn request_cleanup_retry(&mut self, has_handle: bool) -> bool {
         if self.exit_issued
             || self.cleanup_retry_in_flight
-            || !cleanup_retry_available(self.cleanup_pending, has_handle, self.cleanup_recovery)
+            || !cleanup_retry_available(
+                self.cleanup_pending,
+                has_handle,
+                self.cleanup_recovery,
+                self.foreign_tun_owner.is_some(),
+            )
         {
             return false;
         }

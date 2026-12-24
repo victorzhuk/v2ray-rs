@@ -14,6 +14,20 @@ pub(crate) struct RecoveryFailure {
     pub(crate) journal_file: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryOutcome {
+    Clean,
+    Recovered,
+    ForeignControllerAlive { pid: u32 },
+}
+
+pub(crate) fn foreign_controller_notice(pid: u32) -> String {
+    let template = crate::i18n::tr(
+        "TUN session is held by a live instance (PID {pid}). Disconnect it there before connecting",
+    );
+    template.replace("{pid}", &pid.to_string())
+}
+
 pub(crate) fn recovery_hint(session: &TunSession) -> String {
     format!(
         "{} interface {}",
@@ -79,7 +93,7 @@ pub(crate) fn retire_stopped_tun_journal(paths: &AppPaths) -> Result<(), Persist
 pub(crate) async fn recover_tun_session(
     paths: &AppPaths,
     helper: &Path,
-) -> Result<(), Box<RecoveryFailure>> {
+) -> Result<RecoveryOutcome, Box<RecoveryFailure>> {
     let session = v2ray_rs_core::persistence::load_tun_session_result(paths).map_err(|error| {
         log::warn!("read TUN recovery journal: {error}");
         RecoveryFailure {
@@ -89,17 +103,19 @@ pub(crate) async fn recover_tun_session(
         }
     })?;
     let Some(session) = session else {
-        return Ok(());
+        return Ok(RecoveryOutcome::Clean);
     };
     let ownership = session.ownership.as_ref();
     if v2ray_rs_core::persistence::retirable_tun_session(&session) {
-        return v2ray_rs_core::persistence::clear_tun_session(paths).map_err(|_| {
-            Box::new(RecoveryFailure {
-                session: Some(session),
-                timed_out: false,
-                journal_file: None,
-            })
-        });
+        return v2ray_rs_core::persistence::clear_tun_session(paths)
+            .map(|()| RecoveryOutcome::Clean)
+            .map_err(|_| {
+                Box::new(RecoveryFailure {
+                    session: Some(session),
+                    timed_out: false,
+                    journal_file: None,
+                })
+            });
     }
     if ownership.is_none_or(|ownership| ownership.verify_epoch().is_err()) {
         let journal_file = unverifiable_journal_file(paths);
@@ -123,6 +139,17 @@ pub(crate) async fn recover_tun_session(
             journal_file: None,
         }));
     }
+    let ownership = session.ownership.as_ref().expect("verified ownership");
+    if ownership.controller.pid != std::process::id()
+        && v2ray_rs_process::pid::controller_alive(
+            ownership.controller.pid,
+            ownership.controller.start_time_ticks,
+        )
+    {
+        return Ok(RecoveryOutcome::ForeignControllerAlive {
+            pid: ownership.controller.pid,
+        });
+    }
     let args = [
         "recover".to_string(),
         recover_flag(session.backend).to_string(),
@@ -131,12 +158,7 @@ pub(crate) async fn recover_tun_session(
         "--journal".to_string(),
         paths.tun_session_path().to_string_lossy().into_owned(),
         "--session-id".to_string(),
-        session
-            .ownership
-            .as_ref()
-            .expect("verified ownership")
-            .session_id
-            .to_string(),
+        ownership.session_id.to_string(),
     ];
     let run = v2ray_rs_process::run_helper(helper, &args, v2ray_rs_process::HELPER_TIMEOUT).await;
     let outcome = match &run.result {
@@ -165,7 +187,7 @@ pub(crate) async fn recover_tun_session(
         })
     });
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(RecoveryOutcome::Recovered),
         Err(_) => Err(Box::new(RecoveryFailure {
             session: Some(session),
             timed_out: run.timed_out,

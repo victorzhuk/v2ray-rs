@@ -88,7 +88,11 @@ impl Desktop {
     }
 
     pub(crate) fn admit_connect(&mut self, request: &DeferredConnect, has_handle: bool) -> bool {
-        if self.pending_exit || self.exit_issued || cleanup_blocks_new_session(self.cleanup_pending)
+        if self.pending_exit
+            || self.exit_issued
+            || cleanup_blocks_new_session(self.cleanup_pending)
+            || self.startup_recovery_pending
+            || self.foreign_tun_owner.is_some()
         {
             return false;
         }
@@ -528,5 +532,22 @@ mod tests {
             assert!(!desktop.admit_connect(&DeferredConnect::Plan(ConnectOrigin::User), false));
             assert_eq!(desktop.auto_reconnect_attempts, 1);
         }
+    }
+
+    #[test]
+    fn connect_waits_for_startup_recovery_and_a_foreign_owner() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let request = DeferredConnect::Plan(ConnectOrigin::User);
+
+        desktop.startup_recovery_pending = true;
+        assert!(!desktop.admit_connect(&request, false));
+        assert!(desktop.deferred_connect.is_none());
+
+        desktop.startup_recovery_pending = false;
+        assert!(desktop.admit_connect(&request, false));
+
+        desktop.foreign_tun_owner = Some(7);
+        assert!(!desktop.admit_connect(&request, false));
+        assert!(desktop.deferred_connect.is_none());
     }
 }

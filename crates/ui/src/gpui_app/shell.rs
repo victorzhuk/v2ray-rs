@@ -1817,9 +1817,13 @@ impl ShellView {
                         tr("Cleanup failed; session rules may remain installed")
                     });
                 let needs_operator = self.state.desktop.cleanup_recovery;
+                let foreign_owner = self.state.desktop.foreign_tun_owner.is_some();
                 let confirming = self.state.confirming_operator_recovery;
-                let retry_allowed = !needs_operator && !self.state.desktop.cleanup_retry_in_flight;
+                let retry_allowed = !needs_operator
+                    && !foreign_owner
+                    && !self.state.desktop.cleanup_retry_in_flight;
                 let operator_busy = self.state.desktop.tun_operator_in_flight;
+                let hide_operator = needs_operator && foreign_owner;
                 col.child(
                     h_flex()
                         .id("cleanup-pending-banner")
@@ -1833,59 +1837,63 @@ impl ShellView {
                         .border_b_1()
                         .border_color(border)
                         .child(Label::new(message).text_sm())
-                        .child(if needs_operator && confirming {
-                            h_flex()
-                                .flex_none()
-                                .gap_2()
-                                .child(
-                                    Button::new("banner-confirm-operator-recover")
-                                        .danger()
-                                        .small()
-                                        .disabled(operator_busy)
-                                        .label(tr("Confirm Operator Recovery"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.confirming_operator_recovery = false;
-                                            (this.callbacks.on_operator_recover)(&mut this.state);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("banner-cancel-operator-recover")
-                                        .ghost()
-                                        .small()
-                                        .label(tr("Cancel"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.confirming_operator_recovery = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .into_any_element()
-                        } else if needs_operator {
-                            Button::new("banner-operator-recover")
-                                .danger()
-                                .small()
-                                .disabled(operator_busy)
-                                .label(if operator_busy {
-                                    tr("Recovering...")
-                                } else {
-                                    tr("Operator Recover...")
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.confirming_operator_recovery = true;
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        } else {
-                            Button::new("banner-retry-cleanup")
-                                .danger()
-                                .small()
-                                .label(tr("Retry cleanup"))
-                                .disabled(!retry_allowed)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    (this.callbacks.on_retry_cleanup)(&mut this.state);
-                                    cx.notify();
-                                }))
-                                .into_any_element()
+                        .when(!hide_operator, |row| {
+                            row.child(if needs_operator && confirming {
+                                h_flex()
+                                    .flex_none()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("banner-confirm-operator-recover")
+                                            .danger()
+                                            .small()
+                                            .disabled(operator_busy)
+                                            .label(tr("Confirm Operator Recovery"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.confirming_operator_recovery = false;
+                                                (this.callbacks.on_operator_recover)(
+                                                    &mut this.state,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("banner-cancel-operator-recover")
+                                            .ghost()
+                                            .small()
+                                            .label(tr("Cancel"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.confirming_operator_recovery = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else if needs_operator {
+                                Button::new("banner-operator-recover")
+                                    .danger()
+                                    .small()
+                                    .disabled(operator_busy)
+                                    .label(if operator_busy {
+                                        tr("Recovering...")
+                                    } else {
+                                        tr("Operator Recover...")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.confirming_operator_recovery = true;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                Button::new("banner-retry-cleanup")
+                                    .danger()
+                                    .small()
+                                    .label(tr("Retry cleanup"))
+                                    .disabled(!retry_allowed)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        (this.callbacks.on_retry_cleanup)(&mut this.state);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            })
                         }),
                 )
             })

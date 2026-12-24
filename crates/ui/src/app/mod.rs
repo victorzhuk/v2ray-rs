@@ -496,11 +496,23 @@ impl App {
         let s = sender.input_sender().clone();
         tokio::spawn(async move {
             let _lifecycle = lifecycle.lock().await;
-            let released = recover_tun_session(&paths, &v2ray_rs_process::helper_path()).await;
-            if let Err(failure) = &released {
-                s.emit(AppMsg::ShowRecoveryToast(failure.toast()));
-            }
-            s.emit(AppMsg::TunReleased(released.is_ok()));
+            let outcome = recover_tun_session(&paths, &v2ray_rs_process::helper_path()).await;
+            let released = match &outcome {
+                Ok(crate::desktop::tun_recovery::RecoveryOutcome::ForeignControllerAlive {
+                    pid,
+                }) => {
+                    s.emit(AppMsg::ShowToast(
+                        crate::desktop::tun_recovery::foreign_controller_notice(*pid),
+                    ));
+                    false
+                }
+                Ok(_) => true,
+                Err(failure) => {
+                    s.emit(AppMsg::ShowRecoveryToast(failure.toast()));
+                    false
+                }
+            };
+            s.emit(AppMsg::TunReleased(released));
         });
     }
 
@@ -1560,10 +1572,21 @@ impl SimpleComponent for App {
                     }
                 })
                 .await;
-                if let Err(failure) =
-                    recover_tun_session(&bg_paths, &v2ray_rs_process::helper_path()).await
-                {
-                    s.emit(AppMsg::ShowRecoveryToast(failure.toast()));
+                match recover_tun_session(&bg_paths, &v2ray_rs_process::helper_path()).await {
+                    Ok(crate::desktop::tun_recovery::RecoveryOutcome::ForeignControllerAlive {
+                        pid,
+                    }) => {
+                        s.emit(AppMsg::ShowToast(
+                            crate::desktop::tun_recovery::foreign_controller_notice(pid),
+                        ));
+                    }
+                    Ok(
+                        crate::desktop::tun_recovery::RecoveryOutcome::Clean
+                        | crate::desktop::tun_recovery::RecoveryOutcome::Recovered,
+                    ) => {}
+                    Err(failure) => {
+                        s.emit(AppMsg::ShowRecoveryToast(failure.toast()));
+                    }
                 }
             });
         }

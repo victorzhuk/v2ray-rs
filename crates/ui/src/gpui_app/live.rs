@@ -38,13 +38,13 @@ use v2ray_rs_tray::TraySnapshot;
 
 use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::desktop::tun_recovery::{
-    finish_operator_recovery, format_recovery_failure, recover_tun_session,
-    retire_stopped_tun_journal,
+    RecoveryOutcome, finish_operator_recovery, foreign_controller_notice, format_recovery_failure,
+    recover_tun_session, retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    AUTO_RECONNECT_DELAY, ConnectOrigin, ConnectPreflight, MAX_AUTO_RECONNECTS, PreflightFailure,
-    QuitEffect, QuitPlan, TUN_IPV6_DISABLED, auto_reconnect_allowed, auto_reconnect_fires,
-    check_connect_prerequisites,
+    AUTO_RECONNECT_DELAY, ConnectOrigin, ConnectPreflight, DeferredConnect, MAX_AUTO_RECONNECTS,
+    PreflightFailure, QuitEffect, QuitPlan, TUN_IPV6_DISABLED, auto_reconnect_allowed,
+    auto_reconnect_fires, check_connect_prerequisites,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -71,7 +71,7 @@ enum UiEvent {
     TrayWake,
     ActivateWindow,
     QuitSignal,
-    StartupRecoveryFailed(String),
+    StartupRecoveryFinished(Result<RecoveryOutcome, String>),
     OperatorRecoveryFinished(Result<(), String>),
     DiscardFinished {
         result: Result<AppSettings, String>,
@@ -262,6 +262,15 @@ impl LiveRuntime {
         pinned: Option<ConnectionNodeRef>,
         origin: ConnectOrigin,
     ) {
+        let request = match pinned {
+            Some(node) => DeferredConnect::Node(node, origin),
+            None => DeferredConnect::Plan(origin),
+        };
+        let has_handle = self.active_session.lock().unwrap().is_some();
+        if !shell.desktop.admit_connect(&request, has_handle) {
+            self.publish_tray(shell);
+            return;
+        }
         let settings = shell.desktop.settings.clone();
         let latency = self.store.load_latency_snapshot().unwrap_or_default();
         let planner = ConnectionPlanner::new(
@@ -688,10 +697,11 @@ pub fn run_production_gpui() -> Result<(), String> {
         let ui_tx_rec = ui_tx.clone();
         rt.spawn(async move {
             let helper = v2ray_rs_process::helper_path();
-            if let Err(failure) = recover_tun_session(&paths_rec, &helper).await {
-                let msg = format_recovery_failure(&failure);
-                let _ = ui_tx_rec.send(UiEvent::StartupRecoveryFailed(msg));
-            }
+            let outcome = match recover_tun_session(&paths_rec, &helper).await {
+                Ok(outcome) => Ok(outcome),
+                Err(failure) => Err(format_recovery_failure(&failure)),
+            };
+            let _ = ui_tx_rec.send(UiEvent::StartupRecoveryFinished(outcome));
         });
     }
 
@@ -785,6 +795,7 @@ pub fn run_production_gpui() -> Result<(), String> {
     }
 
     let mut state = ShellState::new(startup_settings.clone());
+    state.desktop.startup_recovery_pending = true;
     if let Ok(subs) = &warm.subscriptions {
         state.subscriptions = (**subs).clone();
     }
@@ -1752,6 +1763,10 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         on_operator_recover: {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
+                if let Some(pid) = shell.desktop.foreign_tun_owner {
+                    shell.status_notice = Some(foreign_controller_notice(pid));
+                    return;
+                }
                 shell.desktop.tun_operator_in_flight = true;
                 let paths = live.paths.clone();
                 let fallback_iface = shell.desktop.settings.tun.interface_name.clone();
@@ -2063,9 +2078,17 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 cx.quit();
             }
         }
-        UiEvent::StartupRecoveryFailed(message) => {
+        UiEvent::StartupRecoveryFinished(outcome) => {
             view.update(cx, |shell, cx| {
-                shell.state.desktop.park_recovery(&message);
+                shell.state.desktop.startup_recovery_pending = false;
+                match outcome {
+                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => {}
+                    Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
+                        shell.state.desktop.foreign_tun_owner = Some(pid);
+                        shell.state.status_notice = Some(foreign_controller_notice(pid));
+                    }
+                    Err(message) => shell.state.desktop.park_recovery(&message),
+                }
                 live.publish_tray(&shell.state);
                 cx.notify();
             });
