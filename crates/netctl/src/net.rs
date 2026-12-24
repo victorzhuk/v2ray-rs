@@ -967,7 +967,7 @@ mod tests {
             .block_on(async {
                 use rtnetlink::packet_route::rule::{RuleAttribute, RuleMessage};
                 use rtnetlink::{LinkUnspec, RouteMessageBuilder};
-                use v2ray_rs_tun_session::{Ownership, Phase, Session};
+                use v2ray_rs_tun_session::{Ownership, Phase, ProcessIdentity, Session};
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("journal.json");
                 let session = Session {
@@ -1027,7 +1027,7 @@ mod tests {
                         .owner
                         .as_mut()
                         .unwrap()
-                        .cleanup(&context.handle)
+                        .cleanup(&context.handle, &ProcessIdentity::current().unwrap())
                         .await
                         .is_err()
                 );
@@ -1101,7 +1101,7 @@ mod tests {
                         .owner
                         .as_mut()
                         .unwrap()
-                        .cleanup(&context.handle)
+                        .cleanup(&context.handle, &ProcessIdentity::current().unwrap())
                         .await
                         .is_err()
                 );
@@ -1111,14 +1111,14 @@ mod tests {
                     .owner
                     .as_mut()
                     .unwrap()
-                    .cleanup(&context.handle)
+                    .cleanup(&context.handle, &ProcessIdentity::current().unwrap())
                     .await
                     .unwrap();
                 context
                     .owner
                     .as_mut()
                     .unwrap()
-                    .cleanup(&context.handle)
+                    .cleanup(&context.handle, &ProcessIdentity::current().unwrap())
                     .await
                     .unwrap();
                 assert!(
