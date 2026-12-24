@@ -1946,10 +1946,11 @@ async fn abandon_superseded_tun_drops_the_teardown_and_helper_calls() {
     // rather than a broken fixture.
     let dir = tempfile::TempDir::new().unwrap();
     let (helper, calls) = stub_helper(dir.path(), "exit 0\n");
-    let mut mgr = manager_for(&dir, "exit 1\n");
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
     mgr.set_auto_restart(false);
     mgr.start().await.unwrap();
     mgr.tun = Some(xray_on_lo_with_journal(helper, dir.path(), "s1"));
+    mgr.child.as_mut().unwrap().kill().await.unwrap();
     mgr.wait_and_handle_exit().await.unwrap();
     assert!(matches!(mgr.state(), ProcessState::Error(_)));
     assert!(
@@ -1963,10 +1964,11 @@ async fn abandon_superseded_tun_drops_the_teardown_and_helper_calls() {
     // shutdown releases the process without any helper invocation.
     let armed = tempfile::TempDir::new().unwrap();
     let (helper, calls) = stub_helper(armed.path(), "exit 0\n");
-    let mut mgr = manager_for(&armed, "exit 1\n");
+    let mut mgr = manager_for(&armed, "exec sleep 30\n");
     mgr.set_auto_restart(false);
     mgr.start().await.unwrap();
     mgr.tun = Some(xray_on_lo_with_journal(helper, armed.path(), "s1"));
+    mgr.child.as_mut().unwrap().kill().await.unwrap();
     mgr.wait_and_handle_exit().await.unwrap();
     mgr.abandon_superseded_tun();
     assert!(!mgr.has_tun_runtime());
@@ -2116,13 +2118,15 @@ async fn failed_respawn_is_retried() {
 #[tokio::test]
 async fn respawn_budget_exhaustion_errors() {
     let dir = tempfile::TempDir::new().unwrap();
-    let mut mgr = manager_for(&dir, "exit 1\n");
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
     mgr.restart_delay = Duration::from_millis(50);
     mgr.start().await.unwrap();
     let (helper, calls) = stub_helper(dir.path(), "");
     mgr.tun = Some(xray_on_lo(helper));
 
-    while mgr.state() == ProcessState::Running {
+    for _ in 0..3 {
+        assert_eq!(mgr.state(), ProcessState::Running);
+        mgr.child.as_mut().unwrap().kill().await.unwrap();
         mgr.wait_and_handle_exit().await.unwrap();
     }
 
@@ -2157,11 +2161,12 @@ async fn stop_during_respawn_wait_reaches_stopped() {
 #[tokio::test]
 async fn crash_without_restart_keeps_routing_state() {
     let dir = tempfile::TempDir::new().unwrap();
-    let mut mgr = manager_for(&dir, "exit 1\n");
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
     mgr.set_auto_restart(false);
     mgr.start().await.unwrap();
     let (helper, calls) = stub_helper(dir.path(), "");
     mgr.tun = Some(xray_on_lo(helper));
+    mgr.child.as_mut().unwrap().kill().await.unwrap();
 
     mgr.wait_and_handle_exit().await.unwrap();
 
