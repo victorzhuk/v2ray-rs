@@ -407,7 +407,7 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm base-devel pkgconf protobuf gettext git \
-            libxcb libxkbcommon libxkbcommon-x11 fontconfig dbus libcap binutils \
+            libxcb libxkbcommon libxkbcommon-x11 fontconfig ttf-dejavu dbus libcap binutils \
             xorg-server-xvfb xorg-xauth xorg-xwininfo xdotool imagemagick mesa vulkan-swrast
           pacman -S --noconfirm glibc-locales
           locale -a | grep -qi '^ru_RU.utf8$' || { echo '::error::ru_RU.UTF-8 locale is unavailable'; locale -a; exit 1; }
