@@ -1376,6 +1376,41 @@ else
     pass "tar-adwaita-old-metadata-runtime-gtk"
 fi
 
+# Real pkgconf resolves --exists through Requires, so an old libadwaita .pc
+# whose gtk4 dependency is missing must still fail on its own Version.
+rt_gtk_pcdep="$work/rt-gtk-pkgdep"
+cp -R "$rt_gtk_ok" "$rt_gtk_pcdep"
+real_pkg_config=$(command -v pkg-config 2>/dev/null || true)
+if [ -n "$real_pkg_config" ]; then
+    ln -s "$real_pkg_config" "$rt_gtk_pcdep/pkg-config"
+    mkdir -p "$work/rt-gtk-pkgdep-pc"
+    cat >"$work/rt-gtk-pkgdep-pc/libadwaita-1.pc" <<'EOF'
+prefix=/usr
+Name: libadwaita-1
+Description: libadwaita
+Version: 1.6.0
+Requires: gtk4 >= 4.10
+Libs: -L${libdir} -ladwaita-1
+Cflags: -I${includedir}
+EOF
+    seed_prefix "$work/p-tar-pcdep"
+    : >"$marker"
+    if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-pcdep" \
+        V2RAY_RS_VERSION=0.22.1 \
+        V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+        V2RAY_RS_NO_MODIFY_PATH=1 PATH="$rt_gtk_pcdep" \
+        PKG_CONFIG_PATH="$work/rt-gtk-pkgdep-pc" \
+        PKG_CONFIG_LIBDIR="$work/no-pc-libdir" \
+        sh "$tar_installer" >"$work/tar-pcdep.log" 2>&1; then
+        fail "tar-gtk-pkgconf-old-metadata: installer succeeded with too-old libadwaita metadata"
+    else
+        grep -q "libadwaita>=1.7" "$work/tar-pcdep.log" ||
+            fail "tar-gtk-pkgconf-old-metadata: missing libadwaita>=1.7 not reported"
+        assert_untouched "$work/p-tar-pcdep" "tar-gtk-pkgconf-old-metadata"
+        pass "tar-gtk-pkgconf-old-metadata"
+    fi
+fi
+
 # --- release workflow publication gating -------------------------------------
 
 note "release workflow publication gating"

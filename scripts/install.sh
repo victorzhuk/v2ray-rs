@@ -229,16 +229,24 @@ check_runtime_deps() {
         return 0
     fi
 
-    local _missing="" _unverified=""
+    local _missing="" _unverified="" _ver
 
     if check_cmd pkg-config; then
-        if pkg-config --exists gtk4 2>/dev/null; then
+        _ver=$(pkg-config --modversion gtk4 2>/dev/null) || _ver=""
+        if [ -n "$_ver" ]; then
+            version_at_least "$_ver" "$GTK_MIN" ||
+                _missing="$_missing gtk4>=$GTK_MIN"
+        elif pkg-config --exists gtk4 2>/dev/null; then
             pkg-config --atleast-version="$GTK_MIN" gtk4 2>/dev/null ||
                 _missing="$_missing gtk4>=$GTK_MIN"
         else
             _unverified="$_unverified gtk4"
         fi
-        if pkg-config --exists libadwaita-1 2>/dev/null; then
+        _ver=$(pkg-config --modversion libadwaita-1 2>/dev/null) || _ver=""
+        if [ -n "$_ver" ]; then
+            version_at_least "$_ver" "$ADW_MIN" ||
+                _missing="$_missing libadwaita>=$ADW_MIN"
+        elif pkg-config --exists libadwaita-1 2>/dev/null; then
             pkg-config --atleast-version="$ADW_MIN" libadwaita-1 2>/dev/null ||
                 _missing="$_missing libadwaita>=$ADW_MIN"
         else
@@ -346,6 +354,37 @@ version_at_most() {
     [ "$_v2" -lt "$_l2" ] && return 0
     [ "$_v2" -gt "$_l2" ] && return 1
     [ "$_v3" -le "$_l3" ]
+}
+
+# True when $1 is a dotted numeric version at least $2. Missing trailing
+# fields count as zero, so "4.18" matches "4.18.0".
+version_at_least() {
+    local _ver="$1" _min="$2" _v _m
+
+    case "$_ver" in
+        "" | *[!0-9.]* | .* | *. | *..*) return 1 ;;
+    esac
+    case "$_min" in
+        "" | *[!0-9.]* | .* | *. | *..*) return 1 ;;
+    esac
+
+    while [ -n "$_ver" ] || [ -n "$_min" ]; do
+        case "$_ver" in
+            *.*) _v=${_ver%%.*}; _ver=${_ver#*.} ;;
+            *) _v=$_ver; _ver="" ;;
+        esac
+        case "$_min" in
+            *.*) _m=${_min%%.*}; _min=${_min#*.} ;;
+            *) _m=$_min; _min="" ;;
+        esac
+        [ -n "$_v" ] || _v=0
+        [ -n "$_m" ] || _m=0
+        _v=$(version_field "$_v")
+        _m=$(version_field "$_m")
+        [ "$_v" -gt "$_m" ] && return 0
+        [ "$_v" -lt "$_m" ] && return 1
+    done
+    return 0
 }
 
 # True when $1 is a stable MAJOR.MINOR.PATCH release at or before
