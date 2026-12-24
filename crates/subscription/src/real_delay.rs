@@ -299,12 +299,10 @@ async fn run_probe_batch(
         _ = &mut *cancelled => None,
         report = measure_with_runner(
             &mut runner,
-            session.backend,
+            session,
             api_port,
             api_secret.as_deref(),
             &config,
-            &session.cfg,
-            &session.services,
             len,
         ) => Some(report),
     };
@@ -319,14 +317,15 @@ async fn run_probe_batch(
 
 async fn measure_with_runner(
     runner: &mut ProbeRunner,
-    backend: BackendType,
+    session: &ProbeSession,
     api_port: u16,
     api_secret: Option<&str>,
     config: &Value,
-    cfg: &RealDelaySettings,
-    services: &[ServiceCheck],
     len: usize,
 ) -> RealDelayReport {
+    let backend = session.backend;
+    let cfg = &session.cfg;
+    let services = &session.services;
     if let Err(e) = runner.wait_ready(WAIT_READY_TIMEOUT).await {
         let diagnostic = match e {
             ProbeError::ApiNotReady(_) => {
