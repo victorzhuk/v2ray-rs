@@ -259,7 +259,6 @@ fn multi_axis_and_dns_outbound_rules_are_dropped_whole() {
     for expected in [
         "dns-out",
         "combines 2 match conditions",
-        "regexp:",
         "invalid ip matcher",
         "invalid domain pattern",
     ] {
@@ -448,6 +447,140 @@ fn wildcard_full_domain_is_skipped_and_wildcard_or_tld_dns_suffix_accepted() {
             .skipped
             .iter()
             .any(|w| w.contains("dns server 0") && w.contains("full:*.example.com")),
+        "{:?}",
+        profile.skipped
+    );
+}
+
+#[test]
+fn xray_directives_and_control_characters_are_not_keywords() {
+    use v2ray_rs_core::models::RuleMatch;
+
+    let bundle = serde_json::json!({
+        "remarks": "Matchers",
+        "outbounds": [
+            vless_outbound(
+                "proxy",
+                "match.example.net",
+                serde_json::json!({"network": "tcp"})
+            ),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "rules": [
+                {
+                    "type": "field",
+                    "outboundTag": "direct",
+                    "domain": [
+                        "ext:custom.dat:ads",
+                        "ext-domain:custom.dat:ads",
+                        "regexp:ads",
+                        "exa\u{1f}mple.com",
+                        "domain:ok.com"
+                    ]
+                }
+            ]
+        }
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    assert_eq!(profile.rules.len(), 1, "{:?}", profile.rules);
+    assert_eq!(
+        profile.rules[0].match_condition,
+        RuleMatch::Domain {
+            pattern: "ok.com".into()
+        }
+    );
+    assert_eq!(profile.skipped.len(), 4, "{:?}", profile.skipped);
+    for directive in [
+        "ext:custom.dat:ads",
+        "ext-domain:custom.dat:ads",
+        "regexp:ads",
+    ] {
+        assert!(
+            profile
+                .skipped
+                .iter()
+                .any(|w| w.contains("unsupported domain matcher") && w.contains(directive)),
+            "missing warning for {directive:?}: {:?}",
+            profile.skipped
+        );
+    }
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|w| w.contains("domain matcher contains control characters")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .all(|w| !w.contains('\u{1f}') && !w.contains("exa")),
+        "{:?}",
+        profile.skipped
+    );
+}
+
+#[test]
+fn dns_directives_and_control_characters_are_not_keywords() {
+    use v2ray_rs_core::models::DnsRuleMatch;
+
+    let bundle = serde_json::json!({
+        "remarks": "Matchers",
+        "outbounds": [
+            vless_outbound(
+                "proxy",
+                "match.example.net",
+                serde_json::json!({"network": "tcp"})
+            )
+        ],
+        "dns": {
+            "servers": [
+                {
+                    "address": "1.1.1.1",
+                    "domains": ["ext:custom.dat:cn", "a\u{0}b.com", "domain:ok.com"]
+                }
+            ]
+        },
+        "routing": {"rules": []}
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let dns = profile.dns.expect("dns profile kept");
+    assert_eq!(dns.rules.len(), 1, "{:?}", dns.rules);
+    assert_eq!(
+        dns.rules[0].match_condition,
+        DnsRuleMatch::DomainSuffix {
+            suffix: "ok.com".into()
+        }
+    );
+    assert_eq!(profile.skipped.len(), 2, "{:?}", profile.skipped);
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|w| w.contains("unsupported domain matcher") && w.contains("ext:custom.dat:cn")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|w| w.contains("domain matcher contains control characters")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .all(|w| !w.contains('\u{0}') && !w.contains("a\u{0}b")),
         "{:?}",
         profile.skipped
     );

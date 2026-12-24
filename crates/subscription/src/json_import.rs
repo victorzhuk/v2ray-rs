@@ -469,24 +469,12 @@ fn unsupported_rule_match(rule: &Value) -> Option<String> {
     if let Some(kind) = rule.get("type").and_then(Value::as_str)
         && kind != "field"
     {
-        return Some(format!("unsupported rule type '{kind}'"));
+        return Some(format!("unsupported rule type '{}'", truncate_raw(kind)));
     }
     for key in ["inboundTag", "source", "sourcePort", "user", "attrs"] {
         if rule.get(key).is_some() {
             return Some(format!("unsupported matcher '{key}'"));
         }
-    }
-    if rule
-        .get("domain")
-        .and_then(Value::as_array)
-        .is_some_and(|domains| {
-            domains
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|d| d.starts_with("regexp:"))
-        })
-    {
-        return Some("unsupported 'regexp:' domain matcher".into());
     }
     None
 }
@@ -542,6 +530,11 @@ struct RuleExpansion {
     overflow: bool,
 }
 
+enum MatcherRefusal {
+    Unsupported,
+    ControlCharacters,
+}
+
 fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>, SkipLog) {
     let mut expansion = RuleExpansion {
         rules: Vec::new(),
@@ -576,7 +569,8 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
         };
         let Some(&action) = actions.get(tag) else {
             expansion.skipped.push(format!(
-                "routing rule {i}: unknown outboundTag '{tag}', ignored"
+                "routing rule {i}: unknown outboundTag '{}', ignored",
+                truncate_raw(tag)
             ));
             continue;
         };
@@ -587,9 +581,13 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
             for d in domains.iter().filter_map(Value::as_str) {
                 matched_any = true;
                 match domain_rule_match(d) {
-                    Some(m) => push_rule(&mut expansion, i, m, action),
-                    None => expansion.skipped.push(format!(
-                        "routing rule {i}: unsupported domain matcher '{d}', ignored"
+                    Ok(m) => push_rule(&mut expansion, i, m, action),
+                    Err(MatcherRefusal::Unsupported) => expansion.skipped.push(format!(
+                        "routing rule {i}: unsupported domain matcher '{}', ignored",
+                        truncate_raw(d)
+                    )),
+                    Err(MatcherRefusal::ControlCharacters) => expansion.skipped.push(format!(
+                        "routing rule {i}: domain matcher contains control characters, ignored"
                     )),
                 }
             }
@@ -600,7 +598,8 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
                 match ip_rule_match(ip) {
                     Some(m) => push_rule(&mut expansion, i, m, action),
                     None => expansion.skipped.push(format!(
-                        "routing rule {i}: invalid ip matcher '{ip}', ignored"
+                        "routing rule {i}: invalid ip matcher '{}', ignored",
+                        truncate_raw(ip)
                     )),
                 }
             }
@@ -673,27 +672,34 @@ fn push_rule(exp: &mut RuleExpansion, idx: usize, match_condition: RuleMatch, ac
     }
 }
 
-fn domain_rule_match(d: &str) -> Option<RuleMatch> {
+fn domain_rule_match(d: &str) -> Result<RuleMatch, MatcherRefusal> {
+    if d.chars().any(char::is_control) {
+        return Err(MatcherRefusal::ControlCharacters);
+    }
+    if ["regexp:", "ext:", "ext-domain:"]
+        .iter()
+        .any(|p| d.starts_with(p))
+    {
+        return Err(MatcherRefusal::Unsupported);
+    }
     if let Some(rest) = d.strip_prefix("domain:") {
-        Some(RuleMatch::Domain {
+        Ok(RuleMatch::Domain {
             pattern: rest.to_string(),
         })
     } else if let Some(rest) = d.strip_prefix("full:") {
-        Some(RuleMatch::DomainFull {
+        Ok(RuleMatch::DomainFull {
             domain: rest.to_string(),
         })
     } else if let Some(rest) = d.strip_prefix("geosite:") {
-        Some(RuleMatch::GeoSite {
+        Ok(RuleMatch::GeoSite {
             category: rest.to_string(),
         })
-    } else if d.starts_with("regexp:") {
-        None
     } else if let Some(rest) = d.strip_prefix("keyword:") {
-        Some(RuleMatch::DomainKeyword {
+        Ok(RuleMatch::DomainKeyword {
             keyword: rest.to_string(),
         })
     } else {
-        Some(RuleMatch::DomainKeyword {
+        Ok(RuleMatch::DomainKeyword {
             keyword: d.to_string(),
         })
     }
@@ -764,14 +770,16 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
             Ok(parsed) => parsed,
             Err(reason) => {
                 skipped.push(format!(
-                    "dns server {i} ('{raw_address}'): {reason}, ignored"
+                    "dns server {i} ('{}'): {reason}, ignored",
+                    truncate_raw(&raw_address)
                 ));
                 continue;
             }
         };
         if !valid_dns_address(&address) {
             skipped.push(format!(
-                "dns server {i}: invalid address '{raw_address}', ignored"
+                "dns server {i}: invalid address '{}', ignored",
+                truncate_raw(&raw_address)
             ));
             continue;
         }
@@ -779,7 +787,7 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
 
         for d in &domains {
             match dns_domain_rule_match(d) {
-                Some(m) => match validate_dns_rule_match(&m) {
+                Ok(m) => match validate_dns_rule_match(&m) {
                     Ok(()) => {
                         if rules.len() >= MAX_IMPORTED_DNS_RULES {
                             skipped.push(format!(
@@ -793,11 +801,16 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
                         });
                     }
                     Err(e) => skipped.push(format!(
-                        "dns server {i}: invalid domain matcher '{d}': {e}, ignored"
+                        "dns server {i}: invalid domain matcher '{}': {e}, ignored",
+                        truncate_raw(d)
                     )),
                 },
-                None => skipped.push(format!(
-                    "dns server {i}: unsupported domain matcher '{d}', ignored"
+                Err(MatcherRefusal::Unsupported) => skipped.push(format!(
+                    "dns server {i}: unsupported domain matcher '{}', ignored",
+                    truncate_raw(d)
+                )),
+                Err(MatcherRefusal::ControlCharacters) => skipped.push(format!(
+                    "dns server {i}: domain matcher contains control characters, ignored"
                 )),
             }
         }
@@ -837,17 +850,26 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
             obj.iter()
                 .filter_map(|(domain, ip)| {
                     let Some(ip) = ip.as_str() else {
-                        skipped.push(format!("dns host '{domain}': non-string address, ignored"));
+                        skipped.push(format!(
+                            "dns host '{}': non-string address, ignored",
+                            truncate_raw(domain)
+                        ));
                         return None;
                     };
                     if let Ok(addr) = ip.parse::<std::net::IpAddr>()
                         && ip_is_private_or_local(addr)
                     {
-                        skipped.push(format!("dns host '{domain}': non-public address, ignored"));
+                        skipped.push(format!(
+                            "dns host '{}': non-public address, ignored",
+                            truncate_raw(domain)
+                        ));
                         return None;
                     }
                     if !valid_host_domain(domain) || ip.parse::<std::net::IpAddr>().is_err() {
-                        skipped.push(format!("dns host '{domain}': invalid entry, ignored"));
+                        skipped.push(format!(
+                            "dns host '{}': invalid entry, ignored",
+                            truncate_raw(domain)
+                        ));
                         return None;
                     }
                     Some(HostOverride {
@@ -894,27 +916,34 @@ fn dns_strategy_from_str(s: &str) -> DnsStrategy {
     }
 }
 
-fn dns_domain_rule_match(d: &str) -> Option<DnsRuleMatch> {
+fn dns_domain_rule_match(d: &str) -> Result<DnsRuleMatch, MatcherRefusal> {
+    if d.chars().any(char::is_control) {
+        return Err(MatcherRefusal::ControlCharacters);
+    }
+    if ["regexp:", "ext:", "ext-domain:"]
+        .iter()
+        .any(|p| d.starts_with(p))
+    {
+        return Err(MatcherRefusal::Unsupported);
+    }
     if let Some(rest) = d.strip_prefix("domain:") {
-        Some(DnsRuleMatch::DomainSuffix {
+        Ok(DnsRuleMatch::DomainSuffix {
             suffix: rest.to_string(),
         })
     } else if let Some(rest) = d.strip_prefix("full:") {
-        Some(DnsRuleMatch::DomainFull {
+        Ok(DnsRuleMatch::DomainFull {
             domain: rest.to_string(),
         })
     } else if let Some(rest) = d.strip_prefix("geosite:") {
-        Some(DnsRuleMatch::GeoSite {
+        Ok(DnsRuleMatch::GeoSite {
             category: rest.to_string(),
         })
-    } else if d.starts_with("regexp:") {
-        None
     } else if let Some(rest) = d.strip_prefix("keyword:") {
-        Some(DnsRuleMatch::DomainKeyword {
+        Ok(DnsRuleMatch::DomainKeyword {
             keyword: rest.to_string(),
         })
     } else {
-        Some(DnsRuleMatch::DomainKeyword {
+        Ok(DnsRuleMatch::DomainKeyword {
             keyword: d.to_string(),
         })
     }
