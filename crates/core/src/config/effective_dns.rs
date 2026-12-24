@@ -348,9 +348,9 @@ fn user_dns_entries(
         ));
     }
 
-    // Excluded domains are split-horizon names. A domain-scoped target absorbs
-    // them; an unrestricted target keeps answering everything else, so the
-    // exclusions get their own entry alongside it.
+    // Excluded domains are split-horizon names. They always get their own
+    // direct entry, placed first among user scopes so it precedes any broader
+    // scope; user scopes stay untouched.
     if tun_xray && !settings.tun.exclude_domains.is_empty() {
         let exclude: Vec<String> = settings
             .tun
@@ -358,41 +358,23 @@ fn user_dns_entries(
             .iter()
             .map(|d| format!("domain:{}", strip_suffix_wildcard(d)))
             .collect();
-        match plan.split_horizon_index() {
-            Some(index) => {
-                let proxy_scope_index = entries.iter().position(|entry| {
-                    entry.path == DnsPath::Proxy && matches!(entry.scope, DnsScope::Domains(_))
-                });
-                let earlier_proxy_scope = proxy_scope_index.is_some_and(|p| p < index);
-                let extend = plan.servers[index].detours_direct()
-                    && !earlier_proxy_scope
-                    && matches!(entries[index].scope, DnsScope::Domains(_));
-                if extend {
-                    if let DnsScope::Domains(domains) = &mut entries[index].scope {
-                        domains.extend(exclude);
-                    }
-                } else {
-                    let dedicated = entry(
-                        entries[index].address.clone(),
-                        entries[index].transport,
-                        DnsPath::Direct,
-                        entries[index].source,
-                        DnsScope::Domains(exclude),
-                    );
-                    let insert_at = proxy_scope_index
-                        .filter(|p| *p < index + 1)
-                        .unwrap_or(index + 1);
-                    entries.insert(insert_at, dedicated);
-                }
-            }
-            None => entries.push(entry(
+        let dedicated = match plan.split_horizon_index() {
+            Some(index) => entry(
+                entries[index].address.clone(),
+                entries[index].transport,
+                DnsPath::Direct,
+                entries[index].source,
+                DnsScope::Domains(exclude),
+            ),
+            None => entry(
                 "localhost",
                 None,
                 DnsPath::System,
                 DnsSource::User,
                 DnsScope::Domains(exclude),
-            )),
-        }
+            ),
+        };
+        entries.insert(0, dedicated);
     }
 
     entries

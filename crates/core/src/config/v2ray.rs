@@ -692,7 +692,7 @@ const DOMAIN_KEYWORD_MATCHER_PREFIXES: &[&str] = &[
 /// Emit a keyword that looks like a V2Ray matcher prefix as a literal regex,
 /// so it cannot be reinterpreted as a wider matcher.
 fn literal_domain_keyword(keyword: &str) -> String {
-    let lower = keyword.to_ascii_lowercase();
+    let lower = keyword.to_lowercase();
     if !DOMAIN_KEYWORD_MATCHER_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
@@ -1049,9 +1049,9 @@ fn build_user_dns_servers(
 }
 
 /// Excluded domains are split-horizon names, so they get a dedicated
-/// domain-scoped server that resolves outside the tunnel. An unrestricted
-/// target server stays untouched: narrowing it to these domains would break
-/// every other query that server answers.
+/// domain-scoped server that resolves outside the tunnel. User scopes stay
+/// untouched, and the entry goes first among them so `finalQuery` stops
+/// resolver selection for an excluded name before any broader scope matches.
 fn attach_exclude_domains(
     servers: &mut Vec<Value>,
     settings: &AppSettings,
@@ -1063,45 +1063,26 @@ fn attach_exclude_domains(
         .iter()
         .map(|d| format!("domain:{}", super::common::strip_suffix_wildcard(d)))
         .collect();
-    let Some(index) = plan.split_horizon_index() else {
-        servers.push(json!({
+    let dedicated = match plan.split_horizon_index() {
+        Some(index) => {
+            let mut dedicated = servers[index].clone();
+            if dedicated.is_string() {
+                dedicated = json!({ "address": dedicated });
+            }
+            dedicated["tag"] = json!(DNS_DIRECT_TAG);
+            dedicated["domains"] = json!(&exclude_domains);
+            dedicated["skipFallback"] = json!(true);
+            dedicated["finalQuery"] = json!(true);
+            dedicated
+        }
+        None => json!({
             "address": "localhost",
             "domains": &exclude_domains,
             "skipFallback": true,
-        }));
-        return;
+            "finalQuery": true,
+        }),
     };
-
-    let proxy_scope_index = plan
-        .servers
-        .iter()
-        .zip(servers.iter())
-        .position(|(server, entry)| {
-            !server.detours_direct() && entry.get("domains").is_some_and(Value::is_array)
-        });
-    let earlier_proxy_scope = proxy_scope_index.is_some_and(|p| p < index);
-    if !earlier_proxy_scope
-        && plan.servers[index].detours_direct()
-        && let Some(Value::Array(domains)) = servers[index].get_mut("domains")
-    {
-        for d in &exclude_domains {
-            domains.push(json!(d));
-        }
-        servers[index]["skipFallback"] = json!(true);
-        return;
-    }
-
-    let mut dedicated = servers[index].clone();
-    if dedicated.is_string() {
-        dedicated = json!({ "address": dedicated });
-    }
-    dedicated["tag"] = json!(DNS_DIRECT_TAG);
-    dedicated["domains"] = json!(&exclude_domains);
-    dedicated["skipFallback"] = json!(true);
-    let insert_at = proxy_scope_index
-        .filter(|p| *p < index + 1)
-        .unwrap_or(index + 1);
-    servers.insert(insert_at, dedicated);
+    servers.insert(0, dedicated);
 }
 
 #[cfg(test)]
@@ -1806,6 +1787,7 @@ mod tests {
         for (keyword, emitted) in [
             ("full:example.com", "regexp:full:example\\.com"),
             ("dotless:пример", "regexp:dotless:пример"),
+            ("Dotless:ПРИМЕР", "regexp:Dotless:ПРИМЕР"),
             ("ext-site:example.com", "regexp:ext-site:example\\.com"),
             ("sina", "sina"),
         ] {
@@ -1845,6 +1827,12 @@ mod tests {
             },
             DnsRule {
                 match_condition: DnsRuleMatch::DomainKeyword {
+                    keyword: "Dotless:ПРИМЕР".into(),
+                },
+                server_tag: "remote".into(),
+            },
+            DnsRule {
+                match_condition: DnsRuleMatch::DomainKeyword {
                     keyword: "ext-site:example.com".into(),
                 },
                 server_tag: "remote".into(),
@@ -1854,7 +1842,11 @@ mod tests {
         let dns = build_dns(&[], &settings);
         assert_eq!(
             dns["servers"][0]["domains"],
-            json!(["regexp:dotless:пример", "regexp:ext-site:example\\.com"])
+            json!([
+                "regexp:dotless:пример",
+                "regexp:Dotless:ПРИМЕР",
+                "regexp:ext-site:example\\.com"
+            ])
         );
     }
 
@@ -2923,6 +2915,7 @@ mod tests {
             .expect("excluded domains need their own server entry");
         assert_eq!(dedicated["address"], "1.1.1.1");
         assert_eq!(dedicated["skipFallback"], true);
+        assert_eq!(dedicated["finalQuery"], true);
         assert_eq!(dedicated["tag"], DNS_DIRECT_TAG);
     }
 
@@ -2969,7 +2962,10 @@ mod tests {
         let servers = config["dns"]["servers"].as_array().unwrap();
         let user = servers
             .iter()
-            .find(|s| s.as_str() == Some("223.5.5.5") || s["address"] == "223.5.5.5")
+            .find(|s| {
+                (s.as_str() == Some("223.5.5.5") || s["address"] == "223.5.5.5")
+                    && s.get("domains").is_none()
+            })
             .expect("the user resolver entry not found");
         assert!(user.get("tag").is_none());
         let dedicated = servers
@@ -2981,6 +2977,8 @@ mod tests {
             })
             .expect("no server answers the excluded domain");
         assert_eq!(dedicated["tag"], DNS_DIRECT_TAG);
+        assert_eq!(dedicated["skipFallback"], json!(true));
+        assert_eq!(dedicated["finalQuery"], json!(true));
     }
 
     #[test]
@@ -3098,7 +3096,16 @@ mod tests {
             })
             .expect("no server answers the excluded domain");
         assert_eq!(servers[dedicated]["tag"], DNS_DIRECT_TAG);
-        assert_eq!(dedicated, selected + 1);
+        assert_eq!(servers[dedicated]["finalQuery"], json!(true));
+        assert_eq!(servers[dedicated]["skipFallback"], json!(true));
+        assert!(
+            dedicated < selected,
+            "the exclusion precedes every user scope"
+        );
+        assert!(
+            servers[selected]["domains"].is_null(),
+            "user scope stays intact"
+        );
     }
 
     #[test]
