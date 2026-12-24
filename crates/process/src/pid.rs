@@ -1,6 +1,7 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -262,6 +263,26 @@ pub(crate) fn process_start_time(pid: u32) -> io::Result<u64> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+fn process_uid(pid: u32) -> io::Result<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Uid line"))?;
+    uid.parse::<u32>()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn record_may_be_signaled(target_uid: u32, caller_uid: u32) -> bool {
+    target_uid == caller_uid
+}
+
+#[allow(dead_code)] // Consumed by the UI controller recovery gate.
+pub fn controller_alive(pid: u32, start_ticks: u64) -> bool {
+    process_start_time(pid).is_ok_and(|ticks| ticks == start_ticks)
+}
+
 /// `pid:start_time_ticks` for this process — the owner identity the manager
 /// hands to `v2ray-rs-antidpi --owner`, in the helper's decimal `PID:START`
 /// format. `None` when `/proc` is unreadable; callers then omit the flag and
@@ -300,10 +321,19 @@ fn atomic_write_0600(path: &Path, payload: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+const MAX_PID_FILE_BYTES: u64 = 64 * 1024;
+
 enum PidFileEntry {
     Record(PidOwnershipRecord),
     Legacy,
     Corrupt,
+}
+
+fn pid_file_not_regular() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "pid file must be an owner-only regular file",
+    )
 }
 
 #[derive(Clone)]
@@ -384,6 +414,11 @@ impl PidFile {
             Err(OpenFailure::Failed(err)) => return Err(err),
         };
 
+        if !record_may_be_signaled(process_uid(record.pid)?, nix::unistd::getuid().as_raw()) {
+            self.remove()?;
+            return Ok(false);
+        }
+
         // Identity mismatch means the pid was already reused before pinning;
         // leave the replacement process alone and drop the stale record.
         if !process_matches_record(&record) {
@@ -429,11 +464,36 @@ impl PidFile {
     }
 
     fn read_entry(&self) -> io::Result<Option<PidFileEntry>> {
-        let contents = match fs::read_to_string(&self.path) {
-            Ok(contents) => contents,
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
+                return Err(pid_file_not_regular());
+            }
             Err(err) => return Err(err),
         };
+        if !file.metadata()?.is_file() {
+            return Err(pid_file_not_regular());
+        }
+
+        let mut bytes = Vec::new();
+        file.take(MAX_PID_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PID_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pid file exceeds size limit",
+            ));
+        }
+        let contents = String::from_utf8(bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pid file is not valid UTF-8: {err}"),
+            )
+        })?;
 
         let trimmed = contents.trim();
         if trimmed.is_empty() {
@@ -927,5 +987,61 @@ mod tests {
         let result = pid_file.read();
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_refuses_a_symlinked_pid_file() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.pid");
+        let link = test_pid_path(&dir);
+        PidFile::new(target.clone())
+            .write(std::process::id(), fake_binary_path(), fake_config_path())
+            .unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let result = PidFile::new(link).read();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn read_refuses_an_oversized_pid_file() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = PidFile::new(test_pid_path(&dir));
+        let record = PidOwnershipRecord {
+            pid: std::process::id(),
+            binary_path: canonicalize_best(fake_binary_path()),
+            config_path: canonicalize_best(fake_config_path()),
+            start_time_ticks: process_start_time(std::process::id()).unwrap(),
+        };
+        let mut payload = serde_json::to_vec(&record).unwrap();
+        payload.resize(64 * 1024 + 1, b' ');
+        fs::write(&pid_file.path, payload).unwrap();
+
+        let result = pid_file.read();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn record_of_another_user_is_never_signaled() {
+        assert!(!record_may_be_signaled(0, 1000));
+        assert!(!record_may_be_signaled(1001, 1000));
+        assert!(record_may_be_signaled(1000, 1000));
+    }
+
+    #[test]
+    fn process_uid_matches_the_real_uid_of_this_process() {
+        assert_eq!(
+            process_uid(std::process::id()).unwrap(),
+            nix::unistd::getuid().as_raw()
+        );
+    }
+
+    #[test]
+    fn controller_alive_matches_recorded_start_ticks() {
+        let pid = std::process::id();
+        let start_ticks = process_start_time(pid).unwrap();
+        assert!(controller_alive(pid, start_ticks));
+        assert!(!controller_alive(pid, start_ticks + 1));
+        assert!(!controller_alive(u32::MAX, 0));
     }
 }
