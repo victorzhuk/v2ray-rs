@@ -60,6 +60,9 @@ const STABILITY_WINDOW: Duration = Duration::from_secs(1);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// Failed relaunches allowed before one recovery episode gives up: the first
+/// crash already consumed one crash slot.
+const MAX_FAILED_RELAUNCHES: usize = MAX_CRASHES - 1;
 const CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const REASON_MAX_CHARS: usize = 200;
@@ -298,6 +301,7 @@ pub struct ProcessManager {
     config_path: PathBuf,
     geodata_dir: Option<PathBuf>,
     crash_times: Vec<Instant>,
+    crash_window: Duration,
     auto_restart: bool,
     restart_delay: Duration,
     ready_probe: Option<SocketAddr>,
@@ -486,6 +490,7 @@ impl ProcessManager {
             config_path,
             geodata_dir,
             crash_times: Vec::new(),
+            crash_window: CRASH_WINDOW,
             auto_restart: true,
             restart_delay: CRASH_RESTART_DELAY,
             ready_probe: None,

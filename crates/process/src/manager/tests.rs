@@ -3290,3 +3290,26 @@ async fn symlinked_backend_on_nosuid_target_fails_preflight() {
     assert!(text.contains(link.to_string_lossy().as_ref()), "{text}");
     std::fs::remove_file(&link).ok();
 }
+
+#[tokio::test]
+async fn slow_relaunch_failures_end_the_episode() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n").with_ready_probe(addr);
+    mgr.restart_delay = Duration::from_millis(20);
+    mgr.crash_window = Duration::from_millis(200);
+    mgr.start().await.unwrap();
+    mgr.ready_timeout = Duration::from_millis(600);
+    drop(listener);
+    mgr.child.as_mut().unwrap().kill().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), mgr.wait_and_handle_exit())
+        .await
+        .expect("episode cap must end the loop")
+        .unwrap();
+    match mgr.state() {
+        ProcessState::Error(msg) => assert!(msg.contains("2 consecutive failed restarts"), "{msg}"),
+        other => panic!("expected Error state, got {other:?}"),
+    }
+}

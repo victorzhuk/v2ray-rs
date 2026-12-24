@@ -933,11 +933,22 @@ impl ProcessManager {
             return;
         }
 
+        let mut failed_relaunches = 0usize;
         loop {
             if self.crash_times.len() >= MAX_CRASHES {
                 let _ = self.state.transition(
                     ProcessState::Error(format!(
-                        "{MAX_CRASHES} crashes within {CRASH_WINDOW:?}: {msg}"
+                        "{MAX_CRASHES} crashes within {:?}: {msg}",
+                        self.crash_window
+                    )),
+                    None,
+                );
+                return;
+            }
+            if failed_relaunches >= MAX_FAILED_RELAUNCHES {
+                let _ = self.state.transition(
+                    ProcessState::Error(format!(
+                        "{MAX_FAILED_RELAUNCHES} consecutive failed restarts: {msg}"
                     )),
                     None,
                 );
@@ -965,6 +976,7 @@ impl ProcessManager {
                     msg = format!("restart failed: {e}");
                     log::warn!("{msg}");
                     self.record_crash();
+                    failed_relaunches += 1;
                 }
             }
         }
@@ -983,7 +995,7 @@ impl ProcessManager {
 
     pub(super) fn record_crash(&mut self) {
         self.crash_times.push(Instant::now());
-        self.crash_times.retain(|t| t.elapsed() < CRASH_WINDOW);
+        self.crash_times.retain(|t| t.elapsed() < self.crash_window);
     }
 
     /// Kills the engine child and removes this manager's firewall rules,
