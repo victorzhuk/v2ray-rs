@@ -348,14 +348,6 @@ impl ProcessManager {
         let Some(rt) = self.antidpi.clone() else {
             return Ok(());
         };
-        if self.antidpi_exit_unverified {
-            // Neither the monitor nor a pidfd could verify the engine exit.
-            // The journal and the admission gate stay: removal here could
-            // strip a live engine's rules, and no retry can change that.
-            return Err(ProcessError::AntiDpiExitUnverified(
-                "anti-DPI engine exit was never verified; remove its rules manually".into(),
-            ));
-        }
         if let Some(mut engine) = self.antidpi_engine.take() {
             let _ = engine.stop_tx.send(());
             let record = match tokio::time::timeout(ANTIDPI_EXIT_WAIT, engine.exit_rx.recv()).await
@@ -387,11 +379,11 @@ impl ProcessManager {
                 };
             }
             if !confirmed {
-                log::warn!("anti-DPI engine exit could not be verified; manual recovery required");
+                // Dropping the handle already sent SIGKILL. Remove the
+                // session's rules below so no queue outlives its listener.
+                log::warn!("anti-DPI engine exit could not be verified; removing its rules");
                 self.antidpi_exit_unverified = true;
-                return Err(ProcessError::AntiDpiExitUnverified(
-                    "engine exit could not be verified. Manual recovery required.".into(),
-                ));
+                self.push_notice("anti-DPI engine exit unverified; removing its rules".into());
             }
             // The engine's exit status belongs in the session record: it is
             // what a user compares against the helper's remove-rules output.
@@ -421,6 +413,12 @@ impl ProcessManager {
             match run.result {
                 Ok(()) => {
                     self.antidpi_rules_installed = false;
+                    if self.antidpi_exit_unverified {
+                        self.antidpi_exit_unverified = false;
+                        self.push_notice(
+                            "anti-DPI rules removed after an unverified engine exit".into(),
+                        );
+                    }
                     Ok(())
                 }
                 // The obligation survives a failed removal: the next teardown

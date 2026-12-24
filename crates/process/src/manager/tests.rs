@@ -1268,23 +1268,88 @@ async fn unverified_engine_exit_parks_manager_in_operator_recovery() {
     });
 
     let result = mgr.teardown_antidpi().await;
-    // A closed monitor without a pidfd cannot verify the exit: no retry can
-    // fix that, so the obligation and the journal stay and removal is
-    // refused instead of pretended clean.
-    assert!(
-        matches!(result, Err(ProcessError::AntiDpiExitUnverified(_))),
-        "{result:?}"
-    );
+    // A closed monitor without a pidfd cannot verify the exit: the engine
+    // handle is dropped and the manager stays parked, but no rules are owed
+    // so there is nothing to remove and the call completes.
+    assert!(result.is_ok(), "{result:?}");
     assert!(
         mgr.antidpi_engine.is_none(),
         "neither a monitor nor a pidfd survives to retry"
     );
     assert!(mgr.requires_operator_recovery());
-    // A retry through stop() must keep refusing removal.
     let retry = mgr.teardown_antidpi().await;
+    assert!(retry.is_ok(), "{retry:?}");
+}
+
+#[tokio::test]
+async fn teardown_removes_rules_after_an_unverified_exit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let calls = dir.path().join("calls");
+    let antidpi = stub_antidpi(
+        &calls,
+        "case \"$1\" in remove-rules) exit 0 ;; esac\nexit 0\n",
+    );
+    let mut mgr = manager_for(&dir, "exec sleep 30\n").with_antidpi(Some(antidpi_rt(antidpi)));
+    mgr.antidpi_session_id = Some("unverified-cleanup".into());
+    mgr.antidpi_rules_installed = true;
+    mgr.antidpi_exit_unverified = true;
+    mgr.antidpi_engine = None;
+
+    mgr.teardown_antidpi()
+        .await
+        .expect("an unverified exit must still remove its rules");
     assert!(
-        matches!(retry, Err(ProcessError::AntiDpiExitUnverified(_))),
-        "{retry:?}"
+        !mgr.antidpi_rules_installed,
+        "a completed removal clears the obligation"
+    );
+    assert!(
+        !mgr.requires_operator_recovery(),
+        "a completed removal clears the admission gate"
+    );
+    let removals: Vec<String> = std::fs::read_to_string(&calls)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("remove-rules"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        removals.len(),
+        1,
+        "the unverified exit removes the rules exactly once: {removals:?}"
+    );
+    assert!(
+        removals[0].contains("unverified-cleanup"),
+        "the removal targets this session: {}",
+        removals[0]
+    );
+}
+
+#[tokio::test]
+async fn teardown_keeps_gate_when_unverified_rule_removal_fails() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let calls = dir.path().join("calls");
+    let antidpi = stub_antidpi(
+        &calls,
+        "case \"$1\" in remove-rules) exit 7 ;; esac\nexit 0\n",
+    );
+    let mut mgr = manager_for(&dir, "exec sleep 30\n").with_antidpi(Some(antidpi_rt(antidpi)));
+    mgr.antidpi_session_id = Some("unverified-retry".into());
+    mgr.antidpi_rules_installed = true;
+    mgr.antidpi_exit_unverified = true;
+    mgr.antidpi_engine = None;
+
+    let result = mgr.teardown_antidpi().await;
+    assert!(
+        matches!(result, Err(ProcessError::AntiDpiHelper(_))),
+        "a failed removal must surface the helper error: {result:?}"
+    );
+    assert!(
+        mgr.antidpi_rules_installed,
+        "a failed removal keeps the obligation for the retry"
+    );
+    assert!(
+        mgr.requires_operator_recovery(),
+        "a failed removal keeps the admission gate"
     );
 }
 
