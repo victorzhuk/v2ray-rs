@@ -34,6 +34,7 @@ impl LogDelivery {
         tail.generation = Some(generation);
         tail.lines.clear();
         tail.unsent = 0;
+        tail.dropped = 0;
         tail.reset = true;
         !std::mem::replace(&mut tail.paint_pending, true)
     }
@@ -43,13 +44,16 @@ impl LogDelivery {
         if tail.generation != Some(generation) || (lines.is_empty() && dropped == 0) {
             return false;
         }
-        tail.unsent = (tail.unsent + lines.len()).min(MAX_LOG_LINES);
         for line in lines {
             if tail.lines.len() == MAX_LOG_LINES {
                 tail.lines.pop_front();
-                tail.dropped += 1;
+                if tail.unsent == MAX_LOG_LINES {
+                    tail.unsent -= 1;
+                    tail.dropped += 1;
+                }
             }
             tail.lines.push_back(line);
+            tail.unsent += 1;
         }
         tail.dropped += dropped;
         !std::mem::replace(&mut tail.paint_pending, true)
@@ -78,6 +82,7 @@ impl LogDelivery {
         let mut tail = self.0.lock().unwrap();
         tail.lines.clear();
         tail.unsent = 0;
+        tail.dropped = 0;
         tail.reset = false;
     }
 }
@@ -399,7 +404,21 @@ impl ServiceRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpui-ui")]
+    use crate::gpui_app::lifecycle::BoundedLogView;
     use tokio::sync::mpsc;
+
+    #[cfg(feature = "gpui-ui")]
+    fn paint_delivery(delivery: &LogDelivery, view: &mut BoundedLogView) {
+        let update = delivery.take_update();
+        if update.replace {
+            view.clear();
+        }
+        view.dropped_total += update.dropped as usize;
+        if !update.lines.is_empty() {
+            view.append_batch(update.lines);
+        }
+    }
 
     async fn wait_for_log_tail(logs: &LogDelivery, last: &str) {
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -584,6 +603,94 @@ mod tests {
         let update = delivery.take_update();
         assert_eq!(update.dropped, 7);
         assert_eq!(delivery.take_update().dropped, 0);
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    #[test]
+    fn log_delivery_counts_painted_eviction_once_through_the_view() {
+        let delivery = LogDelivery::default();
+        let mut view = BoundedLogView::default();
+        assert!(delivery.begin(1));
+        assert!(!delivery.append(
+            1,
+            (0..MAX_LOG_LINES).map(|i| format!("line-{i}")).collect(),
+            0
+        ));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), MAX_LOG_LINES);
+        assert_eq!(view.dropped_total, 0);
+
+        assert!(delivery.append(1, vec!["line-next".into()], 0));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), MAX_LOG_LINES);
+        assert_eq!(view.dropped_total, 1);
+        assert_eq!(view.first(), Some("line-1"));
+        assert_eq!(view.last(), Some("line-next"));
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    #[test]
+    fn log_delivery_replaces_unpainted_burst_through_the_view() {
+        let delivery = LogDelivery::default();
+        let mut view = BoundedLogView::default();
+        assert!(delivery.begin(1));
+        assert!(
+            !delivery.append(
+                1,
+                (0..MAX_LOG_LINES + 5)
+                    .map(|i| format!("burst-{i}"))
+                    .collect(),
+                0
+            )
+        );
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), MAX_LOG_LINES);
+        assert_eq!(view.dropped_total, 5);
+        assert_eq!(view.first(), Some("burst-5"));
+        assert_eq!(view.last(), Some("burst-10004"));
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    #[test]
+    fn log_delivery_resets_pending_delta_on_clear() {
+        let delivery = LogDelivery::default();
+        let mut view = BoundedLogView::default();
+        assert!(delivery.begin(1));
+        assert!(!delivery.append(1, vec!["pending".into()], 7));
+        delivery.clear();
+        view.clear();
+
+        let update = delivery.take_update();
+        assert!(!update.replace);
+        assert!(update.lines.is_empty());
+        assert_eq!(update.dropped, 0);
+        assert_eq!(view.dropped_total, 0);
+
+        assert!(delivery.append(1, vec!["fresh".into()], 0));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view.first(), Some("fresh"));
+        assert_eq!(view.dropped_total, 0);
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    #[test]
+    fn log_delivery_resets_pending_delta_on_generation_change() {
+        let delivery = LogDelivery::default();
+        let mut view = BoundedLogView::default();
+        assert!(delivery.begin(1));
+        assert!(!delivery.append(1, vec!["old".into()], 7));
+        assert!(!delivery.begin(2));
+        paint_delivery(&delivery, &mut view);
+        assert!(view.is_empty());
+        assert_eq!(view.dropped_total, 0);
+
+        assert!(!delivery.append(1, vec!["stale".into()], 9));
+        assert!(delivery.append(2, vec!["fresh".into()], 0));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view.first(), Some("fresh"));
+        assert_eq!(view.dropped_total, 0);
     }
 
     #[tokio::test]
