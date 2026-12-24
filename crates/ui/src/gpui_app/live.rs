@@ -254,6 +254,12 @@ impl LiveRuntime {
         }
     }
 
+    fn refresh_routing_dependents(&self, shell: &mut ShellState) {
+        self.refresh_config_preview(shell);
+        self.update_restart_banner(shell);
+        self.sync_geodata_refresh(shell);
+    }
+
     fn start_connection(
         &self,
         shell: &mut ShellState,
@@ -1272,7 +1278,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         on_apply_restart: {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
-                if !shell.desktop.can_restart() {
+                if !shell.desktop.can_restart() || shell.discard_in_flight {
                     return;
                 }
                 live.flush_workspace(shell, PersistenceKind::Restart);
@@ -1281,7 +1287,11 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         on_discard_restart: {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
-                if shell.discard_in_flight || !shell.desktop.restart_required {
+                if shell.discard_in_flight
+                    || !shell.desktop.restart_required
+                    || !shell.desktop.routing_write_allowed()
+                    || shell.desktop.exit_issued
+                {
                     return;
                 }
                 let Some(snapshot) = shell.desktop.runtime_snapshot.clone() else {
@@ -1373,6 +1383,9 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
+                if shell.discard_in_flight {
+                    return;
+                }
                 let (revision, subs) = shell.begin_subscriptions_save();
                 live.subscriptions_save_revision
                     .store(revision, Ordering::Release);
@@ -1407,6 +1420,9 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
+                if shell.discard_in_flight {
+                    return;
+                }
                 let (revision, nodes) = shell.begin_manual_nodes_save();
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
@@ -1446,9 +1462,16 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 }
                 let (revision, rules) = crate::gpui_app::preferences::take_routing_save_request()
                     .unwrap_or_else(|| (0, shell.routing_rules.clone()));
-                live.update_restart_banner(shell);
-                live.refresh_config_preview(shell);
-                live.sync_geodata_refresh(shell);
+                if shell.discard_in_flight {
+                    let _ = live.ui_tx.send(UiEvent::RoutingRulesSaved {
+                        seq: None,
+                        revision,
+                        result: Err(tr(
+                            "Routing changes are paused while pending changes are discarded.",
+                        )),
+                    });
+                    return;
+                }
                 let draft = RoutingDraft {
                     dialog_id: 0,
                     revision,
@@ -1456,9 +1479,12 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 };
                 match shell.desktop.stage_routing(draft) {
                     RoutingEdit::Save(draft) => {
+                        live.refresh_routing_dependents(shell);
                         start_routing_write(&live, &mut shell.desktop, draft);
                     }
-                    RoutingEdit::Deferred => {}
+                    RoutingEdit::Deferred => {
+                        live.refresh_routing_dependents(shell);
+                    }
                     RoutingEdit::RestoreCommitted => {
                         let _ = live.ui_tx.send(UiEvent::RoutingRulesSaved {
                             seq: None,
@@ -1801,6 +1827,9 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         on_complete_onboarding: {
             let live = Arc::clone(&live);
             Box::new(move |shell, backend| {
+                if shell.discard_in_flight {
+                    return;
+                }
                 shell.complete_onboarding(backend);
                 let settings = shell.desktop.settings.clone();
                 let baseline = shell.settings_baseline.clone();
@@ -1933,7 +1962,11 @@ fn request_quit(live: &Arc<LiveRuntime>, shell: &mut ShellState, _cx: &mut gpui_
             true
         }
         SignalOutcome::StartQuitFlush => {
-            live.flush_workspace(shell, PersistenceKind::Quit);
+            if shell.discard_in_flight {
+                live.publish_tray(shell);
+            } else {
+                live.flush_workspace(shell, PersistenceKind::Quit);
+            }
             false
         }
         SignalOutcome::AwaitShutdown => {
@@ -2112,9 +2145,55 @@ fn finish_routing_completion(
     }
     if let Some(routing) = completion.restored_routing {
         shell.routing_rules = routing;
-        live.refresh_config_preview(shell);
-        live.update_restart_banner(shell);
+        live.refresh_routing_dependents(shell);
     }
+}
+
+fn on_discard_finished(
+    live: &Arc<LiveRuntime>,
+    shell: &mut ShellState,
+    cx: &mut gpui_kit::App,
+    result: Result<AppSettings, String>,
+    snapshot: RuntimeConfigSnapshot,
+) -> bool {
+    let cutoff = if shell.discard_in_flight {
+        shell.discard_sequence
+    } else {
+        shell.desktop.settings_seq
+    };
+    match result {
+        Ok(settings) => {
+            shell.complete_discard(Ok(()));
+            shell.desktop.settings = settings;
+            shell.committed_settings = shell.desktop.settings.clone();
+            shell.settings_baseline = SettingsBaseline::new(&shell.committed_settings);
+            shell.manual_nodes = snapshot.restore_manual_nodes();
+            shell.subscriptions = snapshot.restore_subscriptions();
+            shell.routing_rules = snapshot.routing;
+            let cutoff = shell.invalidate_pending_receipts_through(cutoff);
+            live.routing_completions
+                .lock()
+                .unwrap()
+                .retain(|&seq, _| seq > cutoff);
+            live.subscriptions_save_revision
+                .store(shell.subscriptions_save_revision, Ordering::Release);
+            crate::gpui_app::preferences::invalidate_routing_saves(cx, &shell.routing_rules);
+            shell.recompute_active_nodes();
+            shell.bump_collection_revision();
+            live.refresh_config_preview(shell);
+            live.sync_geodata_refresh(shell);
+        }
+        Err(err) => {
+            shell.complete_discard(Err(format!(
+                "{}: {err}",
+                tr("Failed to discard runtime changes")
+            )));
+        }
+    }
+    if shell.desktop.pending_exit && !shell.discard_in_flight {
+        return request_quit(live, shell, cx);
+    }
+    false
 }
 
 fn persist_probe_samples(live: &Arc<LiveRuntime>, samples: Vec<(ConnectionNodeRef, ProbeSample)>) {
@@ -2401,7 +2480,11 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         cx.quit();
                     }
                     SignalOutcome::StartQuitFlush => {
-                        live.flush_workspace(&mut shell.state, PersistenceKind::Quit);
+                        if shell.state.discard_in_flight {
+                            live.publish_tray(&shell.state);
+                        } else {
+                            live.flush_workspace(&mut shell.state, PersistenceKind::Quit);
+                        }
                     }
                     SignalOutcome::AwaitShutdown => {
                         live.publish_tray(&shell.state);
@@ -2481,35 +2564,8 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::DiscardFinished { result, snapshot } => {
             view.update(cx, |shell, cx| {
-                match *result {
-                    Ok(settings) => {
-                        shell.state.complete_discard(Ok(()));
-                        shell.state.desktop.settings = settings;
-                        shell.state.committed_settings = shell.state.desktop.settings.clone();
-                        shell.state.settings_baseline =
-                            SettingsBaseline::new(&shell.state.committed_settings);
-                        shell.state.manual_nodes = snapshot.restore_manual_nodes();
-                        shell.state.subscriptions = snapshot.restore_subscriptions();
-                        shell.state.routing_rules = snapshot.routing;
-                        shell.state.invalidate_pending_receipts();
-                        live.routing_completions.lock().unwrap().clear();
-                        live.subscriptions_save_revision
-                            .store(shell.state.subscriptions_save_revision, Ordering::Release);
-                        crate::gpui_app::preferences::invalidate_routing_saves(
-                            cx,
-                            &shell.state.routing_rules,
-                        );
-                        shell.state.recompute_active_nodes();
-                        shell.state.bump_collection_revision();
-                        live.refresh_config_preview(&mut shell.state);
-                        live.sync_geodata_refresh(&shell.state);
-                    }
-                    Err(err) => {
-                        shell.state.complete_discard(Err(format!(
-                            "{}: {err}",
-                            tr("Failed to discard runtime changes")
-                        )));
-                    }
+                if on_discard_finished(live, &mut shell.state, cx, *result, snapshot) {
+                    cx.quit();
                 }
                 cx.notify();
             });
@@ -2919,8 +2975,32 @@ mod tests {
     use crate::gpui_app::lifecycle::WindowPhase;
     use gpui_kit::TestAppContext;
     use tempfile::TempDir;
-    use v2ray_rs_core::models::{AutoResolveStrategy, ProxyNode, VlessConfig};
+    use v2ray_rs_core::models::{AutoResolveStrategy, ProxyNode, RoutingRuleSet, VlessConfig};
     use v2ray_rs_core::profile::AppProfile;
+
+    fn runtime_snapshot_for(settings: &AppSettings) -> RuntimeConfigSnapshot {
+        RuntimeConfigSnapshot {
+            backend_type: settings.backend.backend_type,
+            binary_path: settings.backend.binary_path.clone(),
+            config_output_dir: settings.backend.config_output_dir.clone(),
+            socks_port: settings.socks_port,
+            http_port: settings.http_port,
+            listen_address: settings.listen_address.clone(),
+            dns: settings.dns.clone(),
+            routing: RoutingRuleSet::new(),
+            manual_nodes: Vec::new(),
+            subscriptions: Vec::new(),
+            auto_resolve_strategy: settings.auto_resolve_strategy,
+            use_real_delay_for_lowest_latency: settings.real_delay.use_for_lowest_latency,
+            tun: settings.tun.clone(),
+            antidpi: settings.antidpi.clone(),
+            idle_timeout_secs: settings.idle_timeout_secs,
+            ws_heartbeat_secs: settings.ws_heartbeat_secs,
+            tcp_keepalive_secs: settings.tcp_keepalive_secs,
+            logging: settings.logging,
+            timestamp: 1,
+        }
+    }
 
     fn test_live(paths: AppPaths, rt: tokio::runtime::Handle) -> Arc<LiveRuntime> {
         test_live_with_ui(paths, rt).0
@@ -3491,5 +3571,132 @@ mod tests {
                 .is_some_and(|notice| notice.contains("disk full"))
         );
         assert_eq!(shell.lifecycle.phase, WindowPhase::Opening);
+    }
+
+    #[test]
+    fn routing_save_queue_publishes_only_accepted_edits_and_resyncs_rollback() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (live, mut ui_rx) = test_live_with_ui(paths, rt.handle().clone());
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.config_preview_json = "sentinel".to_string();
+        shell.config_preview_redacted = "sentinel".to_string();
+        shell.desktop.restart_required = true;
+        shell.desktop.pending_exit = true;
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+
+        (callbacks.on_save_routing_rules)(&mut shell);
+        assert_eq!(shell.config_preview_json, "sentinel");
+        assert_eq!(shell.config_preview_redacted, "sentinel");
+        assert!(shell.desktop.restart_required);
+        assert!(shell.desktop.routing_writes_in_flight.is_empty());
+        let event = ui_rx
+            .try_recv()
+            .expect("rejected routing edit reports a receipt");
+        let UiEvent::RoutingRulesSaved { seq, result, .. } = event else {
+            panic!("rejected routing edit must report a routing receipt");
+        };
+        assert!(seq.is_none());
+        assert!(result.is_err());
+
+        shell.desktop.pending_exit = false;
+        let _guard = rt.enter();
+        let in_flight = shell.desktop.begin_routing_write();
+        (callbacks.on_save_routing_rules)(&mut shell);
+        assert!(!shell.desktop.restart_required);
+        assert_ne!(shell.config_preview_json, "sentinel");
+        assert!(shell.desktop.pending_routing.is_some());
+        assert_eq!(
+            shell
+                .desktop
+                .routing_writes_in_flight
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![in_flight]
+        );
+
+        shell.config_preview_json = "sentinel".to_string();
+        shell.config_preview_redacted = "sentinel".to_string();
+        shell.desktop.restart_required = true;
+        finish_routing_completion(
+            &live,
+            &mut shell,
+            crate::gpui_app::preferences::RoutingSaveCompletion {
+                error: Some("disk full".to_string()),
+                restored_routing: Some(RoutingRuleSet::new()),
+            },
+        );
+        assert!(shell.routing_rules.rules().is_empty());
+        assert_ne!(shell.config_preview_json, "sentinel");
+        assert!(!shell.desktop.restart_required);
+        assert!(
+            shell
+                .status_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("disk full"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn discard_waits_for_barriers_and_quit_waits_for_pending_discard(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (live, mut ui_rx) = test_live_with_ui(paths, rt.handle().clone());
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.desktop.restart_required = true;
+        shell.desktop.runtime_snapshot = Some(runtime_snapshot_for(&shell.desktop.settings));
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+
+        shell.desktop.persistence_flush = Some(PersistenceKind::Restart);
+        (callbacks.on_discard_restart)(&mut shell);
+        assert!(
+            !shell.discard_in_flight,
+            "discard must not overlap a restart barrier"
+        );
+        assert!(ui_rx.try_recv().is_err());
+        shell.desktop.persistence_flush = None;
+
+        {
+            let _guard = rt.enter();
+            (callbacks.on_discard_restart)(&mut shell);
+        }
+        assert!(shell.discard_in_flight);
+        assert!(shell.desktop.restart_required);
+
+        let exit = cx.update(|cx| request_quit(&live, &mut shell, cx));
+        assert!(!exit);
+        assert!(shell.desktop.pending_exit);
+        assert_eq!(
+            shell.desktop.persistence_flush, None,
+            "quit must not start its barrier before the pending discard finishes"
+        );
+
+        let event = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), ui_rx.recv()).await })
+            .expect("discard finish arrives")
+            .expect("event channel stays open");
+        let UiEvent::DiscardFinished { result, snapshot } = event else {
+            panic!("discard must publish a DiscardFinished event");
+        };
+        let exit = cx.update(|cx| on_discard_finished(&live, &mut shell, cx, *result, snapshot));
+        assert!(!exit);
+        assert!(!shell.discard_in_flight);
+        assert!(!shell.desktop.restart_required);
+        assert!(shell.desktop.pending_exit);
+        assert_eq!(shell.desktop.persistence_flush, Some(PersistenceKind::Quit));
+
+        let exit = cx.update(|cx| {
+            on_workspace_flushed(&live, &mut shell, cx, PersistenceKind::Quit, None, None)
+        });
+        assert!(exit, "quit exits after the resumed barrier resolves");
     }
 }

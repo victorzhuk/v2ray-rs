@@ -201,6 +201,7 @@ pub struct ShellState {
     pub status_notice: Option<String>,
     pub discard_confirmed: bool,
     pub discard_in_flight: bool,
+    pub discard_sequence: u64,
     pub detected_backends: Vec<DetectedBackend>,
     pub tun_net_admin_ready: bool,
     pub antidpi_caps_ready: bool,
@@ -253,6 +254,7 @@ pub struct ShellState {
     pub committed_settings: AppSettings,
     pub settings_baseline: SettingsBaseline,
     pub pending_feedback: HashMap<u64, String>,
+    pub settings_receipt_floor: u64,
     pub inputs_stale: bool,
     pub confirming_operator_recovery: bool,
     pub missing_geodata_notice: bool,
@@ -286,6 +288,7 @@ impl ShellState {
             status_notice: None,
             discard_confirmed: false,
             discard_in_flight: false,
+            discard_sequence: 0,
             detected_backends: Vec::new(),
             tun_net_admin_ready: false,
             antidpi_caps_ready: false,
@@ -338,6 +341,7 @@ impl ShellState {
             committed_settings,
             settings_baseline,
             pending_feedback: HashMap::new(),
+            settings_receipt_floor: 0,
             inputs_stale: false,
             confirming_operator_recovery: false,
             missing_geodata_notice: false,
@@ -460,6 +464,7 @@ impl ShellState {
 
     pub fn request_discard_restart(&mut self) {
         if self.desktop.restart_required && !self.discard_in_flight {
+            self.discard_sequence = self.desktop.settings_seq;
             self.discard_confirmed = true;
             self.discard_in_flight = true;
         }
@@ -525,6 +530,10 @@ impl ShellState {
         result: Result<Arc<AppSettings>, String>,
     ) -> bool {
         self.desktop.finish_settings_write(seq);
+        if seq <= self.settings_receipt_floor {
+            self.pending_feedback.remove(&seq);
+            return false;
+        }
         let has_newer_pending = self
             .desktop
             .settings_writes_in_flight
@@ -878,20 +887,27 @@ impl ShellState {
         self.sources.expanded_subs = self.expanded_subs.clone();
     }
 
-    pub fn invalidate_pending_receipts(&mut self) {
-        self.desktop.settings_saved_seq = self
-            .desktop
-            .settings_saved_seq
-            .max(self.desktop.settings_seq.wrapping_add(1));
+    pub fn invalidate_pending_receipts(&mut self) -> u64 {
+        self.invalidate_pending_receipts_through(self.desktop.settings_seq)
+    }
+
+    pub fn invalidate_pending_receipts_through(&mut self, cutoff: u64) -> u64 {
+        self.settings_receipt_floor = self.settings_receipt_floor.max(cutoff);
         self.desktop.settings_save_error = None;
         self.pending_feedback.clear();
         self.preferences_error = None;
-        self.desktop.routing_writes_in_flight.clear();
+        self.desktop
+            .settings_writes_in_flight
+            .retain(|&seq| seq > cutoff);
+        self.desktop
+            .routing_writes_in_flight
+            .retain(|&seq| seq > cutoff);
         self.desktop.pending_routing = None;
         self.desktop.routing_save_error = None;
         self.subscriptions_save_revision = self.subscriptions_save_revision.wrapping_add(1);
         self.manual_nodes_save_revision = self.manual_nodes_save_revision.wrapping_add(1);
         self.sync_save_baselines();
+        cutoff
     }
 
     fn sync_sources_workflow(&mut self) {
@@ -1914,6 +1930,14 @@ impl ShellView {
             cx.notify();
             return;
         }
+        if self.state.discard_in_flight {
+            self.state.preferences_feedback = None;
+            self.state.preferences_error = Some(tr(
+                "Settings are paused while pending changes are discarded.",
+            ));
+            cx.notify();
+            return;
+        }
         let appearance_changed = self.state.desktop.settings.appearance != settings.appearance;
         self.state.desktop.settings = settings.clone();
         if appearance_changed {
@@ -2119,7 +2143,10 @@ impl ShellView {
                                     Button::new("banner-apply-restart")
                                         .primary()
                                         .small()
-                                        .disabled(!self.state.desktop.can_restart())
+                                        .disabled(
+                                            !self.state.desktop.can_restart()
+                                                || self.state.discard_in_flight,
+                                        )
                                         .label(tr("Apply & Restart"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             (this.callbacks.on_apply_restart)(&mut this.state);
@@ -2130,6 +2157,11 @@ impl ShellView {
                                     Button::new("banner-discard-restart")
                                         .ghost()
                                         .small()
+                                        .disabled(
+                                            self.state.discard_in_flight
+                                                || self.state.desktop.exit_issued
+                                                || !self.state.desktop.routing_write_allowed(),
+                                        )
                                         .label(tr("Discard"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             (this.callbacks.on_discard_restart)(&mut this.state);
@@ -5627,6 +5659,51 @@ mod tests {
         assert_eq!(state.subscriptions[0].name, "restored");
         assert!(!state.on_manual_nodes_saved(manual_revision, Err("stale".to_string())));
         assert!(state.manual_nodes.is_empty());
+    }
+
+    #[test]
+    fn discard_reconciles_stale_settings_receipts_without_clearing_newer_writes() {
+        let mut state = ShellState::new(AppSettings::default());
+        state.desktop.restart_required = true;
+        let stale = state.desktop.begin_settings_write();
+        state.request_discard_restart();
+        assert!(state.discard_in_flight);
+        assert_eq!(state.discard_sequence, stale);
+        let newer = state.desktop.begin_settings_write();
+        assert!(newer > stale);
+
+        let restored = AppSettings {
+            http_port: AppSettings::default().http_port.wrapping_add(9),
+            ..AppSettings::default()
+        };
+        state.complete_discard(Ok(()));
+        state.desktop.settings = restored.clone();
+        state.committed_settings = restored.clone();
+        state.settings_baseline = crate::workspace::SettingsBaseline::new(&restored);
+        let cutoff = state.invalidate_pending_receipts_through(state.discard_sequence);
+        assert_eq!(cutoff, stale);
+        assert!(!state.desktop.settings_writes_in_flight.contains(&stale));
+        assert!(state.desktop.settings_writes_in_flight.contains(&newer));
+
+        assert!(!state.on_settings_saved(stale, Ok(std::sync::Arc::new(AppSettings::default()))));
+        assert_eq!(state.desktop.settings, restored);
+        assert_eq!(state.committed_settings, restored);
+        assert!(state.preferences_error.is_none());
+
+        assert!(!state.on_settings_saved(newer, Err("disk full".to_string())));
+        assert!(
+            state
+                .preferences_error
+                .as_deref()
+                .is_some_and(|error| error.contains("disk full"))
+        );
+
+        let mut saved = AppSettings::default();
+        saved.http_port = saved.http_port.wrapping_add(4);
+        let next = state.desktop.begin_settings_write();
+        assert!(state.on_settings_saved(next, Ok(std::sync::Arc::new(saved.clone()))));
+        assert_eq!(state.committed_settings, saved);
+        assert_eq!(state.desktop.settings, saved);
     }
 
     #[test]
