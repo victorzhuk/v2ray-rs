@@ -125,7 +125,12 @@ fn build_url_tls(params: &HashMap<String, String>) -> Result<Option<TlsSettings>
     let server_name = params.get("sni").cloned();
     let alpn = params
         .get("alpn")
-        .map(|a| a.split(',').map(|s| s.to_owned()).collect())
+        .map(|a| {
+            a.split(',')
+                .map(|s| s.to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     let fingerprint = params.get("fp").cloned();
     let public_key = params.get("pbk").cloned();
@@ -762,6 +767,33 @@ mod tests {
         let err = parse_uri("trojan://pass@host:443?security=tls&allowInsecure=1")
             .expect_err("allowInsecure must be rejected");
         assert!(err.to_string().contains("allowInsecure"), "{err}");
+    }
+
+    #[test]
+    fn alpn_empty_tokens_are_dropped() {
+        let ProxyNode::Vless(cfg) =
+            parse_uri("vless://uuid@example.com:443?security=tls&alpn=h2,,http/1.1").unwrap()
+        else {
+            panic!("expected Vless")
+        };
+        let tls = cfg.tls.expect("tls settings");
+        assert_eq!(tls.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
+
+        let ProxyNode::Vless(cfg) =
+            parse_uri("vless://uuid@example.com:443?security=tls&alpn=h2,").unwrap()
+        else {
+            panic!("expected Vless")
+        };
+        let tls = cfg.tls.expect("tls settings");
+        assert_eq!(tls.alpn, vec!["h2".to_string()]);
+
+        let ProxyNode::Vless(cfg) =
+            parse_uri("vless://uuid@example.com:443?security=tls&alpn=").unwrap()
+        else {
+            panic!("expected Vless")
+        };
+        let tls = cfg.tls.expect("tls settings");
+        assert!(tls.alpn.is_empty(), "{:?}", tls.alpn);
     }
 
     #[test]

@@ -582,6 +582,33 @@ fn imported_hosts_refuse_non_public_literals() {
 }
 
 #[test]
+fn tls_alpn_empty_tokens_are_dropped() {
+    let bundle = serde_json::json!([{
+        "remarks": "ALPN",
+        "outbounds": [
+            vless_outbound(
+                "proxy",
+                "alpn.example.net",
+                serde_json::json!({
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {"alpn": ["h2", "", "http/1.1", ""]}
+                })
+            )
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    assert_eq!(import.result.nodes.len(), 1);
+    let ProxyNode::Vless(cfg) = &import.result.nodes[0].node else {
+        panic!("expected Vless")
+    };
+    let tls = cfg.tls.as_ref().expect("tls settings");
+    assert_eq!(tls.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
+}
+
+#[test]
 fn skipped_entries_over_cap_are_summarized() {
     let mut entries = vec![serde_json::json!({
         "remarks": "N0",

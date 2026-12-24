@@ -410,6 +410,7 @@ fn map_tls(stream: &Value) -> Result<Option<TlsSettings>, String> {
                     .map(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
                             .map(str::to_string)
                             .collect()
                     })
