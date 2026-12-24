@@ -241,8 +241,15 @@ struct Settlement {
     latest: bool,
     failed: bool,
     stale: bool,
+    superseded_by_reset: bool,
     onboarding: bool,
     notices: Vec<String>,
+}
+
+impl Settlement {
+    fn signals_runtime_change(&self, runtime: bool) -> bool {
+        self.durable && runtime && !self.superseded_by_reset
+    }
 }
 
 /// Orders subscription writes on the shared workspace writer and reconciles
@@ -254,6 +261,8 @@ struct WriteQueue {
     committed_revision: u64,
     pending: VecDeque<PendingWrite>,
     onboarding_revisions: HashSet<u64>,
+    reset_revisions: HashSet<u64>,
+    reset_revision: u64,
 }
 
 impl WriteQueue {
@@ -276,6 +285,12 @@ impl WriteQueue {
         revision
     }
 
+    fn submit_reset(&mut self) -> u64 {
+        let revision = self.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+        self.reset_revisions.insert(revision);
+        revision
+    }
+
     fn settle(
         &mut self,
         revision: u64,
@@ -283,9 +298,14 @@ impl WriteQueue {
     ) -> Settlement {
         let latest = revision == self.submitted;
         let onboarding = self.onboarding_revisions.remove(&revision);
+        let reset = self.reset_revisions.remove(&revision);
         let stale = revision < self.committed_revision;
         match result {
             Ok(committed) => {
+                if reset {
+                    self.reset_revision = self.reset_revision.max(revision);
+                }
+                let superseded_by_reset = revision < self.reset_revision;
                 if !stale {
                     self.committed = (**committed).clone();
                     self.committed_revision = revision;
@@ -311,6 +331,7 @@ impl WriteQueue {
                     latest,
                     failed: false,
                     stale,
+                    superseded_by_reset,
                     onboarding,
                     notices,
                 }
@@ -328,6 +349,7 @@ impl WriteQueue {
                     latest,
                     failed: true,
                     stale,
+                    superseded_by_reset: revision < self.reset_revision,
                     onboarding,
                     notices: Vec::new(),
                 }
@@ -1257,9 +1279,7 @@ impl Component for SubscriptionsPage {
                     )));
                 }
                 self.load_generation = self.load_generation.wrapping_add(1);
-                let revision = self
-                    .writes
-                    .submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+                let revision = self.writes.submit_reset();
                 let receipt = self.store.enqueue_reset_subscriptions();
                 sender.oneshot_command(async move {
                     let result = match receipt.await {
@@ -1645,10 +1665,10 @@ impl Component for SubscriptionsPage {
                 let settlement = self.writes.settle(outcome.revision, &outcome.result);
                 match outcome.result {
                     Ok(committed) => {
+                        if settlement.signals_runtime_change(outcome.runtime) {
+                            let _ = sender.output(SubscriptionsOutput::SubscriptionsChanged);
+                        }
                         if !settlement.stale {
-                            if settlement.durable && outcome.runtime {
-                                let _ = sender.output(SubscriptionsOutput::SubscriptionsChanged);
-                            }
                             let _ = sender.output(SubscriptionsOutput::SubscriptionsPersisted);
                             if settlement.latest {
                                 self.report_active_nodes(
@@ -2417,6 +2437,113 @@ mod persistence_order_tests {
             "Later",
             "the failed edit must not survive a reopen"
         );
+    }
+
+    #[test]
+    fn a_runtime_success_signals_in_both_receipt_orders_without_replacing_a_newer_snapshot() {
+        for rename_first in [false, true] {
+            let mut writes = WriteQueue::default();
+            let base = Subscription::new_from_url("Base", "https://example.com/base");
+            let id = base.id;
+            writes.reset_committed(vec![base.clone()]);
+
+            let runtime_revision = writes.submit(
+                vec![SubscriptionEdit::ToggleEnabled(id)],
+                SubscriptionWrite::User,
+                vec!["Runtime notice".to_string()],
+            );
+            let rename_revision = writes.submit(
+                vec![SubscriptionEdit::Rename {
+                    subscription: id,
+                    name: "Renamed".to_string(),
+                }],
+                SubscriptionWrite::User,
+                Vec::new(),
+            );
+
+            let mut runtime_snapshot = base.clone();
+            runtime_snapshot.enabled = false;
+            let mut renamed_snapshot = runtime_snapshot.clone();
+            renamed_snapshot.name = "Renamed".to_string();
+
+            let runtime_settlement = if rename_first {
+                let rename = writes.settle(
+                    rename_revision,
+                    &Ok(Arc::new(vec![renamed_snapshot.clone()])),
+                );
+                assert!(rename.latest);
+                assert!(!rename.signals_runtime_change(false));
+                let runtime = writes.settle(
+                    runtime_revision,
+                    &Ok(Arc::new(vec![runtime_snapshot.clone()])),
+                );
+                assert!(runtime.stale);
+                runtime
+            } else {
+                let runtime = writes.settle(
+                    runtime_revision,
+                    &Ok(Arc::new(vec![runtime_snapshot.clone()])),
+                );
+                assert!(!runtime.stale);
+                let rename = writes.settle(
+                    rename_revision,
+                    &Ok(Arc::new(vec![renamed_snapshot.clone()])),
+                );
+                assert!(rename.latest);
+                runtime
+            };
+
+            assert!(runtime_settlement.durable);
+            assert!(runtime_settlement.signals_runtime_change(true));
+            assert!(!runtime_settlement.latest);
+            assert!(runtime_settlement.notices.is_empty());
+            assert_eq!(writes.committed, vec![renamed_snapshot]);
+        }
+    }
+
+    #[test]
+    fn a_reset_cuts_off_an_older_runtime_success() {
+        for reset_first in [false, true] {
+            let mut writes = WriteQueue::default();
+            let base = Subscription::new_from_url("Base", "https://example.com/base");
+            let id = base.id;
+            let mut runtime_snapshot = base.clone();
+            runtime_snapshot.enabled = false;
+            writes.reset_committed(vec![base]);
+
+            let runtime_revision = writes.submit(
+                vec![SubscriptionEdit::ToggleEnabled(id)],
+                SubscriptionWrite::User,
+                vec!["Runtime notice".to_string()],
+            );
+            let reset_revision = writes.submit_reset();
+
+            let runtime_settlement = if reset_first {
+                let reset = writes.settle(reset_revision, &Ok(Arc::new(Vec::new())));
+                assert!(reset.latest);
+                assert!(!reset.stale);
+                assert!(writes.committed.is_empty());
+                writes.settle(runtime_revision, &Ok(Arc::new(vec![runtime_snapshot])))
+            } else {
+                let runtime =
+                    writes.settle(runtime_revision, &Ok(Arc::new(vec![runtime_snapshot])));
+                assert!(runtime.signals_runtime_change(true));
+                let reset = writes.settle(reset_revision, &Ok(Arc::new(Vec::new())));
+                assert!(reset.latest);
+                assert!(writes.committed.is_empty());
+                runtime
+            };
+
+            if reset_first {
+                assert!(runtime_settlement.stale);
+                assert!(runtime_settlement.superseded_by_reset);
+                assert!(!runtime_settlement.signals_runtime_change(true));
+                assert!(runtime_settlement.notices.is_empty());
+            }
+            assert!(runtime_settlement.durable);
+            assert!(writes.committed.is_empty());
+            assert!(writes.reconciled().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3216,7 +3343,7 @@ mod tests {
             SubscriptionWrite::User,
             vec!["Updated Old".to_string()],
         );
-        let reset_revision = writes.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+        let reset_revision = writes.submit_reset();
         let reset = writes.settle(reset_revision, &Ok(Arc::new(Vec::new())));
         assert!(reset.latest);
         assert!(!reset.stale);
@@ -3226,6 +3353,8 @@ mod tests {
         assert!(old_settlement.durable);
         assert!(!old_settlement.latest);
         assert!(old_settlement.stale);
+        assert!(old_settlement.superseded_by_reset);
+        assert!(!old_settlement.signals_runtime_change(true));
         assert!(old_settlement.notices.is_empty());
         assert!(writes.committed.is_empty());
         assert!(writes.reconciled().is_empty());
@@ -3241,12 +3370,13 @@ mod tests {
             SubscriptionWrite::User,
             Vec::new(),
         );
-        let reset_revision = writes.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+        let reset_revision = writes.submit_reset();
         let _ = writes.settle(reset_revision, &Ok(Arc::new(Vec::new())));
 
         let old_settlement = writes.settle(old_revision, &Err(PersistenceError::NoDirs));
         assert!(old_settlement.failed);
         assert!(old_settlement.stale);
+        assert!(old_settlement.superseded_by_reset);
         assert!(writes.committed.is_empty());
         assert!(writes.reconciled().is_empty());
     }
