@@ -1,6 +1,6 @@
 mod antidpi;
 mod manager;
-mod pid;
+pub mod pid;
 mod privilege;
 mod probe;
 pub mod session;

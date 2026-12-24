@@ -278,7 +278,6 @@ fn record_may_be_signaled(target_uid: u32, caller_uid: u32) -> bool {
     target_uid == caller_uid
 }
 
-#[allow(dead_code)] // Consumed by the UI controller recovery gate.
 pub fn controller_alive(pid: u32, start_ticks: u64) -> bool {
     process_start_time(pid).is_ok_and(|ticks| ticks == start_ticks)
 }
