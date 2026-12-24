@@ -599,7 +599,7 @@ mod tests {
         let result = reconcile_nodes(
             &[old.clone()],
             vec![
-                ws_node(None, Some("other.example.net")),
+                ws_node(Some("cdn.example.net"), Some("cdn.example.net")),
                 ws_node(Some("cdn.example.net"), None),
             ],
         );
