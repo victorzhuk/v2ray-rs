@@ -42,9 +42,9 @@ use crate::desktop::tun_recovery::{
     recover_tun_session, retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    AUTO_RECONNECT_DELAY, ConnectOrigin, ConnectPreflight, DeferredConnect, MAX_AUTO_RECONNECTS,
-    PreflightFailure, QuitEffect, QuitPlan, TUN_IPV6_DISABLED, auto_reconnect_allowed,
-    auto_reconnect_fires, check_connect_prerequisites,
+    ConnectOrigin, ConnectPreflight, DeferredConnect, FlushDecision, MAX_AUTO_RECONNECTS,
+    PersistenceKind, PreflightFailure, QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation,
+    RecoveryKind, SessionFollowUp, TUN_IPV6_DISABLED, check_connect_prerequisites,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -71,6 +71,12 @@ enum UiEvent {
     TrayWake,
     ActivateWindow,
     QuitSignal,
+    WorkspaceFlushed {
+        kind: PersistenceKind,
+        awaiting: Option<u64>,
+        error: Option<String>,
+    },
+    TunReleaseFinished(Result<RecoveryOutcome, String>),
     StartupRecoveryFinished(Result<RecoveryOutcome, String>),
     OperatorRecoveryFinished(Result<(), String>),
     DiscardFinished {
@@ -450,27 +456,78 @@ impl LiveRuntime {
         }
     }
 
-    fn schedule_auto_reconnect(&self, shell: &mut ShellState) {
-        if !auto_reconnect_allowed(
-            shell.desktop.pending_exit,
-            shell.desktop.auto_reconnect_attempts,
-        ) || shell.desktop.cleanup_pending
-        {
-            shell.desktop.reconnect_pending = false;
-            return;
+    fn flush_workspace(&self, shell: &mut ShellState, kind: PersistenceKind) {
+        if let Some(draft) = shell.desktop.pending_routing.take() {
+            let revision = draft.revision;
+            let store = self.store.clone();
+            let ui_tx = self.ui_tx.clone();
+            self.rt.spawn(async move {
+                let result = match store.enqueue_save_routing_rules(draft.rules).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(err)) => Err(format!("{}: {err}", tr("Failed to save routing rules"))),
+                    Err(_) => Err(format!(
+                        "{}: workspace writer stopped",
+                        tr("Failed to save routing rules")
+                    )),
+                };
+                let _ = ui_tx.send(UiEvent::RoutingRulesSaved { revision, result });
+            });
         }
-        shell.desktop.auto_reconnect_attempts += 1;
-        shell.desktop.reconnect_generation = shell.desktop.reconnect_generation.wrapping_add(1);
-        let timer_gen = shell.desktop.reconnect_generation;
-        shell.desktop.reconnect_pending = true;
+        let awaiting = shell.desktop.begin_workspace_barrier(kind);
+        let store = self.store.clone();
         let ui_tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            tokio::time::sleep(AUTO_RECONNECT_DELAY).await;
-            let _ = ui_tx.send(UiEvent::AutoReconnectFire(timer_gen));
+            let error = match store.enqueue_barrier().await {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(_) => Some("workspace writer stopped".to_string()),
+            };
+            let _ = ui_tx.send(UiEvent::WorkspaceFlushed {
+                kind,
+                awaiting,
+                error,
+            });
+        });
+        self.publish_tray(shell);
+    }
+
+    fn release_tun_session(&self, shell: &mut ShellState) {
+        if shell.desktop.tun_release_in_flight {
+            return;
+        }
+        shell.desktop.tun_release_in_flight = true;
+        let paths = self.paths.clone();
+        let lifecycle = self.tun_lifecycle.clone();
+        let ui_tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let _lifecycle = lifecycle.lock().await;
+            let outcome = recover_tun_session(&paths, &v2ray_rs_process::helper_path())
+                .await
+                .map_err(|failure| format_recovery_failure(&failure));
+            let _ = ui_tx.send(UiEvent::TunReleaseFinished(outcome));
+        });
+        self.publish_tray(shell);
+    }
+
+    fn start_deferred_connection(&self, shell: &mut ShellState, request: DeferredConnect) {
+        match request {
+            DeferredConnect::Plan(origin) => self.start_connection(shell, None, origin),
+            DeferredConnect::Node(node, origin) => self.start_connection(shell, Some(node), origin),
+        }
+    }
+
+    fn schedule_auto_reconnect(&self, timer: ReconnectTimer) {
+        let ui_tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(timer.delay).await;
+            let _ = ui_tx.send(UiEvent::AutoReconnectFire(timer.generation));
         });
     }
 
     fn publish_tray(&self, shell: &ShellState) {
+        let (may_stop, cleanup_blocked, shutting_down) = shell.desktop.runner_gate();
+        self.runner
+            .set_controller_gate(may_stop, cleanup_blocked, shutting_down);
         let snapshot = shell.desktop.tray_snapshot();
         let _ = self.snapshot_tx.send_replace(snapshot);
     }
@@ -1182,10 +1239,13 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
                 let generation = shell.desktop.connection_generation;
+                let has_handle = live.active_session.lock().unwrap().is_some();
+                if !shell.desktop.request_cleanup_retry(has_handle) {
+                    return;
+                }
                 if let Err(err) = live.runner.retry_cleanup(generation) {
+                    shell.desktop.cleanup_retry_in_flight = false;
                     shell.status_notice = Some(format!("Retry cleanup failed: {err:?}"));
-                } else {
-                    shell.desktop.cleanup_retry_in_flight = true;
                 }
             })
         },
@@ -1816,6 +1876,119 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
     }
 }
 
+fn present_recovery_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
+    if let Some(main) = live.main_window.lock().unwrap().clone()
+        && main
+            .handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_err()
+    {
+        spawn_reopen_main_window(live, main.view, cx);
+    }
+}
+
+fn finish_quit(live: &Arc<LiveRuntime>, shell: &mut ShellState, cx: &mut gpui_kit::App) -> bool {
+    let has_handle = live.active_session.lock().unwrap().is_some();
+    let marker_present =
+        v2ray_rs_core::persistence::tun_session_pending(&live.paths).unwrap_or(false);
+    let effect =
+        shell
+            .lifecycle
+            .evaluate_finish_quit(&mut shell.desktop, has_handle, marker_present);
+    let exit = match effect {
+        QuitEffect::PresentRecovery => {
+            present_recovery_window(live, cx);
+            false
+        }
+        QuitEffect::ReportUnsavedSettings(error) => {
+            shell.status_notice = Some(format!(
+                "{}: {error}. {}",
+                tr("Failed to save settings"),
+                tr("Your edits were not saved")
+            ));
+            present_recovery_window(live, cx);
+            false
+        }
+        QuitEffect::Proceed(QuitPlan::Exit) => true,
+        QuitEffect::Proceed(QuitPlan::Stop) => {
+            live.stop_connection(shell, StopReason::AppQuit);
+            false
+        }
+        QuitEffect::Proceed(QuitPlan::AwaitStopped) => false,
+        QuitEffect::Proceed(QuitPlan::Release) => {
+            live.release_tun_session(shell);
+            false
+        }
+    };
+    live.publish_tray(shell);
+    exit
+}
+
+fn apply_recovery_continuation(
+    live: &Arc<LiveRuntime>,
+    shell: &mut ShellState,
+    cx: &mut gpui_kit::App,
+    continuation: RecoveryContinuation,
+) -> bool {
+    match continuation {
+        RecoveryContinuation::Await => false,
+        RecoveryContinuation::PresentRecovery => {
+            let _ = shell.lifecycle.present_for_recovery();
+            present_recovery_window(live, cx);
+            false
+        }
+        RecoveryContinuation::FinishQuit => finish_quit(live, shell, cx),
+        RecoveryContinuation::Replay(request) => {
+            live.start_deferred_connection(shell, request);
+            false
+        }
+    }
+}
+
+fn on_workspace_flushed(
+    live: &Arc<LiveRuntime>,
+    shell: &mut ShellState,
+    cx: &mut gpui_kit::App,
+    kind: PersistenceKind,
+    awaiting: Option<u64>,
+    error: Option<String>,
+) -> bool {
+    match shell
+        .desktop
+        .workspace_barrier_resolved(kind, awaiting, error)
+    {
+        FlushDecision::Wait => false,
+        FlushDecision::Unsaved {
+            workspace,
+            settings,
+            routing,
+        } => {
+            let errors: Vec<String> = [
+                (workspace, tr("Failed to save workspace changes")),
+                (settings, tr("Failed to save settings")),
+                (routing, tr("Failed to save routing rules")),
+            ]
+            .into_iter()
+            .filter_map(|(error, label)| error.map(|error| format!("{label}: {error}")))
+            .collect();
+            shell.status_notice = Some(errors.join("; "));
+            let _ = shell.lifecycle.present_for_recovery();
+            present_recovery_window(live, cx);
+            live.publish_tray(shell);
+            false
+        }
+        FlushDecision::FlushAgain => {
+            live.flush_workspace(shell, PersistenceKind::Quit);
+            false
+        }
+        FlushDecision::Quit => finish_quit(live, shell, cx),
+        FlushDecision::Restart => {
+            live.stop_connection(shell, StopReason::ApplyRestart);
+            false
+        }
+    }
+}
+
 fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
     let Some(view) = live
         .main_window
@@ -1845,16 +2018,20 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             view.update(cx, |shell, cx| {
                 match session_event {
                     SessionEvent::State(generation, state, connection) => {
-                        let was_running = matches!(
-                            shell.state.desktop.process_state,
-                            ProcessState::Running
-                        );
+                        let Some(change) = shell.state.desktop.session_state(
+                            generation,
+                            &state,
+                            connection.clone(),
+                        ) else {
+                            cx.notify();
+                            return;
+                        };
                         if let Some(meta) = &connection {
                             shell.state.active_node = Some(meta.node_ref);
-                            if matches!(state, ProcessState::Running) {
+                            if let Some(last) = change.last_success {
                                 let last = LastSuccessMetadata {
-                                    node_ref: meta.node_ref,
-                                    connected_at: meta.connected_since,
+                                    node_ref: last.node_ref,
+                                    connected_at: last.connected_since,
                                 };
                                 shell.state.desktop.settings.last_success = Some(last.clone());
                                 let store = live.store.clone();
@@ -1866,7 +2043,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                                         .await;
                                 });
                             }
-                        } else if matches!(state, ProcessState::Stopped | ProcessState::Error(_)) {
+                        } else if change.stopped {
                             shell.state.active_node = None;
                             shell.state.logs.set_running(false);
                             *live.active_session.lock().unwrap() = None;
@@ -1876,28 +2053,42 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         }
                         if matches!(state, ProcessState::Running) {
                             shell.state.logs.set_running(true);
-                            shell.state.desktop.auto_reconnect_attempts = 0;
                         }
-                        let _ = shell
-                            .state
-                            .desktop
-                            .session_state(generation, &state, connection);
                         let _ = shell.state.desktop.project(&state);
-                        if matches!(state, ProcessState::Error(_)) && was_running {
-                            live.schedule_auto_reconnect(&mut shell.state);
-                        }
-                        if matches!(state, ProcessState::Stopped)
-                            && shell.state.desktop.health_failover.reconnect_pending
-                        {
-                            shell.state.desktop.health_failover.reconnect_pending = false;
-                            live.start_connection(&mut shell.state, None, ConnectOrigin::Restart);
-                        }
-                        live.publish_tray(&shell.state);
-                        if shell.state.desktop.pending_exit
-                            && matches!(state, ProcessState::Stopped | ProcessState::Error(_))
-                            && !shell.state.desktop.cleanup_pending
-                        {
-                            cx.quit();
+                        if change.stopped && shell.state.desktop.pending_exit {
+                            let continuation = shell.state.desktop.after_session_terminal();
+                            live.publish_tray(&shell.state);
+                            if apply_recovery_continuation(
+                                live,
+                                &mut shell.state,
+                                cx,
+                                continuation,
+                            ) {
+                                cx.quit();
+                            }
+                        } else {
+                            let continuation = shell.state.desktop.session_continuation(
+                                &state,
+                                change.was_stopping,
+                            );
+                            live.publish_tray(&shell.state);
+                            match continuation.follow_up {
+                                Some(SessionFollowUp::Connect(request)) => {
+                                    live.start_deferred_connection(&mut shell.state, request);
+                                }
+                                Some(SessionFollowUp::Retry(timer)) => {
+                                    live.schedule_auto_reconnect(timer);
+                                }
+                                Some(SessionFollowUp::ReleaseParkedTun)
+                                    if v2ray_rs_core::persistence::tun_session_pending(
+                                        &live.paths,
+                                    )
+                                    .unwrap_or(false) =>
+                                {
+                                    live.release_tun_session(&mut shell.state);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     SessionEvent::Toast(text) => {
@@ -1936,18 +2127,20 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         }
                     }
                     SessionEvent::CleanupPending(generation, message) => {
-                        if generation == shell.state.desktop.connection_generation {
-                            shell.state.desktop.cleanup_pending = true;
-                            shell.state.desktop.cleanup_error = Some(message);
-                            shell.state.desktop.cleanup_recovery = false;
+                        if shell
+                            .state
+                            .desktop
+                            .accept_cleanup_failure(generation, &message, false)
+                        {
                             live.publish_tray(&shell.state);
                         }
                     }
                     SessionEvent::CleanupRecoveryRequired(generation, message) => {
-                        if generation == shell.state.desktop.connection_generation {
-                            shell.state.desktop.cleanup_pending = true;
-                            shell.state.desktop.cleanup_error = Some(message);
-                            shell.state.desktop.cleanup_recovery = true;
+                        if shell
+                            .state
+                            .desktop
+                            .accept_cleanup_failure(generation, &message, true)
+                        {
                             live.publish_tray(&shell.state);
                         }
                     }
@@ -2022,8 +2215,6 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::ActivateWindow => present_main_window(live, cx),
         UiEvent::QuitSignal => {
-            let mut should_quit_now = false;
-            let mut present_recovery = false;
             view.update(cx, |shell, cx| {
                 let outcome = shell
                     .state
@@ -2032,49 +2223,55 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 match outcome {
                     SignalOutcome::ForceExit => {
                         log::warn!("quit signal received again while exit is pending, exiting");
-                        should_quit_now = true;
+                        live.publish_tray(&shell.state);
+                        cx.quit();
                     }
-                    SignalOutcome::StartQuitFlush | SignalOutcome::AwaitShutdown => {
-                        let has_handle = live.active_session.lock().unwrap().is_some();
-                        let marker_present =
-                            v2ray_rs_core::persistence::tun_session_pending(&live.paths)
-                                .unwrap_or(false);
-                        match shell.state.lifecycle.evaluate_finish_quit(
-                            &mut shell.state.desktop,
-                            has_handle,
-                            marker_present,
-                        ) {
-                            QuitEffect::Proceed(QuitPlan::Exit | QuitPlan::Release) => {
-                                should_quit_now = true;
-                            }
-                            QuitEffect::Proceed(QuitPlan::Stop) => {
-                                live.stop_connection(&mut shell.state, StopReason::AppQuit);
-                            }
-                            QuitEffect::Proceed(QuitPlan::AwaitStopped) => {}
-                            QuitEffect::PresentRecovery | QuitEffect::ReportUnsavedSettings(_) => {
-                                present_recovery = true;
-                            }
-                        }
+                    SignalOutcome::StartQuitFlush => {
+                        live.flush_workspace(&mut shell.state, PersistenceKind::Quit);
+                    }
+                    SignalOutcome::AwaitShutdown => {
+                        live.publish_tray(&shell.state);
                     }
                 }
                 cx.notify();
             });
-            if present_recovery {
-                // evaluate_finish_quit already committed the lifecycle to
-                // Opening: activate the live window or start the reopen it
-                // promised.
-                if let Some(main) = live.main_window.lock().unwrap().clone()
-                    && main
-                        .handle
-                        .update(cx, |_, window, _| window.activate_window())
-                        .is_err()
-                {
-                    spawn_reopen_main_window(live, main.view, cx);
+        }
+        UiEvent::WorkspaceFlushed {
+            kind,
+            awaiting,
+            error,
+        } => {
+            view.update(cx, |shell, cx| {
+                if on_workspace_flushed(live, &mut shell.state, cx, kind, awaiting, error) {
+                    cx.quit();
                 }
-            }
-            if should_quit_now {
-                cx.quit();
-            }
+                cx.notify();
+            });
+        }
+        UiEvent::TunReleaseFinished(result) => {
+            view.update(cx, |shell, cx| {
+                let recovered = match result {
+                    Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
+                        shell.state.desktop.foreign_tun_owner = Some(pid);
+                        shell.state.status_notice = Some(foreign_controller_notice(pid));
+                        true
+                    }
+                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => true,
+                    Err(message) => {
+                        shell.state.status_notice = Some(message);
+                        false
+                    }
+                };
+                let continuation = shell
+                    .state
+                    .desktop
+                    .recovery_finished(RecoveryKind::Release, recovered);
+                live.publish_tray(&shell.state);
+                if apply_recovery_continuation(live, &mut shell.state, cx, continuation) {
+                    cx.quit();
+                }
+                cx.notify();
+            });
         }
         UiEvent::StartupRecoveryFinished(outcome) => {
             view.update(cx, |shell, cx| {
@@ -2121,22 +2318,25 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::OperatorRecoveryFinished(result) => {
             view.update(cx, |shell, cx| {
-                shell.state.desktop.tun_operator_in_flight = false;
-                match result {
+                let recovered = result.is_ok();
+                match &result {
                     Ok(()) => {
-                        shell.state.desktop.cleanup_pending = false;
-                        shell.state.desktop.cleanup_recovery = false;
-                        shell.state.desktop.cleanup_error = None;
                         shell.state.status_notice =
                             Some(tr("TUN operator recovery completed cleanly"));
                     }
                     Err(err) => {
-                        shell.state.desktop.cleanup_error = Some(err.clone());
                         shell.state.status_notice =
                             Some(format!("{}: {err}", tr("Operator recovery failed")));
                     }
                 }
+                let continuation = shell
+                    .state
+                    .desktop
+                    .recovery_finished(RecoveryKind::Operator, recovered);
                 live.publish_tray(&shell.state);
+                if apply_recovery_continuation(live, &mut shell.state, cx, continuation) {
+                    cx.quit();
+                }
                 cx.notify();
             });
         }
@@ -2162,14 +2362,12 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         UiEvent::AutoReconnectFire(timer_gen) => {
             view.update(cx, |shell, cx| {
                 let has_handle = live.active_session.lock().unwrap().is_some();
-                if auto_reconnect_fires(
-                    timer_gen,
-                    shell.state.desktop.reconnect_generation,
-                    has_handle,
-                ) && !shell.state.desktop.pending_exit
-                    && !shell.state.desktop.cleanup_pending
+                if let Some(request) = shell
+                    .state
+                    .desktop
+                    .reconnect_timer_fired(timer_gen, has_handle)
                 {
-                    live.start_connection(&mut shell.state, None, ConnectOrigin::AutoReconnect);
+                    live.start_deferred_connection(&mut shell.state, request);
                     cx.notify();
                 }
             });

@@ -163,6 +163,16 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn runner_gate(&self) -> (bool, bool, bool) {
+        let may_stop = matches!(
+            self.process_state,
+            ProcessState::Starting | ProcessState::Running
+        ) && !self.pending_exit;
+        let cleanup_blocked = self.cleanup_pending || self.foreign_tun_owner.is_some();
+        let shutting_down = self.pending_exit || self.exit_issued;
+        (may_stop, cleanup_blocked, shutting_down)
+    }
+
     fn waiting_for_persistence(&self) -> bool {
         self.persistence_flush.is_some() || self.settings_flush_wait.is_some()
     }
@@ -303,6 +313,32 @@ mod tests {
             desktop.finish_quit(false, false),
             QuitEffect::Proceed(QuitPlan::Exit)
         );
+    }
+
+    #[test]
+    fn runner_gate_follows_cleanup_and_quit_state() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        desktop.process_state = ProcessState::Running;
+        assert_eq!(desktop.runner_gate(), (true, false, false));
+
+        let generation = desktop.connection_generation;
+        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
+        assert_eq!(desktop.runner_gate(), (true, true, false));
+
+        desktop.cleanup_pending = false;
+        desktop.cleanup_recovery = false;
+        desktop.cleanup_error = None;
+        desktop.foreign_tun_owner = Some(42);
+        assert_eq!(desktop.runner_gate(), (true, true, false));
+
+        desktop.foreign_tun_owner = None;
+        desktop.tun_operator_in_flight = true;
+        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", true));
+        let _ = desktop.recovery_finished(RecoveryKind::Operator, true);
+        assert_eq!(desktop.runner_gate(), (true, false, false));
+
+        desktop.pending_exit = true;
+        assert_eq!(desktop.runner_gate(), (false, false, true));
     }
 
     #[test]
