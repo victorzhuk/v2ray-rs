@@ -652,6 +652,7 @@ impl App {
                 &self.desktop.settings,
                 rules,
                 &subscriptions,
+                crate::geodata_service::backend_available(&self.desktop.settings),
             ));
         self.desktop.restart_required = self.check_restart_required();
         if self.process_handle.is_none() && !self.desktop.pending_exit {
@@ -788,6 +789,7 @@ impl App {
                 &self.desktop.settings,
                 &self.store.load_routing_rules().unwrap_or_default(),
                 &self.store.load_subscriptions().unwrap_or_default(),
+                crate::geodata_service::backend_available(&self.desktop.settings),
             ));
         self.subscriptions_page
             .emit(SubscriptionsMsg::SyncSettings {
@@ -881,6 +883,7 @@ impl App {
                 &self.desktop.settings,
                 &self.store.load_routing_rules().unwrap_or_default(),
                 &subscriptions,
+                crate::geodata_service::backend_available(&self.desktop.settings),
             ));
 
         if runtime_process_active(&self.desktop.process_state) {
@@ -1626,7 +1629,13 @@ impl SimpleComponent for App {
         let (geodata_toasts, mut geodata_toast_rx) =
             tokio::sync::mpsc::unbounded_channel::<String>();
         let geodata_service = GeodataRefreshService::spawn(
-            GeodataRefreshConfig::from_settings(&paths, &settings, &routing_rules, &subscriptions),
+            GeodataRefreshConfig::from_settings(
+                &paths,
+                &settings,
+                &routing_rules,
+                &subscriptions,
+                crate::geodata_service::backend_available(&settings),
+            ),
             geodata_toasts,
         );
         let geodata_toast_forwarder = sender.clone();

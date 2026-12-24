@@ -430,6 +430,8 @@ impl LiveRuntime {
             &shell.desktop.settings,
             &shell.routing_rules,
             &shell.subscriptions,
+            self.resolve_backend_binary(&shell.desktop.settings)
+                .is_some(),
         );
         if let Some(svc) = self.geodata_service.lock().unwrap().as_ref() {
             svc.update(cfg);
@@ -721,6 +723,7 @@ pub fn run_production_gpui() -> Result<(), String> {
             &startup_settings,
             &initial_rules,
             &initial_subs,
+            live.resolve_backend_binary(&startup_settings).is_some(),
         );
         let svc = GeodataRefreshService::spawn(cfg, geo_toast_tx);
         *live.geodata_service.lock().unwrap() = Some(svc);

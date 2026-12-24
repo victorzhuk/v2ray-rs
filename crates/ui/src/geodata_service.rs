@@ -23,15 +23,27 @@ impl GeodataRefreshConfig {
         settings: &AppSettings,
         rules: &RoutingRuleSet,
         subscriptions: &[Subscription],
+        backend_available: bool,
     ) -> Self {
         Self {
             paths: paths.clone(),
             backend_type: settings.backend.backend_type,
-            enabled: settings.auto_update_geodata && settings.backend.binary_path.is_some(),
+            enabled: settings.auto_update_geodata && backend_available,
             interval_secs: settings.geodata_update_interval_secs.max(60),
             singbox_rule_set_tags: singbox_rule_set_tags(rules, subscriptions, settings),
         }
     }
+}
+
+pub(crate) fn backend_available(settings: &AppSettings) -> bool {
+    if let Some(custom) = &settings.backend.binary_path
+        && custom.exists()
+    {
+        return true;
+    }
+    v2ray_rs_core::backend::detect_all()
+        .into_iter()
+        .any(|b| b.backend_type == settings.backend.backend_type)
 }
 
 /// Derives the full sing-box rule-set tags (`geoip-ru`, `geosite-google`, ...)
@@ -217,6 +229,25 @@ mod tests {
     }
 
     #[test]
+    fn auto_update_is_enabled_for_a_backend_on_path() {
+        let paths = AppPaths::for_profile_in(
+            v2ray_rs_core::profile::AppProfile::Test,
+            &std::env::temp_dir(),
+        );
+        let mut settings = AppSettings::default();
+        settings.auto_update_geodata = true;
+        settings.backend.binary_path = None;
+        let cfg = GeodataRefreshConfig::from_settings(
+            &paths,
+            &settings,
+            &RoutingRuleSet::default(),
+            &[],
+            true,
+        );
+        assert!(cfg.enabled);
+    }
+
+    #[test]
     fn geodata_failure_toasts_once_per_streak() {
         let mut streak = FailureStreak::new();
         assert_eq!(
@@ -349,7 +380,7 @@ fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), Str
                     .map_err(|err| err.to_string())?;
             }
 
-            if !fetch.is_empty() || index_missing {
+            if fetch.is_empty() && index_missing {
                 manager
                     .reindex(BackendType::SingBox)
                     .map_err(|err| err.to_string())?;
@@ -363,7 +394,7 @@ fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), Str
                 .map_err(|err| err.to_string())?
                 .is_none();
 
-            if changed.is_some() || index_missing {
+            if changed.is_none() && index_missing {
                 manager
                     .reindex(config.backend_type)
                     .map_err(|err| err.to_string())?;
@@ -400,24 +431,23 @@ pub(crate) fn update_geodata(paths: &AppPaths, backend: BackendType) -> Result<(
             let settings = load_settings_or_default(paths);
             let tags = singbox_rule_set_tags(&rules, &subscriptions, &settings);
             let fetch = rule_sets_to_fetch(&geodata_manager, &tags, true);
+            let index_missing = index_manager
+                .load_index(BackendType::SingBox)
+                .map_err(|e| format!("Index load failed: {}", e))?
+                .is_none();
 
             if !fetch.is_empty() {
                 download_singbox_rule_sets(&geodata_manager, &fetch, true)
                     .map_err(|e| format!("Download failed: {}", e))?;
             }
 
-            index_manager
-                .build_singbox_index(&geodata_manager.rule_sets_dir())
-                .map_err(|e| format!("Index build failed: {}", e))?;
+            if fetch.is_empty() && index_missing {
+                index_manager
+                    .build_singbox_index(&geodata_manager.rule_sets_dir())
+                    .map_err(|e| format!("Index build failed: {}", e))?;
+            }
         } else {
             download_geodata(&geodata_manager).map_err(|e| format!("Download failed: {}", e))?;
-
-            let geoip_path = geodata_manager.geoip_path();
-            let geosite_path = geodata_manager.geosite_path();
-
-            index_manager
-                .build_index(backend, &geoip_path, &geosite_path)
-                .map_err(|e| format!("Index build failed: {}", e))?;
         }
 
         Ok(())
