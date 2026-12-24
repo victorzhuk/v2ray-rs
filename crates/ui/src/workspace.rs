@@ -1245,6 +1245,46 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gpui-ui")]
+    #[tokio::test]
+    async fn refresh_does_not_replace_an_edited_source() {
+        use crate::gpui_app::live::commit_refreshed_subscription;
+        use v2ray_rs_core::models::SubscriptionSource;
+
+        let (_tmp, store) = store();
+        let original = Subscription::new_from_url("S", "https://example.com/s1");
+        let expected_source = original.source.clone();
+        store
+            .enqueue_save_subscriptions(vec![original.clone()])
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut edited = original.clone();
+        edited.source = SubscriptionSource::Url {
+            url: "https://example.com/s2".into(),
+        };
+        let edit = store.enqueue_update_subscriptions(move |subscriptions| {
+            *subscriptions = vec![edited];
+        });
+
+        let fetched = original;
+        let result = commit_refreshed_subscription(&store, fetched, expected_source).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            "Subscription source changed during the refresh"
+        );
+        commit(edit);
+        let committed = store.load_subscriptions().unwrap();
+        assert_eq!(
+            committed[0].source,
+            SubscriptionSource::Url {
+                url: "https://example.com/s2".into()
+            }
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_transaction_keeps_the_previous_snapshot() {
         let (_tmp, store) = store();

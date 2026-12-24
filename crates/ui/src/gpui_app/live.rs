@@ -21,7 +21,7 @@ use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, ManualNode,
-    Preset, ProxyNode, Subscription, SubscriptionNode, VerdictRecord,
+    Preset, ProxyNode, Subscription, SubscriptionNode, SubscriptionSource, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -81,9 +81,7 @@ enum UiEvent {
     AutoReconnectFire(u32),
     SubscriptionRefreshed {
         sub_id: Uuid,
-        result: Result<(Subscription, usize), String>,
-        committed: Option<Vec<Subscription>>,
-        save_revision: u64,
+        result: Result<(usize, Arc<Vec<Subscription>>), String>,
     },
     SubscriptionPinged {
         sub_id: Uuid,
@@ -756,27 +754,15 @@ pub fn run_production_gpui() -> Result<(), String> {
                 for (sub_id, res) in outcomes {
                     match res {
                         Ok((updated, _)) => {
-                            let count = updated.nodes.len();
-                            let updated_store = updated.clone();
-                            let committed = match store_auto
-                                .enqueue_refresh_subscriptions(move |all| {
-                                    if let Some(slot) =
-                                        all.iter_mut().find(|s| s.id == updated_store.id)
-                                    {
-                                        *slot = updated_store;
-                                    }
-                                })
-                                .await
-                            {
-                                Ok(Ok((_, committed))) => Some((*committed).clone()),
-                                _ => None,
-                            };
-                            let _ = ui_tx_auto.send(UiEvent::SubscriptionRefreshed {
-                                sub_id,
-                                result: Ok((updated, count)),
-                                committed,
-                                save_revision: 0,
-                            });
+                            let expected_source = updated.source.clone();
+                            let result = commit_refreshed_subscription(
+                                &store_auto,
+                                updated,
+                                expected_source,
+                            )
+                            .await;
+                            let _ =
+                                ui_tx_auto.send(UiEvent::SubscriptionRefreshed { sub_id, result });
                         }
                         Err(err) => {
                             log::warn!("auto-update subscription {sub_id} failed: {err}");
@@ -1102,6 +1088,51 @@ async fn discard_runtime_changes(
     Ok(settings)
 }
 
+pub(crate) async fn commit_refreshed_subscription(
+    store: &WorkspaceStore,
+    fetched: Subscription,
+    expected_source: SubscriptionSource,
+) -> Result<(usize, Arc<Vec<Subscription>>), String> {
+    let count = fetched.nodes.len();
+    let sub_id = fetched.id;
+    let receipt = store.enqueue_refresh_subscriptions(move |subscriptions| {
+        let Some(slot) = subscriptions.iter_mut().find(|s| s.id == sub_id) else {
+            return Err("Subscription source changed during the refresh".to_string());
+        };
+        if slot.source != expected_source {
+            return Err("Subscription source changed during the refresh".to_string());
+        }
+        let Subscription {
+            mut nodes,
+            last_updated,
+            imported_profile,
+            ..
+        } = fetched;
+        for node in &mut nodes {
+            if let Some(existing) = slot
+                .nodes
+                .iter()
+                .find(|old| old.id == node.id && same_connection(&old.node, &node.node))
+            {
+                node.enabled = existing.enabled;
+                node.last_latency_ms = existing.last_latency_ms;
+                node.last_real_delay_ms = existing.last_real_delay_ms;
+            }
+        }
+        slot.nodes = nodes;
+        slot.last_updated = last_updated;
+        slot.imported_profile = imported_profile;
+        Ok(count)
+    });
+    let (outcome, committed) = match receipt.await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return Err(err.to_string()),
+        Err(_) => return Err("workspace writer stopped".to_string()),
+    };
+    outcome?;
+    Ok((count, committed))
+}
+
 fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
     ShellCallbacks {
         on_toggle_connect: {
@@ -1381,39 +1412,18 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
                     return;
                 };
-                let save_revision = shell.subscriptions_save_revision;
                 shell.refreshing_subs.insert(sub_id);
                 let ui_tx = live.ui_tx.clone();
                 let store = live.store.clone();
                 live.rt.spawn(async move {
-                    let svc = SubscriptionService::new();
-                    let (result, committed) = match svc.refresh(sub).await {
+                    let expected_source = sub.source.clone();
+                    let result = match SubscriptionService::new().refresh(sub).await {
                         Ok((updated, _report)) => {
-                            let count = updated.nodes.len();
-                            let updated_for_store = updated.clone();
-                            let committed = match store
-                                .enqueue_refresh_subscriptions(move |subs| {
-                                    if let Some(slot) =
-                                        subs.iter_mut().find(|s| s.id == updated_for_store.id)
-                                    {
-                                        *slot = updated_for_store;
-                                    }
-                                })
-                                .await
-                            {
-                                Ok(Ok((_, committed))) => Some((*committed).clone()),
-                                _ => None,
-                            };
-                            (Ok((updated, count)), committed)
+                            commit_refreshed_subscription(&store, updated, expected_source).await
                         }
-                        Err(err) => (Err(err.to_string()), None),
+                        Err(err) => Err(err.to_string()),
                     };
-                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed {
-                        sub_id,
-                        result,
-                        committed,
-                        save_revision,
-                    });
+                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed { sub_id, result });
                 });
             })
         },
@@ -2165,16 +2175,16 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
             });
         }
-        UiEvent::SubscriptionRefreshed {
-            sub_id,
-            result,
-            committed,
-            save_revision,
-        } => {
+        UiEvent::SubscriptionRefreshed { sub_id, result } => {
             view.update(cx, |shell, cx| {
                 shell.state.refreshing_subs.remove(&sub_id);
                 match result {
-                    Ok((updated, count)) => {
+                    Ok((count, committed)) => {
+                        let Some(updated) = committed.iter().find(|s| s.id == sub_id).cloned()
+                        else {
+                            cx.notify();
+                            return;
+                        };
                         let name = updated.name.clone();
                         let mut invalidated = Vec::new();
                         if let Some(slot) = shell
@@ -2202,13 +2212,8 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         }
                         shell.state.recompute_active_nodes();
                         shell.state.bump_collection_revision();
-                        if let Some(committed) = committed
-                            && !shell
-                                .state
-                                .pending_subscriptions_save
-                                .is_some_and(|pending| pending > save_revision)
-                        {
-                            shell.state.committed_subscriptions = committed;
+                        if shell.state.pending_subscriptions_save.is_none() {
+                            shell.state.committed_subscriptions = (*committed).clone();
                             shell.state.sources.committed_subscriptions =
                                 shell.state.committed_subscriptions.clone();
                         }
