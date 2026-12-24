@@ -138,6 +138,16 @@ fn netctl(args: &[&str]) -> bool {
     netctl_in(NS, args)
 }
 
+/// Runs the netctl binary with `--force-legacy` in the current namespace.
+fn legacy_command(args: &[&str]) -> Output {
+    let fixture = PasswdFixture::new(BYPASS_ACCOUNT_UID);
+    let mut cmd = Command::new("unshare");
+    cmd.args(private_passwd_args(&fixture, OsStr::new(BIN)))
+        .arg("--force-legacy")
+        .args(args);
+    cmd.output().unwrap()
+}
+
 /// Whether the test device currently exists inside the namespace.
 fn device_exists() -> bool {
     ip_in_ns(&["link", "show", IFACE])
@@ -1378,6 +1388,167 @@ fn journal_reservation_cli_without_tun() {
     let failure = owned_command(&path, &other_id, &recover);
     assert!(!failure.status.success());
     assert!(String::from_utf8_lossy(&failure.stderr).contains("reservation is missing"));
+}
+
+/// A `--force-legacy` start must not adopt a TUN device that belongs to an
+/// active journaled session, and must not treat a journal alias as the legacy
+/// marker. The exact legacy alias remains idempotent for a pinned ifindex.
+#[test]
+fn legacy_up_refuses_active_journal_and_journal_alias() {
+    const CHILD: &str = "V2RAY_RS_LEGACY_JOURNAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            assert!(
+                std::env::var_os("V2RAY_RS_REQUIRE_NETNS").is_none(),
+                "required TUN device is missing"
+            );
+            return;
+        }
+        let namespace = format!("nctl-legacyj-{}", std::process::id());
+        if !run("ip", &["netns", "add", &namespace]) {
+            assert!(
+                std::env::var_os("V2RAY_RS_REQUIRE_NETNS").is_none(),
+                "required network namespace is unavailable"
+            );
+            return;
+        }
+        let _guard = NsGuard(&namespace);
+        let result = Command::new("timeout")
+            .arg("90s")
+            .args(["ip", "netns", "exec", &namespace])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "legacy_up_refuses_active_journal_and_journal_alias",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(
+                "V2RAY_RS_LEGACY_JOURNAL_PARENT_NS",
+                v2ray_rs_tun_session::Epoch::current()
+                    .unwrap()
+                    .namespace_inode
+                    .to_string(),
+            )
+            .status()
+            .unwrap();
+        assert!(result.success(), "legacy journal refusal acceptance failed");
+        return;
+    }
+    let parent: u64 = std::env::var("V2RAY_RS_LEGACY_JOURNAL_PARENT_NS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        parent,
+        v2ray_rs_tun_session::Epoch::current()
+            .unwrap()
+            .namespace_inode
+    );
+    use v2ray_rs_tun_session::{Ownership, RESERVATION_NAME, Session};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let session = Session {
+        backend: "xray".to_string(),
+        iface: IFACE.to_string(),
+        ownership: Some(Ownership::new().unwrap()),
+    };
+    let identity = session.ownership.as_ref().unwrap().session_id.to_string();
+    v2ray_rs_tun_session::write(&path, &session).unwrap();
+    let reserve = owned_command(&path, &identity, &["reserve", "--iface", IFACE]);
+    assert!(
+        reserve.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reserve.stderr)
+    );
+    assert!(run("ip", &["link", "show", RESERVATION_NAME]));
+    assert!(run("ip", &["tuntap", "add", "dev", IFACE, "mode", "tun"]));
+    let index = std::fs::read_to_string(format!("/sys/class/net/{IFACE}/ifindex")).unwrap();
+    let index = index.trim().to_owned();
+    let legacy_up = [
+        "xray-up",
+        "--iface",
+        IFACE,
+        "--addr",
+        ADDR,
+        "--ifindex",
+        &index,
+    ];
+    let alias_of = |name: &str| {
+        std::fs::read_to_string(format!("/sys/class/net/{name}/ifalias"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let rules = || {
+        String::from_utf8_lossy(
+            &Command::new("ip")
+                .args(["-4", "rule", "show"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned()
+    };
+
+    let refused = legacy_command(&legacy_up);
+    assert!(
+        !refused.status.success(),
+        "legacy up accepted a live routing reservation"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("reservation"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(alias_of(IFACE), "");
+    assert!(
+        !rules().contains("9000:"),
+        "rules installed during refusal: {}",
+        rules()
+    );
+
+    let journal_alias = alias_of(RESERVATION_NAME);
+    assert!(journal_alias.starts_with("v2ray-rs:"));
+    assert!(run("ip", &["link", "del", RESERVATION_NAME]));
+    assert!(run(
+        "ip",
+        &["link", "set", "dev", IFACE, "alias", &journal_alias]
+    ));
+    let refused = legacy_command(&legacy_up);
+    assert!(
+        !refused.status.success(),
+        "legacy up adopted a journal alias"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("alias"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(alias_of(IFACE), journal_alias);
+    assert!(
+        !rules().contains("9000:"),
+        "rules installed during alias refusal: {}",
+        rules()
+    );
+
+    assert!(run("ip", &["link", "set", "dev", IFACE, "alias", ""]));
+    let up = legacy_command(&legacy_up);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert_eq!(alias_of(IFACE), "v2ray-rs:legacy");
+    let again = legacy_command(&legacy_up);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(alias_of(IFACE), "v2ray-rs:legacy");
 }
 
 /// Journaled `xray-up` reruns converge the optional rules: a changed UID while
