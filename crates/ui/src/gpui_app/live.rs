@@ -1867,7 +1867,6 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     SessionEvent::OfferSubscriptionRefresh { message, .. } => {
                         shell.state.status_notice = Some(message);
                     }
-                    SessionEvent::LogLines(..) => {}
                 }
                 cx.notify();
             });

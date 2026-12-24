@@ -104,6 +104,23 @@ fn partial_batch_flushes_on_take() {
 }
 
 #[tokio::test]
+async fn full_log_lane_drops_batches_and_reports_the_count() {
+    let (sender, mut rx) = EventSender::channel();
+    for _ in 0..=LOG_LANE_CAPACITY {
+        sender.emit_log_batch(GENERATION, vec!["x".into()], 0);
+    }
+    assert_eq!(rx.logs.len(), LOG_LANE_CAPACITY);
+    while rx.logs.try_recv().is_ok() {}
+    sender.emit_log_batch(GENERATION, vec!["after".into()], 0);
+    let batch = rx.logs.recv().await.expect("batch message");
+    assert_eq!(batch.generation, GENERATION);
+    assert_eq!(
+        batch.lines.first().map(String::as_str),
+        Some("notice: 1 backend log line(s) dropped before delivery under load")
+    );
+}
+
+#[tokio::test]
 async fn flush_reports_dropped_lines_with_a_marker() {
     let (sender, mut rx) = EventSender::channel();
     flush_log_batch(
@@ -116,14 +133,13 @@ async fn flush_reports_dropped_lines_with_a_marker() {
     );
     drop(sender);
 
-    match rx.recv().await.expect("batch message") {
-        SessionEvent::LogLines(generation, lines) => {
+    match rx.logs.recv().await.expect("batch message") {
+        SessionLogBatch { generation, lines } => {
             assert_eq!(generation, GENERATION);
             assert_eq!(lines.len(), 2);
             assert!(lines[0].contains('2'), "marker must report the count");
             assert_eq!(lines[1], "kept");
         }
-        other => panic!("unexpected message: {other:?}"),
     }
 }
 use v2ray_rs_core::models::{
@@ -231,7 +247,7 @@ fn connect(
     stub: &Stub,
     settings: AppSettings,
     candidates: Vec<ConnectionCandidate>,
-) -> (SessionHandle, mpsc::UnboundedReceiver<SessionEvent>) {
+) -> (SessionHandle, EventReceiver) {
     connect_with(stub, settings, candidates, |mgr| mgr)
 }
 
@@ -274,7 +290,7 @@ fn connect_with_health(
     settings: AppSettings,
     candidates: Vec<ConnectionCandidate>,
     health_timing: HealthTiming,
-) -> (SessionHandle, mpsc::UnboundedReceiver<SessionEvent>) {
+) -> (SessionHandle, EventReceiver) {
     let (tx, rx) = EventSender::channel();
     let req = SessionRequest {
         health_timing,
@@ -289,7 +305,7 @@ fn connect_with(
     settings: AppSettings,
     candidates: Vec<ConnectionCandidate>,
     configure: impl Fn(ProcessManager) -> ProcessManager + Send + 'static,
-) -> (SessionHandle, mpsc::UnboundedReceiver<SessionEvent>) {
+) -> (SessionHandle, EventReceiver) {
     let (tx, rx) = EventSender::channel();
     let handle = spawn_with(
         request(stub, settings, candidates),
@@ -533,7 +549,7 @@ async fn stop_reason_reaches_the_exit_record() {
     let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Running) {
             break;
         }
@@ -542,7 +558,7 @@ async fn stop_reason_reaches_the_exit_record() {
 
     let _ = handle.stop(StopReason::NodeSwitch);
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Stopped) {
             break;
         }
@@ -570,7 +586,7 @@ async fn failover_reports_no_stopped_and_stop_reports_one() {
     );
 
     loop {
-        let (state, connection) = next_state(&mut rx).await;
+        let (state, connection) = next_state(&mut rx.control).await;
         assert!(relays(&state), "failover reported {state:?}");
         if matches!(state, ProcessState::Running)
             && connection.is_some_and(|c| c.node_address == "203.0.113.2")
@@ -581,13 +597,13 @@ async fn failover_reports_no_stopped_and_stop_reports_one() {
 
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Stopped) {
             break;
         }
         assert!(relays(&state), "stop reported {state:?}");
     }
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -614,7 +630,7 @@ exec sleep 30"#,
     );
 
     loop {
-        let (state, connection) = next_state(&mut rx).await;
+        let (state, connection) = next_state(&mut rx.control).await;
         assert!(relays(&state), "failover reported {state:?}");
         if matches!(state, ProcessState::Running)
             && connection.is_some_and(|c| c.node_address == "203.0.113.2")
@@ -650,7 +666,7 @@ async fn last_candidate_failure_reports_one_error() {
     );
 
     let msg = loop {
-        match next_state(&mut rx).await {
+        match next_state(&mut rx.control).await {
             (ProcessState::Error(msg), _) => break msg,
             (state, _) => assert!(relays(&state), "failover reported {state:?}"),
         }
@@ -661,7 +677,7 @@ async fn last_candidate_failure_reports_one_error() {
         "{msg}"
     );
     assert!(msg.contains("203.0.113.3: config rejected"), "{msg}");
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 /// Lines the stub appended, one per candidate it was asked to check.
@@ -695,7 +711,7 @@ exec sleep 30"#,
     );
 
     loop {
-        let (state, connection) = next_state(&mut rx).await;
+        let (state, connection) = next_state(&mut rx.control).await;
         assert!(relays(&state), "failover reported {state:?}");
         if matches!(state, ProcessState::Running)
             && connection.is_some_and(|c| c.node_address == "203.0.113.3")
@@ -854,7 +870,7 @@ exit 1"#
     let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
     drop(handle);
 
-    let (terminal, offers, update_started) = drain_with_offers(&mut rx).await;
+    let (terminal, offers, update_started) = drain_with_offers(&mut rx.control).await;
     let Some(ProcessState::Error(msg)) = terminal else {
         panic!("expected an error terminal, got {terminal:?}");
     };
@@ -902,7 +918,7 @@ exec sleep 30"#
     };
     let _handle = spawn_with(req, tx, |mgr| mgr, no_subnets);
 
-    let (terminal, offers, update_started) = drain_with_offers(&mut rx).await;
+    let (terminal, offers, update_started) = drain_with_offers(&mut rx.control).await;
     let Some(ProcessState::Error(msg)) = terminal else {
         panic!("expected an error terminal, got {terminal:?}");
     };
@@ -928,7 +944,7 @@ exit 1"#,
     let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
     drop(handle);
 
-    let (terminal, offers, _) = drain_with_offers(&mut rx).await;
+    let (terminal, offers, _) = drain_with_offers(&mut rx.control).await;
     let Some(ProcessState::Error(msg)) = terminal else {
         panic!("expected an error terminal, got {terminal:?}");
     };
@@ -937,33 +953,41 @@ exit 1"#,
     assert_eq!(offers, 0);
 }
 
-/// Drains the connection until its channel closes, returning the terminal
+/// Drains the connection until both lanes close, returning the terminal
 /// state and every log line it emitted.
-async fn drain(
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
-) -> (Option<ProcessState>, Vec<String>) {
+async fn drain(rx: &mut EventReceiver) -> (Option<ProcessState>, Vec<String>) {
     let mut terminal = None;
     let mut lines = Vec::new();
-    loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
-            .await
-            .expect("connection task outlived its terminal state");
-        match msg {
-            None => return (terminal, lines),
-            Some(SessionEvent::LogLines(generation, batch)) => {
-                assert_eq!(generation, GENERATION);
-                lines.extend(batch);
-            }
-            Some(SessionEvent::State(generation, state, _)) => {
-                assert_eq!(generation, GENERATION);
-                if !relays(&state) {
-                    assert!(terminal.is_none(), "{state:?} after the terminal state");
-                    terminal = Some(state);
+    let mut control_open = true;
+    let mut logs_open = true;
+    while control_open || logs_open {
+        tokio::select! {
+            biased;
+            msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv()), if control_open => match msg
+                .expect("connection task outlived its terminal state")
+            {
+                None => control_open = false,
+                Some(SessionEvent::State(generation, state, _)) => {
+                    assert_eq!(generation, GENERATION);
+                    if !relays(&state) {
+                        assert!(terminal.is_none(), "{state:?} after the terminal state");
+                        terminal = Some(state);
+                    }
                 }
-            }
-            Some(_) => {}
+                Some(_) => {}
+            },
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()), if logs_open => match batch
+                .expect("connection task outlived its terminal state")
+            {
+                None => logs_open = false,
+                Some(SessionLogBatch { generation, lines: batch }) => {
+                    assert_eq!(generation, GENERATION);
+                    lines.extend(batch);
+                }
+            },
         }
     }
+    (terminal, lines)
 }
 
 fn strict_route_stub() -> Stub {
@@ -1222,7 +1246,7 @@ async fn host_level_failure_stops_the_candidate_loop() {
 
     let mut granted = false;
     let terminal = loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no message in time")
             .expect("connection task ended without a terminal state");
@@ -1260,7 +1284,7 @@ async fn host_level_failure_stops_the_candidate_loop() {
         !config.contains("203.0.113.2"),
         "second candidate must not be attempted: {config}"
     );
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1319,7 +1343,7 @@ exec sleep 30"#,
 
     // Failover reaches Running on the second candidate.
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no state in time")
             .expect("connection task ended without Running");
@@ -1425,7 +1449,7 @@ exec sleep 30"#,
     // The proxy reaches Running before the engine is missed.
     let mut saw_running = false;
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no message in time")
             .expect("connection task ended without the degraded notice");
@@ -1450,7 +1474,7 @@ exec sleep 30"#,
     // The healthy proxy keeps its state and the notice never repeats.
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     while std::time::Instant::now() < deadline {
-        match rx.try_recv() {
+        match rx.control.try_recv() {
             Ok(SessionEvent::State(generation, state, _)) => {
                 assert_eq!(generation, GENERATION);
                 assert!(
@@ -1527,7 +1551,7 @@ remove-rules) exit 0 ;; esac\nexit 0\n",
     );
 
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without a terminal state");
@@ -1586,7 +1610,7 @@ remove-rules) exit 0 ;; esac\nexit 0\n",
             .any(|line| line == "run" || line.starts_with("run ")),
         "the backend daemon must not launch behind a refused rule install: {backend_calls}"
     );
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
     drop(listener);
 }
 
@@ -1642,7 +1666,7 @@ remove-rules) exit 0 ;; esac\nexit 0\n",
     );
 
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without a terminal state");
@@ -1690,7 +1714,7 @@ remove-rules) exit 0 ;; esac\nexit 0\n",
             .expect("the removal is logged with its session id"),
         "one session id owns the install and its removal"
     );
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
     drop(listener);
 }
 
@@ -1751,7 +1775,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     // the retry through the same handle then completes the cleanup.
     let mut pending = false;
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without a terminal state");
@@ -1820,7 +1844,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
             "the retried cleanup owns the same session"
         );
     }
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
     drop(listener);
 }
 
@@ -1876,7 +1900,7 @@ async fn require_recovery_represents_the_retained_failure_without_retrying() {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCmd>();
     let (tx, mut ev_rx) = EventSender::channel();
     let receiver = tokio::spawn(async move {
-        let first = tokio::time::timeout(RECV_TIMEOUT, ev_rx.recv())
+        let first = tokio::time::timeout(RECV_TIMEOUT, ev_rx.control.recv())
             .await
             .expect("no recovery report in time")
             .expect("event sender gone");
@@ -1892,7 +1916,7 @@ async fn require_recovery_represents_the_retained_failure_without_retrying() {
         cmd_tx
             .send(SessionCmd::Stop(StopReason::UserStop))
             .expect("command channel alive");
-        let second = tokio::time::timeout(RECV_TIMEOUT, ev_rx.recv())
+        let second = tokio::time::timeout(RECV_TIMEOUT, ev_rx.control.recv())
             .await
             .expect("no re-presented report in time")
             .expect("event sender gone");
@@ -1906,12 +1930,12 @@ async fn require_recovery_represents_the_retained_failure_without_retrying() {
         // Closing the channel is the only way out: the retained failure
         // becomes the terminal state exactly once.
         drop(cmd_tx);
-        let (state, _) = next_state(&mut ev_rx).await;
+        let (state, _) = next_state(&mut ev_rx.control).await;
         let ProcessState::Error(message) = &state else {
             panic!("the retained failure must end as Error, got {state:?}");
         };
         assert!(message.contains("TUN teardown failed"), "{message}");
-        assert_nothing_after_terminal(&mut ev_rx).await;
+        assert_nothing_after_terminal(&mut ev_rx.control).await;
         ev_rx
     });
     tokio::time::timeout(
@@ -1987,7 +2011,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     );
 
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no state in time")
             .expect("connection task ended without Running");
@@ -1999,7 +2023,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     let _ = handle.stop(StopReason::AppQuit);
     // The quit parks: the cleanup report arrives before any terminal state.
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without a cleanup report");
@@ -2020,7 +2044,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     // Stopped.
     let _ = handle.stop(StopReason::AppQuit);
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without the retried stop");
@@ -2109,7 +2133,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     );
 
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no state in time")
             .expect("connection task ended without Running");
@@ -2121,7 +2145,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     // The Disconnect parks.
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without a cleanup report");
@@ -2140,7 +2164,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     // The quit during the parked disconnect retries it.
     let _ = handle.stop(StopReason::AppQuit);
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without the retried stop");
@@ -2232,7 +2256,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     );
 
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no state in time")
             .expect("connection task ended without Running");
@@ -2246,7 +2270,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     // No terminal state before the retry: the cleanup report arrives
     // first and names what remains installed.
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without a cleanup report");
@@ -2267,7 +2291,7 @@ remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'boom' >&2; exit 1 ;; es
     // and the parked manager's rules are removed by the retry.
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("no event in time")
             .expect("connection task ended without the retried stop");
@@ -2289,16 +2313,12 @@ async fn log_lines_carry_connection_generation() {
     let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv())
             .await
             .expect("no log line in time")
             .expect("connection task ended before a log line");
-        if let SessionEvent::LogLines(generation, lines) = msg {
-            assert_eq!(generation, GENERATION);
-            assert!(
-                lines.iter().any(|line| line == "v2rs-log-line"),
-                "{lines:?}"
-            );
+        assert_eq!(batch.generation, GENERATION);
+        if batch.lines.iter().any(|line| line == "v2rs-log-line") {
             break;
         }
     }
@@ -2336,7 +2356,7 @@ async fn marker_written_from_runtime_before_start() {
         },
     );
 
-    let (state, _) = next_state(&mut rx).await;
+    let (state, _) = next_state(&mut rx.control).await;
     let ProcessState::Error(msg) = state else {
         panic!("expected the capability gate to fail the start, got {state:?}");
     };
@@ -2353,7 +2373,7 @@ async fn marker_written_from_runtime_before_start() {
     assert_eq!(session.backend, BackendType::Xray);
     assert_eq!(session.iface, "v2rstest0");
     assert!(session.ownership.is_some());
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2369,7 +2389,7 @@ async fn marker_write_failure_blocks_start() {
 
     let (_handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
-    let (state, _) = next_state(&mut rx).await;
+    let (state, _) = next_state(&mut rx.control).await;
     let ProcessState::Error(msg) = state else {
         panic!("expected the marker failure to stop the start, got {state:?}");
     };
@@ -2377,7 +2397,7 @@ async fn marker_write_failure_blocks_start() {
         msg.starts_with("Failed to record TUN session: "),
         "unexpected error text: {msg}"
     );
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
     // Terminal before any backend spawn: the log file itself is opened
     // once before the candidate loop, so only its contents are
     // guaranteed clean; no session record.
@@ -2392,13 +2412,13 @@ async fn no_marker_when_launched_without_tun() {
     let (_handle, mut rx) = connect(&stub, singbox_settings(), vec![candidate("203.0.113.1")]);
 
     loop {
-        match next_state(&mut rx).await {
+        match next_state(&mut rx.control).await {
             (ProcessState::Error(_), _) => break,
             (state, _) => assert!(relays(&state), "reported {state:?}"),
         }
     }
     assert_eq!(load_tun_session(&stub.paths), None);
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2410,7 +2430,7 @@ async fn live_connect_writes_backend_diagnostics() {
     let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Running) {
             break;
         }
@@ -2438,7 +2458,7 @@ async fn live_connect_writes_backend_diagnostics() {
 
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Stopped) {
             break;
         }
@@ -2595,8 +2615,8 @@ async fn failed_candidates_stay_parked_until_stop_releases_them() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    stop_and_wait_stopped(&handle, &mut rx).await;
-    assert_nothing_after_terminal(&mut rx).await;
+    stop_and_wait_stopped(&handle, &mut rx.control).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 
     let text = std::fs::read_to_string(&calls).unwrap();
     assert_eq!(text.matches("reserve").count(), 2, "{text}");
@@ -2641,7 +2661,7 @@ async fn prepare_tun_session_failure_releases_the_parked_candidate() {
 
     let mut error = None;
     while error.is_none() {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if let ProcessState::Error(msg) = state {
             error = Some(msg);
         } else {
@@ -2653,7 +2673,7 @@ async fn prepare_tun_session_failure_releases_the_parked_candidate() {
     assert!(msg.contains("--force-legacy"), "{msg}");
     let text = std::fs::read_to_string(&calls).unwrap_or_default();
     assert_eq!(text.matches("xray-down").count(), 1, "{text}");
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2703,8 +2723,8 @@ async fn stop_during_preflight_retires_the_prepared_tun_journal() {
         .session_id
         .to_string();
 
-    stop_and_wait_stopped(&handle, &mut rx).await;
-    assert_nothing_after_terminal(&mut rx).await;
+    stop_and_wait_stopped(&handle, &mut rx.control).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 
     let text = std::fs::read_to_string(&calls).unwrap();
     let downs: Vec<&str> = text.lines().filter(|l| l.contains("xray-down")).collect();
@@ -2779,7 +2799,7 @@ async fn orphaned_cleanup_blocks_stopped_when_the_active_manager_stopped_cleanly
     )
     .await;
     let _ = cmd_tx;
-    let event = tokio::time::timeout(RECV_TIMEOUT, ev_rx.recv())
+    let event = tokio::time::timeout(RECV_TIMEOUT, ev_rx.control.recv())
         .await
         .expect("no control event in time")
         .expect("event sender gone");
@@ -2787,7 +2807,10 @@ async fn orphaned_cleanup_blocks_stopped_when_the_active_manager_stopped_cleanly
         event,
         SessionEvent::State(GENERATION, ProcessState::Stopped, None)
     ));
-    assert!(ev_rx.try_recv().is_err(), "unexpected extra control event");
+    assert!(
+        ev_rx.control.try_recv().is_err(),
+        "unexpected extra control event"
+    );
 
     // Retry: the helper's xray-down fails while the gate exists, so the
     // orphan parks as CleanupPending; clearing the gate and sending a
@@ -2805,7 +2828,7 @@ async fn orphaned_cleanup_blocks_stopped_when_the_active_manager_stopped_cleanly
     let (tx, mut ev_rx) = EventSender::channel();
     let receiver = tokio::spawn(async move {
         loop {
-            match ev_rx.recv().await {
+            match ev_rx.control.recv().await {
                 Some(SessionEvent::CleanupPending(_, message)) => {
                     assert!(message.contains("TUN teardown failed"), "{message}");
                     break;
@@ -2838,9 +2861,9 @@ async fn orphaned_cleanup_blocks_stopped_when_the_active_manager_stopped_cleanly
     .expect("the orphaned cleanup never finished");
     drop(tx);
     let mut ev_rx = receiver.await.unwrap();
-    let (state, _) = next_state(&mut ev_rx).await;
+    let (state, _) = next_state(&mut ev_rx.control).await;
     assert_eq!(state, ProcessState::Stopped);
-    assert_nothing_after_terminal(&mut ev_rx).await;
+    assert_nothing_after_terminal(&mut ev_rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2860,12 +2883,12 @@ async fn singbox_failover_after_a_pre_device_failure_disconnects_cleanly() {
         move |mgr| mgr.with_host_probe(probe.clone()),
     );
 
-    wait_for_running(&mut rx).await;
+    wait_for_running(&mut rx.control).await;
     let _ = handle.stop(StopReason::UserStop);
 
     let mut states = Vec::new();
     loop {
-        match tokio::time::timeout(RECV_TIMEOUT, rx.recv()).await {
+        match tokio::time::timeout(RECV_TIMEOUT, rx.control.recv()).await {
             Ok(None) => break,
             Ok(Some(SessionEvent::CleanupPending(_, message))) => {
                 panic!("CleanupPending after a clean disconnect: {message}")
@@ -2909,7 +2932,7 @@ async fn failover_keeps_the_adopted_tun_session_after_a_post_device_failure() {
         move |mgr| mgr.with_host_probe(probe.clone()),
     );
 
-    wait_for_running(&mut rx).await;
+    wait_for_running(&mut rx.control).await;
 
     let contents = std::fs::read_to_string(&calls).unwrap_or_default();
     // Positive control: both candidates drove the fake helper, so the
@@ -2929,7 +2952,7 @@ async fn failover_keeps_the_adopted_tun_session_after_a_post_device_failure() {
     );
 
     // Only the replacement's own stop may tear the session down.
-    stop_and_wait_stopped(&handle, &mut rx).await;
+    stop_and_wait_stopped(&handle, &mut rx.control).await;
     let contents = std::fs::read_to_string(&calls).unwrap_or_default();
     assert_eq!(contents.matches("xray-down").count(), 1, "{contents}");
 }
@@ -2952,7 +2975,7 @@ async fn failover_keeps_the_adopted_tun_session_after_a_pre_device_failure() {
         move |mgr| mgr.with_host_probe(probe.clone()),
     );
 
-    wait_for_running(&mut rx).await;
+    wait_for_running(&mut rx.control).await;
 
     let contents = std::fs::read_to_string(&calls).unwrap_or_default();
     // Candidate 1 was rejected in the config check, before the helper ran:
@@ -2967,7 +2990,7 @@ async fn failover_keeps_the_adopted_tun_session_after_a_pre_device_failure() {
         v2ray_rs_core::persistence::TunPhase::Complete
     );
 
-    stop_and_wait_stopped(&handle, &mut rx).await;
+    stop_and_wait_stopped(&handle, &mut rx.control).await;
     let contents = std::fs::read_to_string(&calls).unwrap_or_default();
     assert_eq!(contents.matches("xray-down").count(), 1, "{contents}");
 }
@@ -2989,7 +3012,7 @@ async fn singbox_failover_keeps_the_replacement_journal_uncompleted() {
         move |mgr| mgr.with_host_probe(probe.clone()),
     );
 
-    wait_for_running(&mut rx).await;
+    wait_for_running(&mut rx.control).await;
 
     // Candidate 2 adopted candidate 1's journal (phase Applying), so the
     // parked manager must drop without running the sing-box absence check
@@ -3230,7 +3253,7 @@ async fn dns_lines_carry_source_profile_for_imported_profile_candidate() {
     let handle = spawn_with(req, tx, |mgr| mgr, no_subnets);
 
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         assert!(relays(&state), "reported {state:?}");
         if matches!(state, ProcessState::Running) {
             break;
@@ -3238,7 +3261,7 @@ async fn dns_lines_carry_source_profile_for_imported_profile_candidate() {
     }
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Stopped) {
             break;
         }
@@ -3268,7 +3291,7 @@ async fn failover_is_traceable() {
     );
 
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         assert!(relays(&state), "failover reported {state:?}");
         if matches!(state, ProcessState::Running) {
             break;
@@ -3441,36 +3464,46 @@ fn probe_skipped_when_parked_manager_holds_tun() {
     assert!(!probe_allowed(Some(&tunneled)));
 }
 
-/// Drains the connection until its channel closes, allowing `bound` between
+/// Drains the connection until both lanes close, allowing `bound` between
 /// messages, and returns the terminal state, log lines and toasts.
 async fn drain_within(
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    rx: &mut EventReceiver,
     bound: Duration,
 ) -> (Option<ProcessState>, Vec<String>, Vec<String>) {
     let mut terminal = None;
     let mut lines = Vec::new();
     let mut toasts = Vec::new();
-    loop {
-        let msg = tokio::time::timeout(bound, rx.recv())
-            .await
-            .expect("connection task outlived its terminal state");
-        match msg {
-            None => return (terminal, lines, toasts),
-            Some(SessionEvent::LogLines(_, batch)) => lines.extend(batch),
-            Some(SessionEvent::Toast(toast)) => toasts.push(toast),
-            Some(SessionEvent::State(_, state, _)) if !relays(&state) => {
-                terminal = Some(state);
-            }
-            Some(_) => {}
+    let mut control_open = true;
+    let mut logs_open = true;
+    while control_open || logs_open {
+        tokio::select! {
+            biased;
+            msg = tokio::time::timeout(bound, rx.control.recv()), if control_open => match msg
+                .expect("connection task outlived its terminal state")
+            {
+                None => control_open = false,
+                Some(SessionEvent::Toast(toast)) => toasts.push(toast),
+                Some(SessionEvent::State(_, state, _)) if !relays(&state) => {
+                    terminal = Some(state);
+                }
+                Some(_) => {}
+            },
+            batch = tokio::time::timeout(bound, rx.logs.recv()), if logs_open => match batch
+                .expect("connection task outlived its terminal state")
+            {
+                None => logs_open = false,
+                Some(SessionLogBatch { lines: batch, .. }) => lines.extend(batch),
+            },
         }
     }
+    (terminal, lines, toasts)
 }
 
 /// Collects log lines containing `marker` and toasts from every message,
 /// including those before Running, until Running is reported and `want`
 /// matching lines arrived.
 async fn collect_until_running(
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    rx: &mut EventReceiver,
     marker: &str,
     want: usize,
 ) -> (usize, Vec<String>) {
@@ -3478,20 +3511,27 @@ async fn collect_until_running(
     let mut relayed = 0;
     let mut toasts = Vec::new();
     while !running || relayed < want {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
-            .await
-            .expect("warning lines not relayed in time")
-            .expect("connection task ended before relaying the warnings");
-        match msg {
-            SessionEvent::State(_, state, _) => {
-                assert!(relays(&state), "reported {state:?}");
-                running |= matches!(state, ProcessState::Running);
-            }
-            SessionEvent::LogLines(_, batch) => {
-                relayed += batch.iter().filter(|line| line.contains(marker)).count();
-            }
-            SessionEvent::Toast(toast) => toasts.push(toast),
-            _ => {}
+        tokio::select! {
+            biased;
+            msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv()) => match msg
+                .expect("warning lines not relayed in time")
+                .expect("connection task ended before relaying the warnings")
+            {
+                SessionEvent::State(_, state, _) => {
+                    assert!(relays(&state), "reported {state:?}");
+                    running |= matches!(state, ProcessState::Running);
+                }
+                SessionEvent::Toast(toast) => toasts.push(toast),
+                _ => {}
+            },
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()) => match batch
+                .expect("warning lines not relayed in time")
+                .expect("connection task ended before relaying the warnings")
+            {
+                SessionLogBatch { lines: batch, .. } => {
+                    relayed += batch.iter().filter(|line| line.contains(marker)).count();
+                }
+            },
         }
     }
     (relayed, toasts)
@@ -3499,7 +3539,7 @@ async fn collect_until_running(
 
 async fn stop_and_count(
     handle: &SessionHandle,
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    rx: &mut EventReceiver,
     marker: &str,
     relayed: &mut usize,
     toasts: &mut Vec<String>,
@@ -3715,7 +3755,7 @@ async fn two_candidates_first_exits_before_ready() {
     );
 
     loop {
-        let (state, connection) = next_state(&mut rx).await;
+        let (state, connection) = next_state(&mut rx.control).await;
         assert!(relays(&state), "failover reported {state:?}");
         if matches!(state, ProcessState::Running) {
             let address = connection.map(|c| c.node_address);
@@ -3740,13 +3780,13 @@ async fn two_candidates_first_exits_before_ready() {
 
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Stopped) {
             break;
         }
         assert!(relays(&state), "stop reported {state:?}");
     }
-    assert_nothing_after_terminal(&mut rx).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3758,7 +3798,7 @@ async fn stop_halts_every_forwarder() {
     let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Running) {
             break;
         }
@@ -3767,25 +3807,32 @@ async fn stop_halts_every_forwarder() {
 
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let (state, _) = next_state(&mut rx).await;
+        let (state, _) = next_state(&mut rx.control).await;
         if matches!(state, ProcessState::Stopped) {
             break;
         }
         assert!(relays(&state), "stop reported {state:?}");
     }
-    loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
-            .await
-            .expect("connection task outlived its terminal state");
-        match msg {
-            None => break,
-            Some(SessionEvent::LogLines(_, lines)) => {
-                panic!("log lines {lines:?} relayed after the terminal state")
-            }
-            Some(SessionEvent::State(_, state, _)) => {
-                panic!("{state:?} reported after the terminal state")
-            }
-            Some(_) => {}
+    let mut control_open = true;
+    let mut logs_open = true;
+    while control_open || logs_open {
+        tokio::select! {
+            biased;
+            msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv()), if control_open => match msg
+                .expect("connection task outlived its terminal state")
+            {
+                None => control_open = false,
+                Some(SessionEvent::State(_, state, _)) => {
+                    panic!("{state:?} reported after the terminal state")
+                }
+                Some(_) => {}
+            },
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()), if logs_open => match batch
+                .expect("connection task outlived its terminal state")
+            {
+                None => logs_open = false,
+                Some(_) => {}
+            },
         }
     }
 }
@@ -3907,12 +3954,12 @@ async fn running_candidate_reports_applied_pins() {
         connect_with(&stub, settings, vec![candidate("localhost")], move |mgr| {
             mgr.with_host_probe(probe.clone())
         });
-    wait_running(&mut rx).await;
+    wait_running(&mut rx.control).await;
 
     let _ = handle.stop(StopReason::UserStop);
     let mut reports = Vec::new();
     let mut stopped = false;
-    while let Some(msg) = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+    while let Some(msg) = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
         .await
         .expect("connection task outlived its terminal state")
     {
@@ -3941,15 +3988,15 @@ async fn health_monitor_reports_unhealthy_then_healthy() {
     let (_listener, settings) = health_settings(&proxy);
     let (handle, mut rx) =
         connect_with_health(&stub, settings, vec![candidate("203.0.113.1")], FAST_HEALTH);
-    wait_running(&mut rx).await;
+    wait_running(&mut rx.control).await;
 
-    let health = next_health(&mut rx).await;
+    let health = next_health(&mut rx.control).await;
     assert!(
         matches!(health, Health::Unhealthy(ref r) if r.contains("502")),
         "{health:?}"
     );
     proxy.set_healthy(true);
-    assert_eq!(next_health(&mut rx).await, Health::Healthy);
+    assert_eq!(next_health(&mut rx.control).await, Health::Healthy);
 
     let seen = proxy.accepts();
     tokio::time::timeout(RECV_TIMEOUT, async {
@@ -3961,7 +4008,7 @@ async fn health_monitor_reports_unhealthy_then_healthy() {
     .expect("health probes stopped after recovery");
     let _ = handle.stop(StopReason::UserStop);
     loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
+        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv())
             .await
             .expect("connection task outlived its terminal state");
         match msg {
@@ -3982,13 +4029,13 @@ async fn health_monitor_is_not_spawned_when_disabled() {
     settings.health_check.enabled = false;
     let (handle, mut rx) =
         connect_with_health(&stub, settings, vec![candidate("203.0.113.1")], FAST_HEALTH);
-    wait_running(&mut rx).await;
+    wait_running(&mut rx.control).await;
 
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(proxy.accepts(), 0);
 
-    stop_and_wait(&handle, &mut rx).await;
-    assert_nothing_after_terminal(&mut rx).await;
+    stop_and_wait(&handle, &mut rx.control).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3998,11 +4045,11 @@ async fn health_monitor_stops_with_the_connection() {
     let (_listener, settings) = health_settings(&proxy);
     let (handle, mut rx) =
         connect_with_health(&stub, settings, vec![candidate("203.0.113.1")], FAST_HEALTH);
-    wait_running(&mut rx).await;
-    assert_eq!(next_health(&mut rx).await, Health::Healthy);
+    wait_running(&mut rx.control).await;
+    assert_eq!(next_health(&mut rx.control).await, Health::Healthy);
 
-    stop_and_wait(&handle, &mut rx).await;
-    assert_nothing_after_terminal(&mut rx).await;
+    stop_and_wait(&handle, &mut rx.control).await;
+    assert_nothing_after_terminal(&mut rx.control).await;
     let after_stop = proxy.accepts();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(proxy.accepts(), after_stop, "probe sent after stop");
@@ -4018,29 +4065,37 @@ fn dns_burst_stub(version: &str) -> Stub {
 
 /// Stops the connection once the burst is relayed and returns every DNS
 /// health report it emitted.
-async fn dns_reports(
-    handle: &SessionHandle,
-    rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
-) -> Vec<bool> {
+async fn dns_reports(handle: &SessionHandle, rx: &mut EventReceiver) -> Vec<bool> {
     let mut reports = Vec::new();
-    loop {
-        let msg = tokio::time::timeout(RECV_TIMEOUT, rx.recv())
-            .await
-            .expect("connection task outlived its terminal state");
-        match msg {
-            None => return reports,
-            Some(SessionEvent::DnsHealth(generation, failing)) => {
-                assert_eq!(generation, GENERATION);
-                reports.push(failing);
-            }
-            Some(SessionEvent::LogLines(_, lines))
-                if lines.iter().any(|line| line == "dns-burst-done") =>
+    let mut control_open = true;
+    let mut logs_open = true;
+    while control_open || logs_open {
+        tokio::select! {
+            biased;
+            msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv()), if control_open => match msg
+                .expect("connection task outlived its terminal state")
             {
-                let _ = handle.stop(StopReason::UserStop);
-            }
-            Some(_) => {}
+                None => control_open = false,
+                Some(SessionEvent::DnsHealth(generation, failing)) => {
+                    assert_eq!(generation, GENERATION);
+                    reports.push(failing);
+                }
+                Some(_) => {}
+            },
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()), if logs_open => match batch
+                .expect("connection task outlived its terminal state")
+            {
+                None => logs_open = false,
+                Some(SessionLogBatch { lines, .. })
+                    if lines.iter().any(|line| line == "dns-burst-done") =>
+                {
+                    let _ = handle.stop(StopReason::UserStop);
+                }
+                Some(_) => {}
+            },
         }
     }
+    reports
 }
 
 #[test]

@@ -80,7 +80,6 @@ fn to_app_msg(source: u64, event: SessionEvent) -> AppMsg {
         SessionEvent::State(generation, state, connection) => {
             AppMsg::ProcessStateConnection(generation, state, connection)
         }
-        SessionEvent::LogLines(..) => unreachable!("log batches use the paint wake"),
         SessionEvent::Toast(text) => AppMsg::SessionToast(source, text),
         SessionEvent::Health(generation, health) => AppMsg::ConnectionHealth(generation, health),
         SessionEvent::DnsHealth(generation, failing) => AppMsg::DnsHealth(generation, failing),

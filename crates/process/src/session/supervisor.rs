@@ -183,10 +183,7 @@ pub(super) fn spawn_with(
             if let Some(log) = &backend_log {
                 log.append_line("notice", STRICT_ROUTE_NOTICE);
             }
-            sender.emit(SessionEvent::LogLines(
-                generation,
-                vec![STRICT_ROUTE_NOTICE.into()],
-            ));
+            sender.emit_log_batch(generation, vec![STRICT_ROUTE_NOTICE.into()], 0);
         }
 
         // Same reasoning as the strict-route notice: outside the candidate loop
@@ -195,7 +192,7 @@ pub(super) fn spawn_with(
             if let Some(log) = &backend_log {
                 log.append_line("warning", &warning);
             }
-            sender.emit(SessionEvent::LogLines(generation, vec![warning]));
+            sender.emit_log_batch(generation, vec![warning], 0);
         }
 
         // Strict xray TUN installs kill-switch routes before the first start,
@@ -490,7 +487,7 @@ pub(super) fn spawn_with(
                 if let Some(log) = &backend_log {
                     log.append_line("notice", notice);
                 }
-                sender.emit(SessionEvent::LogLines(generation, vec![notice.to_string()]));
+                sender.emit_log_batch(generation, vec![notice.to_string()], 0);
             }
             let session_fields = format!(
                 "hijack={} capture_dns={} strict={} nodes_pinned={pinned} profile={}",
@@ -516,7 +513,7 @@ pub(super) fn spawn_with(
                 if let Some(log) = &backend_log {
                     log.append_line("notice", &notice);
                 }
-                sender.emit(SessionEvent::LogLines(generation, vec![notice]));
+                sender.emit_log_batch(generation, vec![notice], 0);
                 sender.emit(SessionEvent::Toast(dns_capture_off_toast(host)));
             }
             let mut mgr = configure(
@@ -1012,21 +1009,10 @@ impl LogBatcher {
     }
 }
 
-/// Emits one batched log message, prepending a drop marker when lines were
-/// dropped before this batch.
+/// Emits one batched log message through the lossy log lane.
 pub(super) fn flush_log_batch(sender: &EventSender, generation: u64, batch: Option<LogBatch>) {
     let Some(batch) = batch else { return };
-    let mut lines = batch.lines;
-    if batch.dropped > 0 {
-        lines.insert(
-            0,
-            format!(
-                "notice: {} backend log line(s) dropped before delivery under load",
-                batch.dropped
-            ),
-        );
-    }
-    sender.emit(SessionEvent::LogLines(generation, lines));
+    sender.emit_log_batch(generation, batch.lines, batch.dropped);
 }
 
 /// The new DNS failing mark when it differs from the last one reported.

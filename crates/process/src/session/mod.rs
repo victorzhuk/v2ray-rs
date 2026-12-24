@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
@@ -47,7 +48,6 @@ pub use supervisor::spawn_configured;
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     State(u64, ProcessState, Option<ConnectionMetadata>),
-    LogLines(u64, Vec<String>),
     Toast(String),
     Health(u64, Health),
     DnsHealth(u64, bool),
@@ -79,17 +79,63 @@ pub enum SessionEvent {
 /// Fan-in for [`SessionEvent`]s. Cheap to clone and safe to send from any
 /// thread, so the UI bridge forwards into Relm4 without the supervisor knowing
 /// anything about GTK.
+///
+/// Control events travel on an unbounded reliable lane. Log batches travel on
+/// a bounded lane: a full lane drops the batch and reports the lost lines on
+/// the next accepted batch, so a paused view cannot grow memory without bound.
 #[derive(Clone)]
-pub struct EventSender(mpsc::UnboundedSender<SessionEvent>);
+pub struct EventSender {
+    control: mpsc::UnboundedSender<SessionEvent>,
+    logs: mpsc::Sender<SessionLogBatch>,
+    dropped_lines: Arc<AtomicUsize>,
+}
+
+pub const LOG_LANE_CAPACITY: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct SessionLogBatch {
+    pub generation: u64,
+    pub lines: Vec<String>,
+}
+
+pub struct EventReceiver {
+    pub control: mpsc::UnboundedReceiver<SessionEvent>,
+    pub logs: mpsc::Receiver<SessionLogBatch>,
+}
 
 impl EventSender {
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (Self(tx), rx)
+    pub fn channel() -> (Self, EventReceiver) {
+        let (control_tx, control) = mpsc::unbounded_channel();
+        let (logs_tx, logs) = mpsc::channel(LOG_LANE_CAPACITY);
+        (
+            Self {
+                control: control_tx,
+                logs: logs_tx,
+                dropped_lines: Arc::new(AtomicUsize::new(0)),
+            },
+            EventReceiver { control, logs },
+        )
     }
 
     pub fn emit(&self, event: SessionEvent) {
-        let _ = self.0.send(event);
+        let _ = self.control.send(event);
+    }
+
+    pub fn emit_log_batch(&self, generation: u64, mut lines: Vec<String>, dropped: usize) {
+        let carried = dropped + self.dropped_lines.swap(0, Ordering::Relaxed);
+        let lost = lines.len() + carried;
+        if carried > 0 {
+            lines.insert(
+                0,
+                format!("notice: {carried} backend log line(s) dropped before delivery under load"),
+            );
+        }
+        match self.logs.try_send(SessionLogBatch { generation, lines }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped_lines.fetch_add(lost, Ordering::Relaxed);
+            }
+        }
     }
 }
 

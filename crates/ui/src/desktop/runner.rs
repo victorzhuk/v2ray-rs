@@ -355,22 +355,31 @@ impl ServiceRunner {
         }
         let runner = self.clone();
         runtime.spawn(async move {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    SessionEvent::LogLines(source, lines) => {
-                        if runner.logs.append(source, lines) {
-                            paint();
+            let mut control_open = true;
+            let mut logs_open = true;
+            while control_open || logs_open {
+                tokio::select! {
+                    biased;
+                    event = rx.control.recv(), if control_open => match event {
+                        Some(event) => {
+                            runner
+                                .state
+                                .lock()
+                                .unwrap()
+                                .session
+                                .forwarding(generation, &event);
+                            control(generation, event);
                         }
-                    }
-                    event => {
-                        runner
-                            .state
-                            .lock()
-                            .unwrap()
-                            .session
-                            .forwarding(generation, &event);
-                        control(generation, event);
-                    }
+                        None => control_open = false,
+                    },
+                    batch = rx.logs.recv(), if logs_open => match batch {
+                        Some(batch) => {
+                            if runner.logs.append(batch.generation, batch.lines) {
+                                paint();
+                            }
+                        }
+                        None => logs_open = false,
+                    },
                 }
             }
         });
@@ -382,6 +391,33 @@ impl ServiceRunner {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    async fn wait_for_log_tail(logs: &LogDelivery, last: &str) {
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if logs
+                    .0
+                    .lock()
+                    .unwrap()
+                    .lines
+                    .back()
+                    .is_some_and(|line| line == last)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if delivered.is_err() {
+            let tail = logs.0.lock().unwrap();
+            panic!(
+                "log batches were not delivered: {} lines, last {:?}",
+                tail.lines.len(),
+                tail.lines.back()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn suspended_log_view_keeps_one_wake_and_delivers_cleanup_in_order() {
@@ -398,14 +434,15 @@ mod tests {
         );
 
         events.emit(SessionEvent::State(3, ProcessState::Running, None));
-        for batch in 0..50 {
+        for batch in 0..25 {
             let first = batch * 500;
-            events.emit(SessionEvent::LogLines(
+            events.emit_log_batch(
                 3,
                 (first..first + 500).map(|id| id.to_string()).collect(),
-            ));
+                0,
+            );
         }
-        events.emit(SessionEvent::LogLines(2, vec!["superseded".into()]));
+        events.emit_log_batch(2, vec!["superseded".into()], 0);
         events.emit(SessionEvent::CleanupPending(3, "pending".into()));
 
         assert!(matches!(
@@ -416,6 +453,7 @@ mod tests {
             control_rx.recv().await,
             Some((3, SessionEvent::CleanupPending(3, detail))) if detail == "pending"
         ));
+        wait_for_log_tail(&logs, "12499").await;
         assert_eq!(paint_rx.try_recv(), Ok(()));
         assert!(matches!(
             paint_rx.try_recv(),
@@ -424,15 +462,16 @@ mod tests {
         let update = logs.take_update();
         assert!(update.replace);
         assert_eq!(update.lines.len(), MAX_LOG_LINES);
-        assert_eq!(update.lines.first().unwrap(), "15000");
-        assert_eq!(update.lines.last().unwrap(), "24999");
+        assert_eq!(update.lines.first().unwrap(), "2500");
+        assert_eq!(update.lines.last().unwrap(), "12499");
 
-        events.emit(SessionEvent::LogLines(3, vec!["after paint".into()]));
+        events.emit_log_batch(3, vec!["after paint".into()], 0);
         events.emit(SessionEvent::State(3, ProcessState::Stopped, None));
         assert!(matches!(
             control_rx.recv().await,
             Some((3, SessionEvent::State(3, ProcessState::Stopped, None)))
         ));
+        wait_for_log_tail(&logs, "after paint").await;
         assert_eq!(paint_rx.try_recv(), Ok(()));
         let update = logs.take_update();
         assert!(!update.replace);
@@ -460,7 +499,7 @@ mod tests {
             move |source, event| tx.send((source, event)).unwrap(),
         );
 
-        old.emit(SessionEvent::LogLines(7, vec!["old log".into()]));
+        old.emit_log_batch(7, vec!["old log".into()], 0);
         old.emit(SessionEvent::Toast("late toast".into()));
         old.emit(SessionEvent::OfferSubscriptionRefresh {
             subscription_id: Default::default(),
@@ -477,12 +516,13 @@ mod tests {
                 if message == "late offer"
         ));
 
-        current.emit(SessionEvent::LogLines(8, vec!["new log".into()]));
+        current.emit_log_batch(8, vec!["new log".into()], 0);
         current.emit(SessionEvent::State(8, ProcessState::Running, None));
         assert!(matches!(
             rx.recv().await,
             Some((8, SessionEvent::State(8, ProcessState::Running, None)))
         ));
+        wait_for_log_tail(&logs, "new log").await;
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -490,6 +530,41 @@ mod tests {
         let update = logs.take_update();
         assert!(update.replace);
         assert_eq!(update.lines, ["new log"]);
+    }
+
+    #[tokio::test]
+    async fn receiver_drains_terminal_event_and_final_logs_after_senders_drop() {
+        let runtime = Handle::current();
+        let runner = ServiceRunner::default();
+        let logs = runner.logs();
+        let (paint_tx, mut paint_rx) = mpsc::unbounded_channel();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let events = runner.session_events(
+            &runtime,
+            9,
+            move || paint_tx.send(()).unwrap(),
+            move |source, event| control_tx.send((source, event)).unwrap(),
+        );
+
+        events.emit_log_batch(9, vec!["final log".into()], 0);
+        events.emit(SessionEvent::State(9, ProcessState::Stopped, None));
+        drop(events);
+
+        let (source, event) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), control_rx.recv())
+                .await
+                .expect("terminal state was not delivered after senders dropped")
+                .expect("control lane closed before delivering the queued terminal state");
+        assert_eq!(source, 9);
+        assert!(matches!(
+            event,
+            SessionEvent::State(9, ProcessState::Stopped, None)
+        ));
+
+        wait_for_log_tail(&logs, "final log").await;
+        assert_eq!(paint_rx.try_recv(), Ok(()));
+        let update = logs.take_update();
+        assert_eq!(update.lines, ["final log"]);
     }
 
     #[tokio::test]
