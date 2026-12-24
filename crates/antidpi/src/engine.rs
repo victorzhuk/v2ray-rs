@@ -99,6 +99,11 @@ fn host_matches(set: &HashSet<Vec<u8>>, host: &[u8]) -> bool {
         .any(|i| set.contains(&host[i..]))
 }
 
+/// Selects the `drop_count`-th oldest timestamp as the eviction pivot.
+fn eviction_pivot(seen: &mut [Instant], drop_count: usize) -> Instant {
+    *seen.select_nth_unstable(drop_count - 1).1
+}
+
 impl Engine {
     pub fn new(
         chains: Vec<Chain>,
@@ -279,7 +284,10 @@ impl Engine {
         if !outgoing {
             // Reply direction: record the reply TTL for autottl, count the
             // first RST of a fired flow as a rotation failure, otherwise pass.
-            let entry = self.touch(key);
+            let Some(entry) = self.flows.get_mut(&key) else {
+                return Verdict::Accept;
+            };
+            entry.last_seen = Instant::now();
             if entry.reply_ttl.is_none() {
                 entry.reply_ttl = Some(pkt.ttl);
             }
@@ -295,6 +303,7 @@ impl Engine {
         }
 
         if pkt.is_syn() {
+            self.touch(key);
             return Verdict::Accept;
         }
 
@@ -704,13 +713,10 @@ impl Engine {
         }
         self.flows.retain(|_, f| f.last_seen.elapsed() <= FLOW_TTL);
         if self.flows.len() >= MAX_FLOWS {
-            let mut entries: Vec<(FlowKey, Instant)> =
-                self.flows.iter().map(|(k, f)| (*k, f.last_seen)).collect();
-            entries.sort_by_key(|(_, seen)| *seen);
+            let mut seen: Vec<Instant> = self.flows.values().map(|f| f.last_seen).collect();
             let drop_count = MAX_FLOWS / EVICT_FRACTION;
-            for (key, _) in entries.into_iter().take(drop_count) {
-                self.flows.remove(&key);
-            }
+            let pivot = eviction_pivot(&mut seen, drop_count);
+            self.flows.retain(|_, f| f.last_seen > pivot);
         }
     }
 }
@@ -723,7 +729,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{TCP_FLAG_ACK, TCP_FLAG_PSH};
+    use crate::packet::{TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_FLAG_SYN};
     use crate::strategy::parse_chain;
     use crate::tls::{craft_client_hello, rand_bytes::Counter};
 
@@ -1004,6 +1010,48 @@ mod tests {
     }
 
     #[test]
+    fn inbound_packet_without_an_outbound_flow_creates_no_flow() {
+        let mut e = test_engine(split_chain(), None);
+        let bytes = OutBuilder::udp([1, 2, 3, 4], [10, 0, 0, 1], 443, 50000)
+            .payload(b"reply")
+            .build()
+            .expect("valid test packet")
+            .bytes;
+        assert_eq!(e.handle_packet(&bytes, false, 0), Verdict::Accept);
+        assert!(e.flows.is_empty());
+    }
+
+    #[test]
+    fn outbound_syn_creates_the_flow_a_reply_updates() {
+        let mut e = test_engine(split_chain(), None);
+        let unknown = OutBuilder::tcp([93, 184, 216, 34], [10, 0, 0, 2], 443, 50000)
+            .flags(TCP_FLAG_ACK)
+            .build()
+            .expect("valid test packet")
+            .bytes;
+        assert_eq!(e.handle_packet(&unknown, false, 0), Verdict::Accept);
+        assert!(e.flows.is_empty());
+
+        let syn = OutBuilder::tcp([10, 0, 0, 2], [93, 184, 216, 34], 50000, 443)
+            .flags(TCP_FLAG_SYN)
+            .build()
+            .expect("valid test packet")
+            .bytes;
+        assert_eq!(e.handle_packet(&syn, true, 0), Verdict::Accept);
+        assert_eq!(e.flows.len(), 1);
+
+        let reply = OutBuilder::tcp([93, 184, 216, 34], [10, 0, 0, 2], 443, 50000)
+            .flags(TCP_FLAG_SYN | TCP_FLAG_ACK)
+            .ttl(55)
+            .build()
+            .expect("valid test packet")
+            .bytes;
+        assert_eq!(e.handle_packet(&reply, false, 0), Verdict::Accept);
+        let entry = e.flows.values().next().unwrap();
+        assert_eq!(entry.reply_ttl, Some(55));
+    }
+
+    #[test]
     fn rst_counts_once_per_flow() {
         let ch =
             craft_client_hello("www.example.com", &mut Counter(0)).expect("crafted client hello");
@@ -1026,6 +1074,20 @@ mod tests {
             assert_eq!(e.handle_packet(&rst, false, 0), Verdict::Accept);
         }
         assert_eq!(e.failures, 1);
+    }
+
+    #[test]
+    fn eviction_pivot_is_the_nth_oldest() {
+        let base = Instant::now();
+        let offsets = [40u64, 10, 50, 20, 30];
+        let mut seen: Vec<Instant> = offsets
+            .iter()
+            .map(|ns| base + Duration::from_nanos(*ns))
+            .collect();
+        assert_eq!(
+            eviction_pivot(&mut seen, 2),
+            base + Duration::from_nanos(20)
+        );
     }
 
     #[test]
