@@ -4,7 +4,8 @@ use v2ray_rs_core::models::Subscription;
 use v2ray_rs_core::persistence::{AppPaths, load_subscriptions, save_subscriptions};
 use v2ray_rs_core::profile::AppProfile;
 use v2ray_rs_subscription::{
-    MAX_SUBSCRIPTION_NODES, SubscriptionError, SubscriptionService, UpdateError,
+    FetchError, MAX_SUBSCRIPTION_LINES, MAX_SUBSCRIPTION_NODES, SubscriptionError,
+    SubscriptionService, UpdateError,
 };
 
 fn install_crypto_provider() {
@@ -155,4 +156,46 @@ async fn json_bundle_at_node_cap_is_accepted() {
 
     assert_eq!(sub.nodes.len(), MAX_SUBSCRIPTION_NODES);
     assert!(sub.imported_profile.is_some());
+}
+
+#[tokio::test]
+async fn uri_list_over_line_cap_is_rejected() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let service = SubscriptionService::new();
+    let sub = Subscription::new_from_file(
+        "Lines",
+        write_uri_list(dir.path(), "lines.txt", MAX_SUBSCRIPTION_LINES + 1),
+    );
+
+    let err = service.refresh(sub).await.unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            SubscriptionError::Update(UpdateError::Fetch(FetchError::TooManyLines))
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn failures_over_record_cap_are_summarized() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let service = SubscriptionService::new();
+    let mut content =
+        String::from("vless://550e8400-e29b-41d4-a716-446655440000@a.example.com:443#A\n");
+    for i in 0..150 {
+        content.push_str(&format!("bad://{i}\n"));
+    }
+    let path = dir.path().join("failures.txt");
+    std::fs::write(&path, content).unwrap();
+    let sub = Subscription::new_from_file("Failures", path.to_string_lossy().into_owned());
+
+    let (sub, result) = service.refresh(sub).await.unwrap();
+
+    assert_eq!(sub.nodes.len(), 1);
+    assert_eq!(result.parse_failures.len(), 101);
+    assert_eq!(result.parse_failures[100].uri, "<omitted>");
 }

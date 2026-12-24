@@ -42,7 +42,7 @@ fn test_subscription_full_lifecycle() {
     assert_eq!(loaded_subs[0].nodes.len(), 0);
 
     let raw_content = fetch_from_file(sub_file_path.to_str().unwrap()).unwrap();
-    let uris = decode_subscription_content(&raw_content);
+    let uris = decode_subscription_content(&raw_content).unwrap();
     let import_result = parse_subscription_uris(&uris);
 
     assert_eq!(import_result.nodes.len(), 4);
@@ -81,7 +81,7 @@ fn test_subscription_full_lifecycle() {
     std::fs::write(&sub_file_path2, &new_encoded).unwrap();
 
     let raw_content2 = fetch_from_file(sub_file_path2.to_str().unwrap()).unwrap();
-    let uris2 = decode_subscription_content(&raw_content2);
+    let uris2 = decode_subscription_content(&raw_content2).unwrap();
     let import_result2 = parse_subscription_uris(&uris2);
 
     let parsed_nodes: Vec<ProxyNode> = import_result2
@@ -108,7 +108,7 @@ fn test_subscription_full_lifecycle() {
     update_subscription(&paths, sub.clone()).unwrap();
 
     let raw_content3 = fetch_from_file(sub_file_path2.to_str().unwrap()).unwrap();
-    let uris3 = decode_subscription_content(&raw_content3);
+    let uris3 = decode_subscription_content(&raw_content3).unwrap();
     let import_result3 = parse_subscription_uris(&uris3);
 
     let parsed_nodes3: Vec<ProxyNode> = import_result3

@@ -223,6 +223,7 @@ pub(crate) fn redirect_policy(cap: usize) -> reqwest::redirect::Policy {
 }
 
 pub const MAX_SUBSCRIPTION_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+pub const MAX_SUBSCRIPTION_LINES: usize = 16_384;
 #[derive(Debug, Error)]
 pub enum FetchError {
     #[error("network error: {0}")]
@@ -237,6 +238,8 @@ pub enum FetchError {
     InvalidUrl(String),
     #[error("request construction failed: {0}")]
     RequestBuildError(String),
+    #[error("subscription has more than {MAX_SUBSCRIPTION_LINES} lines")]
+    TooManyLines,
 }
 
 impl FetchError {
@@ -248,6 +251,7 @@ impl FetchError {
             Self::InvalidUrl(_) => false,
             Self::RequestBuildError(_) => false,
             Self::FileError(_) => false,
+            Self::TooManyLines => false,
         }
     }
 }
@@ -361,7 +365,7 @@ pub fn fetch_from_file(path: &str) -> Result<String, FetchError> {
     Ok(data)
 }
 
-pub fn decode_subscription_content(raw: &str) -> Vec<String> {
+pub fn decode_subscription_content(raw: &str) -> Result<Vec<String>, FetchError> {
     let trimmed = raw.trim();
 
     let decoded = STANDARD
@@ -373,10 +377,18 @@ pub fn decode_subscription_content(raw: &str) -> Vec<String> {
         Err(_) => trimmed.to_owned(),
     };
 
-    text.lines()
-        .map(|l| l.trim().to_owned())
-        .filter(|l| !l.is_empty())
-        .collect()
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if lines.len() >= MAX_SUBSCRIPTION_LINES {
+            return Err(FetchError::TooManyLines);
+        }
+        lines.push(line.to_owned());
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -435,7 +447,7 @@ mod tests {
         let uris = "vmess://example1\nvless://example2\nss://example3";
         let encoded = STANDARD.encode(uris);
 
-        let result = decode_subscription_content(&encoded);
+        let result = decode_subscription_content(&encoded).unwrap();
 
         assert_eq!(
             result,
@@ -447,7 +459,7 @@ mod tests {
     fn test_decode_plain_content() {
         let plain = "vmess://example1\nvless://example2\nss://example3";
 
-        let result = decode_subscription_content(plain);
+        let result = decode_subscription_content(plain).unwrap();
 
         assert_eq!(
             result,
@@ -460,12 +472,21 @@ mod tests {
         let input = "vmess://a\n\n\nvless://b\n  \nss://c\n";
         let encoded = STANDARD.encode(input);
 
-        let result = decode_subscription_content(&encoded);
+        let result = decode_subscription_content(&encoded).unwrap();
 
         assert_eq!(result, vec!["vmess://a", "vless://b", "ss://c"]);
 
-        let plain_result = decode_subscription_content(input);
+        let plain_result = decode_subscription_content(input).unwrap();
         assert_eq!(plain_result, vec!["vmess://a", "vless://b", "ss://c"]);
+    }
+
+    #[test]
+    fn decode_refuses_more_lines_than_cap() {
+        let input = "x\n".repeat(16_385);
+        assert!(matches!(
+            decode_subscription_content(&input),
+            Err(FetchError::TooManyLines)
+        ));
     }
 
     #[test]
@@ -517,7 +538,7 @@ mod tests {
         std::fs::write(&file_path, encoded_content).unwrap();
 
         let raw = fetch_from_file(file_path.to_str().unwrap()).unwrap();
-        let uris = decode_subscription_content(&raw);
+        let uris = decode_subscription_content(&raw).unwrap();
         let import_result = parse_subscription_uris(&uris);
 
         assert_eq!(import_result.nodes.len(), 4);

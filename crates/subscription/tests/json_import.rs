@@ -469,3 +469,102 @@ fn wildcard_full_domain_is_skipped_and_wildcard_or_tld_dns_suffix_accepted() {
         profile.skipped
     );
 }
+
+#[test]
+fn routing_rules_over_cap_drops_profile_rules() {
+    let domains: Vec<String> = (0..1_025).map(|i| format!("domain:a{i}.com")).collect();
+    let bundle = serde_json::json!([{
+        "remarks": "Rules",
+        "outbounds": [
+            vless_outbound("proxy", "rules.example.net", serde_json::json!({"network": "tcp"})),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "outboundTag": "direct", "domain": domains}
+            ]
+        }
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+
+    assert!(profile.rules.is_empty());
+    assert!(
+        profile.skipped.iter().any(|w| w.contains("rule limit")),
+        "{:?}",
+        profile.skipped
+    );
+}
+
+#[test]
+fn dns_collections_over_cap_drop_dns_profile() {
+    let servers_33: Vec<String> = (0..33).map(|i| format!("dns{i}.example.com")).collect();
+    let domains_1025: Vec<String> = (0..1_025)
+        .map(|i| format!("domain:d{i}.example.com"))
+        .collect();
+    let hosts_1025: serde_json::Map<String, serde_json::Value> = (0..1_025)
+        .map(|i| {
+            (
+                format!("h{i}.example.com"),
+                serde_json::Value::String("1.2.3.4".into()),
+            )
+        })
+        .collect();
+
+    let cases = [
+        (serde_json::json!({"servers": servers_33}), "server limit"),
+        (
+            serde_json::json!({"servers": [{"address": "1.1.1.1", "domains": domains_1025}]}),
+            "rule limit",
+        ),
+        (
+            serde_json::json!({"servers": ["1.1.1.1"], "hosts": hosts_1025}),
+            "host limit",
+        ),
+    ];
+
+    for (dns, expected) in cases {
+        let bundle = serde_json::json!([{
+            "remarks": "DNS",
+            "outbounds": [
+                vless_outbound("proxy", "dns.example.net", serde_json::json!({"network": "tcp"}))
+            ],
+            "dns": dns
+        }]);
+        let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+        let profile = import.profile.expect("profile extracted");
+        assert!(profile.dns.is_none(), "dns profile must be dropped");
+        assert!(
+            profile.skipped.iter().any(|w| w.contains(expected)),
+            "missing {expected:?}: {:?}",
+            profile.skipped
+        );
+    }
+}
+
+#[test]
+fn skipped_entries_over_cap_are_summarized() {
+    let mut entries = vec![serde_json::json!({
+        "remarks": "N0",
+        "outbounds": [vless_outbound("proxy", "n0.example.net", serde_json::json!({"network": "tcp"}))]
+    })];
+    for i in 1..150 {
+        entries.push(serde_json::json!({
+            "remarks": format!("N{i}"),
+            "outbounds": [vless_outbound("proxy", &format!("n{i}.example.net"), serde_json::json!({"network": "tcp"}))],
+            "routing": {"rules": []}
+        }));
+    }
+    let bundle = serde_json::Value::Array(entries);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+
+    assert_eq!(profile.skipped.len(), 101);
+    assert!(
+        profile.skipped[100].starts_with("49 more skipped entries"),
+        "{:?}",
+        profile.skipped[100]
+    );
+}

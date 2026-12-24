@@ -12,7 +12,7 @@ use v2ray_rs_core::models::{
 use crate::fetch::fetch_with_client_allow_private;
 use crate::fetch::{FetchError, fetch_from_file, fetch_with_client};
 use crate::json_import::parse_json_subscription;
-use crate::parser::parse_subscription_uris;
+use crate::parser::{MAX_RECORDED_FAILURES, parse_subscription_uris, truncate_raw};
 use std::future::Future;
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -277,30 +277,40 @@ async fn update_subscription_impl(
     // A 10 MiB subscription can expand into tens of thousands of URIs; both
     // base64 decoding and URI parsing are CPU-bound and must not stall the
     // async runtime that other subscriptions share.
-    let (profile, import) =
-        tokio::task::spawn_blocking(move || match parse_json_subscription(&raw_content) {
-            Some(j) => (j.profile, j.result),
+    let (profile, import) = tokio::task::spawn_blocking(move || -> Result<_, UpdateError> {
+        match parse_json_subscription(&raw_content) {
+            Some(j) => Ok((j.profile, j.result)),
             None => {
-                let uris = crate::fetch::decode_subscription_content(&raw_content);
-                (None, parse_subscription_uris(&uris))
+                let uris = crate::fetch::decode_subscription_content(&raw_content)?;
+                Ok((None, parse_subscription_uris(&uris)))
             }
-        })
-        .await
-        .map_err(|e| UpdateError::InvalidContent {
-            failures: vec![ParseFailure {
-                uri: "<subscription>".to_string(),
-                error: format!("parse task failed: {e}"),
-            }],
-        })?;
+        }
+    })
+    .await
+    .map_err(|e| UpdateError::InvalidContent {
+        failures: vec![ParseFailure {
+            uri: "<subscription>".to_string(),
+            error: format!("parse task failed: {e}"),
+        }],
+    })??;
 
-    let parse_failures: Vec<ParseFailure> = import
+    let mut parse_failures: Vec<ParseFailure> = import
         .errors
         .into_iter()
         .map(|(uri, error)| ParseFailure {
             uri,
-            error: error.to_string(),
+            error: truncate_raw(&error.to_string()),
         })
         .collect();
+    if import.omitted_failures > 0 {
+        parse_failures.push(ParseFailure {
+            uri: "<omitted>".to_string(),
+            error: format!(
+                "{} more invalid entries were not recorded (maximum {MAX_RECORDED_FAILURES})",
+                import.omitted_failures
+            ),
+        });
+    }
 
     if import.nodes.len() > MAX_SUBSCRIPTION_NODES {
         return Err(UpdateError::TooManyNodes {

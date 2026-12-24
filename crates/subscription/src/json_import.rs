@@ -12,10 +12,49 @@ use v2ray_rs_core::models::{
     VmessConfig, WsSettings, XhttpSettings, validate_dns_rule_match, validate_rule_match,
 };
 
-use crate::parser::{ImportResult, ParseError};
+use crate::parser::{ImportResult, ParseError, truncate_raw};
 
 /// Config outbound protocols that never carry a proxy node.
 const NON_PROXY_PROTOCOLS: &[&str] = &["freedom", "blackhole", "dns", "loopback"];
+const MAX_RECORDED_SKIPPED: usize = 100;
+const MAX_IMPORTED_RULES: usize = 1_024;
+const MAX_IMPORTED_DNS_SERVERS: usize = 32;
+const MAX_IMPORTED_DNS_RULES: usize = 1_024;
+const MAX_IMPORTED_HOSTS: usize = 1_024;
+
+#[derive(Default)]
+struct SkipLog {
+    entries: Vec<String>,
+    omitted: usize,
+}
+
+impl SkipLog {
+    fn push(&mut self, entry: String) {
+        if self.entries.len() < MAX_RECORDED_SKIPPED {
+            self.entries.push(entry);
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn merge(&mut self, other: SkipLog) {
+        for entry in other.entries {
+            self.push(entry);
+        }
+        self.omitted += other.omitted;
+    }
+
+    fn into_entries(self) -> Vec<String> {
+        let mut entries = self.entries;
+        if self.omitted > 0 {
+            entries.push(format!(
+                "{} more skipped entries not recorded",
+                self.omitted
+            ));
+        }
+        entries
+    }
+}
 
 pub struct JsonImport {
     pub result: ImportResult,
@@ -32,9 +71,8 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
         return None;
     }
 
-    let mut nodes = Vec::new();
-    let mut errors = Vec::new();
-    let mut skipped = Vec::new();
+    let mut result = ImportResult::default();
+    let mut skipped = SkipLog::default();
     let mut profile_routing: Option<Value> = None;
     let mut profile_dns: Option<Value> = None;
 
@@ -47,10 +85,15 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
 
         match import_node(element) {
             Ok(node) => match node.validate() {
-                Ok(()) => nodes.push(SubscriptionNode::new(node)),
-                Err(e) => errors.push((label, ParseError::InvalidFormat(e.to_string()))),
+                Ok(()) => result.nodes.push(SubscriptionNode::new(node)),
+                Err(e) => result.record_error(
+                    truncate_raw(&label),
+                    ParseError::InvalidFormat(e.to_string()),
+                ),
             },
-            Err(reason) => errors.push((label, ParseError::InvalidFormat(reason))),
+            Err(reason) => {
+                result.record_error(truncate_raw(&label), ParseError::InvalidFormat(reason))
+            }
         }
 
         let routing = element.get("routing").cloned();
@@ -82,14 +125,14 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
     if let Some(routing) = &profile_routing {
         let (parsed_rules, rule_skips) = map_routing_rules(routing, &outbounds);
         rules = parsed_rules;
-        skipped.extend(rule_skips);
+        skipped.merge(rule_skips);
     }
 
     let mut dns_config = None;
     if let Some(dns) = &profile_dns {
         let (parsed_dns, dns_skips) = map_dns_config(dns);
         dns_config = parsed_dns;
-        skipped.extend(dns_skips);
+        skipped.merge(dns_skips);
     }
 
     if let Some(cfg) = &dns_config
@@ -102,12 +145,12 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
     let profile = ImportedProfile {
         rules,
         dns: dns_config,
-        skipped,
+        skipped: skipped.into_entries(),
         imported_at: Utc::now(),
     };
 
     Some(JsonImport {
-        result: ImportResult { nodes, errors },
+        result,
         profile: Some(profile),
     })
 }
@@ -491,33 +534,46 @@ fn rule_axis_count(rule: &Value) -> usize {
     axes
 }
 
-fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>, Vec<String>) {
-    let mut rules = Vec::new();
-    let mut skipped = Vec::new();
+struct RuleExpansion {
+    rules: Vec<RoutingRule>,
+    skipped: SkipLog,
+    overflow: bool,
+}
+
+fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>, SkipLog) {
+    let mut expansion = RuleExpansion {
+        rules: Vec::new(),
+        skipped: SkipLog::default(),
+        overflow: false,
+    };
     let actions = outbound_actions(outbounds);
 
     let Some(raw_rules) = routing.get("rules").and_then(Value::as_array) else {
-        return (rules, skipped);
+        return (expansion.rules, expansion.skipped);
     };
 
     for (i, rule) in raw_rules.iter().enumerate() {
         if let Some(reason) = unsupported_rule_match(rule) {
-            skipped.push(format!("routing rule {i}: {reason}, dropped"));
+            expansion
+                .skipped
+                .push(format!("routing rule {i}: {reason}, dropped"));
             continue;
         }
         let axes = rule_axis_count(rule);
         if axes > 1 {
-            skipped.push(format!(
+            expansion.skipped.push(format!(
                 "routing rule {i}: combines {axes} match conditions, dropped"
             ));
             continue;
         }
         let Some(tag) = rule.get("outboundTag").and_then(Value::as_str) else {
-            skipped.push(format!("routing rule {i}: missing outboundTag, ignored"));
+            expansion
+                .skipped
+                .push(format!("routing rule {i}: missing outboundTag, ignored"));
             continue;
         };
         let Some(&action) = actions.get(tag) else {
-            skipped.push(format!(
+            expansion.skipped.push(format!(
                 "routing rule {i}: unknown outboundTag '{tag}', ignored"
             ));
             continue;
@@ -529,8 +585,8 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
             for d in domains.iter().filter_map(Value::as_str) {
                 matched_any = true;
                 match domain_rule_match(d) {
-                    Some(m) => push_rule(&mut rules, &mut skipped, i, m, action),
-                    None => skipped.push(format!(
+                    Some(m) => push_rule(&mut expansion, i, m, action),
+                    None => expansion.skipped.push(format!(
                         "routing rule {i}: unsupported domain matcher '{d}', ignored"
                     )),
                 }
@@ -540,8 +596,8 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
             for ip in ips.iter().filter_map(Value::as_str) {
                 matched_any = true;
                 match ip_rule_match(ip) {
-                    Some(m) => push_rule(&mut rules, &mut skipped, i, m, action),
-                    None => skipped.push(format!(
+                    Some(m) => push_rule(&mut expansion, i, m, action),
+                    None => expansion.skipped.push(format!(
                         "routing rule {i}: invalid ip matcher '{ip}', ignored"
                     )),
                 }
@@ -551,8 +607,7 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
             for p in protocols.iter().filter_map(Value::as_str) {
                 matched_any = true;
                 push_rule(
-                    &mut rules,
-                    &mut skipped,
+                    &mut expansion,
                     i,
                     RuleMatch::Protocol {
                         name: p.to_string(),
@@ -563,21 +618,14 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
         }
         if let Some(spec) = rule.get("port").and_then(port_spec) {
             matched_any = true;
-            push_rule(
-                &mut rules,
-                &mut skipped,
-                i,
-                RuleMatch::Port { spec },
-                action,
-            );
+            push_rule(&mut expansion, i, RuleMatch::Port { spec }, action);
         }
         if let Some(spec) = rule.get("network").and_then(Value::as_str)
             && !network_is_tautological(spec)
         {
             matched_any = true;
             push_rule(
-                &mut rules,
-                &mut skipped,
+                &mut expansion,
                 i,
                 RuleMatch::Network {
                     spec: spec.to_string(),
@@ -586,25 +634,30 @@ fn map_routing_rules(routing: &Value, outbounds: &[Value]) -> (Vec<RoutingRule>,
             );
         }
 
+        if expansion.overflow {
+            expansion.skipped.push(format!(
+                "routing profile exceeds the rule limit ({MAX_IMPORTED_RULES} rules maximum), dropped"
+            ));
+            return (Vec::new(), expansion.skipped);
+        }
+
         if !matched_any {
-            skipped.push(format!(
+            expansion.skipped.push(format!(
                 "routing rule {i}: no supported match condition, ignored"
             ));
         }
     }
 
-    (rules, skipped)
+    (expansion.rules, expansion.skipped)
 }
 
-fn push_rule(
-    rules: &mut Vec<RoutingRule>,
-    skipped: &mut Vec<String>,
-    idx: usize,
-    match_condition: RuleMatch,
-    action: RuleAction,
-) {
+fn push_rule(exp: &mut RuleExpansion, idx: usize, match_condition: RuleMatch, action: RuleAction) {
+    if exp.rules.len() >= MAX_IMPORTED_RULES {
+        exp.overflow = true;
+        return;
+    }
     match validate_rule_match(&match_condition) {
-        Ok(()) => rules.push(RoutingRule {
+        Ok(()) => exp.rules.push(RoutingRule {
             id: Uuid::new_v4(),
             match_condition,
             action,
@@ -612,7 +665,9 @@ fn push_rule(
             group: None,
             via_node: None,
         }),
-        Err(e) => skipped.push(format!("routing rule {idx}: {e}, ignored")),
+        Err(e) => exp
+            .skipped
+            .push(format!("routing rule {idx}: {e}, ignored")),
     }
 }
 
@@ -668,8 +723,8 @@ fn port_spec(v: &Value) -> Option<String> {
     v.as_str().map(str::to_string)
 }
 
-fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, Vec<String>) {
-    let mut skipped = Vec::new();
+fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
+    let mut skipped = SkipLog::default();
     let Some(servers) = dns.get("servers").and_then(Value::as_array) else {
         return (None, skipped);
     };
@@ -723,10 +778,18 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, Vec<String>) {
         for d in &domains {
             match dns_domain_rule_match(d) {
                 Some(m) => match validate_dns_rule_match(&m) {
-                    Ok(()) => rules.push(DnsRule {
-                        match_condition: m,
-                        server_tag: tag.clone(),
-                    }),
+                    Ok(()) => {
+                        if rules.len() >= MAX_IMPORTED_DNS_RULES {
+                            skipped.push(format!(
+                                "dns profile exceeds the rule limit ({MAX_IMPORTED_DNS_RULES} rules maximum), dropped"
+                            ));
+                            return (None, skipped);
+                        }
+                        rules.push(DnsRule {
+                            match_condition: m,
+                            server_tag: tag.clone(),
+                        });
+                    }
                     Err(e) => skipped.push(format!(
                         "dns server {i}: invalid domain matcher '{d}': {e}, ignored"
                     )),
@@ -737,6 +800,12 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, Vec<String>) {
             }
         }
 
+        if dns_servers.len() >= MAX_IMPORTED_DNS_SERVERS {
+            skipped.push(format!(
+                "dns profile exceeds the server limit ({MAX_IMPORTED_DNS_SERVERS} servers maximum), dropped"
+            ));
+            return (None, skipped);
+        }
         dns_servers.push(DnsServerConfig {
             tag,
             protocol,
@@ -747,6 +816,15 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, Vec<String>) {
     }
 
     if dns_servers.is_empty() {
+        return (None, skipped);
+    }
+
+    if let Some(hosts_obj) = dns.get("hosts").and_then(Value::as_object)
+        && hosts_obj.len() > MAX_IMPORTED_HOSTS
+    {
+        skipped.push(format!(
+            "dns profile exceeds the host limit ({MAX_IMPORTED_HOSTS} hosts maximum), dropped"
+        ));
         return (None, skipped);
     }
 

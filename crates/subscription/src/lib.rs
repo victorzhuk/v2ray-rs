@@ -8,8 +8,8 @@ pub(crate) mod real_delay;
 pub(crate) mod update;
 
 pub use fetch::{
-    FetchError, MAX_SUBSCRIPTION_SIZE, decode_subscription_content, fetch_from_file,
-    subscription_url_is_public,
+    FetchError, MAX_SUBSCRIPTION_LINES, MAX_SUBSCRIPTION_SIZE, decode_subscription_content,
+    fetch_from_file, subscription_url_is_public,
 };
 pub use json_import::{JsonImport, parse_json_subscription};
 pub use manager::{SubscriptionError, SubscriptionImportOutcome, SubscriptionService};

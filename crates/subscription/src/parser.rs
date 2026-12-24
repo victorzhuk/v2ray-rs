@@ -410,32 +410,67 @@ fn parse_trojan(uri: &str) -> Result<ProxyNode, ParseError> {
     }))
 }
 
+pub(crate) const MAX_RAW_ECHO_CHARS: usize = 200;
+pub(crate) const MAX_SUBSCRIPTION_LINE_LENGTH: usize = 128 * 1024;
+pub(crate) const MAX_RECORDED_FAILURES: usize = 100;
+
+pub(crate) fn truncate_raw(s: &str) -> String {
+    if s.chars().count() <= MAX_RAW_ECHO_CHARS {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(MAX_RAW_ECHO_CHARS).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+#[derive(Default)]
 pub struct ImportResult {
     pub nodes: Vec<v2ray_rs_core::models::SubscriptionNode>,
     pub errors: Vec<(String, ParseError)>,
+    pub omitted_failures: usize,
+}
+
+impl ImportResult {
+    pub(crate) fn record_error(&mut self, uri: String, error: ParseError) {
+        if self.errors.len() < MAX_RECORDED_FAILURES {
+            self.errors.push((uri, error));
+        } else {
+            self.omitted_failures += 1;
+        }
+    }
 }
 
 pub fn parse_subscription_uris(uris: &[String]) -> ImportResult {
-    let mut nodes = Vec::new();
-    let mut errors = Vec::new();
+    let mut result = ImportResult::default();
 
     for uri in uris {
+        if uri.len() > MAX_SUBSCRIPTION_LINE_LENGTH {
+            result.record_error(
+                truncate_raw(uri),
+                ParseError::InvalidFormat(format!(
+                    "line exceeds the maximum length of {MAX_SUBSCRIPTION_LINE_LENGTH} bytes"
+                )),
+            );
+            continue;
+        }
         match parse_uri(uri) {
             Ok(proxy_node) => {
                 if let Err(e) = proxy_node.validate() {
                     log::warn!("skipping invalid node: {e}");
-                    errors.push((uri.clone(), ParseError::InvalidFormat(e.to_string())));
+                    result
+                        .record_error(truncate_raw(uri), ParseError::InvalidFormat(e.to_string()));
                 } else {
-                    nodes.push(v2ray_rs_core::models::SubscriptionNode::new(proxy_node));
+                    result
+                        .nodes
+                        .push(v2ray_rs_core::models::SubscriptionNode::new(proxy_node));
                 }
             }
-            Err(e) => {
-                errors.push((uri.clone(), e));
-            }
+            Err(e) => result.record_error(truncate_raw(uri), e),
         }
     }
 
-    ImportResult { nodes, errors }
+    result
 }
 
 fn percent_decode_fragment(fragment: Option<&str>) -> Option<String> {
