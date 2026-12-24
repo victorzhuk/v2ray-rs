@@ -324,9 +324,7 @@ fn invalid_dns_servers_and_hosts_are_dropped_with_warnings() {
 }
 
 #[test]
-fn xray_local_dns_schemes_and_pseudo_servers_import_accurately() {
-    use v2ray_rs_core::models::DnsProtocol;
-
+fn xray_local_dns_schemes_and_pseudo_servers_are_refused() {
     let bundle = serde_json::json!({
         "remarks": "DNS Local",
         "outbounds": [
@@ -351,25 +349,10 @@ fn xray_local_dns_schemes_and_pseudo_servers_import_accurately() {
 
     let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
     let profile = import.profile.expect("profile extracted");
-    let dns = profile.dns.expect("dns profile kept");
-    assert_eq!(dns.servers.len(), 3, "{:?}", dns.servers);
-
-    assert_eq!(dns.servers[0].protocol, DnsProtocol::Doh);
-    assert_eq!(dns.servers[0].address, "1.1.1.1");
-    assert_eq!(dns.servers[0].port, None);
-    assert_eq!(dns.servers[0].detour.as_deref(), Some("direct"));
-
-    assert_eq!(dns.servers[1].protocol, DnsProtocol::Doq);
-    assert_eq!(dns.servers[1].address, "dns.adguard.com");
-    assert_eq!(dns.servers[1].port, Some(853));
-    assert_eq!(dns.servers[1].detour.as_deref(), Some("direct"));
-
-    assert_eq!(dns.servers[2].protocol, DnsProtocol::Tcp);
-    assert_eq!(dns.servers[2].address, "223.5.5.5");
-    assert_eq!(dns.servers[2].port, Some(5353));
-    assert_eq!(dns.servers[2].detour.as_deref(), Some("direct"));
+    assert!(profile.dns.is_none(), "{:?}", profile.dns);
 
     for expected in [
+        "unsupported '+local' server",
         "localhost",
         "fakedns",
         "https://dns.example.com/custom-endpoint",
@@ -541,6 +524,61 @@ fn dns_collections_over_cap_drop_dns_profile() {
             profile.skipped
         );
     }
+}
+
+#[test]
+fn imported_dns_refuses_non_public_literals_and_local_detour() {
+    let bundle = serde_json::json!({
+        "remarks": "DNS Public",
+        "outbounds": [
+            vless_outbound("proxy", "dns.example.net", serde_json::json!({"network": "tcp"}))
+        ],
+        "dns": {
+            "servers": [
+                "tcp+local://1.1.1.1",
+                "https://127.0.0.1/dns-query",
+                "0.0.0.0",
+                "tcp://169.254.169.254",
+                "tcp://192.168.1.53",
+                "tcp://[::1]",
+                "tcp://[fe80::1]",
+                "1.1.1.1"
+            ]
+        },
+        "routing": {"rules": []}
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let dns = profile.dns.expect("dns profile kept");
+    assert_eq!(dns.servers.len(), 1, "{:?}", dns.servers);
+    assert_eq!(dns.servers[0].address, "1.1.1.1");
+    assert_eq!(dns.servers[0].detour, None);
+    assert_eq!(profile.skipped.len(), 7, "{:?}", profile.skipped);
+}
+
+#[test]
+fn imported_hosts_refuse_non_public_literals() {
+    let bundle = serde_json::json!({
+        "remarks": "DNS Hosts",
+        "outbounds": [
+            vless_outbound("proxy", "dns.example.net", serde_json::json!({"network": "tcp"}))
+        ],
+        "dns": {
+            "servers": ["1.1.1.1"],
+            "hosts": {
+                "a.example.com": "127.0.0.1",
+                "b.example.com": "1.2.3.4"
+            }
+        },
+        "routing": {"rules": []}
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let dns = profile.dns.expect("dns profile kept");
+    assert_eq!(dns.hosts.len(), 1, "{:?}", dns.hosts);
+    assert_eq!(dns.hosts[0].domain, "b.example.com");
 }
 
 #[test]

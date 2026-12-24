@@ -155,7 +155,7 @@ impl Resolve for PublicTargetsResolver {
     }
 }
 
-fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
+pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();

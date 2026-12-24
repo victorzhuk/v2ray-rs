@@ -12,6 +12,7 @@ use v2ray_rs_core::models::{
     VmessConfig, WsSettings, XhttpSettings, validate_dns_rule_match, validate_rule_match,
 };
 
+use crate::fetch::ip_is_private_or_local;
 use crate::parser::{ImportResult, ParseError, truncate_raw};
 
 /// Config outbound protocols that never carry a proxy node.
@@ -758,7 +759,7 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
             }
         };
 
-        let (protocol, address, port, detour) = match parse_xray_dns_server(&raw_address) {
+        let (protocol, address, port) = match parse_xray_dns_server(&raw_address) {
             Ok(parsed) => parsed,
             Err(reason) => {
                 skipped.push(format!(
@@ -811,7 +812,7 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
             protocol,
             address,
             port,
-            detour,
+            detour: None,
         });
     }
 
@@ -838,6 +839,12 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
                         skipped.push(format!("dns host '{domain}': non-string address, ignored"));
                         return None;
                     };
+                    if let Ok(addr) = ip.parse::<std::net::IpAddr>()
+                        && ip_is_private_or_local(addr)
+                    {
+                        skipped.push(format!("dns host '{domain}': non-public address, ignored"));
+                        return None;
+                    }
                     if !valid_host_domain(domain) || ip.parse::<std::net::IpAddr>().is_err() {
                         skipped.push(format!("dns host '{domain}': invalid entry, ignored"));
                         return None;
@@ -912,26 +919,17 @@ fn dns_domain_rule_match(d: &str) -> Option<DnsRuleMatch> {
     }
 }
 
-fn parse_xray_dns_server(
-    raw: &str,
-) -> Result<(DnsProtocol, String, Option<u16>, Option<String>), String> {
+fn parse_xray_dns_server(raw: &str) -> Result<(DnsProtocol, String, Option<u16>), String> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("fakedns") {
         return Err("unsupported pseudo-server".to_string());
     }
+    if trimmed.contains("+local://") {
+        return Err("unsupported '+local' server".to_string());
+    }
 
-    let (normalized, local_detour) = if let Some(rest) = trimmed.strip_prefix("https+local://") {
-        (format!("https://{rest}"), Some("direct".to_string()))
-    } else if let Some(rest) = trimmed.strip_prefix("quic+local://") {
-        (format!("quic://{rest}"), Some("direct".to_string()))
-    } else if let Some(rest) = trimmed.strip_prefix("tcp+local://") {
-        (format!("tcp://{rest}"), Some("direct".to_string()))
-    } else {
-        (trimmed.to_string(), None)
-    };
-
-    if normalized.contains("://") {
-        let parsed = url::Url::parse(&normalized).map_err(|_| "invalid server URL".to_string())?;
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid server URL".to_string())?;
         let Some(host) = parsed.host_str() else {
             return Err("missing host in server URL".to_string());
         };
@@ -948,15 +946,22 @@ fn parse_xray_dns_server(
         {
             return Err(format!("unsupported custom DoH path '{}'", parsed.path()));
         }
-        return Ok((
-            protocol,
-            crate::parser::normalize_host(host),
-            parsed.port(),
-            local_detour,
-        ));
+        let host = crate::parser::normalize_host(host);
+        refuse_non_public_literal(&host)?;
+        return Ok((protocol, host, parsed.port()));
     }
 
-    Ok((DnsProtocol::Udp, trimmed.to_string(), None, None))
+    refuse_non_public_literal(trimmed)?;
+    Ok((DnsProtocol::Udp, trimmed.to_string(), None))
+}
+
+fn refuse_non_public_literal(address: &str) -> Result<(), String> {
+    if let Ok(ip) = address.parse::<std::net::IpAddr>()
+        && ip_is_private_or_local(ip)
+    {
+        return Err("non-public server address".to_string());
+    }
+    Ok(())
 }
 
 fn valid_dns_address(address: &str) -> bool {
