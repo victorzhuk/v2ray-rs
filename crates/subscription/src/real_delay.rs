@@ -9,13 +9,14 @@
 //! the installed backend binary.
 
 use std::collections::HashMap;
-use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::sync::Mutex;
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::fetch::redirect_policy;
 use crate::observatory::{ObservatoryClient, ObservatoryError, ObservatoryStatus};
@@ -144,6 +145,48 @@ pub fn probe_batch_count(node_count: usize) -> usize {
     node_count.div_ceil(MAX_PROBE_BATCH_SIZE)
 }
 
+struct ProbeSession {
+    backend: BackendType,
+    binary: PathBuf,
+    nodes: Vec<SubscriptionNode>,
+    cfg: RealDelaySettings,
+    runtime_dir: PathBuf,
+    services: Vec<ServiceCheck>,
+}
+
+impl ProbeSession {
+    async fn run(self, mut cancelled: oneshot::Receiver<()>) -> RealDelayReport {
+        // Serialize the whole session so only one ephemeral backend runs at a
+        // time, including the stop that releases its routes and ports.
+        let _guard = REAL_DELAY_LOCK.lock().await;
+
+        let mut results = Vec::with_capacity(self.nodes.len());
+        let mut egress = Vec::with_capacity(self.nodes.len());
+        let mut verdicts = Vec::with_capacity(self.nodes.len());
+        let mut diagnostic = None;
+
+        for batch in self.nodes.chunks(MAX_PROBE_BATCH_SIZE) {
+            if matches!(cancelled.try_recv(), Err(TryRecvError::Closed)) {
+                break;
+            }
+            let report = run_probe_batch(&self, batch, &mut cancelled).await;
+            results.extend(report.results);
+            egress.extend(report.egress);
+            verdicts.extend(report.verdicts);
+            if diagnostic.is_none() {
+                diagnostic = report.diagnostic;
+            }
+        }
+
+        RealDelayReport {
+            results,
+            egress,
+            verdicts,
+            diagnostic,
+        }
+    }
+}
+
 async fn run_probe_session(
     backend: BackendType,
     binary: &Path,
@@ -161,40 +204,32 @@ async fn run_probe_session(
         };
     }
 
-    // Serialize the whole session so only one ephemeral backend runs at a time,
-    // including the stop that releases its routes and ports.
-    let _guard = REAL_DELAY_LOCK.lock().await;
-
-    let mut results = Vec::with_capacity(nodes.len());
-    let mut egress = Vec::with_capacity(nodes.len());
-    let mut verdicts = Vec::with_capacity(nodes.len());
-    let mut diagnostic = None;
-
-    for batch in nodes.chunks(MAX_PROBE_BATCH_SIZE) {
-        let report = run_probe_batch(backend, binary, batch, cfg, paths, services).await;
-        results.extend(report.results);
-        egress.extend(report.egress);
-        verdicts.extend(report.verdicts);
-        if diagnostic.is_none() {
-            diagnostic = report.diagnostic;
-        }
+    if let Err(e) = paths.ensure_dirs() {
+        return RealDelayReport::failed(nodes.len(), format!("failed to prepare runtime dir: {e}"));
     }
 
-    RealDelayReport {
-        results,
-        egress,
-        verdicts,
-        diagnostic,
+    let session = ProbeSession {
+        backend,
+        binary: binary.to_path_buf(),
+        nodes: nodes.iter().map(|node| (*node).clone()).collect(),
+        cfg: cfg.clone(),
+        runtime_dir: paths.runtime_dir().to_path_buf(),
+        services: services.to_vec(),
+    };
+
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let _cancel_tx = cancel_tx;
+    let handle = tokio::spawn(session.run(cancel_rx));
+    match handle.await {
+        Ok(report) => report,
+        Err(e) => RealDelayReport::failed(nodes.len(), format!("probe session failed: {e}")),
     }
 }
 
 async fn run_probe_batch(
-    backend: BackendType,
-    binary: &Path,
-    nodes: &[&SubscriptionNode],
-    cfg: &RealDelaySettings,
-    paths: &AppPaths,
-    services: &[ServiceCheck],
+    session: &ProbeSession,
+    nodes: &[SubscriptionNode],
+    cancelled: &mut oneshot::Receiver<()>,
 ) -> RealDelayReport {
     let len = nodes.len();
     if len == 0 {
@@ -206,27 +241,27 @@ async fn run_probe_batch(
         };
     }
 
-    let Some(generator) = probe_generator_for(backend) else {
-        return RealDelayReport::failed(len, format!("Real Delay is not supported by {backend}"));
+    let Some(generator) = probe_generator_for(session.backend) else {
+        return RealDelayReport::failed(
+            len,
+            format!("Real Delay is not supported by {}", session.backend),
+        );
     };
 
-    if let Err(e) = paths.ensure_dirs() {
-        return RealDelayReport::failed(len, format!("failed to prepare runtime dir: {e}"));
-    }
-
-    let Some(api_port) = pick_free_loopback_port() else {
-        return RealDelayReport::failed(len, "could not allocate a loopback probe port");
+    let Some(ports) = pick_free_loopback_ports(len + 1) else {
+        return RealDelayReport::failed(len, "could not allocate loopback probe ports");
     };
-    let Some(egress_ports) = pick_free_loopback_ports(len) else {
-        return RealDelayReport::failed(len, "could not allocate egress loopback ports");
-    };
+    let mut ports = ports;
+    let api_port = ports.remove(0);
+    let egress_ports = ports;
 
-    let api_secret = (backend == BackendType::SingBox).then(generate_clash_api_secret);
+    let api_secret = (session.backend == BackendType::SingBox).then(generate_clash_api_secret);
+    let node_refs: Vec<&SubscriptionNode> = nodes.iter().collect();
     let config = generator.generate_with_secret(
-        nodes,
+        &node_refs,
         api_port,
-        &cfg.test_url,
-        cfg.timeout_ms,
+        &session.cfg.test_url,
+        session.cfg.timeout_ms,
         &egress_ports,
         api_secret.as_deref(),
     );
@@ -240,7 +275,7 @@ async fn run_probe_batch(
     let temp = match tempfile::Builder::new()
         .prefix("real-delay-")
         .suffix(".json")
-        .tempfile_in(paths.runtime_dir())
+        .tempfile_in(&session.runtime_dir)
     {
         Ok(mut f) => {
             use std::io::Write;
@@ -254,14 +289,45 @@ async fn run_probe_batch(
         }
     };
 
-    let mut runner = ProbeRunner::new(binary.to_path_buf(), temp.path().to_path_buf(), api_port);
+    let mut runner = ProbeRunner::new(session.binary.clone(), temp.path().to_path_buf(), api_port);
 
     if let Err(e) = runner.start().await {
         return RealDelayReport::failed(len, format!("failed to start probe backend: {e}"));
     }
 
+    let report = tokio::select! {
+        _ = &mut *cancelled => None,
+        report = measure_with_runner(
+            &mut runner,
+            session.backend,
+            api_port,
+            api_secret.as_deref(),
+            &config,
+            &session.cfg,
+            &session.services,
+            len,
+        ) => Some(report),
+    };
+    let _ = runner.stop().await;
+    drop(temp);
+
+    match report {
+        Some(report) => report,
+        None => RealDelayReport::failed(len, "probe session cancelled"),
+    }
+}
+
+async fn measure_with_runner(
+    runner: &mut ProbeRunner,
+    backend: BackendType,
+    api_port: u16,
+    api_secret: Option<&str>,
+    config: &Value,
+    cfg: &RealDelaySettings,
+    services: &[ServiceCheck],
+    len: usize,
+) -> RealDelayReport {
     if let Err(e) = runner.wait_ready(WAIT_READY_TIMEOUT).await {
-        let _ = runner.stop().await;
         let diagnostic = match e {
             ProbeError::ApiNotReady(_) => {
                 format!("Backend does not support real-delay tests ({backend} API required)")
@@ -301,33 +367,21 @@ async fn run_probe_batch(
 
     match backend {
         BackendType::SingBox => {
-            let results = singbox_delays(
-                api_port,
-                len,
-                &cfg.test_url,
-                cfg.timeout_ms,
-                api_secret.as_deref(),
-            )
-            .await;
-            let extras = node_pass(&config, &results).await;
-            let _ = runner.stop().await;
-            drop(temp);
+            let results =
+                singbox_delays(api_port, len, &cfg.test_url, cfg.timeout_ms, api_secret).await;
+            let extras = node_pass(config, &results).await;
             finalize_report(results, extras, None)
         }
         BackendType::Xray => {
             let obs_result =
                 observatory_delays(BackendType::Xray, api_port, len, cfg.timeout_ms).await;
-            let extras = node_pass(&config, &obs_result.results).await;
-            let _ = runner.stop().await;
-            drop(temp);
+            let extras = node_pass(config, &obs_result.results).await;
             finalize_report(obs_result.results, extras, obs_result.diagnostic)
         }
         BackendType::V2ray => {
             let obs_result =
                 observatory_delays(BackendType::V2ray, api_port, len, cfg.timeout_ms).await;
-            let extras = node_pass(&config, &obs_result.results).await;
-            let _ = runner.stop().await;
-            drop(temp);
+            let extras = node_pass(config, &obs_result.results).await;
             finalize_report(obs_result.results, extras, obs_result.diagnostic)
         }
     }
@@ -490,15 +544,6 @@ async fn check_service(client: &reqwest::Client, check: &ServiceCheck) -> Verdic
         Err(_) => AvailabilityVerdict::Unknown,
     };
     VerdictRecord { result, checked_at }
-}
-
-/// Binds `127.0.0.1:0`, reads the assigned port, then closes the socket so the
-/// ephemeral backend can claim it.
-fn pick_free_loopback_port() -> Option<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
-    let port = listener.local_addr().ok()?.port();
-    drop(listener);
-    Some(port)
 }
 
 /// Issues parallel `GET /proxies/{tag}/delay` requests against the sing-box
@@ -974,6 +1019,77 @@ mod availability_tests {
         // It proceeded to the (failing) session instead of spawning a second
         // backend concurrently.
         assert!(report.diagnostic.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_session_keeps_slot_until_backend_is_reaped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(v2ray_rs_core::profile::AppProfile::Test, dir.path());
+        let binary = dir.path().join("fake-backend");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"$0.pid\"\nwhile :; do sleep 1; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pid_file = dir.path().join("fake-backend.pid");
+
+        let node = SubscriptionNode::new(v2ray_rs_core::models::ProxyNode::Shadowsocks(
+            v2ray_rs_core::models::ShadowsocksConfig {
+                address: "ss.example.com".into(),
+                port: 8388,
+                method: "aes-256-gcm".into(),
+                password: "pw".into(),
+                remark: None,
+            },
+        ));
+
+        let task = tokio::spawn(async move {
+            measure_real_delay(
+                BackendType::Xray,
+                &binary,
+                &[&node],
+                &RealDelaySettings::default(),
+                &paths,
+            )
+            .await
+        });
+
+        let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_until,
+                "fixture backend never wrote its pid"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        task.abort();
+
+        let started = tokio::time::Instant::now();
+        let guard = REAL_DELAY_LOCK.lock().await;
+        let held = started.elapsed();
+        assert!(
+            held >= Duration::from_millis(4500),
+            "probe slot released before the backend was reaped: held {held:?}"
+        );
+
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, -1, "backend pid {pid} still exists");
+        let err = std::io::Error::last_os_error();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ESRCH),
+            "unexpected kill errno: {err}"
+        );
+        drop(guard);
     }
 }
 
