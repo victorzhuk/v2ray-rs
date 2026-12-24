@@ -93,6 +93,8 @@ pub struct App {
     settings_debounce: Option<tokio::task::JoinHandle<()>>,
     regen: RegenScheduler,
     regen_parked: bool,
+    connect_flush_in_flight: bool,
+    connect_after_flush: Option<DeferredConnect>,
     _signal_sources: Vec<glib::SourceId>,
 }
 
@@ -353,12 +355,62 @@ impl App {
     }
 
     fn connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
+        if self.quit_or_restart_flush_active() {
+            return;
+        }
+        if self.connect_flush_in_flight {
+            self.connect_after_flush = Some(request);
+            return;
+        }
         if self.runner.cleanup_blocks_connect() {
             return;
         }
         let Some(request) = self.regen.gate_connect(request) else {
             return;
         };
+        self.start_connect_barrier(request, sender);
+    }
+
+    fn resume_connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
+        if self.quit_or_restart_flush_active() {
+            return;
+        }
+        if self.runner.cleanup_blocks_connect() {
+            return;
+        }
+        let Some(request) = self.regen.gate_connect(request) else {
+            return;
+        };
+        if self.desktop.has_unflushed_edits() {
+            self.start_connect_barrier(request, sender);
+            return;
+        }
+        self.launch_connect(request, sender);
+    }
+
+    fn start_connect_barrier(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
+        self.connect_flush_in_flight = true;
+        self.connect_after_flush = Some(request);
+        self.begin_persistence_flush(sender, PersistenceKind::Connect);
+    }
+
+    fn quit_or_restart_flush_active(&self) -> bool {
+        self.desktop.pending_exit
+            || matches!(
+                self.desktop.persistence_flush,
+                Some(PersistenceKind::Quit | PersistenceKind::Restart)
+            )
+            || self
+                .desktop
+                .settings_flush_wait
+                .as_ref()
+                .is_some_and(|wait| wait.kind != PersistenceKind::Connect)
+    }
+
+    fn launch_connect(&mut self, request: DeferredConnect, sender: &ComponentSender<Self>) {
+        if self.runner.cleanup_blocks_connect() {
+            return;
+        }
         let direct = matches!(request, DeferredConnect::Node(..));
         if !self
             .desktop
@@ -402,7 +454,7 @@ impl App {
                 self.show_toast(
                     "Chosen node is unavailable, reconnecting with the configured strategy",
                 );
-                sender.input(AppMsg::Connect(request.origin()));
+                self.resume_connect(DeferredConnect::Plan(request.origin()), sender);
                 return;
             }
             ConnectPreparation::UnavailableNode => {
@@ -724,11 +776,19 @@ impl App {
     ) {
         match decision {
             FlushDecision::Wait => {}
+            FlushDecision::Connect => {
+                self.connect_flush_in_flight = false;
+                if let Some(request) = self.connect_after_flush.take() {
+                    self.resume_connect(request, sender);
+                }
+            }
             FlushDecision::Unsaved {
                 workspace,
                 settings,
                 routing,
             } => {
+                self.connect_flush_in_flight = false;
+                self.connect_after_flush = None;
                 if let Some(error) = workspace {
                     self.show_toast(&format!(
                         "Failed to save workspace changes: {error}. Your edits were not saved"
@@ -748,10 +808,20 @@ impl App {
                 }
             }
             FlushDecision::FlushAgain => {
+                self.connect_flush_in_flight = false;
+                self.connect_after_flush = None;
                 self.begin_persistence_flush(sender, PersistenceKind::Quit);
             }
-            FlushDecision::Quit => self.finish_quit(sender),
-            FlushDecision::Restart => sender.input(AppMsg::Disconnect),
+            FlushDecision::Quit => {
+                self.connect_flush_in_flight = false;
+                self.connect_after_flush = None;
+                self.finish_quit(sender);
+            }
+            FlushDecision::Restart => {
+                self.connect_flush_in_flight = false;
+                self.connect_after_flush = None;
+                sender.input(AppMsg::Disconnect);
+            }
         }
     }
 
@@ -1720,6 +1790,8 @@ impl SimpleComponent for App {
             settings_debounce: None,
             regen: RegenScheduler::default(),
             regen_parked: false,
+            connect_flush_in_flight: false,
+            connect_after_flush: None,
             _signal_sources: signal_sources,
         };
 
@@ -2443,7 +2515,7 @@ impl App {
                     self.regenerate_config_disconnected(&sender);
                 }
                 if let Some(request) = self.regen.take_deferred_connect() {
-                    self.connect(request, &sender);
+                    self.resume_connect(request, &sender);
                 }
             }
             AppMsg::ApplyAndRestart => {

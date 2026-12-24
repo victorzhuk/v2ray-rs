@@ -78,3 +78,24 @@ async fn stale_dialog_receipt_after_quit_barrier_preserves_committed_bytes() {
         std::fs::read(reference.settings_path()).unwrap()
     );
 }
+
+#[test]
+fn connect_barrier_resumes_without_restart_side_effects() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.restart_required = true;
+    desktop.reconnect_pending = false;
+    let settings = AppSettings::default();
+    desktop.stage_settings(PendingSettings {
+        dialog_id: 1,
+        revision: 1,
+        baseline: SettingsBaseline::new(&settings),
+        settings,
+    });
+    let through = desktop.begin_workspace_barrier(PersistenceKind::Connect);
+    assert_eq!(
+        desktop.workspace_barrier_resolved(PersistenceKind::Connect, through, None),
+        FlushDecision::Connect
+    );
+    assert!(desktop.restart_required);
+    assert!(!desktop.reconnect_pending);
+}

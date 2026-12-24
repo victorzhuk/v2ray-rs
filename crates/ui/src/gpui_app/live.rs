@@ -2024,6 +2024,7 @@ fn apply_flush_decision(
             live.stop_connection(shell, StopReason::ApplyRestart);
             false
         }
+        FlushDecision::Connect => false,
     }
 }
 

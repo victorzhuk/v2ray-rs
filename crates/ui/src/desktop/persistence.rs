@@ -12,6 +12,7 @@ pub(crate) enum FlushDecision {
     FlushAgain,
     Quit,
     Restart,
+    Connect,
 }
 
 pub(crate) enum RoutingEdit {
@@ -187,9 +188,19 @@ impl Desktop {
             }
             return FlushDecision::Quit;
         }
+        if kind == PersistenceKind::Connect {
+            return FlushDecision::Connect;
+        }
         self.restart_required = false;
         self.reconnect_pending = true;
         FlushDecision::Restart
+    }
+
+    pub(crate) fn has_unflushed_edits(&self) -> bool {
+        self.pending_settings.is_some()
+            || self.pending_routing.is_some()
+            || !self.settings_writes_in_flight.is_empty()
+            || !self.routing_writes_in_flight.is_empty()
     }
 
     pub(crate) fn routing_write_allowed(&self) -> bool {
@@ -197,6 +208,10 @@ impl Desktop {
     }
 
     pub(crate) fn stage_routing(&mut self, draft: RoutingDraft) -> RoutingEdit {
+        if self.persistence_flush == Some(PersistenceKind::Connect) && !self.pending_exit {
+            self.pending_routing = Some(draft);
+            return RoutingEdit::Deferred;
+        }
         if !self.routing_write_allowed() {
             return RoutingEdit::RestoreCommitted;
         }

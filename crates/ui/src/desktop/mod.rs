@@ -191,6 +191,8 @@ pub(crate) struct SettingsFlushWait {
 pub enum PersistenceKind {
     Quit,
     Restart,
+    /// Flushes accepted edits before planning a connection.
+    Connect,
 }
 
 /// Whether an accepted transition deserves the desktop notification: a real
