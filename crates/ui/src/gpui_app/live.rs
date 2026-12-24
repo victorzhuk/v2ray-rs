@@ -64,9 +64,9 @@ use crate::gpui_app::workflows::{
 };
 use crate::i18n::tr;
 use crate::platform;
+use crate::platform::bounded_activation_token;
 use crate::platform::dbus_activation::{
-    ActivationInbox, PrimaryActivationService, bounded_activation_token,
-    status_notifier_host_registered,
+    ActivationInbox, PrimaryActivationService, status_notifier_host_registered,
 };
 use crate::workspace::{SettingsBaseline, WorkspaceStore};
 

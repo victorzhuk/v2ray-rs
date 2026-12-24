@@ -89,6 +89,18 @@ pub(crate) enum LockOutcome {
 
 const ACTIVATION_ATTEMPTS: usize = 5;
 const ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(200);
+const MAX_ACTIVATION_TOKEN_BYTES: usize = 256;
+
+pub(crate) fn bounded_activation_token(raw: &str) -> Option<String> {
+    let mut token = String::new();
+    for ch in raw.chars().filter(|ch| !ch.is_control()) {
+        if token.len() + ch.len_utf8() > MAX_ACTIVATION_TOKEN_BYTES {
+            break;
+        }
+        token.push(ch);
+    }
+    (!token.is_empty()).then_some(token)
+}
 
 fn exit_lock_held(pid: Option<u32>, profile: &str) -> ! {
     let pid_label = pid.map_or_else(|| "unknown".to_string(), |n| n.to_string());
@@ -128,7 +140,17 @@ fn activate_running_instance(
     dbus_activation::try_activate_running_instance(rt, app_id, holder_pid, activation_token)
 }
 
-#[cfg(not(feature = "gpui-ui"))]
+#[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]
+fn activate_running_instance(
+    _rt: &tokio::runtime::Handle,
+    app_id: &str,
+    holder_pid: Option<u32>,
+    activation_token: Option<&str>,
+) -> bool {
+    gtk_activation::try_activate_running_instance(app_id, holder_pid, activation_token)
+}
+
+#[cfg(not(any(feature = "gpui-ui", feature = "gtk-ui")))]
 fn activate_running_instance(
     _rt: &tokio::runtime::Handle,
     _app_id: &str,
@@ -567,6 +589,96 @@ pub(crate) fn classify_graphical_display(
     )
 }
 
+#[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]
+mod gtk_activation {
+    use relm4::gtk::gio;
+    use relm4::gtk::glib;
+    use relm4::gtk::glib::prelude::ToVariant;
+
+    use super::{bounded_activation_token, dbus_object_path_for_app_id};
+
+    const DBUS_TIMEOUT_MS: i32 = 1_000;
+
+    pub(super) fn try_activate_running_instance(
+        app_id: &str,
+        holder_pid: Option<u32>,
+        activation_token: Option<&str>,
+    ) -> bool {
+        let Some(holder_pid) = holder_pid else {
+            return false;
+        };
+        let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        else {
+            return false;
+        };
+        let Some(owner) = name_owner(&connection, app_id) else {
+            return false;
+        };
+        let Some(owner_pid) = connection_unix_process_id(&connection, &owner) else {
+            return false;
+        };
+        if owner_pid != holder_pid {
+            return false;
+        }
+
+        let platform_data = glib::VariantDict::new(None);
+        if let Some(token) = activation_token.and_then(bounded_activation_token) {
+            platform_data.insert("activation-token", token.as_str());
+            platform_data.insert("desktop-startup-id", token.as_str());
+        }
+        let parameters = (platform_data,).to_variant();
+        connection
+            .call_sync(
+                Some(&owner),
+                &dbus_object_path_for_app_id(app_id),
+                "org.freedesktop.Application",
+                "Activate",
+                Some(&parameters),
+                None,
+                gio::DBusCallFlags::NONE,
+                DBUS_TIMEOUT_MS,
+                None::<&gio::Cancellable>,
+            )
+            .is_ok()
+    }
+
+    fn name_owner(connection: &gio::DBusConnection, app_id: &str) -> Option<String> {
+        let reply = connection
+            .call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                Some(&(app_id,).to_variant()),
+                Some(glib::VariantTy::new("(s)").expect("valid variant type")),
+                gio::DBusCallFlags::NONE,
+                DBUS_TIMEOUT_MS,
+                None::<&gio::Cancellable>,
+            )
+            .ok()?;
+        let (owner,) = reply.get::<(String,)>()?;
+        Some(owner)
+    }
+
+    fn connection_unix_process_id(connection: &gio::DBusConnection, owner: &str) -> Option<u32> {
+        let reply = connection
+            .call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                Some(&(owner,).to_variant()),
+                Some(glib::VariantTy::new("(u)").expect("valid variant type")),
+                gio::DBusCallFlags::NONE,
+                DBUS_TIMEOUT_MS,
+                None::<&gio::Cancellable>,
+            )
+            .ok()?;
+        let (pid,) = reply.get::<(u32,)>()?;
+        Some(pid)
+    }
+}
+
 #[cfg(feature = "gpui-ui")]
 pub(crate) mod dbus_activation {
     use std::collections::HashMap;
@@ -577,21 +689,9 @@ pub(crate) mod dbus_activation {
     use zbus::fdo::{RequestNameFlags, RequestNameReply};
     use zbus::zvariant::{OwnedValue, Value};
 
-    use super::dbus_object_path_for_app_id;
+    use super::{bounded_activation_token, dbus_object_path_for_app_id};
 
     const DBUS_TIMEOUT: Duration = Duration::from_secs(1);
-    const MAX_ACTIVATION_TOKEN_BYTES: usize = 256;
-
-    pub(crate) fn bounded_activation_token(raw: &str) -> Option<String> {
-        let mut token = String::new();
-        for ch in raw.chars().filter(|ch| !ch.is_control()) {
-            if token.len() + ch.len_utf8() > MAX_ACTIVATION_TOKEN_BYTES {
-                break;
-            }
-            token.push(ch);
-        }
-        (!token.is_empty()).then_some(token)
-    }
 
     /// Holds the newest activation request for the UI loop. The wake channel is
     /// bounded, so a full lane coalesces onto the pending slot instead of
@@ -1242,6 +1342,69 @@ mod tests {
         assert!(matches!(outcome, LockOutcome::Activated));
         assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 2);
         let _lock = InstanceLock::acquire(&paths).unwrap();
+    }
+
+    #[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]
+    #[test]
+    fn gtk_activation_verifies_the_lock_holder_and_hands_off() {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return;
+        }
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        use relm4::gtk::gio;
+        use relm4::gtk::gio::prelude::*;
+        use relm4::gtk::glib;
+
+        let app_id = format!("com.github.v2ray-rs.test.gtk-{}", std::process::id());
+        let app = gio::Application::builder().application_id(&app_id).build();
+        let activated = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&activated);
+        app.connect_activate(move |_| flag.store(true, Ordering::SeqCst));
+        app.register(None::<&gio::Cancellable>)
+            .expect("register primary gtk application");
+
+        let pid = std::process::id();
+        assert!(
+            !super::gtk_activation::try_activate_running_instance(
+                &app_id,
+                Some(pid.wrapping_add(1)),
+                Some("tok-wrong"),
+            ),
+            "a bus owner with a different pid must not receive activation"
+        );
+        assert!(
+            !super::gtk_activation::try_activate_running_instance(&app_id, None, None),
+            "activation requires the lock holder pid"
+        );
+        assert!(!activated.load(Ordering::SeqCst));
+
+        let activation_id = app_id.clone();
+        let handoff = std::thread::spawn(move || {
+            super::gtk_activation::try_activate_running_instance(
+                &activation_id,
+                Some(pid),
+                Some("tok-abc"),
+            )
+        });
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !activated.load(Ordering::SeqCst) && Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handoff.join().expect("activation thread joins"),
+            "secondary hands off to the verified lock holder"
+        );
+        assert!(
+            activated.load(Ordering::SeqCst),
+            "primary receives activation"
+        );
     }
 
     #[test]

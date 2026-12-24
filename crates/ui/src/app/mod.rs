@@ -17,9 +17,7 @@ use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::i18n::tr;
 use v2ray_rs_core::cli::PathOverrides;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
-use v2ray_rs_core::instance::{
-    CompatibilityResult, InstanceError, InstanceLock, InstanceStamp, check_compatibility,
-};
+use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, HostOverride, ManualNode,
     RoutingRuleSet, Subscription, SubscriptionSource, resolve_effective_config,
@@ -2760,6 +2758,7 @@ mod lifecycle_recovery;
 mod tests {
     use super::*;
     use crate::workspace::keep_last_success;
+    use v2ray_rs_core::instance::{InstanceError, InstanceLock};
     use v2ray_rs_core::models::{
         AntiDpiConfig, AutoResolveStrategy, BackendType, DnsConfig, DnsRuleMatch, ProxyNode,
         RoutingRule, RuleMatch, SubscriptionNode, TransportSettings, TunConfig, VlessConfig,
@@ -4688,7 +4687,8 @@ mod tests {
     fn reset_refuses_production_without_confirm() {
         let (_tmp, paths) = test_instance_paths();
         let err =
-            reset_instance_preserving_lock(&paths, &AppProfile::Production, false).unwrap_err();
+            crate::platform::reset_instance_preserving_lock(&paths, &AppProfile::Production, false)
+                .unwrap_err();
         assert!(matches!(err, InstanceError::ResetProductionDenied));
     }
 
@@ -4714,7 +4714,7 @@ mod tests {
         let lock_path = paths.instance_lock_path();
         let _lock = InstanceLock::acquire(&paths).unwrap();
 
-        reset_instance_preserving_lock(&paths, &AppProfile::Test, true).unwrap();
+        crate::platform::reset_instance_preserving_lock(&paths, &AppProfile::Test, true).unwrap();
 
         assert!(lock_path.exists(), "held lock file must survive reset");
         assert!(!paths.config_dir().join("settings.json").exists());

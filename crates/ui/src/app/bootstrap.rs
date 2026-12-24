@@ -179,91 +179,6 @@ pub fn run() {
     }
 }
 
-pub(super) fn reset_instance_preserving_lock(
-    paths: &AppPaths,
-    profile: &AppProfile,
-    confirm: bool,
-) -> Result<(), InstanceError> {
-    if *profile == AppProfile::Production && !confirm {
-        return Err(InstanceError::ResetProductionDenied);
-    }
-
-    remove_dir_contents_except(paths.config_dir(), None)?;
-    remove_dir_contents_except(paths.data_dir(), None)?;
-    remove_dir_contents_except(paths.cache_dir(), None)?;
-    remove_dir_contents_except(paths.runtime_dir(), Some(&paths.instance_lock_path()))?;
-    remove_dir_contents_except(paths.state_dir(), None)?;
-
-    paths.ensure_dirs()?;
-
-    // The wipe removes the lock's `.pid` companion while the flock survives;
-    // every caller reaching this line holds the instance lock, so republish
-    // the holder pid.
-    v2ray_rs_core::instance::record_lock_holder(paths)?;
-    Ok(())
-}
-
-pub(super) fn remove_dir_contents_except(
-    dir: &std::path::Path,
-    skip: Option<&std::path::Path>,
-) -> Result<(), InstanceError> {
-    if !dir.exists() {
-        return Ok(());
-    }
-
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if skip.is_some_and(|s| path == s) {
-            continue;
-        }
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
-    }
-
-    Ok(())
-}
-
-pub(super) fn try_activate_running_instance(app_id: &str) -> bool {
-    let Ok(connection) =
-        gtk::gio::bus_get_sync(gtk::gio::BusType::Session, None::<&gtk::gio::Cancellable>)
-    else {
-        return false;
-    };
-    let Ok(reply) = connection.call_sync(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "NameHasOwner",
-        Some(&(app_id,).to_variant()),
-        Some(glib::VariantTy::new("(b)").expect("valid variant type")),
-        gtk::gio::DBusCallFlags::NONE,
-        1_000,
-        None::<&gtk::gio::Cancellable>,
-    ) else {
-        return false;
-    };
-    let Some((true,)) = reply.get::<(bool,)>() else {
-        return false;
-    };
-
-    let probe = gtk::gio::Application::new(Some(app_id), gtk::gio::ApplicationFlags::default());
-    match probe.register(None::<&gtk::gio::Cancellable>) {
-        Ok(()) if probe.is_remote() => {
-            probe.run_with_args::<&str>(&[]);
-            true
-        }
-        Ok(()) => false,
-        Err(err) => {
-            log::warn!("session-bus registration failed, using the instance lock: {err}");
-            false
-        }
-    }
-}
-
 fn application_flags(has_directory_overrides: bool) -> gtk::gio::ApplicationFlags {
     if has_directory_overrides {
         gtk::gio::ApplicationFlags::NON_UNIQUE
@@ -342,30 +257,34 @@ pub(super) fn try_run() -> Result<(), String> {
     }
 
     let app_id = profile.app_id();
-    // Default profile paths can rely on GApplication's session-bus uniqueness:
-    // a second launch activates the primary window and exits 0. Probe via a
-    // separate Application only when the D-Bus name already has an owner so
-    // `register()` never fires `startup` on the main Application before
-    // `RelmApp::run()` attaches its handler. Directory overrides need the
-    // per-profile lock instead because the application ID alone does not
-    // identify the directory set.
-    if !overrides.has_directory_overrides() && try_activate_running_instance(&app_id) {
-        return Ok(());
-    }
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|err| format!("failed to create tokio runtime: {err}"))?;
+    let _rt_guard = rt.enter();
 
-    let _lock = InstanceLock::acquire(&paths).map_err(|e| {
-        if let v2ray_rs_core::instance::InstanceError::LockHeld { pid, profile: p } = e {
-            let pid_label = pid.map_or_else(|| "unknown".to_string(), |n| n.to_string());
-            eprintln!(
-                "Another instance is already running (PID {pid_label}), profile '{p}' is locked."
-            );
-            std::process::exit(75);
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok())
+        .and_then(|token| crate::platform::bounded_activation_token(&token));
+
+    // A reset or directory-override start owns its own paths and must never
+    // activate another process. The default profile hands off only when the
+    // lock holder also owns the application's unique bus name.
+    let _lock = if cli_args.reset_instance || overrides.has_directory_overrides() {
+        crate::platform::acquire_lock_or_exit(&paths)?
+    } else {
+        match crate::platform::acquire_lock_or_activate(
+            rt.handle(),
+            &paths,
+            &app_id,
+            activation_token.as_deref(),
+        )? {
+            crate::platform::LockOutcome::Acquired(lock) => lock,
+            crate::platform::LockOutcome::Activated => return Ok(()),
         }
-        format!("failed to acquire instance lock: {e}")
-    })?;
+    };
 
     if cli_args.reset_instance {
-        reset_instance_preserving_lock(&paths, &profile, cli_args.i_understand)
+        crate::platform::reset_instance_preserving_lock(&paths, &profile, cli_args.i_understand)
             .map_err(|e| format!("failed to reset instance: {e}"))?;
         println!("Instance reset successfully.");
         return Ok(());
@@ -431,10 +350,6 @@ pub(super) fn try_run() -> Result<(), String> {
     if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
         log::debug!("rustls crypto provider already installed or unavailable: {err:?}");
     }
-
-    let rt = tokio::runtime::Runtime::new()
-        .map_err(|err| format!("failed to create tokio runtime: {err}"))?;
-    let _rt_guard = rt.enter();
 
     let (snapshot_tx, snapshot_rx) =
         tokio::sync::watch::channel(v2ray_rs_tray::TraySnapshot::initial());
@@ -601,6 +516,7 @@ pub(super) fn try_run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v2ray_rs_core::instance::InstanceLock;
 
     #[test]
     fn application_flags_non_unique_only_for_directory_overrides() {
@@ -654,7 +570,7 @@ mod tests {
         let mut companion = paths.instance_lock_path().into_os_string();
         companion.push(".pid");
 
-        reset_instance_preserving_lock(&paths, &AppProfile::Test, true).unwrap();
+        crate::platform::reset_instance_preserving_lock(&paths, &AppProfile::Test, true).unwrap();
 
         let content = std::fs::read_to_string(&companion).unwrap();
         assert_eq!(content.trim(), std::process::id().to_string());
