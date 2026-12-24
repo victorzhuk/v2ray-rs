@@ -118,7 +118,8 @@ impl ProbeRunner {
     }
 
     /// Stops the ephemeral backend: SIGTERM once, then SIGKILL after 5 seconds.
-    /// A retry never signals a PID that was already signalled.
+    /// The wait after SIGKILL is bounded too. A timeout keeps the child and its
+    /// signal flags so a retry resumes from the same escalation stage.
     pub async fn stop(&mut self) -> Result<(), ProbeError> {
         let Some(child) = self.child.as_mut() else {
             return Ok(());
@@ -142,9 +143,17 @@ impl ProbeRunner {
                 }
             }
         }
-        child.wait().await.map_err(ProbeError::Wait)?;
-        self.child = None;
-        Ok(())
+        match tokio::time::timeout(STOP_TIMEOUT, child.wait()).await {
+            Ok(status) => {
+                status.map_err(ProbeError::Wait)?;
+                self.child = None;
+                Ok(())
+            }
+            Err(_) => Err(ProbeError::Wait(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "probe backend did not exit after SIGKILL",
+            ))),
+        }
     }
 
     async fn drain_stderr(&mut self) -> String {
@@ -259,6 +268,47 @@ mod tests {
 
         runner.stop().await.unwrap();
         assert!(runner.child.is_none());
+        assert!(!pid_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn stop_times_out_after_sigkill_and_retry_keeps_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_sleeper_binary(dir.path());
+        let config = dir.path().join("probe.json");
+        std::fs::write(&config, "{}").unwrap();
+
+        let mut runner = ProbeRunner::new(binary, config, 1);
+        runner.start().await.unwrap();
+        let pid = runner.child.as_ref().unwrap().id().unwrap() as i32;
+        assert!(pid_alive(pid));
+
+        tokio::time::pause();
+        // A backend that outlives SIGKILL is not reachable unprivileged; mark
+        // the escalation state so stop goes straight to the post-kill wait.
+        runner.term_sent = true;
+        runner.kill_sent = true;
+
+        for _ in 0..2 {
+            let err = runner.stop().await.unwrap_err();
+            match err {
+                ProbeError::Wait(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+                other => panic!("expected wait timeout, got {other:?}"),
+            }
+            assert_eq!(
+                runner.child.as_ref().and_then(Child::id),
+                Some(pid as u32),
+                "a timed-out stop must keep the child for retry"
+            );
+            assert!(runner.term_sent && runner.kill_sent);
+        }
+        tokio::time::resume();
+
+        assert!(pid_alive(pid));
+        kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
+        runner.stop().await.unwrap();
+        assert!(runner.child.is_none());
+        sleep(Duration::from_millis(100)).await;
         assert!(!pid_alive(pid));
     }
 
