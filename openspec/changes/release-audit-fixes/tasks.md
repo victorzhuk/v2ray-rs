@@ -63,48 +63,75 @@ Use the approved annex for each ID. Run its red and green checks unless the anne
 
 ### Privileged helpers and anti-DPI (Annex E)
 
-- [ ] 2.1 PV-01: Bind device adoption to the live reservation. Preserve the same-UID residual in the design.
-- [ ] 2.2 PV-02: Validate all netctl arguments before opening netlink.
-- [ ] 2.3 PV-03: Refuse cleanup under a live foreign controller. Share controller identity verification with PV-07.
-- [ ] 2.4 PV-04: Harden the bypass run wrapper.
-- [ ] 2.5 PV-05: Trust only protected helper locations. Confirm the condition for edit 6 and record its disposition.
-- [ ] 2.6 PV-06: Make the instance lock private and safe to preserve during reset.
-- [ ] 2.7 PV-07: Harden PID file reads and orphan signals.
-- [ ] 2.8 AD-01: Release installed rules on every engine exit. Confirm the condition for edit 4 and record its disposition.
-- [ ] 2.9 AD-02: Bound and validate hostlist inputs.
-- [ ] 2.10 AD-03: Ignore unknown inbound packets and evict flows in one pass.
-- [ ] 2.11 PR-AD: Remove owned rules after unverified engine exit. Update teardown and the cleanup gate in one commit.
+- [x] 2.1 PV-01: Bind device adoption to the live reservation. `1dd5fd9` - `attach_refuses_a_device_older_than_the_reservation`. The privileged case compiled but did not run. Same-UID journal forgery remains possible.
+- [x] 2.2 PV-02: Validate all netctl arguments before opening netlink. `5634879` - `tun_address_requires_the_requested_family`, `tun_address_refuses_non_unicast_addresses`, `bypass_uid_other_than_the_bypass_account_is_refused`.
+- [x] 2.3 PV-03: Refuse cleanup under a live foreign controller. `7019115` - `controller_gate_refuses_only_a_live_foreign_controller`.
+- [x] 2.4 PV-04: Harden the bypass run wrapper. `773ac82` - `command_argv_rejects_a_relative_path`, `sanitize_env_drops_unknown_lc_names`. The descriptor failure and working directory changes lack runtime evidence.
+- [x] 2.5 PV-05: Trust only protected helper locations. `7e1b34c`, `c7ab162` - `path_lookup_uses_absolute_entries_only`, `elevated_script_sets_umask_before_creating_the_destination`, `getcap_prefixes_only_leading_dash_operands`. Edit 6 applied: `pinned_source` compares the open file's `(dev, ino)` with `symlink_metadata`, and both script `id` calls pass `--`. Installed `getcap` rejects `--`, so dash-leading paths receive a literal `./` prefix.
+- [x] 2.6 PV-06: Make the instance lock private and safe to preserve during reset. `543be00` - `lock_file_is_owner_only_and_not_a_symlink`, `acquire_refuses_a_symlinked_lock_file`, `acquire_refuses_a_group_writable_runtime_dir`, `reset_keeps_the_held_lock_files`.
+- [x] 2.7 PV-07: Harden PID file reads and orphan signals. `db1ec72`, `c43c32e` - `read_refuses_a_symlinked_pid_file`, `read_refuses_an_oversized_pid_file`, `record_of_another_user_is_never_signaled`, `process_uid_matches_the_real_uid_of_this_process`, `controller_alive_matches_recorded_start_ticks`.
+- [x] 2.8 AD-01: Release installed rules on every engine exit. `20a080f` - `make test-antidpi` passed without privileges. Signal and rule removal behavior still needs privileged execution. Edit 4 applied: `nfq::Queue::unbind` exists in `nfq` 0.2.6.
+- [x] 2.9 AD-02: Bound and validate hostlist inputs. `291b924`, `72509ff` - `hostlist_accepts_10000_distinct_domains`, `hostlist_rejects_more_than_10000_entries`, `inline_domains_refuse_129_entries`, `hostlist_rejects_an_overlong_line`, `hostlist_rejects_a_line_that_is_not_a_domain`.
+- [x] 2.10 AD-03: Ignore unknown inbound packets and evict flows in one pass. `0c118eb` - `inbound_packet_without_an_outbound_flow_creates_no_flow`, `outbound_syn_creates_the_flow_a_reply_updates`, `eviction_pivot_is_the_nth_oldest`.
+- [x] 2.11 PR-AD: Remove owned rules after unverified engine exit. `48d89b5` - `teardown_removes_rules_after_an_unverified_exit`, `teardown_keeps_gate_when_unverified_rule_removal_fails`. Teardown clears the gate on success. The launch check still refuses a pending cleanup.
 
 ### Process and tray (Annex F)
 
-- [ ] 2.12 PR-01: Preserve the replacement PID record across failover.
-- [ ] 2.13 PR-02: Bound stop escalation and require confirmed child exit.
-- [ ] 2.14 PR-03: End failover early only on a classified host-wide failure.
-- [ ] 2.15 PR-10: Retain only the newest matches in the DNS failure window.
-- [ ] 2.16 PR-11: Deliver log batches through a bounded lossy lane. Migrate both UI receivers and runner tests in the same commit.
-- [ ] 2.17 PR-04: Give Stop priority over respawn and terminal give-up.
-- [ ] 2.18 PR-05: Cap failed relaunches within one recovery episode.
-- [ ] 2.19 PR-06: Bound the host-tools lookup and honor Stop.
-- [ ] 2.20 PR-07: Reject ordinary Start on a live manager.
-- [ ] 2.21 PR-08: Publish `Running` only while the owned child is alive.
-- [ ] 2.22 PR-09: Move notification delivery off the awaited runtime.
-- [ ] 2.23 PR-12: Batch backend log file writes.
-- [ ] 2.24 PR-13: Keep node addresses out of info logs.
-- [ ] 2.25 PR-14: Abort undrained log readers on cancellation. Land after PR-01, PR-02, and PR-AD.
+- [x] 2.12 PR-01: Preserve the replacement PID record across failover. `5618c48` - `failover_keeps_the_replacement_pid_record` compares the stored PID with the replacement process. The shell fixture becomes `sleep`, so orphan detection cannot verify the backend executable.
+- [x] 2.13 PR-02: Bound stop escalation and require confirmed child exit. `ee3d3ce403` - `stop_retries_from_error_while_the_child_is_alive`. Escalation timeout has no deterministic unprivileged test.
+- [x] 2.14 PR-03: End failover early only on a classified host-wide failure. `8356dfa` - `untried_candidate_runs_after_two_matching_failures`, `host_wide_failure_ends_failover_after_one_candidate`.
+- [x] 2.15 PR-10: Retain only the newest matches in the DNS failure window. `bd1e450` - `dns_window_keeps_only_the_newest_matching_lines`.
+- [x] 2.16 PR-11: Deliver log batches through a bounded lossy lane. `4fd58c0624` - `full_log_lane_drops_batches_and_reports_the_count`, `receiver_drains_terminal_event_and_final_logs_after_senders_drop`. Both UI receivers and runner tests migrated; receiver drains both lanes to closure, prioritizing control.
+- [x] 2.17 PR-04: Give Stop priority over respawn and terminal give-up. `3945b8a` - `stop_queued_before_an_empty_cleanup_tail_reports_stopped`.
+- [x] 2.18 PR-05: Cap failed relaunches within one recovery episode. `207ef2a` - `slow_relaunch_failures_end_the_episode`.
+- [x] 2.19 PR-06: Bound the host-tools lookup and honor Stop. `d4a6b29` - `host_lookup_yields_to_a_queued_stop`, `host_lookup_times_out`.
+- [x] 2.20 PR-07: Reject ordinary Start on a live manager. `c3582ee` - `second_start_on_a_running_manager_is_rejected`.
+- [x] 2.21 PR-08: Publish `Running` only while the owned child is alive. `44919fb` - `publish_running_rejects_an_exited_child`.
+- [x] 2.22 PR-09: Move notification delivery off the awaited runtime. `52768b7` - `make test-tray` passed 17 tests with no desktop session.
+- [x] 2.23 PR-12: Batch backend log file writes. `7a10304` - `make test-process` passed; guards `backend_log_captures_all_lines_under_load`, `session_record_precedes_spawn`, `startup_failure_writes_one_session_and_no_crash`.
+- [x] 2.24 PR-13: Keep node addresses out of info logs. `75ef8be` - `info_log_names_an_unremarked_candidate_by_placeholder`; targeted failover tests pass.
+- [x] 2.25 PR-14: Abort undrained log readers on cancellation. `d2a5a4a` - `cancelled_exit_drain_aborts_the_remaining_readers`. Both the awaited reader and queued handles abort on cancellation.
 
 ### Subscription (Annex G)
 
-- [ ] 2.26 SB-01: Bound lines, retained failures, and imported collections. Migrate every decoder and result caller in the same commit.
-- [ ] 2.27 SB-04: Reject prohibited resolver literals and `+local` DNS schemes. Check the bundle fixture.
-- [ ] 2.28 SB-09: Drop empty ALPN tokens at parse time. Check the bundle fixture.
-- [ ] 2.29 SB-02: Index exact connection identity during reconciliation.
-- [ ] 2.30 SB-03: Require absolute file sources and bound raw excerpts. Migrate the UI fixtures in the same commit.
-- [ ] 2.31 SB-05: Refuse Xray directives as domain keywords.
-- [ ] 2.32 SB-07: Bound every observatory RPC and retry by the deadline.
-- [ ] 2.33 SB-06: Hold the probe slot until reap. Land after the process slice updates `ProbeRunner::stop`.
-- [ ] 2.34 SB-08: Allocate probe ports in one bind batch. Include this in the first SB-06 or SB-07 commit that edits `run_probe_batch`. Otherwise record it as skipped. Verify with `make test-subscription`.
+- [x] 2.26 SB-01: Bound lines, retained failures, and imported collections. `29bb352` - `uri_list_over_line_cap_is_rejected`, `failures_over_record_cap_are_summarized`, `routing_rules_over_cap_drops_profile_rules`, `dns_collections_over_cap_drop_dns_profile`, `skipped_entries_over_cap_are_summarized`, `decode_refuses_more_lines_than_cap`.
+- [x] 2.27 SB-04: Reject prohibited resolver literals and `+local` DNS schemes. `e77e3e2`, `c80a6e3` - `imported_dns_refuses_non_public_literals_and_local_detour`, `imported_hosts_refuse_non_public_literals`, `imported_dns_zero_port_is_dropped`.
+- [x] 2.28 SB-09: Drop empty ALPN tokens at parse time. `1e850ea` - `alpn_empty_tokens_are_dropped`, `tls_alpn_empty_tokens_are_dropped`. The bundle fixture uses non-empty tokens.
+- [x] 2.29 SB-02: Index exact connection identity during reconciliation. `82bffbd` - `reconcile_shared_endpoint_is_linear`.
+- [x] 2.30 SB-03: Require absolute file sources and bound raw excerpts. `368976d` - `local_import_refuses_relative_paths_and_symlinks`, `long_line_is_recorded_cut`. SB-01 already bounded long lines. Both UI fixtures now use absolute paths.
+- [x] 2.31 SB-05: Refuse Xray directives as domain keywords. `bcf570c` - `xray_directives_and_control_characters_are_not_keywords`, `dns_directives_and_control_characters_are_not_keywords`.
+- [x] 2.32 SB-07: Bound every observatory RPC and retry by the deadline. `7022f5e` - `poll_past_the_deadline_is_cut`, `poll_sleep_is_clamped_to_the_deadline`. The 2,000 ms minimum rules out a 1,950 ms upper bound. The test permits less than 100 ms of scheduling delay.
+- [x] 2.33 SB-06: Hold the probe slot until reap. `ea956c9`, `c2a2fdf` - `cancelled_stop_keeps_child_for_retry`, `cancelled_session_keeps_slot_until_backend_is_reaped`.
+- [x] 2.34 SB-08: Allocate probe ports in one bind batch. `c2a2fdf` - `make test-subscription` passed. Port reuse has no deterministic red test.
 
 Run privileged network namespace cases in CI only.
+
+### Wave 2 review
+
+- `d10d18a`, `23463eb`: reset preserves nested runtime locks. Lock adoption rejects hard links. Holder reads reject unsafe files.
+- `4c821f8`, `cccf3da`: legacy setup marks the TUN. The privileged fixture supplies the bypass account in a private mount namespace. CI must run the round trips.
+- `504686a`, `9a8d7a4`: orphan cleanup handles disappearance after pinning. Descriptor enumeration fails closed on read errors. The error branch lacks fault injection.
+- `b0122a7`, `fa3d0f2`: retain ownership after wait errors, report failed readiness, and omit raw candidate failure details at info level.
+- `96086fd`, `1642844`, `d23bcc9`: preserve nested connection identity, validate before counting rules, and bound provider diagnostics.
+- `ec06d1b`: a failed probe stop retains the runner and config until cleanup succeeds.
+- `85908ee`, `b781600`: stop settles pending PID writes. A stalled host lookup no longer blocks runtime shutdown.
+- `ac60715`, `63509ec`, `cb54eab`: verify persisted reservations and kernel link type, handle SIGQUIT, and exclude relative search paths.
+- `5ca652b`: reject local aliases and private addresses embedded in numeric DNS targets. Public hostnames remain valid.
+- `9fda668`, `bea8193`: failed starts with a retained child stop failover. Only the manager publishes prepared PID records. Post-kill waits have a deadline.
+- `9d24746`, `3541ea4`: setup uses the verified link index. Tool lookup checks caller execute access.
+- `7c3c381`: the WebSocket collision test uses equal values in different fields.
+- `3736189`, `c53f2c2`: legacy setup rejects journal reservations and aliases. Reset preserves locks across symlinked ancestors and `..` paths.
+- `9f0ac00`: the reported octal bypass was refuted. The importer rejected `0x7f.00.0.1`, `0x7f.00.1` and `0x7f.00` without a parser change.
+
+Residuals:
+
+- A live but silent Anti-DPI monitor retains its handle for retry. `engine_exit_timeout_keeps_the_handle_until_the_retry` requires this. An unverified exit can produce a contradictory status notice.
+- Simultaneous log producers can defer a drop notice. The separate process state logger can still include raw errors.
+- Cancelled probes can retain queued input until they acquire the slot. A full skip log can obscure a profile drop reason.
+- Parallel cleanup tests share the pending probe slot. The URI parser copies failed lines before admission to the diagnostic list.
+- Imported DNS hostnames can resolve to private addresses after import. The import check does not control backend resolution. Host overrides can name localhost.
+- PID record metadata checks do not cover every link and mode combination. The bypass wrapper inherits selected locale and desktop variables. Zombie controllers can delay recovery.
+- Empty host lists, combined inline and file limits, and tied eviction timestamps retain their existing behavior.
 
 ## 3. Wave 3: GPUI controller and view (Annex H)
 
