@@ -6,48 +6,58 @@ Use the approved annex for each ID. Run its red and green checks unless the anne
 
 ### Core persistence (Annex B)
 
-- [ ] 1.1 CP-01: Return success with a warning if directory sync fails after rename.
-- [ ] 1.2 CP-02: Preserve legacy files when relocation paths alias.
-- [ ] 1.3 CP-03: Validate and publish each geodata set together.
-- [ ] 1.4 CP-10: Tighten mode to `0600` for existing logs and relocated generated configs.
-- [ ] 1.5 CP-04: Preserve legacy identity references while subscriptions are unreadable.
-- [ ] 1.6 CP-05: Reject duplicate rule IDs and validate all preset rules before mutation. Migrate every caller in the same commit.
-- [ ] 1.7 CP-06: Publish routing edits only after the write commits.
-- [ ] 1.8 CP-07: Validate active settings before every save.
-- [ ] 1.9 CP-08: Let new URL feeds inherit the global update interval.
-- [ ] 1.10 CP-09: Include version-probe output draining within the probe deadline.
-- [ ] 1.11 CP-11: Flatten and cap backend log records. Export `MAX_RECORD_BYTES`.
-- [ ] 1.12 CP-14: Index node membership for via-node resolution. Add `ConnectionPlanner::preview_candidate`.
-- [ ] 1.13 CP-15: Skip writes of unchanged routing and latency snapshots.
+- [x] 1.1 CP-01: Return success with a warning if directory sync fails after rename. `ca45fc37b9` - `atomic_write_returns_ok_when_parent_dir_is_not_readable`, `write_returns_ok_when_parent_dir_is_not_readable`.
+- [x] 1.2 CP-02: Preserve legacy files when relocation paths alias. `f034a1d512` - `relocate_legacy_dir_keeps_files_when_paths_alias`.
+- [x] 1.3 CP-03: Validate and publish each geodata set together. `44e469a6ba` - `publish_geodata_rejects_invalid_file_and_installs_nothing`.
+- [x] 1.4 CP-10: Tighten mode to `0600` for existing logs and relocated generated configs. `60c67038f5` - `open_tightens_existing_log_to_0600`, `relocation_tightens_moved_file_to_0600`.
+- [x] 1.5 CP-04: Preserve legacy identity references while subscriptions are unreadable. `63d788ed6a` - `load_settings_keeps_legacy_last_success_when_subscriptions_are_unreadable`, `load_latency_snapshot_keeps_legacy_samples_when_subscriptions_are_unreadable`.
+- [x] 1.6 CP-05: Reject duplicate rule IDs and validate all preset rules before mutation. Migrate every caller in the same commit. `8b86a008e9` - `load_routing_rules_rejects_duplicate_ids`.
+- [x] 1.7 CP-06: Publish routing edits only after the write commits. `9c1b4ee6e9` - `add_rule_keeps_rules_when_the_write_fails`.
+- [x] 1.8 CP-07: Validate active settings before every save. `9f90656ca4` - `save_settings_rejects_equal_proxy_ports`, `save_settings_rejects_ipv6_cidr_in_tun_address_v4`.
+- [x] 1.9 CP-08: Let new URL feeds inherit the global update interval. `865881b062` - `new_url_subscription_inherits_the_global_interval`.
+- [x] 1.10 CP-09: Include version-probe output draining within the probe deadline. `df8c4acbd1` - `join_drain_times_out_on_an_open_pipe`.
+- [x] 1.11 CP-11: Flatten and cap backend log records. Export `MAX_RECORD_BYTES`. `3b96a75ab4` - `append_line_flattens_and_caps_a_record`, `push_flattens_and_caps_a_record`.
+- [x] 1.12 CP-14: Index node membership for via-node resolution. Add `ConnectionPlanner::preview_candidate`. `7fd69d9f98` - `resolve::` (25 passed).
+- [x] 1.13 CP-15: Skip writes of unchanged routing and latency snapshots. `d4c6da6877` - `save_routing_rules_skips_an_unchanged_set`, `save_latency_snapshot_skips_an_unchanged_snapshot`.
 - [x] 1.14 CP-16: Refuted in Annex B. No separate fix.
 
 ### Core configuration (Annex C, including the security addendum)
 
-- [ ] 1.15 CC-01: Reject legacy H2 on Xray. Skip unsupported candidates in probe batches.
-- [ ] 1.16 CC-13: Reject DNS server port zero.
-- [ ] 1.17 CC-12: Tighten rule validators after CP-05.
-- [ ] 1.18 CC-11: Validate node fields before backend emission. Do not include any field value in validation errors.
-- [ ] 1.19 CC-10: Redact credentials in previews and diagnostics. Redact headers under any key name. Do not fall back to raw text on redaction parse failure.
-- [ ] 1.20 CC-04: Select the split-horizon server by identity.
-- [ ] 1.21 CC-03: Resolve Xray excluded domains through a direct scope.
-- [ ] 1.22 CC-05: Honor explicit DNS detours outside Xray TUN or report unsupported dispatch.
-- [ ] 1.23 CC-06: Keep bang GeoSite categories and report unrepresentable rules. Use the canonical tag contract from CP-03.
-- [ ] 1.24 CC-07: Enable SOCKS and HTTP sniffing when protocol rules require it.
-- [ ] 1.25 CC-08: Treat matcher-prefixed keywords literally.
-- [ ] 1.26 CC-09: Reject unsupported V2Fly TLS fingerprints instead of emitting them.
-- [ ] 1.27 CC-02: Give the sing-box derived DNS path a direct dial-time resolver.
-- [ ] 1.28 CC-14: Confirm the access-log behavior before editing. If confirmed, send access logs to the captured stream.
+- [x] 1.15 CC-01: Reject legacy H2 on Xray. Skip unsupported candidates in probe batches. `771dace` - `xray_refuses_h2_transport_node`, `xray_probe_omits_h2_candidates`.
+- [x] 1.16 CC-13: Reject DNS server port zero. `f74f01b` - `validate_rejects_zero_port`.
+- [x] 1.17 CC-12: Tighten rule validators after CP-05. `db5f041` - `rejects_empty_and_non_ldh_labels`, `port_range_start_zero_rejected`, `rejects_control_characters`.
+- [x] 1.18 CC-11: Validate node fields before backend emission. Do not include any field value in validation errors. `12bcedd` - `validate_rejects_backend_breaking_values`, `xray_probe_skips_invalid_nodes`.
+- [x] 1.19 CC-10: Redact credentials in previews and diagnostics. Redact headers under any key name. Do not fall back to raw text on redaction parse failure. `f39c4bebed` - `debug_hides_header_values_and_short_id`, `config::redact`.
+- [x] 1.20 CC-04: Select the split-horizon server by identity. `c4beb8bd87` - `xray_excluded_scope_targets_the_direct_server`.
+- [x] 1.21 CC-03: Resolve Xray excluded domains through a direct scope. Without a direct resolver, excluded names use the selected resolver outside the tunnel. `8255243e9b` - `xray_excluded_domains_get_direct_scope_without_direct_resolver`.
+- [x] 1.22 CC-05: Honor explicit DNS detours outside Xray TUN or report unsupported dispatch. Direct queries now leave V2Ray and Xray outside the tunnel. `618161c6ca` - `v2ray_direct_dns_detour_applies_without_tun`.
+- [x] 1.23 CC-06: Keep bang GeoSite categories and report unrepresentable rules. Use the canonical tag contract from CP-03. `5efc054` - `singbox_keeps_bang_geosite_rules`.
+- [x] 1.24 CC-07: Enable SOCKS and HTTP sniffing when protocol rules require it. `547a58c` - `protocol_rule_enables_sniffing_on_socks_and_http`.
+- [x] 1.25 CC-08: Treat matcher-prefixed keywords literally. `1512c51` - `keyword_with_matcher_prefix_stays_literal`.
+- [x] 1.26 CC-09: Warn and omit unsupported V2Fly TLS fingerprints without rejecting the node. `96036f0` - `v2ray_omits_ignored_tls_fingerprint`.
+- [x] 1.27 CC-02: Give the sing-box derived DNS path a direct dial-time resolver. The existing bootstrap resolver sees the unpinned proxy hostname directly. `c13a6ed` - `derived_tun_dns_pins_unpinned_hostname_dial`.
+- [x] 1.28 CC-14: Refuted. The loopback SOCKS check found no `access.log` and counted 9 Xray and 10 V2Ray matching lines on stdout.
 
 ### Release scripts (Annex D)
 
-- [ ] 1.29 RL-01: Make the AUR workflow callable only.
-- [ ] 1.30 RL-02: Self-check the staged AppImage before modifying the prefix.
-- [ ] 1.31 RL-07: Encode the AppImage launcher path as a single desktop-entry argument.
-- [ ] 1.32 RL-05: Accept tagged versions and historical GTK hosts with runtime dependencies only.
-- [ ] 1.33 RL-06: Validate both recipes before stamping release checksums.
-- [ ] 1.34 RL-03: Verify rendered interaction and translated text in smoke checks.
-- [ ] 1.35 RL-04: Smoke the installed AppImage and each installed Arch package.
+- [x] 1.29 RL-01: Make the AUR workflow callable only. `6685d7ccc0` - `release-gating`.
+- [x] 1.30 RL-02: Self-check the staged AppImage before modifying the prefix. `2363a86` - `appimage-selfcheck-fails-before-install`.
+- [ ] 1.31 RL-07: Encode the AppImage launcher path as a single desktop-entry argument. `7f0f84a`, `c3faaa9` - `appimage-launcher-special-prefix`, `appimage-launcher-escapes`. Blocked for `%`: desktop validation requires `%%`, but GLib 2.90.2 checks the doubled path before expansion. Decide whether to reject these prefixes before installation or change the launcher contract.
+- [x] 1.32 RL-05: Accept tagged versions and historical GTK hosts with runtime dependencies only. `b60e65e` - `tar-gtk-runtime-without-dev-metadata`, `appimage-version-v-prefix-uses-baked-digest`.
+- [x] 1.33 RL-06: Validate both recipes before stamping release checksums. `a3ac5e8` - `stamp-bad-source-recipe-leaves-bin-untouched`, `parity-space-in-root`.
+- [ ] 1.34 RL-03: Verify rendered interaction and translated text in smoke checks. Blocked: can the release workflow run on a temporary branch before the first master push?
+- [x] 1.35 RL-04: Smoke the installed AppImage and each installed Arch package. `b51f7ed` - `release-gating`. Installed package execution awaits the release workflow.
 - [x] 1.36 RL-08: Out of scope. No in-scope release edit touches its functions.
+
+### Wave 1 verification
+
+- `make fmt`, `make clippy`, `make test-core`, `make test-installers`, and `make test-qualification` passed. The installed AppImage and Arch package smoke checks still require CI. The GTK preset dialog passed compilation only.
+- Path and file protections: `83e050e`, `fe1458c`, `632ce90`, `d29c8d8` cover aliasing and unchanged writes. `9d5925e`, `6c7cac4`, `6f89aeb` cover all retained log generations. `e0d1c04`, `7ee9eb4` bound plain UTF-8 records and their retained allocations.
+- Routing: `a9c5a57` rejects duplicate IDs before saving. `bcef4f1`, `52f7b4c` preserve first-match behavior. `5bb7b2a` reports preset errors in GTK.
+- Backend behavior: `c0a5798` checks GeoSite scope. `55b6069`, `9767729` cover terminal Xray exclusions, V2Fly sniffing without destination overrides, and literal Unicode keywords.
+- Preview and diagnostics: `782c9d2`, `d02645b`, `fadafd7`, `23d6ef4` cover validation and masking, including bare URLs in DNS server arrays.
+- Packaging: `65b5ad6` checks partial GTK metadata with real pkgconf. `f420784` passed a synthetic AppRun shutdown test, not an installed GUI run.
+- Low findings: an extra `SKIP` token can fail validation after both staged recipes change. Legacy preset and relocation paths can follow symlinks. Local geodata indexing lacks a size bound and accepts unchecked protobuf tags.
 
 ## 2. Wave 2: Privileged helpers, process, and subscription
 

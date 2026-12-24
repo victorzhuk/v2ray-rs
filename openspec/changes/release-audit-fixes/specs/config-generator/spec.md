@@ -235,7 +235,7 @@ TUN SHALL resolve routing decisions and direct dials without the OS resolver. Wi
 - **AND** Xray SHALL retain proxy dispatch for internal queries not assigned a direct scope
 
 ### Requirement: v2ray backend refuses xray-only node features
-V2Fly SHALL reject connection candidates that use REALITY, XHTTP, or an unsupported TLS fingerprint. It SHALL name the node and unsupported feature and continue to the next candidate. It SHALL NOT emit an ignored fingerprint. V2Fly Real Delay SHALL omit unsupported candidates and preserve remaining batch indices. This requirement SHALL NOT change Xray or sing-box feature support.
+V2Fly SHALL reject connection candidates that use REALITY or XHTTP. It SHALL name the node and unsupported feature and continue to the next candidate. V2Fly Real Delay SHALL omit these unsupported candidates and preserve remaining batch indices. For an otherwise supported node with a TLS fingerprint, V2Fly SHALL warn and omit the ignored field without rejecting the node. This requirement SHALL NOT change Xray or sing-box feature support.
 
 #### Scenario: REALITY node on v2ray
 - **WHEN** a V2Fly candidate uses REALITY
@@ -247,7 +247,7 @@ V2Fly SHALL reject connection candidates that use REALITY, XHTTP, or an unsuppor
 
 #### Scenario: Unsupported TLS fingerprint on V2Fly
 - **WHEN** a V2Fly candidate uses a TLS fingerprint
-- **THEN** generation SHALL report the limitation without emitting the unsupported field
+- **THEN** generation SHALL warn and keep the candidate without emitting the unsupported field
 
 #### Scenario: Probe batch with a REALITY node on v2ray
 - **WHEN** a batch contains a REALITY node and a supported TLS node

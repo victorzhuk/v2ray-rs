@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Atomic saves distinguish rejection from durability warnings
-An atomic save SHALL set the requested mode on the temporary inode and open the parent directory before replacement. An error from the save SHALL mean the target was not replaced. A failed directory sync after replacement SHALL produce a durability warning, not a rejected save. Callers SHALL reconcile to the installed bytes. Preset migration SHALL delete legacy copies only after the replacement commits.
+An atomic save SHALL install a private temporary inode by rename. An error from the save SHALL mean the target was not replaced. Failure to open or sync the parent directory after replacement SHALL produce a durability warning and return success. Callers SHALL reconcile to the installed bytes. Preset migration SHALL delete legacy copies only after the replacement commits.
 
 #### Scenario: Failure before or after rename
 - **WHEN** an atomic save fails before rename or the directory sync fails after rename
