@@ -45,7 +45,7 @@ Use the approved annex for each ID. Run its red and green checks unless the anne
 - [x] 1.31 RL-07: Encode the AppImage launcher path as a single desktop-entry argument. `7f0f84a`, `c3faaa9`, `627b357` - `appimage-launcher-special-prefix`, `appimage-launcher-escapes`, `appimage-desktop-direct`, `appimage-launcher-glib`. Desktop validation and headless GLib launch verified the exact path and URL, including a prefix containing both `%` and `=`.
 - [x] 1.32 RL-05: Accept tagged versions and historical GTK hosts with runtime dependencies only. `b60e65e` - `tar-gtk-runtime-without-dev-metadata`, `appimage-version-v-prefix-uses-baked-digest`.
 - [x] 1.33 RL-06: Validate both recipes before stamping release checksums. `a3ac5e8` - `stamp-bad-source-recipe-leaves-bin-untouched`, `parity-space-in-root`.
-- [ ] 1.34 RL-03: Verify rendered interaction and translated text in smoke checks. Blocked: can the release workflow run on a temporary branch before the first master push?
+- [x] 1.34 RL-03: Verify rendered interaction and translated text in smoke checks. `ab825c3`, Release run `51644936611`: installed Debian 13 tarball and Ubuntu 24.04 AppImage passed X11 and native Wayland. Both packages changed 3,014,451 and 3,766,409 pixels on `Ctrl+,` respectively. English and Russian frames differed by 52,883 and 52,887 pixels.
 - [x] 1.35 RL-04: Smoke the installed AppImage and each installed Arch package. `b51f7ed` - `release-gating`. Installed package execution awaits the release workflow.
 - [x] 1.36 RL-08: Out of scope. No in-scope release edit touches its functions.
 
@@ -215,7 +215,10 @@ If `DnsServerConfig` lacks `PartialEq`, add it in the first wave commit for GT-0
 
 Finish the Wave 5 local gates and record green CI for the pushed SHA before documentation lands.
 
-- [ ] 5.1 Rebuild both module maps and correct stale docs, README, and the `0.23.0` changelog. Verify against the source and landed changes. Run the strict change check and record the docs commits.
+- CI `51644918681` passed on `ab825c3`. Release rehearsal `51644936611` exposed two startup races and fractional ImageMagick output on Arch. The previous qualification report did not match the new code. Neither publication job ran.
+- `c491510` isolates and bounds account lookups. All 17 wrapper tests passed on glibc and musl. `a90531d` synchronizes crash fixtures with startup. `622a60c` accepts decimal Arch pixel counts without lowering thresholds. `make fmt`, `make clippy`, installer tests, qualification fixtures and CI `51647840810` passed.
+
+- [x] 5.1 Rebuild both module maps and correct stale docs, README, and the `0.23.0` changelog. Verify against the source and landed changes. Run the strict change check and record the docs commits. `3845a4eef4` passed source review corrections, `git diff --check`, and strict change validation.
 
 ## 6. Wave 7: Requalification
 
