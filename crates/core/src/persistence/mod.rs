@@ -552,6 +552,11 @@ fn resolve_path_alias(path: &Path) -> Option<PathBuf> {
 }
 
 fn relocation_paths_overlap(legacy_dir: &Path, new_dir: &Path) -> Option<bool> {
+    if legacy_dir == new_dir || new_dir.starts_with(legacy_dir) || legacy_dir.starts_with(new_dir)
+    {
+        return Some(true);
+    }
+
     let legacy = resolve_path_alias(legacy_dir)?;
     let new = resolve_path_alias(new_dir)?;
     if legacy == new || new.starts_with(&legacy) || legacy.starts_with(&new) {
@@ -1119,6 +1124,25 @@ mod tests {
         relocate_legacy_dir(&legacy, &new_dir, "generated config");
 
         assert!(legacy.join("xray.json").exists());
+    }
+
+    #[test]
+    fn relocate_legacy_dir_skips_destination_through_inner_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let legacy = tmp.path().join("gen");
+        create_dir_with_permissions(&legacy).unwrap();
+        fs::write(legacy.join("xray.json"), b"{}").unwrap();
+        let live = tmp.path().join("live");
+        create_dir_with_permissions(&live).unwrap();
+        fs::write(live.join("current.json"), b"live").unwrap();
+        let link = legacy.join("link");
+        std::os::unix::fs::symlink(&live, &link).unwrap();
+
+        relocate_legacy_dir(&legacy, &link, "generated config");
+
+        assert!(legacy.join("xray.json").exists());
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(live.join("current.json")).unwrap(), b"live");
     }
 
     #[test]
