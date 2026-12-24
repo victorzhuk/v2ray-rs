@@ -420,13 +420,30 @@ pub(crate) const MAX_SUBSCRIPTION_LINE_LENGTH: usize = 128 * 1024;
 pub(crate) const MAX_RECORDED_FAILURES: usize = 100;
 
 pub(crate) fn truncate_raw(s: &str) -> String {
-    if s.chars().count() <= MAX_RAW_ECHO_CHARS {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(MAX_RAW_ECHO_CHARS).collect();
-        out.push_str("...");
-        out
+    truncate_raw_to(s, MAX_RAW_ECHO_CHARS)
+}
+
+pub(crate) fn truncate_raw_to(s: &str, max_chars: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    for ch in s.chars() {
+        let before = out.len();
+        if ch.is_control() {
+            let _ = write!(out, "{}", ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+        let added = out[before..].chars().count();
+        if added > remaining {
+            out.truncate(before);
+            out.push_str("...");
+            return out;
+        }
+        remaining -= added;
     }
+    out
 }
 
 #[derive(Default)]
@@ -438,11 +455,18 @@ pub struct ImportResult {
 
 impl ImportResult {
     pub(crate) fn record_error(&mut self, uri: String, error: ParseError) {
-        if self.errors.len() < MAX_RECORDED_FAILURES {
-            self.errors.push((uri, error));
-        } else {
+        if self.errors.len() >= MAX_RECORDED_FAILURES {
             self.omitted_failures += 1;
+            return;
         }
+        let uri = truncate_raw(&uri);
+        let error = match error {
+            ParseError::UnsupportedScheme(scheme) => {
+                ParseError::UnsupportedScheme(truncate_raw(&scheme))
+            }
+            ParseError::InvalidFormat(reason) => ParseError::InvalidFormat(truncate_raw(&reason)),
+        };
+        self.errors.push((uri, error));
     }
 }
 
@@ -452,7 +476,7 @@ pub fn parse_subscription_uris(uris: &[String]) -> ImportResult {
     for uri in uris {
         if uri.len() > MAX_SUBSCRIPTION_LINE_LENGTH {
             result.record_error(
-                truncate_raw(uri),
+                uri.clone(),
                 ParseError::InvalidFormat(format!(
                     "line exceeds the maximum length of {MAX_SUBSCRIPTION_LINE_LENGTH} bytes"
                 )),
@@ -463,15 +487,14 @@ pub fn parse_subscription_uris(uris: &[String]) -> ImportResult {
             Ok(proxy_node) => {
                 if let Err(e) = proxy_node.validate() {
                     log::warn!("skipping invalid node: {e}");
-                    result
-                        .record_error(truncate_raw(uri), ParseError::InvalidFormat(e.to_string()));
+                    result.record_error(uri.clone(), ParseError::InvalidFormat(e.to_string()));
                 } else {
                     result
                         .nodes
                         .push(v2ray_rs_core::models::SubscriptionNode::new(proxy_node));
                 }
             }
-            Err(e) => result.record_error(truncate_raw(uri), e),
+            Err(e) => result.record_error(uri.clone(), e),
         }
     }
 

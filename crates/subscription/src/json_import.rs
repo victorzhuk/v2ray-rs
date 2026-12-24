@@ -13,11 +13,12 @@ use v2ray_rs_core::models::{
 };
 
 use crate::fetch::ip_is_private_or_local;
-use crate::parser::{ImportResult, ParseError, truncate_raw};
+use crate::parser::{ImportResult, ParseError, truncate_raw, truncate_raw_to};
 
 /// Config outbound protocols that never carry a proxy node.
 const NON_PROXY_PROTOCOLS: &[&str] = &["freedom", "blackhole", "dns", "loopback"];
 const MAX_RECORDED_SKIPPED: usize = 100;
+const MAX_SKIPPED_ENTRY_CHARS: usize = 320;
 const MAX_IMPORTED_RULES: usize = 1_024;
 const MAX_IMPORTED_DNS_SERVERS: usize = 32;
 const MAX_IMPORTED_DNS_RULES: usize = 1_024;
@@ -32,7 +33,8 @@ struct SkipLog {
 impl SkipLog {
     fn push(&mut self, entry: String) {
         if self.entries.len() < MAX_RECORDED_SKIPPED {
-            self.entries.push(entry);
+            self.entries
+                .push(truncate_raw_to(&entry, MAX_SKIPPED_ENTRY_CHARS));
         } else {
             self.omitted += 1;
         }
@@ -87,14 +89,11 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
         match import_node(element) {
             Ok(node) => match node.validate() {
                 Ok(()) => result.nodes.push(SubscriptionNode::new(node)),
-                Err(e) => result.record_error(
-                    truncate_raw(&label),
-                    ParseError::InvalidFormat(e.to_string()),
-                ),
+                Err(e) => {
+                    result.record_error(label, ParseError::InvalidFormat(e.to_string()))
+                }
             },
-            Err(reason) => {
-                result.record_error(truncate_raw(&label), ParseError::InvalidFormat(reason))
-            }
+            Err(reason) => result.record_error(label, ParseError::InvalidFormat(reason)),
         }
 
         let routing = element.get("routing").cloned();
@@ -139,7 +138,10 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
     if let Some(cfg) = &dns_config
         && let Err(e) = cfg.validate()
     {
-        skipped.push(format!("dns profile invalid, dropped: {e}"));
+        skipped.push(format!(
+            "dns profile invalid, dropped: {}",
+            truncate_raw(&e.to_string())
+        ));
         dns_config = None;
     }
 
@@ -668,9 +670,10 @@ fn push_rule(exp: &mut RuleExpansion, idx: usize, match_condition: RuleMatch, ac
                 via_node: None,
             });
         }
-        Err(e) => exp
-            .skipped
-            .push(format!("routing rule {idx}: {e}, ignored")),
+        Err(e) => exp.skipped.push(format!(
+            "routing rule {idx}: {}, ignored",
+            truncate_raw(&e.to_string())
+        )),
     }
 }
 
@@ -803,8 +806,9 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
                         });
                     }
                     Err(e) => skipped.push(format!(
-                        "dns server {i}: invalid domain matcher '{}': {e}, ignored",
-                        truncate_raw(d)
+                        "dns server {i}: invalid domain matcher '{}': {}, ignored",
+                        truncate_raw(d),
+                        truncate_raw(&e.to_string())
                     )),
                 },
                 Err(MatcherRefusal::Unsupported) => skipped.push(format!(

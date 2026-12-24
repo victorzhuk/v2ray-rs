@@ -873,6 +873,172 @@ fn tls_alpn_empty_tokens_are_dropped() {
 }
 
 #[test]
+fn huge_invalid_matchers_are_bounded_in_retained_diagnostics() {
+    let huge_domain = format!("full:{}.bad_domain", "x".repeat(8_000));
+    let huge_dns = format!("domain:{}.bad_domain", "d".repeat(8_000));
+    let bundle = serde_json::json!({
+        "remarks": "Huge Matchers",
+        "outbounds": [
+            vless_outbound(
+                "proxy",
+                "huge.example.net",
+                serde_json::json!({"network": "tcp"})
+            ),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "outboundTag": "direct", "domain": [huge_domain]}
+            ]
+        },
+        "dns": {
+            "servers": [
+                {"address": "1.1.1.1", "domains": [huge_dns]}
+            ]
+        }
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let rule_warning = profile
+        .skipped
+        .iter()
+        .find(|w| w.contains("routing rule 0"))
+        .expect("rule diagnostic");
+    assert!(
+        rule_warning.contains("invalid domain pattern"),
+        "{rule_warning}"
+    );
+    assert!(rule_warning.chars().count() <= 400, "{rule_warning}");
+    assert!(
+        !rule_warning.contains(&"x".repeat(256)),
+        "{rule_warning}"
+    );
+
+    let dns_warning = profile
+        .skipped
+        .iter()
+        .find(|w| w.contains("dns server 0"))
+        .expect("dns diagnostic");
+    assert!(
+        dns_warning.contains("invalid domain matcher"),
+        "{dns_warning}"
+    );
+    assert!(dns_warning.chars().count() <= 400, "{dns_warning}");
+    assert!(
+        !dns_warning.contains(&"d".repeat(256)),
+        "{dns_warning}"
+    );
+}
+
+#[test]
+fn control_characters_are_escaped_in_retained_diagnostics() {
+    let bundle = serde_json::json!([
+        {
+            "remarks": "bad\u{1b}[31m\nlabel",
+            "outbounds": [
+                vless_outbound(
+                    "proxy",
+                    "diag.example.net",
+                    serde_json::json!({"network": "tcp"})
+                ),
+                {"tag": "direct", "protocol": "freedom", "settings": {}}
+            ],
+            "routing": {
+                "rules": [
+                    {
+                        "type": "field\u{1b}\nforged",
+                        "outboundTag": "direct"
+                    },
+                    {
+                        "type": "field",
+                        "outboundTag": "direct\u{1b}[31m\nforged"
+                    },
+                    {
+                        "type": "field",
+                        "outboundTag": "direct",
+                        "ip": ["bad\u{1b}[31m\n1.2.3.4"]
+                    }
+                ]
+            },
+            "dns": {
+                "servers": [
+                    "1.1.1.1",
+                    "bad\u{1b}[31m\nhost"
+                ],
+                "hosts": {
+                    "bad\u{1b}\n.example.com": "1.2.3.4"
+                }
+            }
+        },
+        {
+            "remarks": "broken\u{1b}[31m\nlabel",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "bad\u{1b}[31m\nproto",
+                    "settings": {}
+                }
+            ],
+            "routing": {"rules": []}
+        }
+    ]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let all_warnings: Vec<&str> = profile.skipped.iter().map(String::as_str).collect();
+    assert!(
+        all_warnings.iter().any(|w| w.contains("unsupported rule type")),
+        "{all_warnings:?}"
+    );
+    assert!(
+        all_warnings
+            .iter()
+            .any(|w| w.contains("unknown outboundTag")),
+        "{all_warnings:?}"
+    );
+    assert!(
+        all_warnings
+            .iter()
+            .any(|w| w.contains("invalid ip matcher")),
+        "{all_warnings:?}"
+    );
+    assert!(
+        all_warnings
+            .iter()
+            .any(|w| w.contains("invalid dns address") || w.contains("invalid address")),
+        "{all_warnings:?}"
+    );
+    assert!(
+        all_warnings
+            .iter()
+            .any(|w| w.contains("invalid entry")),
+        "{all_warnings:?}"
+    );
+    for warning in &all_warnings {
+        assert!(
+            !warning.chars().any(char::is_control),
+            "diagnostic retains a raw control character: {warning:?}"
+        );
+    }
+    assert!(
+        all_warnings
+            .iter()
+            .any(|w| w.contains("\\u{1b}") || w.contains("\\n")),
+        "{all_warnings:?}"
+    );
+    assert_eq!(import.result.errors.len(), 2, "{:?}", import.result.errors);
+    for (uri, error) in &import.result.errors {
+        assert!(!uri.chars().any(char::is_control), "{uri:?}");
+        let reason = error.to_string();
+        assert!(
+            !reason.chars().any(char::is_control),
+            "error reason retains a raw control character: {reason:?}"
+        );
+    }
+}
+
+#[test]
 fn skipped_entries_over_cap_are_summarized() {
     let mut entries = vec![serde_json::json!({
         "remarks": "N0",
