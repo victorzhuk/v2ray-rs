@@ -95,9 +95,9 @@ pub(crate) fn resolve_bin(name: &str) -> PathBuf {
 }
 
 /// Selects an absolute path for `name` from the bundled, relocated, or
-/// absolute `PATH` entries. When no copy exists it returns an absolute
-/// non-existent path: a bare name would make the spawn perform its own PATH
-/// lookup, including relative and empty entries.
+/// absolute `PATH` entries. When no copy exists it returns the standard
+/// absolute system installation path `/usr/bin/<name>`: a bare name would make
+/// the spawn perform its own PATH lookup, including relative and empty entries.
 fn resolve_bin_from(
     name: &str,
     bundled: Option<&Path>,
@@ -114,7 +114,7 @@ fn resolve_bin_from(
 }
 
 fn unresolved_bin(name: &str) -> PathBuf {
-    Path::new("/nonexistent/v2ray-rs").join(name)
+    Path::new("/usr/bin").join(name)
 }
 
 /// Absolute directory entries of a `PATH` value. Relative and empty entries
@@ -142,11 +142,7 @@ pub(crate) fn find_in_absolute_path(name: &str, path: &std::ffi::OsStr) -> Optio
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.is_file()
-        && std::fs::metadata(path)
-            .map(|meta| meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+    path.is_file() && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
 }
 
 /// Chooses which copy of `name` to run. Pure so the ordering can be tested
@@ -1405,10 +1401,10 @@ mod tests {
             Some(std::ffi::OsStr::new("bin")),
         );
         assert!(relative.is_absolute(), "{relative:?}");
-        assert_eq!(relative, unresolved_bin(HELPER_BIN));
+        assert_eq!(relative, PathBuf::from("/usr/bin").join(HELPER_BIN));
         assert_eq!(
             resolve_bin_from(HELPER_BIN, None, true, None, None),
-            unresolved_bin(HELPER_BIN)
+            PathBuf::from("/usr/bin").join(HELPER_BIN)
         );
     }
 
@@ -1432,7 +1428,7 @@ mod tests {
                 None,
                 Some(std::ffi::OsStr::new(&relative_only))
             ),
-            unresolved_bin(HELPER_BIN)
+            PathBuf::from("/usr/bin").join(HELPER_BIN)
         );
         let mixed = format!("{}:{}", relative.display(), bin.display());
         assert_eq!(
@@ -1930,18 +1926,31 @@ mod tests {
     }
 
     fn run_find_on_path_child(test_name: &str, path_env: &str, cwd: &Path) -> String {
+        run_find_on_path_child_as(test_name, path_env, cwd, None)
+    }
+
+    fn run_find_on_path_child_as(
+        test_name: &str,
+        path_env: &str,
+        cwd: &Path,
+        creds: Option<(u32, u32)>,
+    ) -> String {
         let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(&exe)
-            // Substring filter, not `--exact`: the harness matches against
-            // the full `tun::tests::` path, which a bare function name never
-            // equals. The name is unique enough that exactly one test runs.
+        let mut command = std::process::Command::new(&exe);
+        // Substring filter, not `--exact`: the harness matches against
+        // the full `tun::tests::` path, which a bare function name never
+        // equals. The name is unique enough that exactly one test runs.
+        command
             .args([test_name, "--nocapture"])
             .env(FIND_ON_PATH_CHILD_ENV, "1")
             .env(FIND_ON_PATH_CHILD_NAME, FIND_ON_PATH_FIXTURE)
             .env("PATH", path_env)
-            .current_dir(cwd)
-            .output()
-            .expect("re-executing the test binary");
+            .current_dir(cwd);
+        if let Some((uid, gid)) = creds {
+            use std::os::unix::process::CommandExt;
+            command.gid(gid).uid(uid);
+        }
+        let output = command.output().expect("re-executing the test binary");
         assert!(
             output.status.success(),
             "child harness failed: {}",
@@ -2027,6 +2036,54 @@ mod tests {
             .find_map(|line| line.strip_prefix("FOUND:"))
             .expect("child printed a find_on_path result");
         assert_eq!(found, "");
+    }
+
+    #[test]
+    fn find_in_absolute_path_skips_an_inaccessible_first_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os(FIND_ON_PATH_CHILD_ENV).is_some() {
+            find_on_path_child_duty();
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let blocked = dir.path().join("blocked");
+        let usable = dir.path().join("usable");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::create_dir(&usable).unwrap();
+        let shadow = blocked.join(FIND_ON_PATH_FIXTURE);
+        std::fs::write(&shadow, b"#!/bin/sh\nexit 0\n").unwrap();
+        // Owner execute is off while group execute is on, so a mode-bit test
+        // accepts the file but the owner class denies the caller access.
+        std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o010)).unwrap();
+        let target = usable.join(FIND_ON_PATH_FIXTURE);
+        std::fs::write(&target, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!("{}:{}", blocked.display(), usable.display());
+        let found = if nix::unistd::getuid().is_root() {
+            for entry in [dir.path(), blocked.as_path(), usable.as_path()] {
+                std::fs::set_permissions(entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            nix::unistd::chown(
+                &shadow,
+                Some(nix::unistd::Uid::from_raw(65534)),
+                Some(nix::unistd::Gid::from_raw(65534)),
+            )
+            .unwrap();
+            let stdout = run_find_on_path_child_as(
+                "find_in_absolute_path_skips_an_inaccessible_first_candidate",
+                &path_env,
+                dir.path(),
+                Some((65534, 65534)),
+            );
+            let found = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("FOUND:"))
+                .expect("child printed a find_on_path result");
+            (!found.is_empty()).then(|| PathBuf::from(found))
+        } else {
+            find_in_absolute_path(FIND_ON_PATH_FIXTURE, std::ffi::OsStr::new(&path_env))
+        };
+        assert_eq!(found, Some(target));
     }
 
     #[tokio::test]
