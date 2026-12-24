@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 use clap::Parser;
 use v2ray_rs_core::cli::PathOverrides;
@@ -112,33 +113,130 @@ pub(crate) fn reset_instance_preserving_lock(
         return Err(InstanceError::ResetProductionDenied);
     }
 
-    remove_dir_contents_except(paths.config_dir(), None)?;
-    remove_dir_contents_except(paths.data_dir(), None)?;
-    remove_dir_contents_except(paths.cache_dir(), None)?;
-    remove_dir_contents_except(paths.runtime_dir(), Some(&paths.instance_lock_path()))?;
-    remove_dir_contents_except(paths.state_dir(), None)?;
+    let roots = [
+        paths.config_dir().to_path_buf(),
+        paths.data_dir().to_path_buf(),
+        paths.cache_dir().to_path_buf(),
+        paths.runtime_dir().to_path_buf(),
+        paths.state_dir().to_path_buf(),
+    ];
+    reject_overlapping_roots(&roots)?;
+
+    let keep = v2ray_rs_core::instance::lock_files(paths);
+    remove_dir_contents_keeping(paths.config_dir(), &keep)?;
+    remove_dir_contents_keeping(paths.data_dir(), &keep)?;
+    remove_dir_contents_keeping(paths.cache_dir(), &keep)?;
+    remove_dir_contents_keeping(paths.runtime_dir(), &keep)?;
+    remove_dir_contents_keeping(paths.state_dir(), &keep)?;
 
     paths.ensure_dirs()?;
     v2ray_rs_core::instance::record_lock_holder(paths)?;
     Ok(())
 }
 
+fn reject_overlapping_roots(dirs: &[PathBuf]) -> Result<(), InstanceError> {
+    let resolved: Vec<PathBuf> = dirs.iter().map(|dir| resolve_reset_path(dir)).collect();
+    for (i, a) in dirs.iter().enumerate() {
+        for (j, b) in dirs.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if resolved[i] != resolved[j] && resolved[i].starts_with(&resolved[j]) {
+                return Err(InstanceError::from(std::io::Error::other(format!(
+                    "instance reset directories overlap: {} is inside {}",
+                    a.display(),
+                    b.display()
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_reset_path(path: &Path) -> PathBuf {
+    let mut resolved = path.to_path_buf();
+    let attempts = path.components().count().saturating_add(8);
+    for _ in 0..attempts {
+        match resolve_reset_path_once(&resolved) {
+            Some(next) if next != resolved => resolved = next,
+            Some(next) => return next,
+            None => return resolved,
+        }
+    }
+    resolved
+}
+
+fn resolve_reset_path_once(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(current) {
+            for part in missing.iter().rev() {
+                if part == std::ffi::OsStr::new("..") {
+                    resolved.pop();
+                } else {
+                    resolved.push(part);
+                }
+            }
+            return Some(resolved);
+        }
+        match current.components().next_back()? {
+            Component::Normal(part) => missing.push(part.to_os_string()),
+            Component::ParentDir => missing.push(OsString::from("..")),
+            Component::CurDir => {}
+            _ => return None,
+        }
+        match std::fs::symlink_metadata(current) {
+            Ok(_) => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        current = current.parent()?;
+    }
+}
+
+fn resolve_keep_path(path: &Path) -> PathBuf {
+    let Some(parent) = path.parent() else {
+        return resolve_reset_path(path);
+    };
+    let Some(name) = path.file_name() else {
+        return resolve_reset_path(path);
+    };
+    resolve_reset_path(parent).join(name)
+}
+
 pub(crate) fn remove_dir_contents_except(
     dir: &Path,
     skip: Option<&Path>,
 ) -> Result<(), InstanceError> {
-    if !dir.exists() {
-        return Ok(());
-    }
+    let keep: Vec<PathBuf> = skip.map(Path::to_path_buf).into_iter().collect();
+    remove_dir_contents_keeping(dir, &keep)
+}
 
+fn remove_dir_contents_keeping(dir: &Path, keep: &[PathBuf]) -> Result<(), InstanceError> {
+    let dir = match std::fs::canonicalize(dir) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let keep: Vec<PathBuf> = keep.iter().map(|path| resolve_keep_path(path)).collect();
+    remove_entries(&dir, &keep)
+}
+
+fn remove_entries(dir: &Path, keep: &[PathBuf]) -> Result<(), InstanceError> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if skip.is_some_and(|s| path == s) {
+        let file_type = entry.file_type()?;
+        if keep.iter().any(|kept| kept == &path) {
             continue;
         }
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path)?;
+        if file_type.is_dir() {
+            if keep.iter().any(|kept| kept.starts_with(&path)) {
+                remove_entries(&path, keep)?;
+            } else {
+                std::fs::remove_dir_all(&path)?;
+            }
         } else {
             std::fs::remove_file(&path)?;
         }
@@ -526,6 +624,44 @@ mod tests {
         overrides.install_icons = Some(false);
         assert!(should_install_icons(&AppProfile::Production, &overrides));
         assert!(!should_install_icons(&AppProfile::Development, &overrides));
+    }
+
+    #[test]
+    fn reset_keeps_lock_below_a_nested_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = root.join("nested").join("instance.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("file"), b"x").unwrap();
+
+        remove_dir_contents_except(root, Some(&lock)).unwrap();
+
+        assert!(lock.exists(), "nested lock must survive reset");
+        assert!(!other.exists(), "sibling directory must be removed");
+    }
+
+    #[test]
+    fn reset_rejects_nested_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x = tmp.path().join("x");
+        std::fs::create_dir_all(&x).unwrap();
+        let nested = x.join("run");
+        let err = reject_overlapping_roots(&[x.clone(), nested])
+            .expect_err("nested reset roots must be rejected");
+        assert!(
+            err.to_string()
+                .contains("instance reset directories overlap:")
+        );
+
+        std::os::unix::fs::symlink(&x, tmp.path().join("alias")).unwrap();
+        let alias_nested = tmp.path().join("alias").join("run");
+        assert!(
+            reject_overlapping_roots(&[x, alias_nested]).is_err(),
+            "nested roots through an alias must be rejected"
+        );
     }
 
     #[test]
