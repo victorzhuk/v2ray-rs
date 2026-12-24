@@ -20,6 +20,7 @@ pub(crate) fn sanitize_record(content: &str) -> Cow<'_, str> {
         Cow::Borrowed(content) => Cow::Borrowed(&content[..cut]),
         Cow::Owned(mut content) => {
             content.truncate(cut);
+            content.shrink_to_fit();
             Cow::Owned(content)
         }
     }
@@ -75,7 +76,11 @@ impl LogBuffer {
     pub fn push(&mut self, mut line: LogLine) {
         let sanitized = sanitize_record(&line.content);
         match sanitized {
-            Cow::Borrowed(slice) => line.content.truncate(slice.len()),
+            Cow::Borrowed(slice) if slice.len() < line.content.len() => {
+                let truncated = slice.to_owned();
+                line.content = truncated;
+            }
+            Cow::Borrowed(_) => {}
             Cow::Owned(content) => line.content = content,
         }
         if self.lines.len() >= self.capacity {
@@ -147,6 +152,12 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].content.len(), MAX_RECORD_BYTES - 1);
         assert_eq!(lines[0].content, &content[..MAX_RECORD_BYTES - 1]);
+
+        buffer.push(LogLine::stdout("p".repeat(1024 * 1024)));
+        let lines = buffer.last_n(1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].content.len(), MAX_RECORD_BYTES);
+        assert!(lines[0].content.capacity() <= MAX_RECORD_BYTES);
     }
 
     #[test]
