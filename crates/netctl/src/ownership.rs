@@ -223,12 +223,14 @@ impl Owner {
             device
                 .attributes
                 .contains(&LinkAttribute::IfAlias(self.alias())),
-            crate::validate::is_tun_device(&self.session.iface),
+            is_kernel_tun_link(&device),
         )?;
         Ok(Some(device.header.index))
     }
 
     pub async fn attach(&mut self, handle: &Handle, expected: u32) -> Result<(), String> {
+        let reservation =
+            attach_reservation_index(self.state().phase, self.state().reservation_ifindex)?;
         let marker = link(handle, RESERVATION_NAME)
             .await?
             .ok_or("TUN reservation is missing")?;
@@ -238,17 +240,22 @@ impl Owner {
             .await?
             .ok_or("TUN device is absent")?;
         crate::validate::check_ifindex(&self.session.iface, expected, device.header.index)?;
+        if !is_kernel_tun_link(&device) {
+            return Err(format!(
+                "refusing xray-up on {}: not a TUN device",
+                self.session.iface
+            ));
+        }
         if device.attributes.iter().any(|a| {
             matches!(a, LinkAttribute::IfAlias(alias)
             if !alias.is_empty() && alias != &self.alias())
         }) {
             return Err("TUN device carries another owner's identity".into());
         }
-        check_reserve_phase(self.state().phase)?;
         device_created_after_reservation(
             &self.session.iface,
             device.header.index,
-            self.state().reservation_ifindex,
+            Some(reservation),
         )?;
         handle
             .link()
@@ -480,6 +487,17 @@ fn device_identity_error(
     Ok(())
 }
 
+/// Whether a link reports the kernel TUN kind. The interface name alone does
+/// not prove the link is a TUN device.
+fn is_kernel_tun_link(link: &LinkMessage) -> bool {
+    link.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            LinkAttribute::LinkInfo(info) if info.contains(&LinkInfo::Kind(InfoKind::Tun))
+        )
+    })
+}
+
 /// A TUN device must have been created after the session's reservation dummy:
 /// an older ifindex belongs to a device that predates the session. Pure so the
 /// decision is testable without netlink.
@@ -496,6 +514,27 @@ fn device_created_after_reservation(
     } else {
         Ok(())
     }
+}
+
+/// Attach resumes a journal whose reservation is already persisted. A
+/// `Prepared` journal never reserved, and a missing reservation index must not
+/// be backfilled from the live marker because that would authorize adopting an
+/// unrelated device. Pure so tests cover the decision without netlink.
+fn attach_reservation_index(
+    phase: Phase,
+    reservation_ifindex: Option<u32>,
+) -> Result<u32, String> {
+    if phase == Phase::Prepared {
+        return Err(
+            "TUN routing reservation has not been recorded; explicit operator recovery is required"
+                .into(),
+        );
+    }
+    check_reserve_phase(phase)?;
+    reservation_ifindex.ok_or_else(|| {
+        "TUN routing reservation ifindex is missing from the journal; explicit operator recovery is required"
+            .into()
+    })
 }
 
 /// A crash respawn may resume from any pre-cleanup phase, but a journal left
@@ -837,6 +876,31 @@ mod tests {
         let older = device_created_after_reservation("tun0", 7, Some(9)).unwrap_err();
         assert!(older.contains("existed before"), "{older}");
         assert!(device_created_after_reservation("tun0", 10, Some(9)).is_ok());
+    }
+
+    #[test]
+    fn attach_requires_a_recorded_reservation_and_a_resumable_phase() {
+        assert!(attach_reservation_index(Phase::Prepared, Some(9)).is_err());
+        assert!(attach_reservation_index(Phase::Cleaning, Some(9)).is_err());
+        assert!(attach_reservation_index(Phase::Complete, Some(9)).is_err());
+        for phase in [Phase::Reserved, Phase::Applying, Phase::Active] {
+            assert_eq!(attach_reservation_index(phase, Some(9)), Ok(9));
+            assert!(attach_reservation_index(phase, None).is_err());
+        }
+    }
+
+    #[test]
+    fn kernel_tun_kind_requires_the_tun_link_info() {
+        let mut link = LinkMessage::default();
+        link.attributes.push(LinkAttribute::LinkInfo(vec![
+            LinkInfo::Kind(InfoKind::Dummy),
+        ]));
+        assert!(!is_kernel_tun_link(&link));
+
+        link.attributes = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
+            InfoKind::Tun,
+        )])];
+        assert!(is_kernel_tun_link(&link));
     }
 
     #[test]
