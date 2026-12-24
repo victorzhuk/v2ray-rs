@@ -1359,12 +1359,18 @@ mod tests {
         use relm4::gtk::glib;
 
         let app_id = format!("com.github.v2ray-rs.test.gtk-{}", std::process::id());
-        let app = gio::Application::builder().application_id(&app_id).build();
         let activated = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&activated);
-        app.connect_activate(move |_| flag.store(true, Ordering::SeqCst));
-        app.register(None::<&gio::Cancellable>)
-            .expect("register primary gtk application");
+        let context = glib::MainContext::new();
+        let _app = context
+            .with_thread_default(|| {
+                let app = gio::Application::builder().application_id(&app_id).build();
+                let flag = Arc::clone(&activated);
+                app.connect_activate(move |_| flag.store(true, Ordering::SeqCst));
+                app.register(None::<&gio::Cancellable>)
+                    .expect("register primary gtk application");
+                app
+            })
+            .expect("acquire private main context");
 
         let pid = std::process::id();
         assert!(
@@ -1389,7 +1395,6 @@ mod tests {
                 Some("tok-abc"),
             )
         });
-        let context = glib::MainContext::default();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !activated.load(Ordering::SeqCst) && Instant::now() < deadline {
             while context.pending() {
