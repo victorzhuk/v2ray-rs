@@ -203,11 +203,25 @@ impl WindowLifecycle {
         }
     }
 
-    pub fn on_window_opened(&mut self) {
+    /// Marks presentation complete when the existing window handle accepts
+    /// activation without being recreated.
+    pub fn on_window_activated(&mut self) {
         self.phase = WindowPhase::Visible;
         self.reopen_retry_used = false;
         self.pending_activation = None;
         self.last_diagnostic = None;
+    }
+
+    /// Records that a visible window handle no longer accepts updates, so the
+    /// next present decision can request a fresh window.
+    pub fn on_window_lost(&mut self) {
+        if self.phase == WindowPhase::Visible {
+            self.phase = WindowPhase::Hidden;
+        }
+    }
+
+    pub fn on_window_opened(&mut self) {
+        self.on_window_activated();
         self.open_window_count += 1;
         self.drafts.on_window_recreated();
     }
@@ -245,6 +259,7 @@ impl WindowLifecycle {
 
         if !self.tray_host_registered && !self.reopen_retry_used {
             self.reopen_retry_used = true;
+            self.phase = WindowPhase::Opening;
             return ReopenFailureDecision::RetryOnce { diagnostic };
         }
 
@@ -280,14 +295,8 @@ impl WindowLifecycle {
         marker_present: bool,
     ) -> QuitEffect {
         let effect = desktop.finish_quit(has_handle, marker_present);
-        match &effect {
-            QuitEffect::PresentRecovery | QuitEffect::ReportUnsavedSettings(_) => {
-                let _ = self.present_for_recovery();
-            }
-            QuitEffect::Proceed(QuitPlan::Exit) => {
-                self.phase = WindowPhase::Quitting;
-            }
-            QuitEffect::Proceed(QuitPlan::Stop | QuitPlan::AwaitStopped | QuitPlan::Release) => {}
+        if matches!(&effect, QuitEffect::Proceed(QuitPlan::Exit)) {
+            self.phase = WindowPhase::Quitting;
         }
         effect
     }
@@ -490,6 +499,10 @@ mod tests {
             lc.evaluate_finish_quit(&mut desktop, true, false),
             QuitEffect::PresentRecovery
         );
+        assert_eq!(
+            lc.present_for_recovery(),
+            OpenDecision::SpawnOpenWindow(None)
+        );
         assert_eq!(lc.phase, WindowPhase::Opening);
         lc.on_window_opened();
 
@@ -578,6 +591,50 @@ mod tests {
         assert_eq!(lc.open_window_count, 1);
         lc.on_window_opened();
         assert_eq!(lc.open_window_count, 2);
+    }
+
+    #[test]
+    fn recovery_presentation_marks_a_live_window_visible_after_activation() {
+        let desktop = Desktop::new(AppSettings::default());
+        let mut lc = WindowLifecycle::new(true, true, true);
+        assert_eq!(lc.on_close_requested(&desktop, true), CloseDecision::Hide);
+        assert_eq!(
+            lc.present_for_recovery(),
+            OpenDecision::SpawnOpenWindow(None)
+        );
+        assert_eq!(lc.phase, WindowPhase::Opening);
+        lc.on_window_activated();
+        assert_eq!(lc.phase, WindowPhase::Visible);
+        assert_eq!(lc.open_window_count, 1);
+
+        lc.on_window_lost();
+        assert_eq!(lc.phase, WindowPhase::Hidden);
+        assert_eq!(
+            lc.present_for_recovery(),
+            OpenDecision::SpawnOpenWindow(None)
+        );
+        assert_eq!(lc.phase, WindowPhase::Opening);
+    }
+
+    #[test]
+    fn retry_reopen_coalesces_renewed_activation() {
+        let desktop = Desktop::new(AppSettings::default());
+        let mut lc = WindowLifecycle::new(true, true, false);
+        lc.phase = WindowPhase::Hidden;
+        assert_eq!(
+            lc.request_present(None),
+            OpenDecision::SpawnOpenWindow(None)
+        );
+        assert!(matches!(
+            lc.on_reopen_failed("display disconnected", &desktop),
+            ReopenFailureDecision::RetryOnce { .. }
+        ));
+        assert_eq!(lc.phase, WindowPhase::Opening);
+        assert_eq!(
+            lc.request_present(Some("renewed".into())),
+            OpenDecision::CoalesceInFlight
+        );
+        assert_eq!(lc.pending_activation.as_deref(), Some("renewed"));
     }
 
     #[test]

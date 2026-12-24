@@ -154,7 +154,7 @@ mod tests {
     use crate::desktop::runner::MAX_LOG_LINES;
     use crate::gpui_app::shell::{ModalView, PreferencesSection, PrimarySurface, SourceTab};
     use crate::platform::dbus_activation::{
-        ActivationEvent, PrimaryActivationService, try_activate_running_instance_async,
+        ActivationInbox, PrimaryActivationService, try_activate_running_instance_async,
     };
 
     #[test]
@@ -314,23 +314,30 @@ mod tests {
             return;
         }
         let app_id = format!("com.github.v2ray-rs.test-{}", std::process::id());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let primary = PrimaryActivationService::register(&app_id, tx)
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(1);
+        let inbox = ActivationInbox::new(wake_tx);
+        let primary = PrimaryActivationService::register(&app_id, inbox.clone())
             .await
             .expect("register primary activation service");
+
+        let (second_wake_tx, _second_wake_rx) = tokio::sync::mpsc::channel(1);
+        let second =
+            PrimaryActivationService::register(&app_id, ActivationInbox::new(second_wake_tx)).await;
+        assert!(
+            second.is_err(),
+            "a second primary must not queue on or replace the owned bus name"
+        );
 
         let handed_off = try_activate_running_instance_async(&app_id, Some("tok-abc")).await;
         assert!(handed_off, "secondary must hand off to running primary");
 
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wake_rx.recv())
             .await
-            .expect("activation event arrives")
-            .expect("channel open");
+            .expect("activation wake arrives");
         assert_eq!(
-            event,
-            ActivationEvent {
-                activation_token: Some("tok-abc".to_string())
-            }
+            inbox.take(),
+            Some(Some("tok-abc".to_string())),
+            "the primary receives the latest bounded activation token"
         );
 
         primary.shutdown().await;

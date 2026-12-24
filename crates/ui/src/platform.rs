@@ -544,22 +544,59 @@ pub(crate) fn classify_graphical_display(
 #[cfg(feature = "gpui-ui")]
 pub(crate) mod dbus_activation {
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use tokio::sync::mpsc;
+    use zbus::fdo::{RequestNameFlags, RequestNameReply};
     use zbus::zvariant::{OwnedValue, Value};
 
     use super::dbus_object_path_for_app_id;
 
     const DBUS_TIMEOUT: Duration = Duration::from_secs(1);
+    const MAX_ACTIVATION_TOKEN_BYTES: usize = 256;
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct ActivationEvent {
-        pub(crate) activation_token: Option<String>,
+    pub(crate) fn bounded_activation_token(raw: &str) -> Option<String> {
+        let mut token = String::new();
+        for ch in raw.chars().filter(|ch| !ch.is_control()) {
+            if token.len() + ch.len_utf8() > MAX_ACTIVATION_TOKEN_BYTES {
+                break;
+            }
+            token.push(ch);
+        }
+        (!token.is_empty()).then_some(token)
+    }
+
+    /// Holds the newest activation request for the UI loop. The wake channel is
+    /// bounded, so a full lane coalesces onto the pending slot instead of
+    /// dropping the newest activation.
+    #[derive(Clone)]
+    pub(crate) struct ActivationInbox {
+        pending: Arc<Mutex<Option<Option<String>>>>,
+        wake: mpsc::Sender<()>,
+    }
+
+    impl ActivationInbox {
+        pub(crate) fn new(wake: mpsc::Sender<()>) -> Self {
+            Self {
+                pending: Arc::new(Mutex::new(None)),
+                wake,
+            }
+        }
+
+        pub(crate) fn publish(&self, activation_token: Option<String>) {
+            let token = activation_token.and_then(|token| bounded_activation_token(&token));
+            *self.pending.lock().unwrap() = Some(token);
+            let _ = self.wake.try_send(());
+        }
+
+        pub(crate) fn take(&self) -> Option<Option<String>> {
+            self.pending.lock().unwrap().take()
+        }
     }
 
     struct FreedesktopApplication {
-        tx: mpsc::Sender<ActivationEvent>,
+        inbox: ActivationInbox,
     }
 
     #[zbus::interface(name = "org.freedesktop.Application")]
@@ -570,9 +607,7 @@ pub(crate) mod dbus_activation {
                 .or_else(|| platform_data.get("desktop-startup-id"))
                 .and_then(|v| <&str>::try_from(v).ok())
                 .map(str::to_owned);
-            let _ = self.tx.try_send(ActivationEvent {
-                activation_token: token,
-            });
+            self.inbox.publish(token);
         }
 
         fn open(&self, _uris: Vec<String>, platform_data: HashMap<String, OwnedValue>) {
@@ -598,10 +633,7 @@ pub(crate) mod dbus_activation {
     }
 
     impl PrimaryActivationService {
-        pub(crate) async fn register(
-            app_id: &str,
-            tx: mpsc::Sender<ActivationEvent>,
-        ) -> Result<Self, String> {
+        pub(crate) async fn register(app_id: &str, inbox: ActivationInbox) -> Result<Self, String> {
             let object_path = dbus_object_path_for_app_id(app_id);
             let register = async {
                 let connection = zbus::Connection::session()
@@ -609,13 +641,16 @@ pub(crate) mod dbus_activation {
                     .map_err(|e| format!("connect session D-Bus: {e}"))?;
                 connection
                     .object_server()
-                    .at(object_path.as_str(), FreedesktopApplication { tx })
+                    .at(object_path.as_str(), FreedesktopApplication { inbox })
                     .await
                     .map_err(|e| format!("register activation object {object_path}: {e}"))?;
-                connection
-                    .request_name(app_id)
+                let reply = connection
+                    .request_name_with_flags(app_id, RequestNameFlags::DoNotQueue.into())
                     .await
                     .map_err(|e| format!("acquire bus name {app_id}: {e}"))?;
+                if reply != RequestNameReply::PrimaryOwner {
+                    return Err(format!("bus name {app_id} is already owned ({reply})"));
+                }
                 Ok::<_, String>(Self {
                     connection,
                     bus_name: app_id.to_string(),
@@ -650,7 +685,8 @@ pub(crate) mod dbus_activation {
 
             let object_path = dbus_object_path_for_app_id(app_id);
             let mut platform_data: HashMap<&str, Value<'_>> = HashMap::new();
-            if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+            let token = activation_token.and_then(bounded_activation_token);
+            if let Some(token) = token.as_deref() {
                 platform_data.insert("activation-token", Value::from(token));
                 platform_data.insert("desktop-startup-id", Value::from(token));
             }
@@ -1006,6 +1042,34 @@ mod tests {
             .expect_err("production reset without --i-understand must fail");
         assert!(matches!(err, InstanceError::ResetProductionDenied));
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel = true\n");
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    #[test]
+    fn activation_inbox_keeps_the_latest_bounded_token_when_the_wake_lane_is_full() {
+        use crate::platform::dbus_activation::ActivationInbox;
+
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(1);
+        let inbox = ActivationInbox::new(wake_tx);
+        inbox.publish(Some("first".to_string()));
+        inbox.publish(Some("latest\r\n\u{0}".to_string()));
+        assert_eq!(wake_rx.try_recv(), Ok(()));
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "the wake lane stays bounded to one pending signal"
+        );
+        assert_eq!(
+            inbox.take().expect("activation stays pending"),
+            Some("latest".to_string()),
+            "the latest token replaces the queued one and drops controls"
+        );
+        assert_eq!(inbox.take(), None);
+
+        inbox.publish(Some("x".repeat(400)));
+        assert_eq!(
+            inbox.take().flatten().expect("pending bounded token").len(),
+            256
+        );
     }
 
     #[test]

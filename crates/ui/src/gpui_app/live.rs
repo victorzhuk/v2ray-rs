@@ -65,8 +65,8 @@ use crate::gpui_app::workflows::{
 use crate::i18n::tr;
 use crate::platform;
 use crate::platform::dbus_activation::{
-    ActivationEvent, PrimaryActivationService, status_notifier_host_registered,
-    try_activate_running_instance,
+    ActivationInbox, PrimaryActivationService, bounded_activation_token,
+    status_notifier_host_registered,
 };
 use crate::workspace::{SettingsBaseline, WorkspaceStore};
 
@@ -155,7 +155,11 @@ struct MainWindow {
 
 struct OpenWindowFailure {
     error: String,
-    state: Box<ShellState>,
+}
+
+enum WindowStateSource {
+    Initial(ShellState),
+    Retained(gpui_kit::Entity<ShellView>),
 }
 
 struct LiveRuntime {
@@ -540,16 +544,10 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
         .ok()
-        .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok());
+        .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok())
+        .and_then(|token| bounded_activation_token(&token));
 
-    if !ctx.overrides.has_directory_overrides()
-        && !ctx.cli_args.reset_instance
-        && try_activate_running_instance(rt.handle(), &ctx.app_id, activation_token.as_deref())
-    {
-        return Ok(());
-    }
-
-    let _lock = if ctx.cli_args.reset_instance {
+    let _lock = if ctx.cli_args.reset_instance || ctx.overrides.has_directory_overrides() {
         platform::acquire_lock_or_exit(&ctx.paths)?
     } else {
         match platform::acquire_lock_or_activate(
@@ -623,13 +621,14 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
-    let (activation_tx, mut activation_rx) = mpsc::channel::<ActivationEvent>(1);
+    let (activation_wake_tx, mut activation_wake_rx) = mpsc::channel::<()>(1);
+    let activation_inbox = ActivationInbox::new(activation_wake_tx);
     let activation_token = Arc::new(Mutex::new(None::<String>));
     let activation_pending = Arc::new(AtomicBool::new(false));
     let activation_service = if !ctx.overrides.has_directory_overrides() {
         match rt.block_on(PrimaryActivationService::register(
             &ctx.app_id,
-            activation_tx,
+            activation_inbox.clone(),
         )) {
             Ok(service) => Some(service),
             Err(err) => {
@@ -646,10 +645,12 @@ pub fn run_production_gpui() -> Result<(), String> {
         let latest = Arc::clone(&activation_token);
         let pending = Arc::clone(&activation_pending);
         rt.spawn(async move {
-            while let Some(event) = activation_rx.recv().await {
-                *latest.lock().unwrap() = event.activation_token;
-                if !pending.swap(true, Ordering::AcqRel) {
-                    let _ = tx.send(UiEvent::ActivateWindow);
+            while activation_wake_rx.recv().await.is_some() {
+                while let Some(token) = activation_inbox.take() {
+                    *latest.lock().unwrap() = token;
+                    if !pending.swap(true, Ordering::AcqRel) {
+                        let _ = tx.send(UiEvent::ActivateWindow);
+                    }
                 }
             }
         });
@@ -911,8 +912,13 @@ pub fn run_production_gpui() -> Result<(), String> {
             let live_for_open = Arc::clone(&live_for_loop);
             let rt_for_open = rt_handle.clone();
             cx.spawn(async move |cx| {
-                if let Err(failure) =
-                    open_main_window(state, &live_for_open, &rt_for_open, cx).await
+                if let Err(failure) = open_main_window(
+                    WindowStateSource::Initial(state),
+                    &live_for_open,
+                    &rt_for_open,
+                    cx,
+                )
+                .await
                 {
                     log::error!("{}; giving up on the first window", failure.error);
                     if let Ok(mut slot) = startup_error_for_window.lock() {
@@ -957,15 +963,20 @@ pub fn run_production_gpui() -> Result<(), String> {
 }
 
 async fn open_main_window(
-    state: ShellState,
+    state_source: WindowStateSource,
     live: &Arc<LiveRuntime>,
     rt_handle: &tokio::runtime::Handle,
     cx: &mut gpui_kit::AsyncApp,
 ) -> Result<MainWindow, OpenWindowFailure> {
-    let pending_state = Rc::new(RefCell::new(Some(state)));
+    let (initial_state, retained_view) = match state_source {
+        WindowStateSource::Initial(state) => (Some(state), None),
+        WindowStateSource::Retained(view) => (None, Some(view)),
+    };
+    let pending_state = Rc::new(RefCell::new(initial_state));
     let live_for_window = Arc::clone(live);
     let rt_for_open = rt_handle.clone();
     let holder_for_window = Rc::clone(&pending_state);
+    let retained_for_window = retained_view.clone();
 
     let open_task = cx.update(|cx| {
         let options = WindowOptions {
@@ -982,10 +993,16 @@ async fn open_main_window(
         };
 
         gpui_kit::open_window(options, cx, move |window, cx| {
-            let state = holder_for_window
-                .borrow_mut()
-                .take()
-                .expect("the window build closure receives the pending state");
+            let state = match retained_for_window {
+                Some(view) => view.update(cx, |shell, _| {
+                    let settings = shell.state.desktop.settings.clone();
+                    std::mem::replace(&mut shell.state, ShellState::new(settings))
+                }),
+                None => holder_for_window
+                    .borrow_mut()
+                    .take()
+                    .expect("the window build closure receives the pending state"),
+            };
             theme::apply_theme_preference(&state.desktop.settings.appearance, Some(window), cx);
             let view = cx.new(|cx| {
                 ShellView::new(
@@ -1022,22 +1039,17 @@ async fn open_main_window(
                     CloseDecision::KeepVisibleForAttention => false,
                 }
             });
+            *live_for_window.main_window.lock().unwrap() = Some(MainWindow {
+                handle: window.window_handle(),
+                view: view.clone(),
+            });
             view
         })
     });
 
-    let (handle, view) = match open_task.await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let state = pending_state.borrow_mut().take().expect(
-                "a failed window open never runs the build closure, so the state stays pending",
-            );
-            return Err(OpenWindowFailure {
-                error: err.to_string(),
-                state: Box::new(state),
-            });
-        }
-    };
+    let (handle, view) = open_task.await.map_err(|err| OpenWindowFailure {
+        error: err.to_string(),
+    })?;
 
     let main = MainWindow { handle, view };
     *live.main_window.lock().unwrap() = Some(main.clone());
@@ -1065,8 +1077,12 @@ fn present_main_window(
         .update(cx, |_, window, _| window.activate_window())
         .is_ok()
     {
+        main.view
+            .update(cx, |shell, _| shell.state.lifecycle.on_window_activated());
         return;
     }
+    main.view
+        .update(cx, |shell, _| shell.state.lifecycle.on_window_lost());
     match main.view.update(cx, |shell, _| {
         shell.state.lifecycle.request_present(activation_token)
     }) {
@@ -1097,23 +1113,22 @@ async fn reopen_main_window(
     cx: &mut gpui_kit::AsyncApp,
 ) {
     loop {
-        let state = view.update(cx, |shell, _| {
-            let settings = shell.state.desktop.settings.clone();
-            std::mem::replace(&mut shell.state, ShellState::new(settings))
-        });
-        let failure = match open_main_window(state, &live, &live.rt, cx).await {
+        let failure = match open_main_window(
+            WindowStateSource::Retained(view.clone()),
+            &live,
+            &live.rt,
+            cx,
+        )
+        .await
+        {
             Ok(_) => return,
             Err(failure) => failure,
         };
-        let (state, decision) = {
-            let mut state = failure.state;
-            let decision = state
-                .lifecycle
-                .on_reopen_failed(&failure.error, &state.desktop);
-            (state, decision)
-        };
-        view.update(cx, |shell, _| {
-            shell.state = *state;
+        let decision = view.update(cx, |shell, _| {
+            let ShellState {
+                lifecycle, desktop, ..
+            } = &mut shell.state;
+            lifecycle.on_reopen_failed(&failure.error, desktop)
         });
         match decision {
             ReopenFailureDecision::RetryOnce { diagnostic } => {
@@ -1871,14 +1886,28 @@ fn clear_stopped_session<T>(
     true
 }
 
-fn present_recovery_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
-    if let Some(main) = live.main_window.lock().unwrap().clone()
-        && main
-            .handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_err()
+fn present_recovery_window(
+    live: &Arc<LiveRuntime>,
+    shell: &mut ShellState,
+    cx: &mut gpui_kit::App,
+) {
+    let Some(main) = live.main_window.lock().unwrap().clone() else {
+        log::warn!("recovery presentation requested before any main window opened");
+        return;
+    };
+    if main
+        .handle
+        .update(cx, |_, window, _| window.activate_window())
+        .is_ok()
     {
-        spawn_reopen_main_window(live, main.view, cx);
+        shell.lifecycle.on_window_activated();
+        return;
+    }
+    shell.lifecycle.on_window_lost();
+    match shell.lifecycle.present_for_recovery() {
+        OpenDecision::SpawnOpenWindow(_) => spawn_reopen_main_window(live, main.view, cx),
+        OpenDecision::CoalesceInFlight => log::debug!("main window reopen already in flight"),
+        OpenDecision::FocusExisting(_) | OpenDecision::IgnoreQuitting => {}
     }
 }
 
@@ -1924,8 +1953,7 @@ fn apply_flush_decision(
             .filter_map(|(error, label)| error.map(|error| format!("{label}: {error}")))
             .collect();
             shell.status_notice = Some(errors.join("; "));
-            let _ = shell.lifecycle.present_for_recovery();
-            present_recovery_window(live, cx);
+            present_recovery_window(live, shell, cx);
             live.publish_tray(shell);
             false
         }
@@ -1957,7 +1985,7 @@ fn finish_quit(live: &Arc<LiveRuntime>, shell: &mut ShellState, cx: &mut gpui_ki
             .evaluate_finish_quit(&mut shell.desktop, has_handle, marker_present);
     let exit = match effect {
         QuitEffect::PresentRecovery => {
-            present_recovery_window(live, cx);
+            present_recovery_window(live, shell, cx);
             false
         }
         QuitEffect::ReportUnsavedSettings(error) => {
@@ -1966,7 +1994,7 @@ fn finish_quit(live: &Arc<LiveRuntime>, shell: &mut ShellState, cx: &mut gpui_ki
                 tr("Failed to save settings"),
                 tr("Your edits were not saved")
             ));
-            present_recovery_window(live, cx);
+            present_recovery_window(live, shell, cx);
             false
         }
         QuitEffect::Proceed(QuitPlan::Exit) => true,
@@ -1993,8 +2021,7 @@ fn apply_recovery_continuation(
     match continuation {
         RecoveryContinuation::Await => false,
         RecoveryContinuation::PresentRecovery => {
-            let _ = shell.lifecycle.present_for_recovery();
-            present_recovery_window(live, cx);
+            present_recovery_window(live, shell, cx);
             false
         }
         RecoveryContinuation::FinishQuit => finish_quit(live, shell, cx),
