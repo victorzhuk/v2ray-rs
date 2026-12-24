@@ -177,11 +177,11 @@ pub(crate) fn reset_instance_preserving_lock(
     }
 
     let roots = [
-        paths.config_dir().to_path_buf(),
-        paths.data_dir().to_path_buf(),
-        paths.cache_dir().to_path_buf(),
-        paths.runtime_dir().to_path_buf(),
-        paths.state_dir().to_path_buf(),
+        (ResetRootRole::Config, paths.config_dir().to_path_buf()),
+        (ResetRootRole::Data, paths.data_dir().to_path_buf()),
+        (ResetRootRole::Cache, paths.cache_dir().to_path_buf()),
+        (ResetRootRole::Runtime, paths.runtime_dir().to_path_buf()),
+        (ResetRootRole::State, paths.state_dir().to_path_buf()),
     ];
     reject_overlapping_roots(&roots)?;
 
@@ -197,23 +197,117 @@ pub(crate) fn reset_instance_preserving_lock(
     Ok(())
 }
 
-fn reject_overlapping_roots(dirs: &[PathBuf]) -> Result<(), InstanceError> {
-    let resolved: Vec<PathBuf> = dirs.iter().map(|dir| resolve_reset_path(dir)).collect();
-    for (i, a) in dirs.iter().enumerate() {
-        for (j, b) in dirs.iter().enumerate() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetRootRole {
+    Config,
+    Data,
+    Cache,
+    Runtime,
+    State,
+}
+
+fn reject_overlapping_roots(roots: &[(ResetRootRole, PathBuf)]) -> Result<(), InstanceError> {
+    for (role, path) in roots {
+        reject_redirected_fallback_child(roots, *role, path)?;
+    }
+
+    let resolved: Vec<PathBuf> = roots
+        .iter()
+        .map(|(_, dir)| resolve_reset_path(dir))
+        .collect();
+    for (i, (child_role, child)) in roots.iter().enumerate() {
+        for (j, (parent_role, parent)) in roots.iter().enumerate() {
             if i == j {
                 continue;
             }
             if resolved[i] != resolved[j] && resolved[i].starts_with(&resolved[j]) {
-                return Err(InstanceError::from(std::io::Error::other(format!(
-                    "instance reset directories overlap: {} is inside {}",
-                    a.display(),
-                    b.display()
-                ))));
+                let allowed = is_exact_data_fallback(
+                    *child_role,
+                    child,
+                    &resolved[i],
+                    *parent_role,
+                    parent,
+                    &resolved[j],
+                );
+                if allowed {
+                    continue;
+                }
+                return Err(overlap_error(child, parent));
             }
         }
     }
     Ok(())
+}
+
+fn reject_redirected_fallback_child(
+    roots: &[(ResetRootRole, PathBuf)],
+    role: ResetRootRole,
+    path: &Path,
+) -> Result<(), InstanceError> {
+    let Some(name) = fallback_child_name(role) else {
+        return Ok(());
+    };
+    let Some((_, data_path)) = roots
+        .iter()
+        .find(|(candidate, _)| *candidate == ResetRootRole::Data)
+    else {
+        return Ok(());
+    };
+    if path != data_path.join(name) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(redirected_child_error(path));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    if resolve_reset_path(path) != resolve_reset_path(data_path).join(name) {
+        return Err(redirected_child_error(path));
+    }
+    Ok(())
+}
+
+fn fallback_child_name(role: ResetRootRole) -> Option<&'static str> {
+    match role {
+        ResetRootRole::Runtime => Some("runtime"),
+        ResetRootRole::State => Some("state"),
+        _ => None,
+    }
+}
+
+fn is_exact_data_fallback(
+    child_role: ResetRootRole,
+    child_path: &Path,
+    child_resolved: &Path,
+    parent_role: ResetRootRole,
+    parent_path: &Path,
+    parent_resolved: &Path,
+) -> bool {
+    if parent_role != ResetRootRole::Data {
+        return false;
+    }
+    let Some(name) = fallback_child_name(child_role) else {
+        return false;
+    };
+    child_path == parent_path.join(name) && child_resolved == parent_resolved.join(name)
+}
+
+fn overlap_error(child: &Path, parent: &Path) -> InstanceError {
+    InstanceError::from(std::io::Error::other(format!(
+        "instance reset directories overlap: {} is inside {}",
+        child.display(),
+        parent.display()
+    )))
+}
+
+fn redirected_child_error(path: &Path) -> InstanceError {
+    InstanceError::from(std::io::Error::other(format!(
+        "instance reset directory redirects through a symlink: {}",
+        path.display()
+    )))
 }
 
 fn resolve_reset_path(path: &Path) -> PathBuf {
@@ -277,11 +371,15 @@ pub(crate) fn remove_dir_contents_except(
 }
 
 fn remove_dir_contents_keeping(dir: &Path, keep: &[PathBuf]) -> Result<(), InstanceError> {
-    let dir = match std::fs::canonicalize(dir) {
-        Ok(dir) => dir,
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(redirected_child_error(dir));
+        }
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
-    };
+    }
+    let dir = std::fs::canonicalize(dir)?;
     let keep: Vec<PathBuf> = keep.iter().map(|path| resolve_keep_path(path)).collect();
     remove_entries(&dir, &keep)
 }
@@ -707,23 +805,192 @@ mod tests {
     }
 
     #[test]
-    fn reset_rejects_nested_roots() {
+    fn reset_keeps_lock_and_ancestors_with_fallback_roots() {
         let tmp = tempfile::tempdir().unwrap();
-        let x = tmp.path().join("x");
-        std::fs::create_dir_all(&x).unwrap();
-        let nested = x.join("run");
-        let err = reject_overlapping_roots(&[x.clone(), nested])
-            .expect_err("nested reset roots must be rejected");
+        let root = tmp.path();
+        let data = root.join("data");
+        let runtime = data.join("runtime");
+        let state = data.join("state");
+        let config = root.join("config");
+        let cache = root.join("cache");
+        let paths = AppPaths::with_overrides(
+            AppProfile::Test,
+            &PathOverrides {
+                config_dir: Some(config.clone()),
+                data_dir: Some(data.clone()),
+                cache_dir: Some(cache.clone()),
+                runtime_dir: Some(runtime.clone()),
+                state_dir: Some(state.clone()),
+                install_icons: None,
+            },
+        )
+        .unwrap();
+        paths.ensure_dirs().unwrap();
+        let _lock = InstanceLock::acquire(&paths).unwrap();
+
+        let data_file = data.join("custom_nodes.json");
+        std::fs::write(&data_file, b"{}").unwrap();
+        let runtime_file = runtime.join("generated").join("xray.json");
+        std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
+        std::fs::write(&runtime_file, b"{}").unwrap();
+        let state_file = state.join("latency_snapshot.json");
+        std::fs::write(&state_file, b"{}").unwrap();
+        let cache_file = cache.join("marker");
+        std::fs::write(&cache_file, b"x").unwrap();
+
+        reset_instance_preserving_lock(&paths, &AppProfile::Test, false).unwrap();
+
+        assert!(
+            paths.instance_lock_path().exists(),
+            "lock must survive fallback reset"
+        );
+        assert!(
+            runtime.is_dir(),
+            "lock ancestor must survive fallback reset"
+        );
+        for removed in [data_file, runtime_file, state_file, cache_file] {
+            assert!(
+                !removed.exists(),
+                "{} must be removed by reset",
+                removed.display()
+            );
+        }
+        assert!(state.is_dir());
+        assert!(config.is_dir());
+    }
+
+    #[test]
+    fn reset_rejects_alias_and_arbitrary_nesting() {
+        fn roots(
+            config: PathBuf,
+            data: PathBuf,
+            cache: PathBuf,
+            runtime: PathBuf,
+            state: PathBuf,
+        ) -> [(ResetRootRole, PathBuf); 5] {
+            [
+                (ResetRootRole::Config, config),
+                (ResetRootRole::Data, data),
+                (ResetRootRole::Cache, cache),
+                (ResetRootRole::Runtime, runtime),
+                (ResetRootRole::State, state),
+            ]
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let arbitrary = roots(
+            root.join("config"),
+            data.clone(),
+            root.join("cache"),
+            data.join("run"),
+            data.join("state"),
+        );
+        let err = reject_overlapping_roots(&arbitrary)
+            .expect_err("arbitrary nesting under data must be rejected");
         assert!(
             err.to_string()
                 .contains("instance reset directories overlap:")
         );
 
-        std::os::unix::fs::symlink(&x, tmp.path().join("alias")).unwrap();
-        let alias_nested = tmp.path().join("alias").join("run");
+        let nested_cache = roots(
+            root.join("config"),
+            data.clone(),
+            data.join("cache"),
+            data.join("runtime"),
+            data.join("state"),
+        );
         assert!(
-            reject_overlapping_roots(&[x, alias_nested]).is_err(),
-            "nested roots through an alias must be rejected"
+            reject_overlapping_roots(&nested_cache).is_err(),
+            "cache nested under data must be rejected"
+        );
+
+        let nested_config = roots(
+            data.join("config"),
+            data.clone(),
+            root.join("cache"),
+            data.join("runtime"),
+            data.join("state"),
+        );
+        assert!(
+            reject_overlapping_roots(&nested_config).is_err(),
+            "config nested under data must be rejected"
+        );
+
+        let wrong_role = roots(
+            root.join("config"),
+            data.clone(),
+            root.join("cache"),
+            data.join("state"),
+            data.join("runtime"),
+        );
+        assert!(
+            reject_overlapping_roots(&wrong_role).is_err(),
+            "fallback paths must match their roles"
+        );
+
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        let alias_roots = roots(
+            root.join("config"),
+            real,
+            root.join("cache"),
+            root.join("alias").join("runtime"),
+            data.join("state"),
+        );
+        let err = reject_overlapping_roots(&alias_roots)
+            .expect_err("nested roots through an alias must be rejected");
+        assert!(
+            err.to_string()
+                .contains("instance reset directories overlap:")
+        );
+    }
+
+    #[test]
+    fn reset_rejects_a_redirected_symlink_fallback_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        let runtime = data.join("runtime");
+        std::fs::create_dir_all(&data).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("marker");
+        std::fs::write(&outside_file, b"keep").unwrap();
+        let data_sentinel = data.join("custom_nodes.json");
+        std::fs::write(&data_sentinel, b"{}").unwrap();
+        std::os::unix::fs::symlink(&outside, &runtime).unwrap();
+
+        let paths = AppPaths::with_overrides(
+            AppProfile::Test,
+            &PathOverrides {
+                config_dir: Some(root.join("config")),
+                data_dir: Some(data.clone()),
+                cache_dir: Some(root.join("cache")),
+                runtime_dir: Some(runtime.clone()),
+                state_dir: Some(data.join("state")),
+                install_icons: None,
+            },
+        )
+        .unwrap();
+
+        let err = reset_instance_preserving_lock(&paths, &AppProfile::Test, false)
+            .expect_err("redirected symlink fallback must be rejected");
+        assert!(err.to_string().contains("redirects through a symlink"));
+        assert!(outside_file.exists(), "symlink target must stay untouched");
+        assert!(
+            data_sentinel.exists(),
+            "nothing may be deleted before validation"
+        );
+        assert!(
+            std::fs::symlink_metadata(&runtime)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 
