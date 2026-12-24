@@ -50,6 +50,7 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     pub async fn shutdown(&self) {
+        self.notifier.shutdown();
         self.listener.abort();
         self.handle.shutdown().await;
     }
@@ -59,9 +60,7 @@ impl TrayHandle {
     }
 
     pub fn notify(&self, summary: &str, body: &str) {
-        let notifier = self.notifier.clone();
-        let (summary, body) = (summary.to_owned(), body.to_owned());
-        tokio::task::spawn_blocking(move || notifier.notify(&summary, &body));
+        self.notifier.notify(summary, body);
     }
 
     /// Posts the desktop state-transition notification. The producer
@@ -69,9 +68,7 @@ impl TrayHandle {
     /// transition happened; this path only delivers, honoring the
     /// notification setting like every notifier path.
     pub fn notify_state_change(&self, from: &ProcessState, to: &ProcessState) {
-        let notifier = self.notifier.clone();
-        let (from, to) = (from.clone(), to.clone());
-        tokio::task::spawn_blocking(move || notifier.on_state_change(&from, &to));
+        self.notifier.on_state_change(from, to);
     }
 }
 
