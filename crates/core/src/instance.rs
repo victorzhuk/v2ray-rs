@@ -123,13 +123,13 @@ pub fn reset_instance(
         return Err(InstanceError::ResetProductionDenied);
     }
 
-    let keep_runtime = lock_files(paths);
+    let keep_locks = lock_files(paths);
 
-    remove_dir_contents(paths.config_dir(), &[])?;
-    remove_dir_contents(paths.data_dir(), &[])?;
-    remove_dir_contents(paths.cache_dir(), &[])?;
-    remove_dir_contents(paths.runtime_dir(), &keep_runtime)?;
-    remove_dir_contents(paths.state_dir(), &[])?;
+    remove_dir_contents(paths.config_dir(), &keep_locks)?;
+    remove_dir_contents(paths.data_dir(), &keep_locks)?;
+    remove_dir_contents(paths.cache_dir(), &keep_locks)?;
+    remove_dir_contents(paths.runtime_dir(), &keep_locks)?;
+    remove_dir_contents(paths.state_dir(), &keep_locks)?;
 
     paths.ensure_dirs()?;
 
@@ -147,10 +147,17 @@ fn remove_dir_contents(
     for entry in std_fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        let file_type = entry.file_type()?;
         if keep.iter().any(|kept| kept == &path) {
             continue;
         }
-        if path.is_dir() {
+        if keep.iter().any(|kept| kept.starts_with(&path)) {
+            if file_type.is_dir() {
+                remove_dir_contents(&path, keep)?;
+            }
+            continue;
+        }
+        if file_type.is_dir() {
             std_fs::remove_dir_all(&path)?;
         } else {
             std_fs::remove_file(&path)?;
@@ -572,6 +579,42 @@ mod tests {
 
         for path in lock_files(&paths) {
             assert!(path.exists(), "{} must survive reset", path.display());
+        }
+    }
+
+    #[test]
+    fn reset_keeps_nested_runtime_lock_files_under_contention() {
+        let tmp = TempDir::new().unwrap();
+        #[allow(deprecated)]
+        let paths = AppPaths::from_paths(tmp.path().join("config"), tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let _lock = InstanceLock::acquire(&paths).unwrap();
+
+        let other_data = paths.data_dir().join("other.txt");
+        std_fs::write(&other_data, b"x").unwrap();
+        let other_runtime = paths.runtime_dir().join("generated").join("config.json");
+        std_fs::create_dir_all(other_runtime.parent().unwrap()).unwrap();
+        std_fs::write(&other_runtime, b"{}").unwrap();
+        let outside = tmp.path().join("outside");
+        std_fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("marker");
+        std_fs::write(&outside_file, b"keep").unwrap();
+        let link = paths.data_dir().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        reset_instance(&paths, &AppProfile::Test, false).unwrap();
+
+        for path in lock_files(&paths) {
+            assert!(path.exists(), "{} must survive nested reset", path.display());
+        }
+        assert!(paths.runtime_dir().is_dir());
+        assert!(!other_data.exists());
+        assert!(!other_runtime.exists());
+        assert!(!link.exists());
+        assert!(outside_file.exists());
+        match InstanceLock::acquire(&paths).err() {
+            Some(InstanceError::LockHeld { .. }) => {}
+            other => panic!("expected LockHeld after nested reset, got {other:?}"),
         }
     }
 
