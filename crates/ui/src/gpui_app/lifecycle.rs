@@ -301,10 +301,12 @@ pub struct BoundedLogView {
     pub running: bool,
     pub total_appended: usize,
     pub dropped_total: usize,
+    tail_revision: usize,
 }
 
 impl BoundedLogView {
     pub fn append_batch(&mut self, batch: impl IntoIterator<Item = String>) {
+        let mut appended = false;
         for line in batch {
             if self.lines.len() == MAX_LOG_LINES {
                 self.lines.pop_front();
@@ -312,11 +314,20 @@ impl BoundedLogView {
             }
             self.lines.push_back(line);
             self.total_appended += 1;
+            appended = true;
+        }
+        if appended {
+            self.tail_revision = self.tail_revision.wrapping_add(1);
         }
     }
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.tail_revision = self.tail_revision.wrapping_add(1);
+    }
+
+    pub fn tail_revision(&self) -> usize {
+        self.tail_revision
     }
 
     pub fn set_running(&mut self, running: bool) {

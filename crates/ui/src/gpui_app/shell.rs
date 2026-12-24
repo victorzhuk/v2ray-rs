@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -556,37 +556,40 @@ impl ShellState {
         !self.filter_query.trim().is_empty() || self.filter_mode != NodeFilterMode::All
     }
 
-    pub fn node_reachable(&self, node_ref: ConnectionNodeRef) -> bool {
-        if self.node_tcp_latency.contains_key(&node_ref)
+    fn node_reachable_with(&self, node_ref: ConnectionNodeRef, stored_sample: bool) -> bool {
+        stored_sample
+            || self.node_tcp_latency.contains_key(&node_ref)
             || self.node_real_delay.contains_key(&node_ref)
-        {
-            return true;
-        }
-        if let ConnectionNodeRef::Subscription {
-            subscription_id,
-            node_id,
-        } = node_ref
-            && let Some(node) = self
+            || self.node_verdicts.get(&node_ref).is_some_and(|verdicts| {
+                verdicts
+                    .values()
+                    .any(|verdict| verdict.result == AvailabilityVerdict::Available)
+            })
+    }
+
+    pub fn node_reachable(&self, node_ref: ConnectionNodeRef) -> bool {
+        let stored_sample = match node_ref {
+            ConnectionNodeRef::Subscription {
+                subscription_id,
+                node_id,
+            } => self
                 .subscriptions
                 .iter()
                 .find(|sub| sub.id == subscription_id)
                 .and_then(|sub| sub.nodes.iter().find(|node| node.id == node_id))
-            && (node.last_latency_ms.is_some() || node.last_real_delay_ms.is_some())
-        {
-            return true;
-        }
-        self.node_verdicts.get(&node_ref).is_some_and(|verdicts| {
-            verdicts
-                .values()
-                .any(|verdict| verdict.result == AvailabilityVerdict::Available)
-        })
+                .is_some_and(|node| {
+                    node.last_latency_ms.is_some() || node.last_real_delay_ms.is_some()
+                }),
+            ConnectionNodeRef::Manual { .. } => false,
+        };
+        self.node_reachable_with(node_ref, stored_sample)
     }
 
-    pub fn node_visible(
+    fn node_visible_with(
         &self,
-        node_ref: ConnectionNodeRef,
         enabled: bool,
         node: &ProxyNode,
+        reachable: impl FnOnce() -> bool,
     ) -> bool {
         let query = self.filter_query.trim().to_lowercase();
         if !query.is_empty() && !node_matches_query(node, &query) {
@@ -595,27 +598,35 @@ impl ShellState {
         match self.filter_mode {
             NodeFilterMode::All => true,
             NodeFilterMode::Enabled => enabled,
-            NodeFilterMode::Reachable => self.node_reachable(node_ref),
+            NodeFilterMode::Reachable => reachable(),
         }
     }
 
+    pub fn node_visible(
+        &self,
+        node_ref: ConnectionNodeRef,
+        enabled: bool,
+        node: &ProxyNode,
+    ) -> bool {
+        self.node_visible_with(enabled, node, || self.node_reachable(node_ref))
+    }
+
     pub fn subscription_node_visible(&self, sub_id: Uuid, node: &SubscriptionNode) -> bool {
-        self.node_visible(
-            ConnectionNodeRef::Subscription {
-                subscription_id: sub_id,
-                node_id: node.id,
-            },
-            node.enabled,
-            &node.node,
-        )
+        let node_ref = ConnectionNodeRef::Subscription {
+            subscription_id: sub_id,
+            node_id: node.id,
+        };
+        let stored_sample = node.last_latency_ms.is_some() || node.last_real_delay_ms.is_some();
+        self.node_visible_with(node.enabled, &node.node, || {
+            self.node_reachable_with(node_ref, stored_sample)
+        })
     }
 
     pub fn manual_node_visible(&self, node: &ManualNode) -> bool {
-        self.node_visible(
-            ConnectionNodeRef::Manual { node_id: node.id },
-            node.enabled,
-            &node.node,
-        )
+        let node_ref = ConnectionNodeRef::Manual { node_id: node.id };
+        self.node_visible_with(node.enabled, &node.node, || {
+            self.node_reachable_with(node_ref, false)
+        })
     }
 
     pub fn apply_tcp_probe(&mut self, node_ref: ConnectionNodeRef, latency_ms: Option<u64>) {
@@ -1673,6 +1684,61 @@ struct SubListCache {
     sizes: Rc<Vec<Size<Pixels>>>,
 }
 
+struct LogMatchCache {
+    query: String,
+    revision: usize,
+    indices: Option<Rc<Vec<usize>>>,
+    recomputes: u32,
+}
+
+impl Default for LogMatchCache {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            revision: 0,
+            indices: None,
+            recomputes: 0,
+        }
+    }
+}
+
+impl LogMatchCache {
+    fn indices(
+        &mut self,
+        lines: &VecDeque<String>,
+        query: &str,
+        revision: usize,
+    ) -> Option<Rc<Vec<usize>>> {
+        if self.recomputes > 0 && self.query == query && self.revision == revision {
+            return self.indices.clone();
+        }
+        self.query = query.to_string();
+        self.revision = revision;
+        self.indices = log_search_indices(lines, query).map(Rc::new);
+        self.recomputes += 1;
+        self.indices.clone()
+    }
+}
+
+#[derive(Default)]
+struct VisibleIndexCache {
+    key: u64,
+    indices: Rc<Vec<usize>>,
+    valid: bool,
+}
+
+impl VisibleIndexCache {
+    fn indices(&mut self, key: u64, rebuild: impl FnOnce() -> Vec<usize>) -> Rc<Vec<usize>> {
+        if self.valid && self.key == key {
+            return Rc::clone(&self.indices);
+        }
+        self.key = key;
+        self.indices = Rc::new(rebuild());
+        self.valid = true;
+        Rc::clone(&self.indices)
+    }
+}
+
 pub struct ShellView {
     pub state: ShellState,
     pub(crate) callbacks: ShellCallbacks,
@@ -1684,6 +1750,8 @@ pub struct ShellView {
     pub(crate) pref_focus_bounds: PrefFocusBounds,
     sub_list_scroll: VirtualListScrollHandle,
     sub_list_cache: RefCell<Option<SubListCache>>,
+    visible_index_cache: RefCell<VisibleIndexCache>,
+    log_match_cache: RefCell<LogMatchCache>,
     sub_focus: RefCell<SubListFocusState>,
     logs_scroll: UniformListScrollHandle,
     last_log_total: Cell<usize>,
@@ -1759,6 +1827,8 @@ impl ShellView {
             pref_focus_bounds,
             sub_list_scroll: VirtualListScrollHandle::new(),
             sub_list_cache: RefCell::new(None),
+            visible_index_cache: RefCell::new(VisibleIndexCache::default()),
+            log_match_cache: RefCell::new(LogMatchCache::default()),
             sub_focus: RefCell::new(SubListFocusState::default()),
             logs_scroll: UniformListScrollHandle::new(),
             last_log_total: Cell::new(initial_log_total),
@@ -2434,7 +2504,8 @@ impl ShellView {
             .when_some(
                 (active_tab == SourceTab::Nodes)
                     .then_some(self.state.editing_manual_node)
-                    .flatten(),
+                    .flatten()
+                    .filter(|id| self.state.manual_nodes.iter().any(|n| n.id == *id)),
                 |col, edit_id| col.child(self.render_edit_manual_node_bar(edit_id, cx)),
             )
             .child(match active_tab {
@@ -3023,7 +3094,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let rows = self.subscription_list_rows();
+        let (rows, _) = self.cached_subscription_list_rows();
         let order = self.sub_focus_order(&rows);
         let Some((_, row_index)) = order.iter().find(|(key, _)| *key == target).copied() else {
             return false;
@@ -3058,7 +3129,7 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.subscription_list_rows();
+        let (rows, _) = self.cached_subscription_list_rows();
         let order = self.sub_focus_order(&rows);
         let Some((_, row_index)) = order.iter().find(|(key, _)| *key == target).copied() else {
             return;
@@ -3132,7 +3203,7 @@ impl ShellView {
     }
 
     fn on_sub_list_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.subscription_list_rows();
+        let (rows, _) = self.cached_subscription_list_rows();
         let order = self.sub_focus_order(&rows);
         if order.is_empty() {
             if forward {
@@ -3219,7 +3290,7 @@ impl ShellView {
         {
             return false;
         }
-        let rows = self.subscription_list_rows();
+        let (rows, _) = self.cached_subscription_list_rows();
         let order = self.sub_focus_order(&rows);
         let (active_row, active, last_order, previous_index) = {
             let state = self.sub_focus.borrow();
@@ -4192,11 +4263,23 @@ impl ShellView {
         let manual_count = self.state.manual_nodes.len();
         let moves_blocked = self.state.moves_blocked();
         let success_fg = cx.theme().success;
+        let visible_indices =
+            self.visible_index_cache
+                .borrow_mut()
+                .indices(self.sub_list_cache_key(), || {
+                    self.state
+                        .manual_nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, node)| self.state.manual_node_visible(node))
+                        .map(|(index, _)| index)
+                        .collect()
+                });
 
-        for (index, node) in self.state.manual_nodes.iter().enumerate() {
-            if !self.state.manual_node_visible(node) {
+        for &index in visible_indices.iter() {
+            let Some(node) = self.state.manual_nodes.get(index) else {
                 continue;
-            }
+            };
             let node_id = node.id;
             let name = node.node.remark().unwrap_or("Unnamed Node").to_string();
             let drag_label = name.clone();
@@ -4392,8 +4475,11 @@ impl ShellView {
         let log_filter_value = self.inputs.log_filter.read(cx).value().to_string();
         let log_query = log_filter_value.trim().to_lowercase();
         let total_logs = self.state.logs.len();
-        let filtered_indices: Option<Rc<Vec<usize>>> =
-            log_search_indices(self.state.logs.lines(), &log_filter_value).map(Rc::new);
+        let filtered_indices: Option<Rc<Vec<usize>>> = self.log_match_cache.borrow_mut().indices(
+            self.state.logs.lines(),
+            &log_filter_value,
+            self.state.logs.tail_revision(),
+        );
         let shown_count = filtered_indices
             .as_ref()
             .map_or(total_logs, |indices| indices.len());
@@ -4983,7 +5069,7 @@ mod tests {
     };
     use v2ray_rs_core::resolve::LatencySnapshot;
 
-    use super::{NodeFilterMode, ShellState, clear_tcp_signal};
+    use super::{BoundedLogView, LogMatchCache, NodeFilterMode, ShellState, clear_tcp_signal};
 
     fn proxy_node(remark: &str) -> ProxyNode {
         ProxyNode::Vless(VlessConfig {
@@ -5322,5 +5408,54 @@ mod tests {
         older[0].name = "older".to_string();
         assert!(!state.on_subscriptions_saved(older_revision, Ok(std::sync::Arc::new(older))));
         assert_eq!(state.committed_subscriptions, newer);
+    }
+
+    #[test]
+    fn log_matches_are_reused_until_the_tail_moves() {
+        let mut logs = BoundedLogView::default();
+        logs.append_batch([
+            "alpha".to_string(),
+            "beta".to_string(),
+            "alphabet".to_string(),
+        ]);
+        let revision = logs.tail_revision();
+        let mut cache = LogMatchCache::default();
+
+        let first = cache
+            .indices(logs.lines(), "alpha", revision)
+            .expect("match");
+        let second = cache
+            .indices(logs.lines(), "alpha", revision)
+            .expect("match");
+        assert_eq!(cache.recomputes, 1);
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        assert_eq!(*first, vec![0, 2]);
+
+        let moved = cache
+            .indices(logs.lines(), "alpha", revision + 1)
+            .expect("match");
+        assert_eq!(cache.recomputes, 2);
+        assert!(!std::rc::Rc::ptr_eq(&first, &moved));
+
+        let mut cache = LogMatchCache::default();
+        let revision = logs.tail_revision();
+        cache
+            .indices(logs.lines(), "alpha", revision)
+            .expect("match");
+        logs.clear();
+        let cleared_revision = logs.tail_revision();
+        assert_ne!(cleared_revision, revision);
+        let after_clear = cache.indices(logs.lines(), "alpha", cleared_revision);
+        assert_eq!(cache.recomputes, 2);
+        assert!(after_clear.expect("filter result").is_empty());
+
+        logs.append_batch(["alpha again".to_string()]);
+        let replaced_revision = logs.tail_revision();
+        assert_ne!(replaced_revision, cleared_revision);
+        let after_replace = cache
+            .indices(logs.lines(), "alpha", replaced_revision)
+            .expect("match");
+        assert_eq!(cache.recomputes, 3);
+        assert_eq!(*after_replace, vec![0]);
     }
 }
