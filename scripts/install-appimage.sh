@@ -308,7 +308,7 @@ install_appimage() {
     say "  bin/v2ray-rs.AppImage"
 }
 
-exec_argument() {
+exec_quote() {
     # Two layers: the desktop entry string escapes each backslash, then the
     # Exec quoting escapes the reserved characters and field codes.
     printf '%s' "$1" | awk '
@@ -326,6 +326,21 @@ exec_argument() {
             }
             printf "\"%s\"\n", out
         }' || return 1
+}
+
+exec_argument() {
+    local _path="$1" _quoted _source
+    _quoted=$(exec_quote "$_path") || return 1
+    case $_path in
+        *%*)
+            # GLib rejects %% in the executable token before expansion.
+            # A fixed sh -c source passes the launcher path positionally, so
+            # neither shell evaluation nor env assignments interpret it.
+            _source=$(exec_quote 'exec "$@"') || return 1
+            printf '/bin/sh -c %s sh %s\n' "$_source" "$_quoted" ;;
+        *)
+            printf '%s\n' "$_quoted" ;;
+    esac
 }
 
 # linuxdeploy bakes Exec=v2ray-rs, which only resolves when $PREFIX/bin is on

@@ -61,7 +61,7 @@ case "\$1" in
         squashfs-root/usr/share/icons/hicolor/scalable/apps \\
         squashfs-root/usr/share/icons/hicolor/symbolic/apps \\
         squashfs-root/usr/share/icons/hicolor/256x256/apps
-    printf 'Exec=v2ray-rs\nTryExec=v2ray-rs\nIcon=com.github.v2ray-rs\n' >squashfs-root/usr/share/applications/com.github.v2ray-rs.desktop
+    printf '[Desktop Entry]\nType=Application\nName=v2ray-rs\nExec=v2ray-rs\nTryExec=v2ray-rs\nIcon=com.github.v2ray-rs\n' >squashfs-root/usr/share/applications/com.github.v2ray-rs.desktop
     printf 'fixture icon\n' >squashfs-root/usr/share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg
     printf 'fixture icon\n' >squashfs-root/usr/share/icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg
     printf 'fixture icon\n' >squashfs-root/usr/share/icons/hicolor/256x256/apps/com.github.v2ray-rs.png
@@ -211,58 +211,111 @@ desktop_exec_program() {
             }
             n = length(val)
             i = 1
-            while (i <= n && (substr(val, i, 1) == " " || substr(val, i, 1) == "\t")) i++
-            if (i > n) exit 1
-            prog = ""
-            if (substr(val, i, 1) == "\"") {
-                i++
-                closed = 0
-                while (i <= n) {
-                    c = substr(val, i, 1)
-                    if (c == "\"") { i++; closed = 1; break }
-                    if (c == bs) {
-                        if (i == n) exit 1
-                        i++
-                        d = substr(val, i, 1)
-                        if (d == bs || d == "\"" || d == "`" || d == "$") prog = prog d
-                        else exit 1
-                        i++
-                        continue
-                    }
-                    if (c == "$" || c == "`") exit 1
-                    if (c == "%") {
-                        if (i < n && substr(val, i + 1, 1) == "%") { prog = prog "%"; i += 2; continue }
-                        exit 1
-                    }
-                    prog = prog c
+            t = 0
+            while (i <= n && t < 5) {
+                while (i <= n && (substr(val, i, 1) == " " || substr(val, i, 1) == "\t")) i++
+                if (i > n) break
+                tok = ""
+                if (substr(val, i, 1) == "\"") {
                     i++
-                }
-                if (!closed) exit 1
-            } else {
-                while (i <= n && substr(val, i, 1) != " " && substr(val, i, 1) != "\t") {
-                    c = substr(val, i, 1)
-                    if (c == bs) {
-                        if (i == n) exit 1
+                    closed = 0
+                    while (i <= n) {
+                        c = substr(val, i, 1)
+                        if (c == "\"") { i++; closed = 1; break }
+                        if (c == bs) {
+                            if (i == n) exit 1
+                            i++
+                            d = substr(val, i, 1)
+                            if (d == bs || d == "\"" || d == "`" || d == "$") tok = tok d
+                            else exit 1
+                            i++
+                            continue
+                        }
+                        if (c == "$" || c == "`") exit 1
+                        if (c == "%") {
+                            if (i < n && substr(val, i + 1, 1) == "%") { tok = tok "%"; i += 2; continue }
+                            exit 1
+                        }
+                        tok = tok c
                         i++
-                        d = substr(val, i, 1)
-                        if (d == bs || d == "\"" || d == "`" || d == "$") prog = prog d
-                        else exit 1
+                    }
+                    if (!closed) exit 1
+                } else {
+                    while (i <= n && substr(val, i, 1) != " " && substr(val, i, 1) != "\t") {
+                        c = substr(val, i, 1)
+                        if (c == bs) {
+                            if (i == n) exit 1
+                            i++
+                            d = substr(val, i, 1)
+                            if (d == bs || d == "\"" || d == "`" || d == "$") tok = tok d
+                            else exit 1
+                            i++
+                            continue
+                        }
+                        if (c == "$" || c == "`" || c == "\"") exit 1
+                        if (c == "%") {
+                            if (i < n && substr(val, i + 1, 1) == "%") { tok = tok "%"; i += 2; continue }
+                            exit 1
+                        }
+                        tok = tok c
                         i++
-                        continue
                     }
-                    if (c == "$" || c == "`" || c == "\"") exit 1
-                    if (c == "%") {
-                        if (i < n && substr(val, i + 1, 1) == "%") { prog = prog "%"; i += 2; continue }
-                        exit 1
-                    }
-                    prog = prog c
-                    i++
                 }
+                if (tok == "") exit 1
+                t++
+                args[t] = tok
             }
-            if (prog == "") exit 1
-            printf "%s\n", prog
+            if (t == 0) exit 1
+            if (args[1] == "/bin/sh") {
+                if (t < 5 || args[2] != "-c" || args[3] != "exec \"$@\"" || args[4] != "sh") exit 1
+                printf "%s\n", args[5]
+            } else {
+                printf "%s\n", args[1]
+            }
         }
     ' "$1"
+}
+
+# Validate the entry with desktop-file-validate, replace the installed image
+# with a shell logger, and launch the entry through GLib with no display or bus.
+desktop_launch_check() {
+    local desktop=$1 prefix=$2 name=$3
+    local logger="$prefix/bin/v2ray-rs.AppImage"
+    local log="$work/$name.launch"
+    local url='https://example.invalid/launch?x=1&y=2'
+    local expected
+
+    if ! desktop-file-validate "$desktop" >"$work/$name.validate" 2>&1; then
+        fail "$name: desktop-file-validate rejected the entry: $(tr '\n' ' ' <"$work/$name.validate")"
+        return
+    fi
+
+    cat >"$logger" <<EOF
+#!/bin/sh
+{
+    printf 'program=%s\n' "\$0"
+    printf 'argc=%s\n' "\$#"
+    for arg in "\$@"; do printf 'arg=%s\n' "\$arg"; done
+} >>"$log"
+EOF
+    chmod 0755 "$logger"
+    : >"$log"
+
+    if ! env -i HOME="$work/home" TMPDIR="$work" PATH=/usr/bin:/bin LC_ALL=C \
+        timeout 30 gio launch "$desktop" "$url" >"$work/$name.gio" 2>&1; then
+        fail "$name: GLib launch failed: $(tr '\n' ' ' <"$work/$name.gio")"
+        return
+    fi
+    expected=$(printf 'program=%s\nargc=1\narg=%s\n' "$logger" "$url")
+    for _ in {1..100}; do
+        [ "$(cat "$log" 2>/dev/null)" = "$expected" ] && break
+        sleep 0.05
+    done
+    if [ "$(cat "$log" 2>/dev/null)" != "$expected" ]; then
+        fail "$name: GLib launched '$(tr '\n' ' ' <"$log" 2>/dev/null)', expected '$(printf '%s' "$expected" | tr '\n' ' ')'"
+        return
+    fi
+    pass "$name"
 }
 
 expect_failure() {
@@ -702,6 +755,8 @@ expect_success "appimage-sidecar-install" "$appimage_installer" "$work/p-app-sid
 grep -Fxq "Exec=\"$work/p-app-sidecar/bin/v2ray-rs.AppImage\" %U" \
     "$work/p-app-sidecar/share/applications/com.github.v2ray-rs.desktop" ||
     fail "appimage-sidecar-install: desktop Exec was not rewritten"
+desktop_launch_check "$work/p-app-sidecar/share/applications/com.github.v2ray-rs.desktop" \
+    "$work/p-app-sidecar" "appimage-desktop-direct"
 
 # A prefix with spaces and sed metacharacters must survive launcher encoding.
 if run_installer "$appimage_installer" "$work/pre fix&|co" \
@@ -716,8 +771,9 @@ fi
 
 # Both the desktop string layer and the Exec quoting layer must escape a path
 # with every reserved character, and a spec parser must resolve it back exactly
-# without launching the desktop entry.
-special_prefix="$work/"'pre fix&|$dollar `tick` "quote" \back %pct%'
+# without launching the desktop entry. The prefix also combines % and = so the
+# launcher path cannot be read as an env assignment.
+special_prefix="$work/"'pre fix&|$dollar `tick` "quote" \back %pct%=eq'
 if run_installer "$appimage_installer" "$special_prefix" \
     "file://$fixtures/v2ray-rs-x86_64.AppImage" >"$work/app-escaped-prefix.log" 2>&1; then
     desktop="$special_prefix/share/applications/com.github.v2ray-rs.desktop"
@@ -728,6 +784,7 @@ if run_installer "$appimage_installer" "$special_prefix" \
     else
         fail "appimage-launcher-escapes: Exec resolved to '$resolved', expected '$special_prefix/bin/v2ray-rs.AppImage'"
     fi
+    desktop_launch_check "$desktop" "$special_prefix" "appimage-launcher-glib"
 else
     fail "appimage-launcher-escapes: installer failed: $(tail -n 3 "$work/app-escaped-prefix.log" | tr '\n' ' ')"
 fi
