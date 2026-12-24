@@ -39,8 +39,9 @@ use v2ray_rs_tray::TraySnapshot;
 
 use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::desktop::tun_recovery::{
-    RecoveryOutcome, finish_operator_recovery, foreign_controller_notice, format_recovery_failure,
-    recover_tun_session, retire_stopped_tun_journal,
+    OperatorRecoveryOutcome, OperatorRecoveryTargetError, RecoveryOutcome,
+    finish_operator_recovery, foreign_controller_notice, format_recovery_failure,
+    operator_recovery_target, recover_tun_session, retire_stopped_tun_journal,
 };
 use crate::desktop::{
     ConnectOrigin, ConnectPreflight, DeferredConnect, Desktop, FlushDecision, LatencyWriteState,
@@ -82,7 +83,7 @@ enum UiEvent {
     },
     TunReleaseFinished(Result<RecoveryOutcome, String>),
     StartupRecoveryFinished(Result<RecoveryOutcome, String>),
-    OperatorRecoveryFinished(Result<(), String>),
+    OperatorRecoveryFinished(Result<OperatorRecoveryOutcome, String>),
     DiscardFinished {
         result: Box<Result<AppSettings, String>>,
         snapshot: RuntimeConfigSnapshot,
@@ -468,10 +469,9 @@ impl LiveRuntime {
     }
 
     fn release_tun_session(&self, shell: &mut ShellState) {
-        if shell.desktop.tun_release_in_flight {
+        if !shell.desktop.begin_tun_release() {
             return;
         }
-        shell.desktop.tun_release_in_flight = true;
         let paths = self.paths.clone();
         let lifecycle = self.tun_lifecycle.clone();
         let ui_tx = self.ui_tx.clone();
@@ -742,7 +742,9 @@ pub fn run_production_gpui() -> Result<(), String> {
     {
         let paths_rec = ctx.paths.clone();
         let ui_tx_rec = ui_tx.clone();
+        let lifecycle = live.tun_lifecycle.clone();
         rt.spawn(async move {
+            let _lifecycle = lifecycle.lock().await;
             let helper = v2ray_rs_process::helper_path();
             let outcome = match recover_tun_session(&paths_rec, &helper).await {
                 Ok(outcome) => Ok(outcome),
@@ -1776,22 +1778,35 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     shell.status_notice = Some(foreign_controller_notice(pid));
                     return;
                 }
-                shell.desktop.tun_operator_in_flight = true;
+                if !shell.desktop.begin_tun_operator_recovery() {
+                    return;
+                }
+                live.publish_tray(shell);
                 let paths = live.paths.clone();
                 let fallback_iface = shell.desktop.settings.tun.interface_name.clone();
                 let fallback_backend = shell.desktop.settings.backend.backend_type;
                 let ui_tx = live.ui_tx.clone();
+                let lifecycle = live.tun_lifecycle.clone();
                 live.rt.spawn(async move {
-                    let (iface, backend) =
-                        v2ray_rs_core::persistence::load_tun_session_result(&paths)
-                            .ok()
-                            .flatten()
-                            .map(|s| (s.iface, s.backend))
-                            .unwrap_or((fallback_iface, fallback_backend));
-                    let helper = v2ray_rs_process::helper_path();
-                    let run = v2ray_rs_process::operator_recover(&helper, &iface, backend).await;
-                    let res = finish_operator_recovery(&paths, &iface, run);
-                    let _ = ui_tx.send(UiEvent::OperatorRecoveryFinished(res));
+                    let _lifecycle = lifecycle.lock().await;
+                    let result =
+                        match operator_recovery_target(&paths, &fallback_iface, fallback_backend) {
+                            Ok((iface, backend)) => {
+                                let helper = v2ray_rs_process::helper_path();
+                                let run =
+                                    v2ray_rs_process::operator_recover(&helper, &iface, backend)
+                                        .await;
+                                finish_operator_recovery(&paths, &iface, run)
+                                    .map(|()| OperatorRecoveryOutcome::Recovered)
+                            }
+                            Err(OperatorRecoveryTargetError::ForeignControllerAlive { pid }) => {
+                                Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid })
+                            }
+                            Err(OperatorRecoveryTargetError::InvalidInterface { iface }) => Err(
+                                format!("refusing operator recovery for invalid interface {iface}"),
+                            ),
+                        };
+                    let _ = ui_tx.send(UiEvent::OperatorRecoveryFinished(result));
                 });
             })
         },
@@ -1817,6 +1832,20 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             Box::new(move |shell, cx| request_quit(&live, shell, cx))
         },
     }
+}
+
+fn clear_stopped_session<T>(
+    active_session: &Mutex<Option<Arc<T>>>,
+    shell: &mut ShellState,
+    stopped: bool,
+) -> bool {
+    if !stopped {
+        return false;
+    }
+    shell.active_node = None;
+    shell.logs.set_running(false);
+    *active_session.lock().unwrap() = None;
+    true
 }
 
 fn present_recovery_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
@@ -2110,7 +2139,15 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                             cx.notify();
                             return;
                         };
-                        if let Some(meta) = &connection {
+                        if clear_stopped_session(
+                            &live.active_session,
+                            &mut shell.state,
+                            change.stopped,
+                        ) {
+                            if matches!(state, ProcessState::Stopped) {
+                                let _ = retire_stopped_tun_journal(&live.paths);
+                            }
+                        } else if let Some(meta) = &connection {
                             shell.state.active_node = Some(meta.node_ref);
                             if let Some(last) = change.last_success {
                                 let last = LastSuccessMetadata {
@@ -2126,13 +2163,6 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                                         })
                                         .await;
                                 });
-                            }
-                        } else if change.stopped {
-                            shell.state.active_node = None;
-                            shell.state.logs.set_running(false);
-                            *live.active_session.lock().unwrap() = None;
-                            if matches!(state, ProcessState::Stopped) {
-                                let _ = retire_stopped_tun_journal(&live.paths);
                             }
                         }
                         if matches!(state, ProcessState::Running) {
@@ -2336,7 +2366,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
                         shell.state.desktop.foreign_tun_owner = Some(pid);
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
-                        true
+                        false
                     }
                     Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => true,
                     Err(message) => {
@@ -2357,16 +2387,26 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::StartupRecoveryFinished(outcome) => {
             view.update(cx, |shell, cx| {
-                shell.state.desktop.startup_recovery_pending = false;
-                match outcome {
-                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => {}
+                let recovered = match outcome {
+                    Ok(RecoveryOutcome::Clean | RecoveryOutcome::Recovered) => true,
                     Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
                         shell.state.desktop.foreign_tun_owner = Some(pid);
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
+                        false
                     }
-                    Err(message) => shell.state.desktop.park_recovery(&message),
-                }
+                    Err(message) => {
+                        shell.state.desktop.park_recovery(&message);
+                        false
+                    }
+                };
+                let continuation = shell
+                    .state
+                    .desktop
+                    .recovery_finished(RecoveryKind::Startup, recovered);
                 live.publish_tray(&shell.state);
+                if apply_recovery_continuation(live, &mut shell.state, cx, continuation) {
+                    cx.quit();
+                }
                 cx.notify();
             });
         }
@@ -2400,17 +2440,23 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::OperatorRecoveryFinished(result) => {
             view.update(cx, |shell, cx| {
-                let recovered = result.is_ok();
-                match &result {
-                    Ok(()) => {
+                let recovered = match result {
+                    Ok(OperatorRecoveryOutcome::Recovered) => {
                         shell.state.status_notice =
                             Some(tr("TUN operator recovery completed cleanly"));
+                        true
+                    }
+                    Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid }) => {
+                        shell.state.desktop.foreign_tun_owner = Some(pid);
+                        shell.state.status_notice = Some(foreign_controller_notice(pid));
+                        false
                     }
                     Err(err) => {
                         shell.state.status_notice =
                             Some(format!("{}: {err}", tr("Operator recovery failed")));
+                        false
                     }
-                }
+                };
                 let continuation = shell
                     .state
                     .desktop
@@ -3046,6 +3092,40 @@ mod tests {
                 ConnectOrigin::Restart,
             ))) if target == node
         ));
+    }
+
+    #[test]
+    fn stopped_recovery_event_with_metadata_clears_active_session() {
+        let mut shell = ShellState::new(AppSettings::default());
+        let generation = shell.desktop.begin_session();
+        let node_ref = ConnectionNodeRef::Manual {
+            node_id: Uuid::from_u128(7),
+        };
+        shell.active_node = Some(node_ref);
+        shell.logs.set_running(true);
+        let meta = v2ray_rs_core::models::ConnectionMetadata {
+            node_ref,
+            source: "Manual Nodes".into(),
+            source_id: "manual".into(),
+            node_name: "Node".into(),
+            node_address: "203.0.113.7".into(),
+            node_port: 443,
+            backend: BackendType::Xray,
+            strategy: AutoResolveStrategy::ListOrder,
+            latency_ms: Some(12),
+            connected_since: chrono::Utc::now(),
+        };
+        let change = shell
+            .desktop
+            .session_state(generation, &ProcessState::Stopped, Some(meta))
+            .expect("current terminal event is accepted");
+        assert!(change.stopped);
+
+        let active = Mutex::new(Some(Arc::new(7u8)));
+        assert!(clear_stopped_session(&active, &mut shell, change.stopped));
+        assert!(active.lock().unwrap().is_none());
+        assert!(shell.active_node.is_none());
+        assert!(!shell.logs.running);
     }
 
     #[test]

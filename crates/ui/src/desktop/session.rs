@@ -297,6 +297,21 @@ pub(crate) fn quit_plan(has_handle: bool, state: &ProcessState, marker_present: 
     }
 }
 
+/// A quit waits for an in-flight TUN recovery instead of starting a second
+/// helper pass; the recovery completion resumes the pending quit.
+pub(crate) fn quit_plan_with_recovery(
+    has_handle: bool,
+    state: &ProcessState,
+    marker_present: bool,
+    recovery_busy: bool,
+) -> QuitPlan {
+    if recovery_busy {
+        QuitPlan::AwaitStopped
+    } else {
+        quit_plan(has_handle, state, marker_present)
+    }
+}
+
 /// A quit signal arriving while a stop is still pending exits at once, so a
 /// wedged stop cannot make the app unkillable. UI quits keep waiting.
 pub(crate) fn force_exit(pending_exit: bool, signal: bool) -> bool {
@@ -342,6 +357,18 @@ pub(crate) fn disconnect_plan(has_handle: bool, marker_present: bool) -> Disconn
         DisconnectPlan::Release
     } else {
         DisconnectPlan::Nothing
+    }
+}
+
+pub(crate) fn disconnect_plan_with_recovery(
+    has_handle: bool,
+    marker_present: bool,
+    recovery_busy: bool,
+) -> DisconnectPlan {
+    if recovery_busy && !has_handle {
+        DisconnectPlan::Nothing
+    } else {
+        disconnect_plan(has_handle, marker_present)
     }
 }
 
@@ -394,4 +421,37 @@ pub(crate) fn parked_tun_conflicts(
 pub(crate) fn connect_carries_tun(settings: &AppSettings) -> bool {
     settings.tun.enabled
         && settings.backend.backend_type != v2ray_rs_core::models::BackendType::V2ray
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_plan_waits_while_tun_recovery_is_busy() {
+        assert_eq!(
+            quit_plan_with_recovery(false, &ProcessState::Stopped, true, true),
+            QuitPlan::AwaitStopped
+        );
+        assert_eq!(
+            quit_plan_with_recovery(false, &ProcessState::Stopped, true, false),
+            QuitPlan::Release
+        );
+    }
+
+    #[test]
+    fn disconnect_plan_waits_while_tun_recovery_is_busy() {
+        assert_eq!(
+            disconnect_plan_with_recovery(false, true, true),
+            DisconnectPlan::Nothing
+        );
+        assert_eq!(
+            disconnect_plan_with_recovery(true, true, true),
+            DisconnectPlan::Stop
+        );
+        assert_eq!(
+            disconnect_plan_with_recovery(false, true, false),
+            DisconnectPlan::Release
+        );
+    }
 }

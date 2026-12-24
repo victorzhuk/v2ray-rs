@@ -80,7 +80,7 @@ impl Desktop {
             None
         } else if connect_toggle(&self.process_state).0 {
             Some(ToggleEffect::Disconnect)
-        } else if !cleanup_blocks_new_session(self.cleanup_pending) {
+        } else if !cleanup_blocks_new_session(self.cleanup_pending) && !self.tun_recovery_busy() {
             Some(ToggleEffect::Connect)
         } else {
             None
@@ -210,7 +210,8 @@ impl Desktop {
         self.session_target = session_target_after_stop(self.session_target, retry);
         self.restart_required = false;
         self.cancel_auto_reconnect();
-        let plan = disconnect_plan(has_handle, marker_present);
+        let plan =
+            disconnect_plan_with_recovery(has_handle, marker_present, self.tun_recovery_busy());
         if matches!(plan, DisconnectPlan::Stop) {
             return StopEffect::Stop(stop_reason_for(
                 self.pending_exit,
@@ -549,5 +550,16 @@ mod tests {
         desktop.foreign_tun_owner = Some(7);
         assert!(!desktop.admit_connect(&request, false));
         assert!(desktop.deferred_connect.is_none());
+    }
+
+    #[test]
+    fn connect_and_disconnect_wait_while_operator_recovery_is_busy() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        assert!(desktop.begin_tun_operator_recovery());
+        let request = DeferredConnect::Plan(ConnectOrigin::User);
+        assert!(!desktop.admit_connect(&request, false));
+        assert!(matches!(desktop.stop_effect(false, true), StopEffect::Idle));
+        assert!(desktop.toggle_effect().is_none());
+        assert!(!desktop.begin_tun_release());
     }
 }

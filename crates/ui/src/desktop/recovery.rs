@@ -23,11 +23,32 @@ pub(crate) enum RecoveryContinuation {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RecoveryKind {
+    Startup,
     Release,
     Operator,
 }
 
 impl Desktop {
+    pub(crate) fn tun_recovery_busy(&self) -> bool {
+        self.startup_recovery_pending || self.tun_release_in_flight || self.tun_operator_in_flight
+    }
+
+    pub(crate) fn begin_tun_release(&mut self) -> bool {
+        if self.tun_recovery_busy() {
+            return false;
+        }
+        self.tun_release_in_flight = true;
+        true
+    }
+
+    pub(crate) fn begin_tun_operator_recovery(&mut self) -> bool {
+        if self.tun_recovery_busy() {
+            return false;
+        }
+        self.tun_operator_in_flight = true;
+        true
+    }
+
     pub(crate) fn request_quit(&mut self, signal: bool) -> QuitRequest {
         if self.exit_issued {
             return QuitRequest::Await;
@@ -60,11 +81,16 @@ impl Desktop {
             self.pending_exit = false;
             return QuitEffect::ReportUnsavedSettings(error);
         }
-        if self.quit_stop_in_flight || self.tun_release_in_flight || self.tun_operator_in_flight {
+        if self.quit_stop_in_flight {
             return QuitEffect::Proceed(QuitPlan::AwaitStopped);
         }
 
-        let plan = quit_plan(has_handle, &self.process_state, marker_present);
+        let plan = quit_plan_with_recovery(
+            has_handle,
+            &self.process_state,
+            marker_present,
+            self.tun_recovery_busy(),
+        );
         match plan {
             QuitPlan::Stop => self.quit_stop_in_flight = true,
             QuitPlan::Exit => self.exit_issued = true,
@@ -137,6 +163,7 @@ impl Desktop {
         recovered: bool,
     ) -> RecoveryContinuation {
         let in_flight = match kind {
+            RecoveryKind::Startup => &mut self.startup_recovery_pending,
             RecoveryKind::Release => &mut self.tun_release_in_flight,
             RecoveryKind::Operator => &mut self.tun_operator_in_flight,
         };
@@ -339,6 +366,51 @@ mod tests {
 
         desktop.pending_exit = true;
         assert_eq!(desktop.runner_gate(), (false, false, true));
+    }
+
+    #[test]
+    fn quit_plan_waits_for_startup_recovery_and_resumes_on_completion() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        desktop.startup_recovery_pending = true;
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+        assert_eq!(
+            desktop.finish_quit(false, true),
+            QuitEffect::Proceed(QuitPlan::AwaitStopped)
+        );
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Startup, true),
+            RecoveryContinuation::FinishQuit
+        ));
+        assert!(!desktop.startup_recovery_pending);
+        assert_eq!(
+            desktop.finish_quit(false, true),
+            QuitEffect::Proceed(QuitPlan::Release)
+        );
+    }
+
+    #[test]
+    fn tun_recovery_blocks_duplicate_release_and_operator() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        assert!(desktop.begin_tun_release());
+        assert!(!desktop.begin_tun_release());
+        assert!(!desktop.begin_tun_operator_recovery());
+
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Release, true),
+            RecoveryContinuation::Await
+        ));
+        assert!(matches!(
+            desktop.recovery_finished(RecoveryKind::Release, true),
+            RecoveryContinuation::Await
+        ));
+        assert!(desktop.begin_tun_operator_recovery());
+        assert!(!desktop.begin_tun_operator_recovery());
+        assert!(!desktop.begin_tun_release());
+
+        let mut startup = Desktop::new(AppSettings::default());
+        startup.startup_recovery_pending = true;
+        assert!(!startup.begin_tun_release());
+        assert!(!startup.begin_tun_operator_recovery());
     }
 
     #[test]
