@@ -31,22 +31,29 @@ pub(super) fn server_row_subtitle(
 
 pub(super) fn upsert_dns_server(
     settings: &mut AppSettings,
-    original_tag: Option<&str>,
+    original: Option<&DnsServerConfig>,
     server: DnsServerConfig,
 ) -> Result<(), String> {
-    if let Some(original_tag) = original_tag {
+    if let Some(original) = original {
         let Some(idx) = settings
             .dns
             .servers
             .iter()
-            .position(|existing| existing.tag == original_tag)
+            .position(|existing| existing.tag == original.tag)
         else {
-            return Err(format!("DNS server '{original_tag}' no longer exists"));
+            return Err(format!("DNS server '{}' no longer exists", original.tag));
         };
 
-        if original_tag != server.tag {
+        if settings.dns.servers[idx] != *original {
+            return Err(format!(
+                "DNS server '{}' changed since this dialog opened. Close it and edit the current values",
+                original.tag
+            ));
+        }
+
+        if original.tag != server.tag {
             for rule in &mut settings.dns.rules {
-                if rule.server_tag == original_tag {
+                if rule.server_tag == original.tag {
                     rule.server_tag = server.tag.clone();
                 }
             }
@@ -435,11 +442,7 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
             )?;
 
             let mut next = state.borrow().clone();
-            upsert_dns_server(
-                &mut next,
-                existing.as_ref().map(|server| server.tag.as_str()),
-                server.clone(),
-            )?;
+            upsert_dns_server(&mut next, existing.as_ref(), server.clone())?;
             validate_dns_settings_for_backend(&next)?;
 
             Ok(server)
@@ -535,18 +538,15 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
             }
         };
 
-        if apply_dns_mutation(&ctx, |settings| {
-            upsert_dns_server(
-                settings,
-                existing_server.as_ref().map(|server| server.tag.as_str()),
-                server,
-            )
-        })
-        .is_ok()
-        {
-            render_dns_servers(&ctx);
-            render_dns_rules(&ctx);
-            render_primary_dns_servers(&ctx);
+        match apply_dns_mutation(&ctx, |settings| {
+            upsert_dns_server(settings, existing_server.as_ref(), server)
+        }) {
+            Ok(()) => {
+                render_dns_servers(&ctx);
+                render_dns_rules(&ctx);
+                render_primary_dns_servers(&ctx);
+            }
+            Err(err) => set_validation_message(&error_label_clone, Some(&err)),
         }
     });
 
@@ -586,6 +586,26 @@ mod tests {
             resolve_server_port(custom_port, custom.protocol, custom_flag),
             Some(8443)
         );
+    }
+
+    #[test]
+    fn stale_server_save_reports_a_conflict() {
+        let server = |address: &str| DnsServerConfig {
+            tag: "a".into(),
+            protocol: DnsProtocol::Udp,
+            address: address.into(),
+            port: None,
+            detour: None,
+        };
+        let mut settings = AppSettings::default();
+        settings.dns.servers = vec![server("9.9.9.9")];
+        let original = server("1.1.1.1");
+        let edited = server("8.8.8.8");
+
+        let err = upsert_dns_server(&mut settings, Some(&original), edited)
+            .expect_err("stale save must be rejected");
+        assert!(err.contains("changed since this dialog opened"));
+        assert_eq!(settings.dns.servers[0].address, "9.9.9.9");
     }
 
     #[test]
