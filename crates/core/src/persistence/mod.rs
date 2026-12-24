@@ -59,6 +59,8 @@ pub enum PersistenceError {
     OverridePathIsRoot { field: String, path: PathBuf },
     #[error("invalid override path for {field}: {path} — exists and is not a directory")]
     OverridePathNotDirectory { field: String, path: PathBuf },
+    #[error("invalid override path for {field}: {path} — cannot be resolved")]
+    OverridePathUnresolved { field: String, path: PathBuf },
     #[error(
         "override directories for {first} and {second} collide at {path} — each must be distinct"
     )]
@@ -423,10 +425,20 @@ fn validate_override_path(field: &str, path: &Path) -> Result<(), PersistenceErr
         )));
     }
 
+    let resolved = resolve_path_alias(path);
     if path.parent().is_none()
-        || resolve_path_alias(path).is_some_and(|resolved| resolved.parent().is_none())
+        || resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.parent().is_none())
     {
         return Err(PersistenceError::OverridePathIsRoot {
+            field: field.to_string(),
+            path: path.to_path_buf(),
+        });
+    }
+
+    if resolved.is_none() {
+        return Err(PersistenceError::OverridePathUnresolved {
             field: field.to_string(),
             path: path.to_path_buf(),
         });
@@ -523,6 +535,19 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
 }
 
 fn resolve_path_alias(path: &Path) -> Option<PathBuf> {
+    let mut resolved = path.to_path_buf();
+    let attempts = path.components().count().saturating_add(8);
+    for _ in 0..attempts {
+        let next = resolve_path_alias_once(&resolved)?;
+        if next == resolved {
+            return Some(next);
+        }
+        resolved = next;
+    }
+    None
+}
+
+fn resolve_path_alias_once(path: &Path) -> Option<PathBuf> {
     let mut missing = Vec::new();
     let mut current = path;
     loop {
@@ -552,8 +577,7 @@ fn resolve_path_alias(path: &Path) -> Option<PathBuf> {
 }
 
 fn relocation_paths_overlap(legacy_dir: &Path, new_dir: &Path) -> Option<bool> {
-    if legacy_dir == new_dir || new_dir.starts_with(legacy_dir) || legacy_dir.starts_with(new_dir)
-    {
+    if legacy_dir == new_dir || new_dir.starts_with(legacy_dir) || legacy_dir.starts_with(new_dir) {
         return Some(true);
     }
 
@@ -615,7 +639,7 @@ pub(super) fn read_owner_private(path: &Path) -> Option<Vec<u8>> {
 
     let mut file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
@@ -1025,6 +1049,76 @@ mod tests {
     }
 
     #[test]
+    fn with_overrides_rejects_root_alias_through_missing_parent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_link = tmp.path().join("root");
+        std::os::unix::fs::symlink("/", &root_link).unwrap();
+        let alias = tmp.path().join("missing").join("..").join("root");
+        let overrides = PathOverrides {
+            config_dir: Some(alias),
+            data_dir: None,
+            cache_dir: None,
+            runtime_dir: None,
+            state_dir: None,
+            install_icons: None,
+        };
+
+        let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+        assert!(matches!(err, PersistenceError::OverridePathIsRoot { .. }));
+    }
+
+    #[test]
+    fn with_overrides_rejects_target_alias_through_missing_parent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        create_dir_with_permissions(&data).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        let alias_path = tmp.path().join("missing").join("..").join("alias");
+        let overrides = PathOverrides {
+            config_dir: None,
+            data_dir: Some(data),
+            cache_dir: None,
+            runtime_dir: Some(alias_path),
+            state_dir: None,
+            install_icons: None,
+        };
+
+        let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+        assert!(matches!(
+            err,
+            PersistenceError::OverridePathCollision { first, second, .. }
+                if first == "data_dir" && second == "runtime_dir"
+        ));
+    }
+
+    #[test]
+    fn with_overrides_rejects_dangling_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dangling = tmp.path().join("dangling");
+        std::os::unix::fs::symlink(tmp.path().join("missing-target"), &dangling).unwrap();
+
+        for alias in [
+            dangling,
+            tmp.path().join("missing").join("..").join("dangling"),
+        ] {
+            let overrides = PathOverrides {
+                config_dir: Some(alias),
+                data_dir: None,
+                cache_dir: None,
+                runtime_dir: None,
+                state_dir: None,
+                install_icons: None,
+            };
+            let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+            assert!(matches!(
+                err,
+                PersistenceError::OverridePathUnresolved { field, .. } if field == "config_dir"
+            ));
+        }
+    }
+
+    #[test]
     fn with_overrides_rejects_same_location_aliases() {
         let tmp = tempfile::TempDir::new().unwrap();
         let data = tmp.path().join("data");
@@ -1169,6 +1263,28 @@ mod tests {
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&legacy, &alias).unwrap();
         let new_dir = alias.join("sub").join("gen");
+
+        relocate_legacy_dir(&legacy, &new_dir, "generated config");
+
+        assert!(legacy.join("xray.json").exists());
+        assert!(!legacy.join("sub").exists());
+    }
+
+    #[test]
+    fn relocate_legacy_dir_skips_nested_alias_through_missing_parent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let legacy = tmp.path().join("gen");
+        create_dir_with_permissions(&legacy).unwrap();
+        fs::write(legacy.join("xray.json"), b"{}").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
+        let new_dir = tmp
+            .path()
+            .join("missing")
+            .join("..")
+            .join("alias")
+            .join("sub")
+            .join("gen");
 
         relocate_legacy_dir(&legacy, &new_dir, "generated config");
 
