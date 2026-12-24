@@ -992,9 +992,7 @@ fn parse_xray_dns_server(raw: &str) -> Result<(DnsProtocol, String, Option<u16>)
 }
 
 fn refuse_non_public_literal(address: &str) -> Result<(), String> {
-    if let Ok(ip) = address.parse::<std::net::IpAddr>()
-        && ip_is_private_or_local(ip)
-    {
+    if crate::fetch::host_is_private_or_local(address) {
         return Err("non-public server address".to_string());
     }
     Ok(())

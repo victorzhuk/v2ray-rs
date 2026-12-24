@@ -40,16 +40,90 @@ fn target_is_public(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
+    !host_is_private_or_local(host)
+}
+
+/// Static host policy shared by URL validation and subscription import. No DNS
+/// lookup happens: only literals, numeric forms that normalize to an IPv4
+/// address, and local host names are classified.
+pub(crate) fn host_is_private_or_local(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     // A trailing root dot names the same host (`localhost.` == `localhost`):
-    // strip exactly one, or a refused name escapes as unclassified and an IP
-    // literal skips the literal check.
-    let host = host.strip_suffix('.').unwrap_or(host);
-    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    // strip exactly one before literal parsing.
+    let literal = host.strip_suffix('.').unwrap_or(host);
     if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
-        return !ip_is_private_or_local(ip);
+        return ip_is_private_or_local(ip);
     }
-    let host = host.to_ascii_lowercase();
-    host != "localhost" && !host.ends_with(".localhost")
+    if let Some(ip) = parse_numeric_ipv4(literal) {
+        return ip_is_private_or_local(std::net::IpAddr::V4(ip));
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "localhost" | "localdomain" | "ip6-localhost" | "ip6-loopback"
+    ) || name.ends_with(".localhost")
+        || name.ends_with(".localdomain")
+        || name.ends_with(".ip6-localhost")
+        || name.ends_with(".ip6-loopback")
+}
+
+/// Parses inet_aton-style numeric IPv4 hosts (decimal, octal, hex, and short
+/// forms such as `127.1`) so noncanonical spellings cannot bypass the literal
+/// check.
+fn parse_numeric_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let nums: Vec<u64> = parts
+        .iter()
+        .map(|part| parse_ipv4_part(part))
+        .collect::<Option<_>>()?;
+    let value = match nums.as_slice() {
+        [n] => *n,
+        [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
+            (a << 24) | (b << 16) | c
+        }
+        [a, b, c, d] if [a, b, c, d].iter().all(|&&n| n <= 0xff) => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    if value > u64::from(u32::MAX) {
+        return None;
+    }
+    let value = value as u32;
+    Some(std::net::Ipv4Addr::new(
+        (value >> 24) as u8,
+        (value >> 16) as u8,
+        (value >> 8) as u8,
+        value as u8,
+    ))
+}
+
+fn parse_ipv4_part(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if let Some(rest) = part
+        .strip_prefix("0x")
+        .or_else(|| part.strip_prefix("0X"))
+    {
+        if rest.is_empty() {
+            return Some(0);
+        }
+        (rest, 16)
+    } else if part.len() > 1 && part.starts_with('0') {
+        (&part[1..], 8)
+    } else {
+        (part, 10)
+    };
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
 }
 
 /// The one public subscription-URL predicate shared by the fetch path and the
@@ -155,6 +229,10 @@ impl Resolve for PublicTargetsResolver {
     }
 }
 
+fn embedded_ipv4(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
 pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -180,15 +258,28 @@ pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
                 return ip_is_private_or_local(std::net::IpAddr::V4(v4));
             }
             let segments = v6.segments();
-            let is_nat64 = segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
-            if is_nat64 {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    segments[6] as u8,
-                    (segments[7] >> 8) as u8,
-                    segments[7] as u8,
-                );
+            // IPv4-compatible (::/96) and IPv4-translated (::ffff:0:0:0/96)
+            // prefixes are not globally routable public unicast space.
+            if segments[..6] == [0, 0, 0, 0, 0, 0]
+                || segments[..6] == [0, 0, 0, 0, 0xffff, 0]
+            {
+                return true;
+            }
+            // Local-use NAT64 prefix (RFC 8215).
+            if segments[..3] == [0x0064, 0xff9b, 0x0001] {
+                return true;
+            }
+            // Well-known NAT64 (64:ff9b::/96) embeds an IPv4 address.
+            if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                let v4 = embedded_ipv4(segments[6], segments[7]);
                 return ip_is_private_or_local(std::net::IpAddr::V4(v4));
+            }
+            // 6to4 (2002::/16) embeds an IPv4 address in segments 1 and 2.
+            if segments[0] == 0x2002 {
+                let v4 = embedded_ipv4(segments[1], segments[2]);
+                if ip_is_private_or_local(std::net::IpAddr::V4(v4)) {
+                    return true;
+                }
             }
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -446,6 +537,74 @@ mod tests {
         assert!(ip_is_private_or_local(nat64_loopback));
         let nat64_public: IpAddr = "64:ff9b::808:808".parse().unwrap();
         assert!(!ip_is_private_or_local(nat64_public));
+    }
+
+    #[test]
+    fn test_ip_guard_rejects_embedded_ipv4_and_special_ipv6_prefixes() {
+        for ip in [
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            "2002:7f00:1::1",
+            "2002:a00:1::",
+            "2002:c0a8:101::",
+            "2002:a9fe:a9fe::",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(ip_is_private_or_local(ip), "{ip} must be rejected");
+        }
+        for ip in ["2606:4700:4700::1111", "2002:808:808::1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!ip_is_private_or_local(ip), "{ip} must be allowed");
+        }
+    }
+
+    #[test]
+    fn test_host_guard_rejects_local_aliases_and_numeric_forms() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "sub.localhost",
+            "sub.localhost.",
+            "localdomain",
+            "sub.localdomain",
+            "ip6-localhost",
+            "ip6-loopback",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "127.0.0.1.",
+            "::1",
+            "[::1]",
+            "[::ffff:7f00:1]",
+        ] {
+            assert!(
+                host_is_private_or_local(host),
+                "{host} must be rejected as local"
+            );
+        }
+    }
+
+    #[test]
+    fn test_host_guard_allows_public_names_and_literals() {
+        for host in [
+            "example.com",
+            "sub.example.com",
+            "dns.adguard.com",
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "2002:808:808::1",
+        ] {
+            assert!(
+                !host_is_private_or_local(host),
+                "{host} must be allowed as public"
+            );
+        }
     }
 
     fn test_client() -> reqwest::Client {
@@ -807,9 +966,21 @@ mod tests {
             "http://[::1]/sub",
             "http://[fe80::1]/sub",
             "http://[fc00::1]/sub",
+            "http://[::127.0.0.1]/sub",
+            "http://[::ffff:0:127.0.0.1]/sub",
+            "http://[64:ff9b:1::1]/sub",
+            "http://[2002:7f00:1::]/sub",
             "http://0.0.0.0/sub",
             "http://localhost/sub",
             "http://sub.localhost/sub",
+            "http://localdomain/sub",
+            "http://sub.localdomain/sub",
+            "http://ip6-localhost/sub",
+            "http://ip6-loopback/sub",
+            "http://2130706433/sub",
+            "http://0x7f000001/sub",
+            "http://0177.0.0.1/sub",
+            "http://127.1/sub",
         ] {
             let url = reqwest::Url::parse(target).unwrap();
             assert!(
@@ -824,8 +995,12 @@ mod tests {
         for target in [
             "https://example.com/sub",
             "https://sub.example.org/next",
+            "https://dns.example.com/dns-query",
             "http://198.51.100.7/sub",
             "https://[2001:db8::1]/sub",
+            "https://[2606:4700:4700::1111]/sub",
+            "https://[64:ff9b::808:808]/sub",
+            "https://[2002:808:808::1]/sub",
             "https://example.com:8443/path?q=1",
         ] {
             let url = reqwest::Url::parse(target).unwrap();
@@ -857,6 +1032,18 @@ mod tests {
             "http://255.255.255.255/sub",
             "http://[fe80::1]/sub",
             "http://[fc00::1]/sub",
+            "http://[::127.0.0.1]/sub",
+            "http://[::ffff:0:10.0.0.1]/sub",
+            "http://[64:ff9b:1::1]/sub",
+            "http://[2002:7f00:1::]/sub",
+            "http://localdomain/sub",
+            "http://sub.localdomain/sub",
+            "http://ip6-localhost/sub",
+            "http://ip6-loopback/sub",
+            "http://2130706433/sub",
+            "http://0x7f000001/sub",
+            "http://0177.0.0.1/sub",
+            "http://127.1/sub",
             "ftp://example.com/sub",
             "not a url",
         ] {
@@ -864,8 +1051,12 @@ mod tests {
         }
         for url in [
             "https://example.com/sub",
+            "https://dns.example.com/dns-query",
             "http://198.51.100.7/sub",
             "https://[2001:db8::1]/sub",
+            "https://[2606:4700:4700::1111]/sub",
+            "https://[64:ff9b::808:808]/sub",
+            "https://[2002:808:808::1]/sub",
         ] {
             assert!(subscription_url_is_public(url), "refused: {url}");
         }

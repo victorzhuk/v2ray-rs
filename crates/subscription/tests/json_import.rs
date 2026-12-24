@@ -784,6 +784,69 @@ fn imported_dns_refuses_non_public_literals_and_local_detour() {
 }
 
 #[test]
+fn imported_dns_refuses_local_host_aliases_and_noncanonical_numeric_hosts() {
+    let rejected = [
+        "foo.localhost",
+        "localhost.",
+        "localdomain",
+        "sub.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+        "127.0.0.1.",
+        "tcp://foo.localhost",
+        "https://sub.localhost/dns-query",
+        "tcp://localdomain",
+        "tcp://ip6-localhost",
+        "tcp://ip6-loopback",
+        "tcp://0x7f000001",
+        "tcp://0177.0.0.1",
+        "tcp://127.1",
+        "https://[::127.0.0.1]/dns-query",
+        "https://[::ffff:0:127.0.0.1]/dns-query",
+        "tcp://[64:ff9b:1::1]",
+        "tcp://[2002:7f00:1::]",
+    ];
+    let public = [
+        "1.1.1.1",
+        "dns.example.com",
+        "dns.adguard.com",
+        "tcp://dns.example.com",
+        "https://dns.example.com/dns-query",
+        "tcp://[2606:4700:4700::1111]",
+        "tcp://[2002:808:808::1]",
+    ];
+
+    let mut servers: Vec<serde_json::Value> = rejected
+        .iter()
+        .map(|server| serde_json::Value::String((*server).to_string()))
+        .collect();
+    servers.extend(
+        public
+            .iter()
+            .map(|server| serde_json::Value::String((*server).to_string())),
+    );
+
+    let bundle = serde_json::json!({
+        "remarks": "DNS Local Hosts",
+        "outbounds": [
+            vless_outbound("proxy", "dns.example.net", serde_json::json!({"network": "tcp"}))
+        ],
+        "dns": {"servers": servers},
+        "routing": {"rules": []}
+    });
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let dns = profile.dns.expect("dns profile kept");
+    assert_eq!(dns.servers.len(), public.len(), "{:?}", dns.servers);
+    assert_eq!(profile.skipped.len(), rejected.len(), "{:?}", profile.skipped);
+}
+
+#[test]
 fn imported_dns_zero_port_is_dropped() {
     let bundle = serde_json::json!({
         "remarks": "DNS Zero Port",
