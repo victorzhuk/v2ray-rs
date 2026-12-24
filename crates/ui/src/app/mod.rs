@@ -304,7 +304,7 @@ impl App {
         if let Ok(guard) = TRAY_SNAPSHOT_TX.lock()
             && let Some(tx) = guard.as_ref()
         {
-            tx.send_replace(self.desktop.tray_snapshot());
+            tx.send_replace(tray_snapshot_for(&self.desktop));
         }
     }
 
@@ -343,11 +343,13 @@ impl App {
     /// Stops the running session without touching the health failover, which
     /// relies on its exclusion and budget surviving into the reconnect.
     fn stop_session(&mut self, sender: &ComponentSender<Self>) {
-        self.cancel_queued_connect();
         let marker_present = self.tun_marker_present();
         let effect = self
             .desktop
             .stop_effect(self.process_handle.is_some(), marker_present);
+        if stop_cancels_queued_connect(&effect) {
+            self.cancel_queued_connect();
+        }
         match effect {
             StopEffect::Stop(reason) => {
                 self.apply_state(&ProcessState::Stopping);
@@ -386,7 +388,7 @@ impl App {
             return;
         }
         if self.connect_flush_in_flight {
-            self.connect_after_flush = Some(request);
+            hold_queued_connect(&mut self.connect_after_flush, request);
             return;
         }
         if self.runner.cleanup_blocks_connect() {
@@ -2137,6 +2139,7 @@ impl App {
             AppMsg::ConfirmRecoverTunOperator => {
                 if let Some(pid) = self.desktop.foreign_tun_owner {
                     self.desktop.confirm_foreign_owner(pid);
+                    self.sync_tray_snapshot();
                     self.show_toast(&foreign_controller_notice(pid));
                     return;
                 }
@@ -2151,6 +2154,7 @@ impl App {
                     Ok((iface, _)) => show_recover_tun_dialog(&self.window, &iface, &sender),
                     Err(OperatorRecoveryTargetError::ForeignControllerAlive { pid }) => {
                         self.desktop.confirm_foreign_owner(pid);
+                        self.sync_tray_snapshot();
                         self.show_toast(&foreign_controller_notice(pid));
                     }
                     Err(OperatorRecoveryTargetError::InvalidInterface { iface }) => {
@@ -2163,6 +2167,7 @@ impl App {
             AppMsg::RecoverTunOperator => {
                 if let Some(pid) = self.desktop.foreign_tun_owner {
                     self.desktop.confirm_foreign_owner(pid);
+                    self.sync_tray_snapshot();
                     self.show_toast(&foreign_controller_notice(pid));
                     return;
                 }

@@ -244,6 +244,46 @@ fn foreign_owner_after_parked_tun_cleanup_allows_quit_and_blocks_connect() {
 }
 
 #[test]
+fn journal_recovery_failure_preserves_active_local_cleanup() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    let generation = desktop.connection_generation;
+    assert!(desktop.accept_cleanup_failure(generation, "local cleanup failed", true));
+    desktop.tun_operator_in_flight = true;
+    let (_, notice) =
+        complete_operator_recovery(&mut desktop, Err("operator helper exited 1".into()));
+    assert!(matches!(notice, OperatorRecoveryNotice::Failed(_)));
+    assert!(desktop.cleanup_pending);
+    assert!(desktop.cleanup_recovery);
+    assert!(!desktop.cleanup_journal_only);
+    assert_eq!(
+        desktop.cleanup_error.as_deref(),
+        Some("local cleanup failed")
+    );
+
+    desktop.confirm_foreign_owner(42);
+    assert_eq!(desktop.foreign_tun_owner, Some(42));
+    assert!(desktop.cleanup_pending);
+    assert_eq!(
+        desktop.cleanup_error.as_deref(),
+        Some("local cleanup failed")
+    );
+    assert!(!desktop.admit_connect(&DeferredConnect::Plan(ConnectOrigin::User), false));
+}
+
+#[test]
+fn foreign_owner_keeps_tray_connect_blocked_while_reconciling_journal_cleanup() {
+    let mut desktop = Desktop::new(AppSettings::default());
+    desktop.park_recovery("helper exited 1");
+    desktop.confirm_foreign_owner(42);
+    assert!(!desktop.cleanup_pending);
+    assert!(tray_snapshot_for(&desktop).cleanup_pending);
+    assert!(!desktop.admit_connect(&DeferredConnect::Plan(ConnectOrigin::User), false));
+
+    desktop.foreign_tun_owner = None;
+    assert!(!tray_snapshot_for(&desktop).cleanup_pending);
+}
+
+#[test]
 fn failed_operator_recovery_parks_latest_failure_before_quit() {
     let mut desktop = Desktop::new(AppSettings::default());
     desktop.park_recovery("first failure");

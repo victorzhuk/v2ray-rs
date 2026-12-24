@@ -70,6 +70,38 @@ pub(super) fn cancel_queued_connect_starts(
     desktop.deferred_connect = None;
 }
 
+/// Whether a new queued connect may replace one already held behind a barrier
+/// or regeneration. An explicit user node switch is never replaced by an
+/// automatic reconnect, so a health failover cannot discard it.
+pub(super) fn queued_connect_replaces(
+    queued: Option<&DeferredConnect>,
+    incoming: &DeferredConnect,
+) -> bool {
+    !(queued.is_some_and(|held| matches!(held, DeferredConnect::Node(_, ConnectOrigin::User)))
+        && incoming.origin() == ConnectOrigin::AutoReconnect)
+}
+
+/// Holds a connect request in one slot, applying the replacement rule.
+pub(super) fn hold_queued_connect(slot: &mut Option<DeferredConnect>, request: DeferredConnect) {
+    if queued_connect_replaces(slot.as_ref(), &request) {
+        *slot = Some(request);
+    }
+}
+
+/// An automatic health-failover stop keeps any queued connect request; every
+/// explicit stop, quit, or restart discards queued starts.
+pub(super) fn stop_cancels_queued_connect(effect: &StopEffect) -> bool {
+    !matches!(effect, StopEffect::Stop(StopReason::HealthFailover))
+}
+
+/// The tray blocks Connect while cleanup is pending or a foreign controller
+/// owns the TUN routes; the window owns recovery in both cases.
+pub(super) fn tray_snapshot_for(desktop: &Desktop) -> TraySnapshot {
+    let mut snapshot = desktop.tray_snapshot();
+    snapshot.cleanup_pending |= desktop.foreign_tun_owner.is_some();
+    snapshot
+}
+
 /// Tray and resumed connect requests stay blocked while onboarding or the
 /// broken-settings repair flow is active.
 pub(super) fn setup_blocks_connect(show_wizard: bool, settings_load_error: Option<&str>) -> bool {
@@ -98,7 +130,7 @@ impl RegenScheduler {
     /// belongs to the session only after the write finishes.
     pub(super) fn gate_connect(&mut self, request: DeferredConnect) -> Option<DeferredConnect> {
         if self.in_flight {
-            self.deferred = Some(request);
+            hold_queued_connect(&mut self.deferred, request);
             None
         } else {
             Some(request)
@@ -180,6 +212,46 @@ mod tests {
         );
         assert!(regen.request());
         assert!(regen.gate_connect(target).is_none());
+        assert!(!regen.completed());
+        assert!(matches!(
+            regen.take_deferred_connect(),
+            Some(DeferredConnect::Node(_, ConnectOrigin::User))
+        ));
+    }
+
+    #[test]
+    fn health_failover_keeps_a_queued_explicit_node_switch() {
+        let target = v2ray_rs_core::models::ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::nil(),
+        };
+        let user = DeferredConnect::Node(target, ConnectOrigin::User);
+        let auto = DeferredConnect::Plan(ConnectOrigin::AutoReconnect);
+        assert!(!stop_cancels_queued_connect(&StopEffect::Stop(
+            StopReason::HealthFailover
+        )));
+        assert!(stop_cancels_queued_connect(&StopEffect::Stop(
+            StopReason::UserStop
+        )));
+        assert!(stop_cancels_queued_connect(&StopEffect::Stop(
+            StopReason::NodeSwitch
+        )));
+
+        let mut after_flush = Some(auto.clone());
+        hold_queued_connect(&mut after_flush, user.clone());
+        assert!(matches!(
+            after_flush,
+            Some(DeferredConnect::Node(_, ConnectOrigin::User))
+        ));
+        hold_queued_connect(&mut after_flush, auto.clone());
+        assert!(matches!(
+            after_flush,
+            Some(DeferredConnect::Node(_, ConnectOrigin::User))
+        ));
+
+        let mut regen = RegenScheduler::default();
+        assert!(regen.request());
+        assert!(regen.gate_connect(user).is_none());
+        assert!(regen.gate_connect(auto).is_none());
         assert!(!regen.completed());
         assert!(matches!(
             regen.take_deferred_connect(),

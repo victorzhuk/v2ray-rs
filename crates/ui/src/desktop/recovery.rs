@@ -233,6 +233,9 @@ impl Desktop {
     ) {
         self.quit_stop_in_flight = false;
         self.cleanup_retry_in_flight = false;
+        if journal_only && self.cleanup_pending && !self.cleanup_journal_only {
+            return;
+        }
         self.cleanup_pending = true;
         self.cleanup_recovery = recovery_required;
         self.cleanup_journal_only = journal_only;
