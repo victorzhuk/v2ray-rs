@@ -47,6 +47,15 @@ pub(super) fn build_dns_page(
         .active(s.dns.enabled)
         .build();
     primary_group.add(&enable_row);
+    let dns_error_label = gtk::Label::builder()
+        .label("")
+        .css_classes(["error-label"])
+        .halign(gtk::Align::Start)
+        .margin_start(12)
+        .margin_bottom(6)
+        .visible(false)
+        .build();
+    primary_group.add(&dns_error_label);
 
     let strategy_row = adw::ComboRow::builder()
         .title(tr("IP Strategy"))
@@ -101,12 +110,24 @@ pub(super) fn build_dns_page(
         let st = state.clone();
         let cb = cb.clone();
         let suppress = suppress.clone();
+        let dns_error_label = dns_error_label.clone();
         enable_row.connect_active_notify(move |row| {
             if suppress.get() {
                 return;
             }
-            st.borrow_mut().dns.enabled = row.is_active();
-            emit(&st, &cb);
+            let enabled = row.is_active();
+            match apply_dns_settings_mutation(&st, &cb, |settings| {
+                settings.dns.enabled = enabled;
+                Ok(())
+            }) {
+                Ok(()) => set_validation_message(&dns_error_label, None),
+                Err(err) => {
+                    suppress.set(true);
+                    row.set_active(!enabled);
+                    suppress.set(false);
+                    set_validation_message(&dns_error_label, Some(&err));
+                }
+            }
         });
     }
     {
@@ -940,6 +961,23 @@ mod tests {
         settings.tun.enabled = true;
         settings.dns.enabled = dns_enabled;
         effective_dns(BackendType::Xray, &settings, &[], &["203.0.113.10"])
+    }
+
+    #[test]
+    fn enable_routes_through_the_validator() {
+        let mut settings = AppSettings::default();
+        settings.dns.enabled = false;
+        settings.dns.servers.clear();
+        let state = Rc::new(RefCell::new(settings));
+        let cb: SettingsCallback = Rc::new(|_| {});
+
+        let err = apply_dns_settings_mutation(&state, &cb, |settings| {
+            settings.dns.enabled = true;
+            Ok(())
+        })
+        .expect_err("enabling DNS with no servers must be rejected");
+        assert!(err.contains("no servers"), "{err}");
+        assert!(!state.borrow().dns.enabled, "state stays disabled");
     }
 
     #[test]
