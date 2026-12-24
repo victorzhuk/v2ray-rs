@@ -169,14 +169,25 @@ pub enum SubscriptionsCmdOutput {
         generation: u64,
         outcome: SubscriptionImportOutcome,
     },
-    RefreshDone(Subscription, UpdateResult),
+    RefreshDone {
+        generation: u64,
+        sub: Subscription,
+        result: UpdateResult,
+    },
     ProbeResultsReady,
-    RefreshFailed(Uuid, SubscriptionError),
+    RefreshFailed {
+        generation: u64,
+        id: Uuid,
+        error: SubscriptionError,
+    },
     AddFailed {
         generation: u64,
         error: SubscriptionError,
     },
-    AutoUpdateDone(AutoUpdateRefreshBatch),
+    AutoUpdateDone {
+        generation: u64,
+        results: AutoUpdateRefreshBatch,
+    },
     AutoUpdateTick(u64),
     BackgroundLatencyTick,
     InitialLoaded(InitialSubscriptions),
@@ -220,7 +231,6 @@ fn writer_stopped_message() -> String {
 
 struct PendingWrite {
     revision: u64,
-    write: SubscriptionWrite,
     notices: Vec<String>,
     edits: Vec<SubscriptionEdit>,
 }
@@ -230,6 +240,7 @@ struct Settlement {
     durable: bool,
     latest: bool,
     failed: bool,
+    stale: bool,
     onboarding: bool,
     notices: Vec<String>,
 }
@@ -240,7 +251,9 @@ struct Settlement {
 struct WriteQueue {
     submitted: u64,
     committed: Vec<Subscription>,
+    committed_revision: u64,
     pending: VecDeque<PendingWrite>,
+    onboarding_revisions: HashSet<u64>,
 }
 
 impl WriteQueue {
@@ -252,9 +265,11 @@ impl WriteQueue {
     ) -> u64 {
         self.submitted = self.submitted.wrapping_add(1);
         let revision = self.submitted;
+        if matches!(write, SubscriptionWrite::Onboarding) {
+            self.onboarding_revisions.insert(revision);
+        }
         self.pending.push_back(PendingWrite {
             revision,
-            write,
             notices,
             edits,
         });
@@ -267,15 +282,15 @@ impl WriteQueue {
         result: &Result<Arc<Vec<Subscription>>, PersistenceError>,
     ) -> Settlement {
         let latest = revision == self.submitted;
-        let onboarding = self
-            .pending
-            .iter()
-            .find(|pending| pending.revision == revision)
-            .is_some_and(|pending| matches!(pending.write, SubscriptionWrite::Onboarding));
+        let onboarding = self.onboarding_revisions.remove(&revision);
+        let stale = revision < self.committed_revision;
         match result {
             Ok(committed) => {
-                self.committed = (**committed).clone();
-                let notices = if latest {
+                if !stale {
+                    self.committed = (**committed).clone();
+                    self.committed_revision = revision;
+                }
+                let notices = if latest && !stale {
                     self.pending
                         .iter()
                         .find(|pending| pending.revision == revision)
@@ -295,6 +310,7 @@ impl WriteQueue {
                     durable: true,
                     latest,
                     failed: false,
+                    stale,
                     onboarding,
                     notices,
                 }
@@ -311,11 +327,18 @@ impl WriteQueue {
                     durable: false,
                     latest,
                     failed: true,
+                    stale,
                     onboarding,
                     notices: Vec::new(),
                 }
             }
         }
+    }
+
+    fn cancel_onboarding(&mut self) -> bool {
+        let pending = !self.onboarding_revisions.is_empty();
+        self.onboarding_revisions.clear();
+        pending
     }
 
     fn reconciled(&self) -> Vec<Subscription> {
@@ -841,7 +864,6 @@ impl Component for SubscriptionsPage {
                     | SubscriptionsMsg::SetTunActive(_)
                     | SubscriptionsMsg::SyncSettings { .. }
                     | SubscriptionsMsg::ExpanderToggled(..)
-                    | SubscriptionsMsg::ConnectNode(..)
             )
         {
             return;
@@ -940,10 +962,19 @@ impl Component for SubscriptionsPage {
                     None => return,
                 };
                 self.refreshing.insert(id);
+                let generation = self.load_generation;
                 sender.oneshot_command(async move {
                     match svc.refresh(subscription).await {
-                        Ok((sub, result)) => SubscriptionsCmdOutput::RefreshDone(sub, result),
-                        Err(e) => SubscriptionsCmdOutput::RefreshFailed(id, e),
+                        Ok((sub, result)) => SubscriptionsCmdOutput::RefreshDone {
+                            generation,
+                            sub,
+                            result,
+                        },
+                        Err(error) => SubscriptionsCmdOutput::RefreshFailed {
+                            generation,
+                            id,
+                            error,
+                        },
                     }
                 });
                 return;
@@ -1219,7 +1250,8 @@ impl Component for SubscriptionsPage {
                 }
                 self.reset_pending = true;
                 self.imports.invalidate();
-                if self.onboarding_import.take().is_some() {
+                let onboarding_pending = self.writes.cancel_onboarding();
+                if self.onboarding_import.take().is_some() || onboarding_pending {
                     let _ = sender.output(SubscriptionsOutput::OnboardingImportSettled(Err(
                         "subscriptions were reset".to_string(),
                     )));
@@ -1242,13 +1274,17 @@ impl Component for SubscriptionsPage {
                 let svc = self.service.clone();
                 let interval = self.auto_update_interval_secs;
                 let subscriptions = self.subscriptions.clone();
+                let generation = self.load_generation;
                 sender.oneshot_command(async move {
                     let results = svc.refresh_all_overdue(subscriptions, interval).await;
                     let mapped: Vec<_> = results
                         .into_iter()
                         .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
                         .collect();
-                    SubscriptionsCmdOutput::AutoUpdateDone(mapped)
+                    SubscriptionsCmdOutput::AutoUpdateDone {
+                        generation,
+                        results: mapped,
+                    }
                 });
                 return;
             }
@@ -1407,9 +1443,17 @@ impl Component for SubscriptionsPage {
                     self.apply_edits(&sender, true, edits, notices);
                 }
             }
-            SubscriptionsCmdOutput::RefreshDone(sub, result) => {
+            SubscriptionsCmdOutput::RefreshDone {
+                generation,
+                sub,
+                result,
+            } => {
                 let id = sub.id;
                 self.refreshing.remove(&id);
+                if generation != self.load_generation {
+                    log::info!("discarding a subscription refresh that a reset invalidated");
+                    return;
+                }
                 if let Some(pos) = self.subscriptions.iter().position(|s| s.id == id) {
                     let name = self.subscriptions[pos].name.clone();
                     let previous = self.subscriptions[pos].clone();
@@ -1471,8 +1515,18 @@ impl Component for SubscriptionsPage {
                 );
                 return;
             }
-            SubscriptionsCmdOutput::RefreshFailed(id, error) => {
+            SubscriptionsCmdOutput::RefreshFailed {
+                generation,
+                id,
+                error,
+            } => {
                 self.refreshing.remove(&id);
+                if generation != self.load_generation {
+                    log::info!(
+                        "discarding a subscription refresh failure that a reset invalidated"
+                    );
+                    return;
+                }
                 let name = self
                     .subscriptions
                     .iter()
@@ -1501,7 +1555,14 @@ impl Component for SubscriptionsPage {
                     &error,
                 )));
             }
-            SubscriptionsCmdOutput::AutoUpdateDone(results) => {
+            SubscriptionsCmdOutput::AutoUpdateDone {
+                generation,
+                results,
+            } => {
+                if generation != self.load_generation {
+                    log::info!("discarding auto-update results that a reset invalidated");
+                    return;
+                }
                 self.auto_update_streaks
                     .retain(|id, _| self.subscriptions.iter().any(|s| s.id == *id));
                 if !results.is_empty() {
@@ -1584,15 +1645,17 @@ impl Component for SubscriptionsPage {
                 let settlement = self.writes.settle(outcome.revision, &outcome.result);
                 match outcome.result {
                     Ok(committed) => {
-                        if settlement.durable && outcome.runtime {
-                            let _ = sender.output(SubscriptionsOutput::SubscriptionsChanged);
-                        }
-                        let _ = sender.output(SubscriptionsOutput::SubscriptionsPersisted);
-                        if settlement.latest {
-                            self.report_active_nodes(
-                                &sender,
-                                committed.iter().any(|s| s.has_enabled_nodes()),
-                            );
+                        if !settlement.stale {
+                            if settlement.durable && outcome.runtime {
+                                let _ = sender.output(SubscriptionsOutput::SubscriptionsChanged);
+                            }
+                            let _ = sender.output(SubscriptionsOutput::SubscriptionsPersisted);
+                            if settlement.latest {
+                                self.report_active_nodes(
+                                    &sender,
+                                    committed.iter().any(|s| s.has_enabled_nodes()),
+                                );
+                            }
                         }
                         for notice in settlement.notices {
                             let _ = sender.output(SubscriptionsOutput::Notice(notice));
@@ -1603,17 +1666,21 @@ impl Component for SubscriptionsPage {
                         }
                     }
                     Err(err) => {
-                        self.subscriptions = self.writes.reconciled();
-                        self.report_active_nodes(
-                            &sender,
-                            self.subscriptions.iter().any(|s| s.has_enabled_nodes()),
-                        );
+                        if !settlement.stale {
+                            self.subscriptions = self.writes.reconciled();
+                            self.report_active_nodes(
+                                &sender,
+                                self.subscriptions.iter().any(|s| s.has_enabled_nodes()),
+                            );
+                        }
                         if settlement.onboarding {
                             let _ = sender.output(SubscriptionsOutput::OnboardingImportSettled(
                                 Err(err.to_string()),
                             ));
                         }
-                        report_subscription_persist_error(&sender, &err);
+                        if !settlement.stale {
+                            report_subscription_persist_error(&sender, &err);
+                        }
                     }
                 }
             }
@@ -1622,7 +1689,7 @@ impl Component for SubscriptionsPage {
                 let settlement = self.writes.settle(revision, &result);
                 self.reset_pending = false;
                 match result {
-                    Ok(_) => {
+                    Ok(_) if !settlement.stale => {
                         self.subscriptions.clear();
                         self.writes.reset_committed(Vec::new());
                         self.egress_samples.clear();
@@ -1633,6 +1700,12 @@ impl Component for SubscriptionsPage {
                         if settlement.latest {
                             self.report_active_nodes(&sender, false);
                         }
+                    }
+                    Ok(_) => {
+                        log::info!("discarding a reset receipt superseded by a newer save");
+                    }
+                    Err(err) if settlement.stale => {
+                        log::info!("discarding a reset failure superseded by a newer save: {err}");
                     }
                     Err(err) => {
                         log::error!("reset subscriptions: {err}");
@@ -3099,5 +3172,82 @@ mod tests {
         assert!(!settled.latest);
         let done = writes.settle(later, &Ok(Arc::new(vec![sub])));
         assert!(!done.onboarding);
+    }
+
+    #[test]
+    fn stale_success_keeps_the_newer_snapshot_and_onboarding_completion() {
+        let mut writes = WriteQueue::default();
+        let onboarding = create_test_subscription("Onboarding", true, vec![]);
+        let newer = create_test_subscription("Newer", true, vec![]);
+        let older_revision = writes.submit(
+            vec![SubscriptionEdit::Push(onboarding.clone())],
+            SubscriptionWrite::Onboarding,
+            vec!["Imported Onboarding".to_string()],
+        );
+        let newer_revision = writes.submit(
+            vec![SubscriptionEdit::Push(newer.clone())],
+            SubscriptionWrite::User,
+            vec![],
+        );
+
+        let newer_settlement = writes.settle(newer_revision, &Ok(Arc::new(vec![newer.clone()])));
+        assert!(newer_settlement.latest);
+        assert!(!newer_settlement.stale);
+        assert_eq!(writes.committed, vec![newer.clone()]);
+
+        let older_settlement =
+            writes.settle(older_revision, &Ok(Arc::new(vec![onboarding.clone()])));
+        assert!(older_settlement.durable);
+        assert!(!older_settlement.latest);
+        assert!(older_settlement.stale);
+        assert!(older_settlement.onboarding);
+        assert!(older_settlement.notices.is_empty());
+        assert_eq!(writes.committed, vec![newer]);
+        assert!(writes.pending.is_empty());
+    }
+
+    #[test]
+    fn stale_success_after_reset_keeps_the_queue_empty() {
+        let mut writes = WriteQueue::default();
+        let old = create_test_subscription("Old", true, vec![]);
+        writes.reset_committed(vec![old.clone()]);
+        let old_revision = writes.submit(
+            vec![SubscriptionEdit::ToggleEnabled(old.id)],
+            SubscriptionWrite::User,
+            vec!["Updated Old".to_string()],
+        );
+        let reset_revision = writes.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+        let reset = writes.settle(reset_revision, &Ok(Arc::new(Vec::new())));
+        assert!(reset.latest);
+        assert!(!reset.stale);
+        assert!(writes.committed.is_empty());
+
+        let old_settlement = writes.settle(old_revision, &Ok(Arc::new(vec![old])));
+        assert!(old_settlement.durable);
+        assert!(!old_settlement.latest);
+        assert!(old_settlement.stale);
+        assert!(old_settlement.notices.is_empty());
+        assert!(writes.committed.is_empty());
+        assert!(writes.reconciled().is_empty());
+    }
+
+    #[test]
+    fn stale_failure_after_reset_does_not_restore_rows() {
+        let mut writes = WriteQueue::default();
+        let old = create_test_subscription("Old", true, vec![]);
+        writes.reset_committed(vec![old.clone()]);
+        let old_revision = writes.submit(
+            vec![SubscriptionEdit::Delete(old.id)],
+            SubscriptionWrite::User,
+            Vec::new(),
+        );
+        let reset_revision = writes.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+        let _ = writes.settle(reset_revision, &Ok(Arc::new(Vec::new())));
+
+        let old_settlement = writes.settle(old_revision, &Err(PersistenceError::NoDirs));
+        assert!(old_settlement.failed);
+        assert!(old_settlement.stale);
+        assert!(writes.committed.is_empty());
+        assert!(writes.reconciled().is_empty());
     }
 }
