@@ -16,7 +16,7 @@ use gpui_kit::{AppContext as _, QuitMode, TitlebarOptions, WindowOptions, px, si
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use v2ray_rs_core::backend::detect_all;
-use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet, generator_for, redact_json};
+use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
 use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
@@ -54,7 +54,9 @@ use crate::gpui_app::shell::{
     self, PrimarySurface, ShellCallbacks, ShellState, ShellView, clear_tcp_signal,
 };
 use crate::gpui_app::theme;
-use crate::gpui_app::workflows::parse_bypass_argv;
+use crate::gpui_app::workflows::{
+    generate_config_preview, parse_bypass_argv, preview_error_messages,
+};
 use crate::i18n::tr;
 use crate::platform;
 use crate::platform::dbus_activation::{
@@ -235,18 +237,16 @@ impl LiveRuntime {
             &shell.manual_nodes,
         );
         let node_set = ResolvedNodeSet::new(&first.node, &via_nodes);
-        let generator = generator_for(settings.backend.backend_type);
-        match generator.generate(&node_set, &rules, settings) {
-            Ok(json_val) => {
-                let raw = format!("{json_val:#}");
-                shell.config_preview_redacted =
-                    redact_json(&raw).unwrap_or_else(|| "********".to_string());
-                shell.config_preview_json = raw;
+        match generate_config_preview(&node_set, &rules, settings) {
+            Ok(preview) => {
+                shell.config_preview_redacted = preview.redacted;
+                shell.config_preview_json = preview.raw;
             }
             Err(err) => {
-                let msg = format!("{}: {err}", tr("Failed to generate preview"));
-                shell.config_preview_json = msg.clone();
-                shell.config_preview_redacted = msg;
+                let (raw, redacted) =
+                    preview_error_messages(&err, &tr("Failed to generate preview"));
+                shell.config_preview_json = raw;
+                shell.config_preview_redacted = redacted;
             }
         }
     }

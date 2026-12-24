@@ -20,7 +20,7 @@ pub use probe::{
 };
 pub use singbox::SingboxGenerator;
 pub use v2ray::V2rayGenerator;
-pub use writer::ConfigWriter;
+pub use writer::{ConfigWriter, validate_runtime_inputs};
 pub use xray::XRAY_TUN_FWMARK;
 pub use xray::XrayGenerator;
 
@@ -65,6 +65,125 @@ pub enum ConfigError {
     Serialize(#[from] serde_json::Error),
     #[error("write config: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl ConfigError {
+    /// Actionable error text for a masked preview. Field names, backends, and
+    /// fixed guidance stay visible; user-provided values stay out of the text.
+    pub fn redacted_message(&self) -> String {
+        match self {
+            Self::NoNodes => "no enabled proxy nodes".to_string(),
+            Self::InvalidProxyNode(err) => format!("invalid proxy node: {err}"),
+            Self::InvalidDns(err) => {
+                format!("invalid DNS configuration: {}", redacted_dns_error(err))
+            }
+            Self::InvalidTun(err) => {
+                format!("invalid tun config: {}", redacted_validation_error(err))
+            }
+            Self::InvalidSettings(err) => {
+                format!("invalid settings: {}", redacted_validation_error(err))
+            }
+            Self::InvalidRule(err) => {
+                format!("invalid routing rule: {}", redacted_validation_error(err))
+            }
+            Self::UnsupportedDnsProtocol {
+                backend, protocol, ..
+            } => format!(
+                "dns protocol {protocol:?} is not supported by backend {backend} for the selected server"
+            ),
+            Self::UnsupportedTransport { backend, .. } => {
+                format!("transport not supported by backend {backend} for the selected node")
+            }
+            Self::UnsupportedSecurity {
+                backend, feature, ..
+            } => format!(
+                "security {feature} not supported by backend {backend} for the selected node; use xray"
+            ),
+            Self::UnsupportedTlsVerification { backend, .. } => format!(
+                "the selected node disables certificate verification, which backend {backend} does not support; enable verification or use sing-box"
+            ),
+            Self::Serialize(_) => "serialize config failed".to_string(),
+            Self::Io(_) => "write config failed".to_string(),
+        }
+    }
+}
+
+fn redacted_validation_error(error: &ValidationError) -> String {
+    match error {
+        ValidationError::InvalidCountryCode(_) => "invalid country code".to_string(),
+        ValidationError::InvalidIpCidr(_) => "invalid IP CIDR".to_string(),
+        ValidationError::InvalidDomainPattern(_) => "invalid domain pattern".to_string(),
+        ValidationError::InvalidDomainSuffix(_) => "invalid domain suffix".to_string(),
+        ValidationError::InvalidDomainKeyword(_) => "invalid domain keyword".to_string(),
+        ValidationError::WildcardDomainKeyword(_) => {
+            "invalid domain keyword: a keyword is a plain substring and cannot contain '*'; use the Domain rule type for wildcard suffixes like '*.example.com'".to_string()
+        }
+        ValidationError::WildcardDomainFull(_) => {
+            "invalid full domain: full-domain rules match an exact host and cannot contain '*', use Domain or Domain Suffix instead".to_string()
+        }
+        ValidationError::InvalidGeoSiteCategory(_) => "invalid geosite category".to_string(),
+        ValidationError::InvalidProtocolName(_) => "invalid protocol name".to_string(),
+        ValidationError::InvalidPortSpec(_) => "invalid port spec".to_string(),
+        ValidationError::InvalidNetworkSpec(_) => "invalid network spec".to_string(),
+        ValidationError::IndexOutOfBounds(index) => format!("index out of bounds: {index}"),
+        ValidationError::DuplicateRuleId(_) => "duplicate routing rule id".to_string(),
+        ValidationError::InvalidListenAddress(_) => "invalid listen address".to_string(),
+        ValidationError::InvalidProxyPort(port) => {
+            format!("proxy port must be between 1 and 65535: {port}")
+        }
+        ValidationError::DuplicateProxyPort(port) => {
+            format!("socks_port and http_port must differ (both {port})")
+        }
+        ValidationError::InvalidTcpKeepalive(value) => format!(
+            "tcp_keepalive_secs must be between 0 and {}, got {value}",
+            AppSettings::MAX_TCP_KEEPALIVE_SECS
+        ),
+        ValidationError::InvalidTestUrl(_) => {
+            "invalid test URL: must be an http:// or https:// URL without credentials, fragment, or control characters".to_string()
+        }
+        ValidationError::InvalidTunInterface(_) => "invalid tun interface name".to_string(),
+        ValidationError::InvalidTunMtu(mtu) => {
+            format!("invalid tun mtu: {mtu} (must be 576-9000)")
+        }
+        ValidationError::TooManyExcludedRoutes(count) => {
+            format!("too many excluded routes: {count} (at most 256)")
+        }
+        ValidationError::ExcludeRouteCoversAll(_) => "excluded route covers every address".to_string(),
+        ValidationError::InvalidTunAddressFamily {
+            field, expected, ..
+        } => format!("invalid tun address family: {field} must be an {expected} CIDR"),
+        ValidationError::InvalidProcessName(_) => "invalid process name".to_string(),
+        ValidationError::InvalidAntiDpiConfig(_) => "invalid anti-DPI configuration".to_string(),
+    }
+}
+
+fn redacted_dns_error(error: &DnsValidationError) -> String {
+    match error {
+        DnsValidationError::NoServers => "dns enabled but no servers configured".to_string(),
+        DnsValidationError::DuplicateServerTag(_) => "duplicate server tag".to_string(),
+        DnsValidationError::EmptyServerTag => "empty DNS server tag".to_string(),
+        DnsValidationError::ControlServerTag => {
+            "DNS server tag contains control characters".to_string()
+        }
+        DnsValidationError::ReservedServerTag(_) => {
+            "DNS server tag is reserved for generated entries".to_string()
+        }
+        DnsValidationError::InvalidServerAddress(_) => "invalid DNS server address".to_string(),
+        DnsValidationError::InvalidServerPort(_) => {
+            "invalid DNS server port; port must be non-zero".to_string()
+        }
+        DnsValidationError::InvalidRuleMatch(_) => "invalid DNS rule matcher".to_string(),
+        DnsValidationError::InvalidHostOverride(_) => "invalid DNS host override".to_string(),
+        DnsValidationError::InvalidClientSubnet(_) => {
+            "invalid client_subnet IP address".to_string()
+        }
+        DnsValidationError::InvalidRuleServerTag(_) => {
+            "DNS rule references a non-existent server tag".to_string()
+        }
+        DnsValidationError::InvalidFakeIpCidr { field, .. } => {
+            format!("invalid FakeIP CIDR for {field}")
+        }
+    }
 }
 
 pub trait ConfigGenerator {

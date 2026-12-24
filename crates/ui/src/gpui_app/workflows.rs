@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use v2ray_rs_core::backend::{DetectedBackend, all_install_guidance, detect_all};
 use v2ray_rs_core::config::effective_dns::{EffectiveDns, effective_dns};
-use v2ray_rs_core::config::redact_json;
+use v2ray_rs_core::config::{
+    ConfigError, ResolvedNodeSet, generator_for, redact_json, validate_runtime_inputs,
+};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, DnsConfig, DnsProtocol, DnsProviderPreset, DnsRule, DnsServerConfig,
     HostOverride, Language, ManualNode, ProxyNode, RoutingRule, RoutingRuleSet, Subscription,
@@ -27,6 +29,35 @@ use v2ray_rs_subscription::reconcile_nodes;
 use crate::workspace::{SettingsBaseline, WorkspaceStore};
 
 pub const INVALID_PREVIEW_NOTICE: &str = "The generated config is not valid JSON and cannot be previewed safely.\nEnable “Reveal raw” to see the original file content.";
+pub const PREVIEW_ERROR_NOTICE: &str = "The prepared config could not be generated or loaded.\nEnable “Reveal raw” to see the error details.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedConfigPreview {
+    pub raw: String,
+    pub redacted: String,
+}
+
+/// Builds the generated config preview for either GPUI surface. Runtime inputs
+/// are validated before generation, and the masked text never contains a raw
+/// error value.
+pub fn generate_config_preview(
+    nodes: &ResolvedNodeSet<'_>,
+    rules: &[RoutingRule],
+    settings: &AppSettings,
+) -> Result<GeneratedConfigPreview, ConfigError> {
+    validate_runtime_inputs(nodes, rules, settings)?;
+    let value = generator_for(settings.backend.backend_type).generate(nodes, rules, settings)?;
+    let raw = format!("{value:#}");
+    let redacted = redact_json(&raw).unwrap_or_else(|| "********".to_string());
+    Ok(GeneratedConfigPreview { raw, redacted })
+}
+
+pub fn preview_error_messages(err: &ConfigError, label: &str) -> (String, String) {
+    (
+        format!("{label}: {err}"),
+        format!("{label}: {}", err.redacted_message()),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgvParseError {
@@ -517,7 +548,11 @@ impl ConfigPreviewController {
     /// exposes raw secrets when `reveal_raw` is false.
     pub fn visible_and_accessible_text(&self) -> String {
         if let Some(err) = &self.status_error {
-            return err.clone();
+            return if self.reveal_raw {
+                err.clone()
+            } else {
+                PREVIEW_ERROR_NOTICE.to_string()
+            };
         }
         if self.reveal_raw {
             return self.raw_content.clone().unwrap_or_default();
@@ -1310,7 +1345,7 @@ mod tests {
     use super::*;
     use v2ray_rs_core::models::{
         DnsRuleMatch, RuleAction, RuleMatch, ShadowsocksConfig, SubscriptionNode, TrojanConfig,
-        VlessConfig, VmessConfig, builtin_dns_presets,
+        ValidationError, VlessConfig, VmessConfig, builtin_dns_presets,
     };
     use v2ray_rs_core::persistence::AppPaths;
     use v2ray_rs_core::profile::AppProfile;
@@ -1382,6 +1417,77 @@ mod tests {
         assert_eq!(
             preview.visible_and_accessible_text(),
             INVALID_PREVIEW_NOTICE
+        );
+    }
+
+    #[test]
+    fn generated_config_preview_redacts_node_credentials() {
+        let node = ProxyNode::Shadowsocks(ShadowsocksConfig {
+            address: "192.0.2.1".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: "super-secret-password".into(),
+            remark: None,
+        });
+        let nodes = ResolvedNodeSet::new(&node, &[]);
+        let preview = generate_config_preview(&nodes, &[], &AppSettings::default()).unwrap();
+        assert!(preview.raw.contains("super-secret-password"));
+        assert!(!preview.redacted.contains("super-secret-password"));
+        assert!(preview.redacted.contains("********"));
+    }
+
+    #[test]
+    fn preview_rejects_invalid_inputs_and_keeps_raw_values_out_of_redacted_error() {
+        let invalid_node = ProxyNode::Shadowsocks(ShadowsocksConfig {
+            address: "192.0.2.1".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: String::new(),
+            remark: Some("node-secret-marker".into()),
+        });
+        let nodes = ResolvedNodeSet::new(&invalid_node, &[]);
+        let err = generate_config_preview(&nodes, &[], &AppSettings::default()).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidProxyNode(_)));
+        let (_, redacted) = preview_error_messages(&err, "Failed to generate preview");
+        assert!(!redacted.contains("node-secret-marker"));
+        assert!(redacted.contains("password"), "{redacted}");
+
+        let node = ProxyNode::Shadowsocks(ShadowsocksConfig {
+            address: "192.0.2.1".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: "secret-password-marker".into(),
+            remark: None,
+        });
+        let nodes = ResolvedNodeSet::new(&node, &[]);
+        let mut settings = AppSettings::default();
+        settings.tun.enabled = true;
+        settings.tun.exclude_processes = vec!["secret-process-marker/path".into()];
+        let err = generate_config_preview(&nodes, &[], &settings).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidTun(ValidationError::InvalidProcessName(_))
+        ));
+        let (raw, redacted) = preview_error_messages(&err, "Failed to generate preview");
+        assert!(raw.contains("secret-process-marker/path"));
+        assert!(!redacted.contains("secret-process-marker"));
+        assert!(!redacted.contains("secret-password-marker"));
+        assert!(redacted.contains("invalid process name"), "{redacted}");
+        assert!(redacted.starts_with("Failed to generate preview: invalid tun config"));
+    }
+
+    #[test]
+    fn config_preview_hides_raw_error_until_revealed() {
+        let mut preview = ConfigPreviewController::default();
+        let token = preview.open(PathBuf::from("/tmp/v2ray-stale.json"));
+        assert!(preview.complete_read(token, Err("raw-secret-marker".into())));
+        let masked = preview.visible_and_accessible_text();
+        assert_eq!(masked, PREVIEW_ERROR_NOTICE);
+        assert!(!masked.contains("raw-secret-marker"));
+        preview.set_reveal(true);
+        assert_eq!(
+            preview.visible_and_accessible_text(),
+            "raw-secret-marker".to_string()
         );
     }
 

@@ -136,7 +136,7 @@ fn apply_singbox_cache_file(
     config["experimental"]["cache_file"] = cache_file;
 }
 
-fn validate_runtime_inputs(
+pub fn validate_runtime_inputs(
     nodes: &ResolvedNodeSet<'_>,
     rules: &[RoutingRule],
     settings: &AppSettings,
@@ -498,6 +498,32 @@ mod tests {
 
         assert_ne!(first_contents, second_contents);
         assert!(second_contents.contains("geoip"));
+    }
+
+    #[test]
+    fn validate_runtime_inputs_rejects_invalid_node_and_settings() {
+        let invalid_node = vec![ProxyNode::Shadowsocks(ShadowsocksConfig {
+            address: "ss.example.com".into(),
+            port: 8388,
+            method: String::new(),
+            password: "secret".into(),
+            remark: None,
+        })];
+        assert!(matches!(
+            validate_runtime_inputs(&resolved(&invalid_node), &[], &AppSettings::default()),
+            Err(ConfigError::InvalidProxyNode(_))
+        ));
+
+        let settings = AppSettings {
+            socks_port: 0,
+            ..AppSettings::default()
+        };
+        assert!(matches!(
+            validate_runtime_inputs(&resolved(&sample_nodes()), &[], &settings),
+            Err(ConfigError::InvalidSettings(
+                ValidationError::InvalidProxyPort(0)
+            ))
+        ));
     }
 
     #[test]
