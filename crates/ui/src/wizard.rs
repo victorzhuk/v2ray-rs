@@ -8,10 +8,9 @@ use v2ray_rs_core::backend::{
 };
 use v2ray_rs_core::models::{AppSettings, BackendType, SubscriptionSource};
 
+use crate::desktop::decode_import_link;
 use crate::i18n::tr;
-use crate::subscriptions::{
-    SubscriptionSourceInput, strip_v2raytun_import_prefix, subscription_source_from_inputs,
-};
+use crate::subscriptions::{SubscriptionSourceInput, subscription_source_from_inputs};
 use v2ray_rs_subscription::subscription_url_is_public;
 
 pub struct OnboardingWizard {
@@ -753,7 +752,7 @@ fn subscription_inputs_valid(url: &str, file_path: &str) -> bool {
 
 fn subscription_inputs_error(url: &str, file_path: &str) -> Option<String> {
     let raw_url = url.trim();
-    let url = strip_v2raytun_import_prefix(raw_url);
+    let url = decode_import_link(raw_url);
     let has_url = !raw_url.is_empty();
     if has_url && url.trim().is_empty() {
         return Some("The v2raytun import link is not a valid subscription URL".to_string());
@@ -784,7 +783,7 @@ fn complete_subscription(
     if skipped {
         return None;
     }
-    let subscription_url = strip_v2raytun_import_prefix(subscription_url.trim());
+    let subscription_url = decode_import_link(subscription_url.trim());
     let source = subscription_source_from_inputs(&subscription_url, subscription_file_path, "")
         .and_then(|input| match input {
             SubscriptionSourceInput::Url(url) => {

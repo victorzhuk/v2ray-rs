@@ -13,7 +13,6 @@ use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::i18n::tr;
 use v2ray_rs_core::cli::PathOverrides;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
-use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{
     CompatibilityResult, InstanceError, InstanceLock, InstanceStamp, check_compatibility,
 };
@@ -1170,35 +1169,6 @@ impl App {
         manual_nodes: Vec<ManualNode>,
         sender: &ComponentSender<Self>,
     ) -> Result<(), String> {
-        let binary_path = match &self.desktop.settings.backend.binary_path {
-            Some(p) if p.exists() => p.clone(),
-            Some(p) => {
-                self.show_toast(&format!(
-                    "Backend binary not found at {} — check Preferences",
-                    p.display()
-                ));
-                return Err("backend binary missing".into());
-            }
-            None => {
-                self.show_toast("No backend binary configured — check Preferences");
-                return Err("no backend binary configured".into());
-            }
-        };
-
-        let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
-        if tun_ipv6_unavailable(
-            &self.desktop.settings.tun,
-            self.desktop.settings.backend.backend_type,
-            host_has_ipv6,
-        ) {
-            self.show_toast(TUN_IPV6_DISABLED);
-            return Err(TUN_IPV6_DISABLED.into());
-        }
-
-        if let Some(warning) = crate::connection::v2ray_tun_warning(&self.desktop.settings) {
-            self.show_toast(&warning);
-        }
-
         let rules = match self.store.load_routing_rules() {
             Ok(rules) => rules,
             Err(err) => {
@@ -1206,38 +1176,50 @@ impl App {
                 return Err(err.to_string());
             }
         };
-        let enabled_rules: Vec<_> = rules.enabled_rules().cloned().collect();
 
-        let candidate_subscriptions: Vec<Subscription> = subscriptions
-            .iter()
-            .filter(|s| {
-                candidates.iter().any(|c| match c.node_ref {
-                    ConnectionNodeRef::Subscription {
-                        subscription_id, ..
-                    } => subscription_id == s.id,
-                    ConnectionNodeRef::Manual { .. } => false,
-                })
-            })
-            .cloned()
-            .collect();
-        let geodata = GeodataManager::new(&self.paths);
-        if missing_geodata(
-            self.desktop.settings.backend.backend_type,
-            &enabled_rules,
-            &candidate_subscriptions,
-            &self.desktop.settings.dns,
-            geodata.geoip_path().exists(),
-            geodata.geosite_path().exists(),
-        ) {
-            let toast = adw::Toast::builder()
-                .title("GeoIP/GeoSite rules need geodata that has not been downloaded")
-                .button_label("Download geodata")
-                .build();
-            let s = sender.input_sender().clone();
-            toast.connect_button_clicked(move |_| s.emit(AppMsg::DownloadGeodata));
-            self.toast_overlay.add_toast(toast);
-            return Err("geodata not downloaded".into());
+        let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
+        let binary_path = match check_connect_prerequisites(&ConnectPreflight {
+            settings: &self.desktop.settings,
+            rules: &rules,
+            subscriptions: &subscriptions,
+            candidates: &candidates,
+            host_has_ipv6,
+            paths: &self.paths,
+        }) {
+            Ok(binary_path) => binary_path,
+            Err(failure) => match failure {
+                PreflightFailure::BackendMissing => {
+                    if let Some(p) = &self.desktop.settings.backend.binary_path {
+                        self.show_toast(&format!(
+                            "Backend binary not found at {} — check Preferences",
+                            p.display()
+                        ));
+                        return Err("backend binary missing".into());
+                    }
+                    self.show_toast("No backend binary configured — check Preferences");
+                    return Err("no backend binary configured".into());
+                }
+                PreflightFailure::TunIpv6Unavailable => {
+                    self.show_toast(TUN_IPV6_DISABLED);
+                    return Err(TUN_IPV6_DISABLED.into());
+                }
+                PreflightFailure::GeodataMissing => {
+                    let toast = adw::Toast::builder()
+                        .title("GeoIP/GeoSite rules need geodata that has not been downloaded")
+                        .button_label("Download geodata")
+                        .build();
+                    let s = sender.input_sender().clone();
+                    toast.connect_button_clicked(move |_| s.emit(AppMsg::DownloadGeodata));
+                    self.toast_overlay.add_toast(toast);
+                    return Err("geodata not downloaded".into());
+                }
+            },
+        };
+
+        if let Some(warning) = crate::connection::v2ray_tun_warning(&self.desktop.settings) {
+            self.show_toast(&warning);
         }
+        let enabled_rules: Vec<_> = rules.enabled_rules().cloned().collect();
 
         log::info!(
             "{}",
@@ -2586,8 +2568,6 @@ impl App {
         }
     }
 }
-
-const TUN_IPV6_DISABLED: &str = "TUN IPv6 address is set but the kernel has IPv6 disabled (ipv6.disable=1); clear the IPv6 address in TUN settings";
 
 struct StatusView<'a> {
     state: &'a ProcessState,

@@ -201,7 +201,7 @@ pub(super) fn show_add_dialog(sender: ComponentSender<SubscriptionsPage>) {
     dialog.connect_response(None, move |_, response| {
         if response == "add" {
             let name = name_entry.text().to_string();
-            let url = strip_v2raytun_import_prefix(url_entry.text().trim());
+            let url = crate::desktop::decode_import_link(url_entry.text().trim());
             let file_path = file_entry.text().to_string();
             let (start, end) = paste_buffer.bounds();
             let pasted_json = paste_buffer.text(&start, &end, false).to_string();
@@ -218,24 +218,6 @@ pub(super) fn show_add_dialog(sender: ComponentSender<SubscriptionsPage>) {
     });
 
     dialog.present(crate::active_window().as_ref());
-}
-
-/// Strips a `v2raytun://import/` deep-link prefix and recovers the
-/// underlying subscription URL, which the app encodes URL-then-base64.
-pub(crate) fn strip_v2raytun_import_prefix(input: &str) -> String {
-    let Some(rest) = input.strip_prefix(V2RAYTUN_IMPORT_PREFIX) else {
-        return input.to_string();
-    };
-    let decoded = percent_encoding::percent_decode_str(rest)
-        .decode_utf8()
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| rest.to_string());
-    base64::engine::general_purpose::STANDARD
-        .decode(&decoded)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&decoded))
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or(decoded)
 }
 
 pub(crate) fn subscription_source_from_inputs(
@@ -265,7 +247,7 @@ pub(super) fn subscription_form_error(
     }
 
     let raw_url = url.trim();
-    let url = strip_v2raytun_import_prefix(raw_url);
+    let url = crate::desktop::decode_import_link(raw_url);
     if !raw_url.is_empty() && url.trim().is_empty() {
         return Some("The v2raytun import link is not a valid subscription URL".to_string());
     }
@@ -506,7 +488,7 @@ mod tests {
                             "vnext": [{
                                 "address": format!("node{i}.example.com"),
                                 "port": 443,
-                                "users": [{"id": "fixture-uuid", "encryption": "none"}]
+                                "users": [{"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]
                             }]
                         }
                     }]

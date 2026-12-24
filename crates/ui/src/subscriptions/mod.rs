@@ -1,5 +1,4 @@
 use adw::prelude::*;
-use base64::Engine;
 use gtk::gdk;
 use relm4::adw;
 use relm4::prelude::*;
@@ -66,8 +65,8 @@ pub struct SubscriptionsPage {
 mod dialogs;
 mod probes;
 mod rows;
+pub(crate) use dialogs::subscription_source_from_inputs;
 use dialogs::*;
-pub(crate) use dialogs::{strip_v2raytun_import_prefix, subscription_source_from_inputs};
 use probes::*;
 use rows::*;
 
@@ -2152,8 +2151,6 @@ fn format_subscription_error(error: &SubscriptionError) -> String {
     }
 }
 
-const V2RAYTUN_IMPORT_PREFIX: &str = "v2raytun://import/";
-
 #[derive(Debug, Clone)]
 pub(crate) enum SubscriptionSourceInput {
     Url(String),
@@ -2999,9 +2996,9 @@ mod tests {
         use base64::Engine as _;
 
         let encoded = base64::engine::general_purpose::STANDARD.encode("https://example.com/sub");
-        let input = format!("{V2RAYTUN_IMPORT_PREFIX}{encoded}");
+        let input = format!("v2raytun://import/{encoded}");
         assert_eq!(
-            strip_v2raytun_import_prefix(&input),
+            crate::desktop::decode_import_link(&input),
             "https://example.com/sub"
         );
         assert_eq!(subscription_form_error("Work", &input, "", ""), None);
