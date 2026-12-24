@@ -18,11 +18,10 @@ use uuid::Uuid;
 use v2ray_rs_core::backend::detect_all;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
 use v2ray_rs_core::geo_probe::builtin_service_checks;
-use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, Preset,
-    ProxyNode, RuleMatch, Subscription, SubscriptionNode, VerdictRecord,
+    ProxyNode, Subscription, SubscriptionNode, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -43,8 +42,9 @@ use crate::desktop::tun_recovery::{
     retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    AUTO_RECONNECT_DELAY, ConnectOrigin, MAX_AUTO_RECONNECTS, QuitEffect, QuitPlan,
-    auto_reconnect_allowed, auto_reconnect_fires,
+    AUTO_RECONNECT_DELAY, ConnectOrigin, ConnectPreflight, MAX_AUTO_RECONNECTS, PreflightFailure,
+    QuitEffect, QuitPlan, TUN_IPV6_DISABLED, auto_reconnect_allowed, auto_reconnect_fires,
+    check_connect_prerequisites,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -263,13 +263,6 @@ impl LiveRuntime {
         origin: ConnectOrigin,
     ) {
         let settings = shell.desktop.settings.clone();
-        let Some(binary_path) = self.resolve_backend_binary(&settings) else {
-            shell.status_notice = Some(tr(
-                "Selected backend binary not found — configure it in Preferences → System",
-            ));
-            return;
-        };
-
         let latency = self.store.load_latency_snapshot().unwrap_or_default();
         let planner = ConnectionPlanner::new(
             settings.auto_resolve_strategy,
@@ -291,29 +284,41 @@ impl LiveRuntime {
             return;
         }
 
-        let enabled_rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
-        if matches!(
-            settings.backend.backend_type,
-            BackendType::Xray | BackendType::V2ray
-        ) {
-            let needs_geoip = enabled_rules
-                .iter()
-                .any(|r| matches!(r.match_condition, RuleMatch::GeoIp { .. }));
-            let needs_geosite = enabled_rules
-                .iter()
-                .any(|r| matches!(r.match_condition, RuleMatch::GeoSite { .. }));
-            let geodata = GeodataManager::new(&self.paths);
-            if (needs_geoip && !geodata.geoip_path().exists())
-                || (needs_geosite && !geodata.geosite_path().exists())
-            {
-                shell.missing_geodata_notice = true;
-                shell.status_notice = Some(tr(
-                    "GeoIP/GeoSite rules require geodata files — click Download Geodata",
-                ));
-                return;
+        let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
+        if let Err(failure) = check_connect_prerequisites(&ConnectPreflight {
+            settings: &settings,
+            rules: &shell.routing_rules,
+            subscriptions: &shell.subscriptions,
+            candidates: &candidates,
+            host_has_ipv6,
+            paths: &self.paths,
+        }) {
+            match failure {
+                PreflightFailure::BackendMissing => {
+                    shell.status_notice = Some(tr(
+                        "Selected backend binary not found — configure it in Preferences → System",
+                    ));
+                }
+                PreflightFailure::TunIpv6Unavailable => {
+                    shell.status_notice = Some(tr(TUN_IPV6_DISABLED));
+                }
+                PreflightFailure::GeodataMissing => {
+                    shell.missing_geodata_notice = true;
+                    shell.status_notice = Some(tr(
+                        "GeoIP/GeoSite rules require geodata files — click Download Geodata",
+                    ));
+                }
             }
+            return;
         }
         shell.missing_geodata_notice = false;
+        let Some(binary_path) = self.resolve_backend_binary(&settings) else {
+            shell.status_notice = Some(tr(
+                "Selected backend binary not found — configure it in Preferences → System",
+            ));
+            return;
+        };
+        let enabled_rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
 
         if origin == ConnectOrigin::User {
             shell.desktop.health_failover.cancel();
@@ -367,7 +372,6 @@ impl LiveRuntime {
         let writer = ConfigWriter::new(&settings, &self.paths);
         let pid_path = self.paths.pid_file_path();
         let geodata_dir = self.paths.geodata_dir();
-        let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
 
         let ui_tx_paint = self.ui_tx.clone();
         let ui_tx_ctrl = self.ui_tx.clone();
