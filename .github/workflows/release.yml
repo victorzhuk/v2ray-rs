@@ -451,7 +451,26 @@ jobs:
           # Install and verify each package separately on a GTK-free Arch root
           # (match the exact version glob so makepkg's split *-debug packages
           # are not installed and left behind between tests).
-          pacman -U --noconfirm "$work/src/v2ray-rs-${version}-"*.pkg.tar.zst
+          pacman_conf="$work/pacman.conf"
+          {
+            cat /etc/pacman.conf
+            printf '\n[options]\n'
+            for lang in en_US ru_RU; do
+              printf 'NoExtract = !usr/share/locale/%s/LC_MESSAGES/v2ray-rs.mo\n' "$lang"
+            done
+          } > "$pacman_conf"
+          check_catalogs() {
+            local catalog
+            for catalog in /usr/share/locale/en_US/LC_MESSAGES/v2ray-rs.mo \
+                           /usr/share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo; do
+              if [ ! -s "$catalog" ]; then
+                echo "::error::Arch package catalog missing or empty: $catalog"
+                exit 1
+              fi
+            done
+          }
+          pacman --config "$pacman_conf" -U --noconfirm "$work/src/v2ray-rs-${version}-"*.pkg.tar.zst
+          check_catalogs
           if ! readelf_out=$(readelf -d /usr/bin/v2ray-rs); then
             echo "::error::readelf -d failed for the source package binary"
             exit 1
@@ -464,7 +483,8 @@ jobs:
           timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11 --locale ru_RU.UTF-8
           pacman -Rns --noconfirm v2ray-rs
 
-          pacman -U --noconfirm "$work/bin/v2ray-rs-bin-${version}-"*.pkg.tar.zst
+          pacman --config "$pacman_conf" -U --noconfirm "$work/bin/v2ray-rs-bin-${version}-"*.pkg.tar.zst
+          check_catalogs
           if ! readelf_out=$(readelf -d /usr/bin/v2ray-rs); then
             echo "::error::readelf -d failed for the binary package payload"
             exit 1
