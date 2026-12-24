@@ -87,32 +87,71 @@ fn command_argv(argv: &[CString]) -> Result<Vec<CString>, &'static str> {
     Ok(argv[1..].to_vec())
 }
 
+const MAX_LOOKUP_BUFFER: usize = 1024 * 1024;
+
 fn resolve_bypass_user() -> Result<BypassUser, &'static str> {
     resolve_user(BYPASS_USER)
 }
 
-fn resolve_user(name: &str) -> Result<BypassUser, &'static str> {
-    let name = CString::new(name).map_err(|_| "invalid user name")?;
-    let (uid, gid, home) = unsafe {
-        let pw = libc::getpwnam(name.as_ptr());
-        if pw.is_null() {
-            return Err("user not found");
-        }
-        let home = if (*pw).pw_dir.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
-        };
-        ((*pw).pw_uid, (*pw).pw_gid, home)
-    };
+fn next_lookup_size(capacity: usize) -> Option<usize> {
+    let next = capacity.saturating_mul(2).min(MAX_LOOKUP_BUFFER);
+    (next > capacity).then_some(next)
+}
+
+fn validate_bypass_ids(uid: uid_t, gid: gid_t) -> Result<(), &'static str> {
     if uid == 0 || gid == 0 {
         return Err("bypass user must not resolve to root");
     }
-    Ok(BypassUser {
-        uid,
-        gid,
-        home: (!home.is_empty()).then_some(home),
-    })
+    if uid == uid_t::MAX || gid == gid_t::MAX {
+        return Err("bypass user must not resolve to invalid id");
+    }
+    Ok(())
+}
+
+fn resolve_user(name: &str) -> Result<BypassUser, &'static str> {
+    let name = CString::new(name).map_err(|_| "invalid user name")?;
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = Vec::<c_char>::new();
+    let mut size = 1024;
+    let pw = loop {
+        buffer
+            .try_reserve_exact(size)
+            .map_err(|_| "user lookup failed")?;
+        let mut result = std::ptr::null_mut();
+        // SAFETY: name is NUL-terminated. The record and string storage are
+        // private to this call, and libc can write up to capacity bytes.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.capacity(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            size = next_lookup_size(buffer.capacity()).ok_or("user lookup failed")?;
+            continue;
+        }
+        if rc != 0 {
+            return Err("user lookup failed");
+        }
+        if result.is_null() {
+            return Err("user not found");
+        }
+        // SAFETY: success with a non-null result initializes the record.
+        break unsafe { record.assume_init() };
+    };
+    let (uid, gid) = (pw.pw_uid, pw.pw_gid);
+    validate_bypass_ids(uid, gid)?;
+    let home = if pw.pw_dir.is_null() {
+        None
+    } else {
+        // SAFETY: pw_dir points to a NUL-terminated string in the live buffer.
+        let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+        (!dir.is_empty()).then(|| dir.to_string_lossy().into_owned())
+    };
+    Ok(BypassUser { uid, gid, home })
 }
 
 fn drop_privileges(uid: uid_t, gid: gid_t) -> Result<(), &'static str> {
@@ -404,7 +443,46 @@ mod tests {
 
     #[test]
     fn resolve_user_rejects_root() {
-        assert!(resolve_user("root").is_err());
+        assert!(matches!(
+            resolve_user("root"),
+            Err("bypass user must not resolve to root")
+        ));
+    }
+
+    #[test]
+    fn validate_bypass_ids_rejects_zero_gid() {
+        assert!(matches!(
+            validate_bypass_ids(1000, 0),
+            Err("bypass user must not resolve to root")
+        ));
+    }
+
+    #[test]
+    fn validate_bypass_ids_rejects_max_sentinels() {
+        for (uid, gid) in [(uid_t::MAX, 1000), (1000, gid_t::MAX)] {
+            assert!(matches!(
+                validate_bypass_ids(uid, gid),
+                Err("bypass user must not resolve to invalid id")
+            ));
+        }
+    }
+
+    #[test]
+    fn resolve_user_accepts_valid_account() {
+        let user = resolve_user("nobody").expect("nobody account should resolve");
+        assert_ne!(user.uid, 0);
+        assert_ne!(user.gid, 0);
+        assert_ne!(user.uid, uid_t::MAX);
+        assert_ne!(user.gid, gid_t::MAX);
+    }
+
+    #[test]
+    fn lookup_buffer_growth_is_capped_at_one_mib() {
+        assert_eq!(MAX_LOOKUP_BUFFER, 1024 * 1024);
+        assert_eq!(next_lookup_size(1024), Some(2048));
+        assert_eq!(next_lookup_size(512 * 1024), Some(MAX_LOOKUP_BUFFER));
+        assert_eq!(next_lookup_size(MAX_LOOKUP_BUFFER), None);
+        assert_eq!(next_lookup_size(usize::MAX), None);
     }
 
     #[test]
