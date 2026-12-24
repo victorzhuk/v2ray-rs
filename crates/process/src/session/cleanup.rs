@@ -191,7 +191,8 @@ pub(super) fn record_failure(
     total: usize,
     log_label: &str,
 ) {
-    log::info!(
+    log::info!("candidate failed {position}/{total} label={log_label} reason=redacted");
+    log::debug!(
         "candidate failed {position}/{total} label={log_label} reason={}",
         failure.reason
     );

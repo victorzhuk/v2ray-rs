@@ -150,7 +150,7 @@ use v2ray_rs_core::profile::AppProfile;
 use super::health::Health;
 
 struct TestLogCapture {
-    lines: std::sync::Mutex<Vec<String>>,
+    lines: std::sync::Mutex<Vec<(log::Level, String)>>,
 }
 
 impl TestLogCapture {
@@ -159,13 +159,38 @@ impl TestLogCapture {
             .lock()
             .unwrap()
             .iter()
-            .filter(|line| line.contains(needle))
-            .cloned()
+            .filter(|(_, line)| line.contains(needle))
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+
+    fn lines_containing_at(&self, level: log::Level, needle: &str) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(recorded, line)| *recorded == level && line.contains(needle))
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+
+    fn info_lines(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(level, _)| *level <= log::Level::Info)
+            .map(|(_, line)| line.clone())
             .collect()
     }
 
     fn all_lines(&self) -> Vec<String> {
-        self.lines.lock().unwrap().clone()
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, line)| line.clone())
+            .collect()
     }
 }
 
@@ -179,7 +204,7 @@ impl log::Log for TestLogCapture {
             self.lines
                 .lock()
                 .unwrap()
-                .push(format!("{}", record.args()));
+                .push((record.level(), format!("{}", record.args())));
         }
     }
 
@@ -193,7 +218,7 @@ fn install_test_capture() -> &'static TestLogCapture {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
         log::set_logger(&CAPTURE).expect("no other logger installed in tests");
-        log::set_max_level(log::LevelFilter::Info);
+        log::set_max_level(log::LevelFilter::Debug);
     });
     &CAPTURE
 }
@@ -3282,22 +3307,40 @@ async fn dns_lines_carry_source_profile_for_imported_profile_candidate() {
 async fn info_log_names_an_unremarked_candidate_by_placeholder() {
     let capture = install_test_capture();
     let stub = stub(
-        r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0; [ "$1" = check ] && { echo "FATAL refused" >&2; exit 1; }; exec sleep 30"#,
+        r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0; [ "$1" = check ] && { echo "FATAL dial 203.0.113.55:443 refused" >&2; exit 1; }; exec sleep 30"#,
     );
     let (_handle, mut rx) = connect(&stub, singbox_settings(), vec![candidate("198.51.100.77")]);
     let (terminal, _) = drain(&mut rx).await;
     assert_error_terminal(terminal);
 
-    let lines = capture.all_lines();
+    let lines = capture.info_lines();
     assert!(
         lines
             .iter()
             .any(|line| line.contains("candidate start 1/1 label=unnamed node")),
         "{lines:#?}"
     );
+    let failed: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("candidate failed 1/1 label=unnamed node reason="))
+        .collect();
+    assert!(!failed.is_empty(), "{lines:#?}");
+    for line in failed {
+        assert_eq!(
+            line.as_str(),
+            "candidate failed 1/1 label=unnamed node reason=redacted",
+            "{lines:#?}"
+        );
+        assert!(
+            !line.contains("198.51.100.77") && !line.contains("203.0.113.55"),
+            "{lines:#?}"
+        );
+    }
     assert!(
-        !lines.iter().any(|line| line.contains("198.51.100.77")),
-        "{lines:#?}"
+        !capture
+            .lines_containing_at(log::Level::Debug, "203.0.113.55")
+            .is_empty(),
+        "failure detail stays at debug"
     );
 }
 
@@ -3339,7 +3382,14 @@ async fn failover_is_traceable() {
     let next = at("candidate start 2/3 label=trace-b");
     assert!(started < failed && failed < next, "{lines:#?}");
     assert!(lines[failed].contains("reason="), "{}", lines[failed]);
-    assert!(lines[failed].contains("trace refused"), "{}", lines[failed]);
+    assert!(!lines[failed].contains("trace refused"), "{}", lines[failed]);
+    assert!(
+        !capture
+            .lines_containing_at(log::Level::Debug, "label=trace-a")
+            .iter()
+            .all(|line| !line.contains("trace refused")),
+        "failure detail stays at debug"
+    );
     assert!(
         !lines.iter().any(|line| line.contains("label=trace-c")),
         "{lines:#?}"
