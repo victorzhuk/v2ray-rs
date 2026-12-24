@@ -300,9 +300,10 @@ mod tests {
         assert_eq!(state.active_tab, SourceTab::Nodes);
 
         // Clear view -> drop accounting stays intact.
+        let cb = fixture_callbacks();
         let appended_before = state.logs.total_appended;
         let dropped_before = state.logs.dropped_total;
-        state.clear_logs();
+        (cb.on_clear_logs)(&mut state);
         assert!(state.logs.is_empty());
         assert_eq!(state.logs.total_appended, appended_before);
         assert_eq!(state.logs.dropped_total, dropped_before);

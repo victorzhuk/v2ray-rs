@@ -1902,6 +1902,13 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 });
             })
         },
+        on_clear_logs: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                live.runner.logs().clear();
+                shell.clear_logs();
+            })
+        },
         on_quit_app: {
             let live = Arc::clone(&live);
             Box::new(move |shell, cx| request_quit(&live, shell, cx))

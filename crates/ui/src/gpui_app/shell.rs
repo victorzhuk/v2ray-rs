@@ -1320,6 +1320,7 @@ pub struct ShellCallbacks {
     pub on_complete_onboarding: BackendCallback,
     pub on_operator_recover: StateCallback,
     pub on_download_geodata: StateCallback,
+    pub on_clear_logs: StateCallback,
     pub on_quit_app: QuitAppCallback,
 }
 
@@ -1358,6 +1359,7 @@ impl Default for ShellCallbacks {
             }),
             on_operator_recover: Box::new(|_| {}),
             on_download_geodata: Box::new(|_| {}),
+            on_clear_logs: Box::new(|state| state.clear_logs()),
             on_quit_app: Box::new(|_, _| true),
         }
     }
@@ -4684,7 +4686,7 @@ impl ShellView {
                                     .label(tr("Clear Logs"))
                                     .accessibility_label(tr("Clear Logs"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.clear_logs();
+                                        (this.callbacks.on_clear_logs)(&mut this.state);
                                         cx.notify();
                                     })),
                             ),

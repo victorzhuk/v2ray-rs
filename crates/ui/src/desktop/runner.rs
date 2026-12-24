@@ -18,6 +18,7 @@ struct LogTail {
     lines: VecDeque<String>,
     unsent: usize,
     dropped: u64,
+    painted_evicted: u64,
     reset: bool,
     paint_pending: bool,
 }
@@ -35,6 +36,7 @@ impl LogDelivery {
         tail.lines.clear();
         tail.unsent = 0;
         tail.dropped = 0;
+        tail.painted_evicted = 0;
         tail.reset = true;
         !std::mem::replace(&mut tail.paint_pending, true)
     }
@@ -50,6 +52,8 @@ impl LogDelivery {
                 if tail.unsent == MAX_LOG_LINES {
                     tail.unsent -= 1;
                     tail.dropped += 1;
+                } else {
+                    tail.painted_evicted += 1;
                 }
             }
             tail.lines.push_back(line);
@@ -69,7 +73,11 @@ impl LogDelivery {
             .skip(tail.lines.len() - unsent)
             .cloned()
             .collect();
-        let dropped = std::mem::take(&mut tail.dropped);
+        let mut dropped = std::mem::take(&mut tail.dropped);
+        let painted_evicted = std::mem::take(&mut tail.painted_evicted);
+        if replace {
+            dropped += painted_evicted;
+        }
         tail.paint_pending = false;
         LogUpdate {
             replace,
@@ -83,6 +91,7 @@ impl LogDelivery {
         tail.lines.clear();
         tail.unsent = 0;
         tail.dropped = 0;
+        tail.painted_evicted = 0;
         tail.reset = false;
     }
 }
@@ -656,7 +665,19 @@ mod tests {
         let delivery = LogDelivery::default();
         let mut view = BoundedLogView::default();
         assert!(delivery.begin(1));
-        assert!(!delivery.append(1, vec!["pending".into()], 7));
+        assert!(!delivery.append(
+            1,
+            (0..MAX_LOG_LINES).map(|i| format!("line-{i}")).collect(),
+            0
+        ));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.dropped_total, 0);
+
+        assert!(delivery.append(1, vec!["line-next".into()], 0));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.dropped_total, 1);
+
+        assert!(delivery.append(1, vec!["pending".into()], 7));
         delivery.clear();
         view.clear();
 
@@ -664,13 +685,53 @@ mod tests {
         assert!(!update.replace);
         assert!(update.lines.is_empty());
         assert_eq!(update.dropped, 0);
-        assert_eq!(view.dropped_total, 0);
+        assert!(view.is_empty());
+        assert_eq!(view.dropped_total, 1);
 
         assert!(delivery.append(1, vec!["fresh".into()], 0));
         paint_delivery(&delivery, &mut view);
         assert_eq!(view.len(), 1);
         assert_eq!(view.first(), Some("fresh"));
+        assert_eq!(view.dropped_total, 1);
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    #[test]
+    fn log_burst_full_replacement_counts_painted_partial_tail_once() {
+        let delivery = LogDelivery::default();
+        let mut view = BoundedLogView::default();
+        assert!(delivery.begin(1));
+        assert!(!delivery.append(
+            1,
+            (0..MAX_LOG_LINES).map(|i| format!("line-{i}")).collect(),
+            0
+        ));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), MAX_LOG_LINES);
         assert_eq!(view.dropped_total, 0);
+
+        assert!(delivery.append(1, (0..500).map(|i| format!("partial-{i}")).collect(), 0));
+        assert!(
+            !delivery.append(
+                1,
+                (0..MAX_LOG_LINES - 500)
+                    .map(|i| format!("burst-{i}"))
+                    .collect(),
+                0
+            )
+        );
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), MAX_LOG_LINES);
+        assert_eq!(view.dropped_total, MAX_LOG_LINES);
+        assert_eq!(view.first(), Some("partial-0"));
+        assert_eq!(view.last(), Some("burst-9499"));
+
+        assert!(delivery.append(1, vec!["after".into()], 0));
+        paint_delivery(&delivery, &mut view);
+        assert_eq!(view.len(), MAX_LOG_LINES);
+        assert_eq!(view.dropped_total, MAX_LOG_LINES + 1);
+        assert_eq!(view.first(), Some("partial-1"));
+        assert_eq!(view.last(), Some("after"));
     }
 
     #[cfg(feature = "gpui-ui")]
