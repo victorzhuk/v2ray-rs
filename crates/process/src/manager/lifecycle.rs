@@ -1,5 +1,30 @@
 use super::*;
 
+/// A cancelled drain must not detach readers, so every handle still owned by
+/// the drain is aborted on drop, including the one currently awaited.
+struct ReaderDrain {
+    pending: std::vec::IntoIter<tokio::task::JoinHandle<()>>,
+    current: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ReaderDrain {
+    fn next(&mut self) -> Option<&mut tokio::task::JoinHandle<()>> {
+        self.current = self.pending.next();
+        self.current.as_mut()
+    }
+}
+
+impl Drop for ReaderDrain {
+    fn drop(&mut self) {
+        if let Some(handle) = self.current.take() {
+            handle.abort();
+        }
+        for handle in self.pending.by_ref() {
+            handle.abort();
+        }
+    }
+}
+
 impl ProcessManager {
     pub async fn start(&mut self) -> Result<(), ProcessError> {
         self.start_with_connection(None).await
@@ -1040,13 +1065,16 @@ impl ProcessManager {
         self.remove_pid_record();
         // Child exit closed the pipes: let the readers drain what's left so the
         // crash reason reaches the buffer before it is read back.
-        for handle in self.log_handles.drain(..) {
-            let abort = handle.abort_handle();
-            if tokio::time::timeout(LOG_DRAIN_TIMEOUT, handle)
+        let mut readers = ReaderDrain {
+            pending: std::mem::take(&mut self.log_handles).into_iter(),
+            current: None,
+        };
+        while let Some(handle) = readers.next() {
+            if tokio::time::timeout(LOG_DRAIN_TIMEOUT, &mut *handle)
                 .await
                 .is_err()
             {
-                abort.abort();
+                handle.abort();
             }
         }
     }

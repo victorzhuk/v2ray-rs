@@ -3337,6 +3337,62 @@ async fn second_start_on_a_running_manager_is_rejected() {
 }
 
 #[tokio::test]
+async fn cancelled_exit_drain_aborts_the_remaining_readers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCount(Arc<AtomicUsize>);
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    mgr.start().await.unwrap();
+
+    let first = Arc::new(AtomicUsize::new(0));
+    let second = Arc::new(AtomicUsize::new(0));
+    let pending_reader = |count: Arc<AtomicUsize>| {
+        tokio::spawn(async move {
+            let _guard = DropCount(count);
+            std::future::pending::<()>().await;
+        })
+    };
+    mgr.log_handles = vec![
+        pending_reader(Arc::clone(&first)),
+        pending_reader(Arc::clone(&second)),
+    ];
+
+    {
+        let drain = mgr.cleanup_after_exit();
+        tokio::pin!(drain);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut drain)
+                .await
+                .is_err()
+        );
+    }
+
+    for _ in 0..100 {
+        if first.load(Ordering::SeqCst) == 1 && second.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        first.load(Ordering::SeqCst),
+        1,
+        "awaited reader was detached"
+    );
+    assert_eq!(
+        second.load(Ordering::SeqCst),
+        1,
+        "queued reader was detached"
+    );
+}
+
+#[tokio::test]
 async fn publish_running_rejects_an_exited_child() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut mgr = manager_for(&dir, "exit 0\n");
