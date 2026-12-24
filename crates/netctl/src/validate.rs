@@ -83,6 +83,59 @@ pub fn parse_cidr(cidr: &str) -> Result<(IpAddr, u8), String> {
     Ok((ip, prefix))
 }
 
+/// Parses a TUN address CIDR, requiring the expected family and refusing any
+/// non-unicast address. The helper re-checks this because any local process
+/// can invoke it directly.
+pub fn parse_tun_address(cidr: &str, flag: &str, v6: bool) -> Result<(IpAddr, u8), String> {
+    let (ip, prefix) = parse_cidr(cidr)?;
+    if ip.is_ipv4() == v6 {
+        return Err(format!(
+            "{flag} must be an {} CIDR: {cidr:?}",
+            if v6 { "IPv6" } else { "IPv4" }
+        ));
+    }
+    let non_unicast = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_loopback() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback() || v6.is_multicast(),
+    };
+    if non_unicast {
+        return Err(format!(
+            "{flag} {cidr:?}: unspecified, loopback, broadcast, and multicast addresses are refused"
+        ));
+    }
+    Ok((ip, prefix))
+}
+
+/// Resolves the `v2ray-rs-bypass` account UID. `Ok(None)` when the account
+/// does not exist; a root UID is refused because it would bypass every process.
+pub fn resolve_bypass_uid() -> Result<Option<u32>, String> {
+    let name = std::ffi::CString::new("v2ray-rs-bypass")
+        .map_err(|_| "invalid bypass account name".to_string())?;
+    // SAFETY: `getpwnam` returns a pointer into libc's static passwd storage or
+    // null. We copy `pw_uid` immediately while the pointer is valid.
+    let pw = unsafe { libc::getpwnam(name.as_ptr()) };
+    if pw.is_null() {
+        return Ok(None);
+    }
+    let uid = unsafe { (*pw).pw_uid };
+    if uid == 0 {
+        return Err("the v2ray-rs-bypass account must not be root".into());
+    }
+    Ok(Some(uid))
+}
+
+/// Refuses a `--bypass-uid` that does not match the resolved bypass account.
+pub fn check_bypass_uid(requested: u32, account: Option<u32>) -> Result<(), String> {
+    if account != Some(requested) {
+        return Err(format!(
+            "--bypass-uid {requested} is not the v2ray-rs-bypass account"
+        ));
+    }
+    Ok(())
+}
+
 /// Same cap the app enforces on `exclude_routes` (`MAX_EXCLUDE_ROUTES` in
 /// `crates/core/src/models/tun.rs`); the helper re-checks it because any local
 /// process can invoke it directly.
@@ -129,6 +182,28 @@ mod tests {
         // lo always exists but is not a TUN device; a missing name is also false.
         assert!(!is_tun_device("lo"));
         assert!(!is_tun_device("nonexistent-iface-xyz"));
+    }
+
+    #[test]
+    fn tun_address_requires_the_requested_family() {
+        assert!(parse_tun_address("fd00::1/126", "--addr", false).is_err());
+        assert!(parse_tun_address("172.19.0.1/30", "--addr6", true).is_err());
+    }
+
+    #[test]
+    fn tun_address_refuses_non_unicast_addresses() {
+        for (cidr, flag, v6) in [
+            ("0.0.0.0/0", "--addr", false),
+            ("127.0.0.1/8", "--addr", false),
+            ("224.0.0.0/4", "--addr", false),
+            ("255.255.255.255/32", "--addr", false),
+            ("::/0", "--addr6", true),
+            ("::1/128", "--addr6", true),
+            ("ff00::/8", "--addr6", true),
+        ] {
+            let err = parse_tun_address(cidr, flag, v6).unwrap_err();
+            assert!(err.contains(flag), "{cidr}: {err}");
+        }
     }
 
     #[test]

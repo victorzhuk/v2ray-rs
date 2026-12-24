@@ -177,8 +177,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 })?;
                 validate::check_ifindex(&iface, expected, live)?;
             }
-            let v4 = validate::parse_cidr(&addr)?;
-            let v6 = addr6.as_deref().map(validate::parse_cidr).transpose()?;
+            let v4 = validate::parse_tun_address(&addr, "--addr", false)?;
+            let v6 = addr6
+                .as_deref()
+                .map(|c| validate::parse_tun_address(c, "--addr6", true))
+                .transpose()?;
+            if let Some(uid) = bypass_uid {
+                validate::check_bypass_uid(uid, validate::resolve_bypass_uid()?)?;
+            }
             validate::check_exclusion_count(exclude.len())?;
             let mut owner = if let Some(path) = &cli.journal {
                 Some(ownership::Owner::open(
@@ -287,6 +293,15 @@ mod tests {
         ];
         args.extend_from_slice(extra);
         Cli::try_parse_from(args).unwrap()
+    }
+
+    #[test]
+    fn bypass_uid_other_than_the_bypass_account_is_refused() {
+        use crate::validate::check_bypass_uid;
+
+        assert!(check_bypass_uid(967, Some(967)).is_ok());
+        assert!(check_bypass_uid(968, Some(967)).is_err());
+        assert!(check_bypass_uid(967, None).is_err());
     }
 
     #[test]
