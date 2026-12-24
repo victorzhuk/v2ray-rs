@@ -96,21 +96,20 @@ pub(crate) fn resolve_bin(name: &str) -> PathBuf {
     }
 }
 
+/// Absolute directory entries of a `PATH` value. Relative and empty entries
+/// are dropped: a caller-relative entry would resolve privileged programs
+/// against the current directory.
+pub(crate) fn absolute_path_entries(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path).filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+}
+
 /// Absolute path of an executable `name` found on `$PATH`, or `None`.
 ///
-/// A relative PATH entry is resolved against the current directory, exactly
-/// as the kernel would resolve it when execing a bare name; without a
-/// readable current directory such entries cannot be inspected absolutely
-/// and are skipped, so the result stays absolute whenever a file is found.
+/// Only absolute PATH entries are consulted; relative entries are skipped so
+/// the lookup can never depend on the current directory.
 pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     let dirs = std::env::var_os("PATH")?;
-    let cwd = std::env::current_dir().ok();
-    std::env::split_paths(&dirs)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .filter_map(|dir| match dir.is_absolute() {
-            true => Some(dir),
-            false => cwd.as_ref().map(|base| base.join(dir)),
-        })
+    absolute_path_entries(&dirs)
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable_file(candidate))
 }
@@ -325,14 +324,20 @@ pub fn helper_access(path: &Path) -> HelperAccess {
         && live == Query::No
         && exec == ExecState::Eacces)
         .then(|| account_membership(group_gid));
-    classify_helper_access(HelperFacts {
+    let verdict = classify_helper_access(HelperFacts {
         root,
         mount,
         permission,
         live,
         account,
         exec,
-    })
+    });
+    if verdict == HelperAccess::Ready
+        && crate::privilege::grant::require_protected_parents(&canonical).is_err()
+    {
+        return probe("helper parent directory is not protected");
+    }
+    verdict
 }
 
 /// Mount verdict for the canonical helper location.
@@ -830,9 +835,17 @@ const OPERATOR_RECOVERY_POLKIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Runs `helper` through `pkexec`, satisfying helpers that require euid 0.
 async fn run_elevated_helper(helper: &Path, args: &[String], timeout: Duration) -> HelperRun {
     let verb = args.first().map_or("helper", String::as_str);
+    let Some(pkexec) = find_on_path("pkexec") else {
+        return HelperRun {
+            output: Vec::new(),
+            result: Err("pkexec not found on an absolute PATH entry".into()),
+            timed_out: false,
+            exit_code: None,
+        };
+    };
     run_command(
         || {
-            let mut cmd = Command::new("pkexec");
+            let mut cmd = Command::new(&pkexec);
             cmd.arg(helper)
                 .args(args)
                 .stdin(Stdio::null())
@@ -1835,14 +1848,21 @@ mod tests {
     }
 
     #[test]
-    fn find_on_path_resolves_a_relative_entry_against_the_cwd() {
+    fn path_lookup_uses_absolute_entries_only() {
+        let entries: Vec<PathBuf> =
+            absolute_path_entries(std::ffi::OsStr::new("bin:/usr/bin:")).collect();
+        assert_eq!(entries, vec![PathBuf::from("/usr/bin")]);
+    }
+
+    #[test]
+    fn find_on_path_ignores_a_relative_entry_even_when_the_file_exists() {
         if std::env::var_os(FIND_ON_PATH_CHILD_ENV).is_some() {
             find_on_path_child_duty();
             return;
         }
         let dir = find_on_path_fixture_dir();
         let stdout = run_find_on_path_child(
-            "find_on_path_resolves_a_relative_entry_against_the_cwd",
+            "find_on_path_ignores_a_relative_entry_even_when_the_file_exists",
             "bin",
             dir.path(),
         );
@@ -1850,21 +1870,20 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("FOUND:"))
             .expect("child printed a find_on_path result");
-        let expected = dir.path().join("bin").join(FIND_ON_PATH_FIXTURE);
-        assert_eq!(Path::new(found), expected);
-        assert!(Path::new(found).is_absolute());
+        assert_eq!(found, "");
     }
 
     #[test]
-    fn find_on_path_skips_empty_entries_and_still_resolves_relative_ones() {
+    fn find_on_path_resolves_an_absolute_entry() {
         if std::env::var_os(FIND_ON_PATH_CHILD_ENV).is_some() {
             find_on_path_child_duty();
             return;
         }
         let dir = find_on_path_fixture_dir();
+        let path_env = format!(":bin:{}", dir.path().join("bin").display());
         let stdout = run_find_on_path_child(
-            "find_on_path_skips_empty_entries_and_still_resolves_relative_ones",
-            ":bin:",
+            "find_on_path_resolves_an_absolute_entry",
+            &path_env,
             dir.path(),
         );
         let found = stdout

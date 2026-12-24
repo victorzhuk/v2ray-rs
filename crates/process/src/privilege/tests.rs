@@ -574,6 +574,14 @@ fn eligibility_matches_the_grant_planner() {
 }
 
 #[test]
+fn elevated_script_sets_umask_before_creating_the_destination() {
+    let script = grant_script(&relocate());
+    let umask = script.find("umask 022").unwrap();
+    let mkdir = script.find("mkdir -p \"$3\"").unwrap();
+    assert!(umask < mkdir, "umask must precede destination creation");
+}
+
+#[test]
 fn relocating_script_targets_the_destination_only() {
     let script = grant_script(&relocate());
     // Attributes are staged on the temp file; ownership clears caps and
@@ -769,7 +777,7 @@ fn inplace_script_validates_every_target_before_the_first_mutation() {
     // Only a missing group key (getent status 2) may create the group.
     assert!(script.contains("[ \"$rc\" = 2 ]"));
     // The script re-resolves the account and pins the invoking UID.
-    assert!(script.contains("id -u \"$6\""));
+    assert!(script.contains("id -u -- \"$6\""));
     // The ACL probe is bounded and repeated under elevation.
     assert!(script.contains("timeout 5 getfacl"));
 }

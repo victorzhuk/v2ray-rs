@@ -119,7 +119,7 @@ pub(crate) fn caps_check_needed(euid: u32) -> bool {
     euid != 0
 }
 
-mod grant;
+pub(crate) mod grant;
 mod probes;
 #[cfg(test)]
 mod tests;

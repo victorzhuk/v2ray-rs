@@ -911,7 +911,7 @@ pub(super) fn validate_mutation_target(path: &Path) -> Result<TargetId, Privileg
 
 /// Every canonical parent through `/` must be a root-owned nonsymlink
 /// directory no non-root account can write through.
-pub(super) fn require_protected_parents(canonical: &Path) -> Result<(), PrivilegeError> {
+pub(crate) fn require_protected_parents(canonical: &Path) -> Result<(), PrivilegeError> {
     for parent in canonical.ancestors().skip(1) {
         if parent.as_os_str().is_empty() {
             break;
@@ -1009,6 +1009,9 @@ pub(super) fn pinned_source(src: &Path) -> Result<PinnedSource, PrivilegeError> 
         .map_err(|e| refuse(format!("cannot stat the open file: {e}")))?;
     if !meta.is_file() {
         return Err(refuse("not a regular file".into()));
+    }
+    if meta.dev() != lstat.dev() || meta.ino() != lstat.ino() {
+        return Err(unsafe_target(src, "source changed while it was opened"));
     }
     let canonical =
         std::fs::canonicalize(src).map_err(|e| refuse(format!("cannot resolve: {e}")))?;
@@ -1234,7 +1237,7 @@ EOF\n\
                m=$(printf '%s\\n' \"$acl\" | sed -n 's/^mask::\\(...\\)$/\\1/p')\n\
                case \"$m\" in r?x) ;; *) refuse \"mode change would broaden named ACL access: $1\" ;; esac\n\
              }\n\
-             [ \"$(id -u \"$6\")\" = \"${11}\" ] || refuse \"invoking account changed\"\n\
+             [ \"$(id -u -- \"$6\")\" = \"${11}\" ] || refuse \"invoking account changed\"\n\
              [ \"${11}\" != 0 ] || refuse \"cannot enroll uid 0\"\n\
              check_file \"$2\" \"$8\"; check_parents \"$2\"\n\
              check_file \"$4\" \"$9\"; check_parents \"$4\"\n\
@@ -1500,7 +1503,7 @@ EOF\n\
              exec 9>>\"$GRANT_LOCK\" || refuse \"grant lock unavailable: $GRANT_LOCK\"\n\
              case \"$(readlink /proc/self/fd/9)\" in \"$GRANT_LOCK\") ;; *) refuse \"grant lock was swapped: $GRANT_LOCK\" ;; esac\n\
              flock 9 || refuse \"grant lock failed\"\n\
-             [ \"$(id -u \"$7\")\" = \"$9\" ] || refuse \"invoking account changed\"\n\
+             [ \"$(id -u -- \"$7\")\" = \"$9\" ] || refuse \"invoking account changed\"\n\
              [ \"$9\" != 0 ] || refuse \"cannot enroll uid 0\"\n\
              dst_h=$5\n\
              dst_a=${11}\n\
@@ -1521,6 +1524,7 @@ EOF\n\
                p=\"$3\"\n\
                while [ ! -e \"$p\" ]; do p=$(dirname -- \"$p\"); done\n\
                check_dir \"$p\"; check_parents \"$p\"\n\
+               umask 022 || refuse \"cannot set the file creation mask\"\n\
                mkdir -p \"$3\" || refuse \"destination creation failed: $3\"\n\
              fi\n\
              recover_interrupted\n\
