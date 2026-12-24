@@ -1076,6 +1076,7 @@ impl ShellState {
 }
 
 pub type StateCallback = Box<dyn Fn(&mut ShellState) + 'static>;
+pub type QuitAppCallback = Box<dyn Fn(&mut ShellState, &mut gpui_kit::App) -> bool + 'static>;
 pub type ConnectNodeCallback =
     Box<dyn Fn(&mut ShellState, ConnectionNodeRef, ConnectOrigin) + 'static>;
 pub type SaveSettingsCallback = Box<dyn Fn(&mut ShellState, AppSettings, u64) + 'static>;
@@ -1109,7 +1110,7 @@ pub struct ShellCallbacks {
     pub on_complete_onboarding: BackendCallback,
     pub on_operator_recover: StateCallback,
     pub on_download_geodata: StateCallback,
-    pub on_quit_app: StateCallback,
+    pub on_quit_app: QuitAppCallback,
 }
 
 impl Default for ShellCallbacks {
@@ -1147,7 +1148,7 @@ impl Default for ShellCallbacks {
             }),
             on_operator_recover: Box::new(|_| {}),
             on_download_geodata: Box::new(|_| {}),
-            on_quit_app: Box::new(|_| {}),
+            on_quit_app: Box::new(|_, _| true),
         }
     }
 }
@@ -4773,8 +4774,9 @@ impl Render for ShellView {
                     cx.notify();
                 }))
                 .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-                    (this.callbacks.on_quit_app)(&mut this.state);
-                    cx.quit();
+                    if (this.callbacks.on_quit_app)(&mut this.state, cx) {
+                        cx.quit();
+                    }
                 }))
                 .size_full()
                 .overflow_hidden()
@@ -4802,8 +4804,9 @@ impl Render for ShellView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-                (this.callbacks.on_quit_app)(&mut this.state);
-                cx.quit();
+                if (this.callbacks.on_quit_app)(&mut this.state, cx) {
+                    cx.quit();
+                }
             }))
             .size_full()
             .overflow_hidden()

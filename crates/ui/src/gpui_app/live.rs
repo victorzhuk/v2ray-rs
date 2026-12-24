@@ -988,17 +988,13 @@ async fn open_main_window(
                 match decision {
                     CloseDecision::Hide => true,
                     CloseDecision::StartQuit => {
-                        view_for_close.update(cx, |shell, _| {
-                            if matches!(
-                                shell.state.desktop.process_state,
-                                ProcessState::Running | ProcessState::Starting
-                            ) {
-                                live_for_close
-                                    .stop_connection(&mut shell.state, StopReason::AppQuit);
-                            }
+                        let now = view_for_close.update(cx, |shell, cx| {
+                            request_quit(&live_for_close, &mut shell.state, cx)
                         });
-                        cx.quit();
-                        true
+                        if now {
+                            cx.quit();
+                        }
+                        now
                     }
                     CloseDecision::KeepVisibleForAttention => false,
                 }
@@ -1104,15 +1100,10 @@ async fn reopen_main_window(
             }
             ReopenFailureDecision::OrderlyShutdown { diagnostic } => {
                 log::warn!("{diagnostic}; requesting orderly shutdown");
-                view.update(cx, |shell, _| {
-                    if matches!(
-                        shell.state.desktop.process_state,
-                        ProcessState::Running | ProcessState::Starting
-                    ) {
-                        live.stop_connection(&mut shell.state, StopReason::AppQuit);
-                    }
-                });
-                cx.update(|cx| cx.quit());
+                let now = view.update(cx, |shell, cx| request_quit(&live, &mut shell.state, cx));
+                if now {
+                    cx.update(|cx| cx.quit());
+                }
                 return;
             }
         }
@@ -1863,14 +1854,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_quit_app: {
             let live = Arc::clone(&live);
-            Box::new(move |shell| {
-                if matches!(
-                    shell.desktop.process_state,
-                    ProcessState::Running | ProcessState::Starting
-                ) {
-                    live.stop_connection(shell, StopReason::AppQuit);
-                }
-            })
+            Box::new(move |shell, cx| request_quit(&live, shell, cx))
         },
         ..ShellCallbacks::default()
     }
@@ -1884,6 +1868,65 @@ fn present_recovery_window(live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
             .is_err()
     {
         spawn_reopen_main_window(live, main.view, cx);
+    }
+}
+
+/// Routes every ordinary exit through the shared lifecycle and desktop
+/// controller. Returns true only when the caller may call `cx.quit()` now.
+fn request_quit(live: &Arc<LiveRuntime>, shell: &mut ShellState, _cx: &mut gpui_kit::App) -> bool {
+    match shell.lifecycle.on_quit_signal(&mut shell.desktop, false) {
+        SignalOutcome::ForceExit => {
+            log::warn!("quit requested again while exit is pending, exiting");
+            live.publish_tray(shell);
+            true
+        }
+        SignalOutcome::StartQuitFlush => {
+            live.flush_workspace(shell, PersistenceKind::Quit);
+            false
+        }
+        SignalOutcome::AwaitShutdown => {
+            live.publish_tray(shell);
+            false
+        }
+    }
+}
+
+fn apply_flush_decision(
+    live: &Arc<LiveRuntime>,
+    shell: &mut ShellState,
+    cx: &mut gpui_kit::App,
+    decision: FlushDecision,
+) -> bool {
+    match decision {
+        FlushDecision::Wait => false,
+        FlushDecision::Unsaved {
+            workspace,
+            settings,
+            routing,
+        } => {
+            let errors: Vec<String> = [
+                (workspace, tr("Failed to save workspace changes")),
+                (settings, tr("Failed to save settings")),
+                (routing, tr("Failed to save routing rules")),
+            ]
+            .into_iter()
+            .filter_map(|(error, label)| error.map(|error| format!("{label}: {error}")))
+            .collect();
+            shell.status_notice = Some(errors.join("; "));
+            let _ = shell.lifecycle.present_for_recovery();
+            present_recovery_window(live, cx);
+            live.publish_tray(shell);
+            false
+        }
+        FlushDecision::FlushAgain => {
+            live.flush_workspace(shell, PersistenceKind::Quit);
+            false
+        }
+        FlushDecision::Quit => finish_quit(live, shell, cx),
+        FlushDecision::Restart => {
+            live.stop_connection(shell, StopReason::ApplyRestart);
+            false
+        }
     }
 }
 
@@ -1953,40 +1996,10 @@ fn on_workspace_flushed(
     awaiting: Option<u64>,
     error: Option<String>,
 ) -> bool {
-    match shell
+    let decision = shell
         .desktop
-        .workspace_barrier_resolved(kind, awaiting, error)
-    {
-        FlushDecision::Wait => false,
-        FlushDecision::Unsaved {
-            workspace,
-            settings,
-            routing,
-        } => {
-            let errors: Vec<String> = [
-                (workspace, tr("Failed to save workspace changes")),
-                (settings, tr("Failed to save settings")),
-                (routing, tr("Failed to save routing rules")),
-            ]
-            .into_iter()
-            .filter_map(|(error, label)| error.map(|error| format!("{label}: {error}")))
-            .collect();
-            shell.status_notice = Some(errors.join("; "));
-            let _ = shell.lifecycle.present_for_recovery();
-            present_recovery_window(live, cx);
-            live.publish_tray(shell);
-            false
-        }
-        FlushDecision::FlushAgain => {
-            live.flush_workspace(shell, PersistenceKind::Quit);
-            false
-        }
-        FlushDecision::Quit => finish_quit(live, shell, cx),
-        FlushDecision::Restart => {
-            live.stop_connection(shell, StopReason::ApplyRestart);
-            false
-        }
-    }
+        .workspace_barrier_resolved(kind, awaiting, error);
+    apply_flush_decision(live, shell, cx, decision)
 }
 
 fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
@@ -2198,16 +2211,10 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         }
                     }
                     TrayInput::Quit => {
-                        view.update(cx, |shell, _| {
-                            if matches!(
-                                shell.state.desktop.process_state,
-                                ProcessState::Running | ProcessState::Starting
-                            ) {
-                                live.stop_connection(&mut shell.state, StopReason::AppQuit);
-                            }
-                        });
-                        cx.quit();
-                        return;
+                        if view.update(cx, |shell, cx| request_quit(live, &mut shell.state, cx)) {
+                            cx.quit();
+                            return;
+                        }
                     }
                     TrayInput::Saturated => {}
                 }
@@ -2436,6 +2443,10 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     live.refresh_config_preview(&mut shell.state);
                     live.update_restart_banner(&mut shell.state);
                     live.sync_geodata_refresh(&shell.state);
+                }
+                let decision = shell.state.desktop.resume_deferred_flush();
+                if apply_flush_decision(live, &mut shell.state, cx, decision) {
+                    cx.quit();
                 }
                 cx.notify();
             });
@@ -2728,5 +2739,96 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 cx.notify();
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpui_app::lifecycle::WindowPhase;
+    use gpui_kit::TestAppContext;
+    use tempfile::TempDir;
+    use v2ray_rs_core::profile::AppProfile;
+
+    fn test_live(paths: AppPaths, rt: tokio::runtime::Handle) -> Arc<LiveRuntime> {
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, _snapshot_rx) = watch::channel(TraySnapshot::initial());
+        Arc::new(LiveRuntime {
+            rt,
+            store: WorkspaceStore::new(paths.clone()),
+            paths,
+            runner: ServiceRunner::default(),
+            tun_lifecycle: TunLifecycle::default(),
+            snapshot_tx,
+            ui_tx,
+            active_session: Mutex::new(None),
+            geodata_service: Mutex::new(None),
+            main_window: Arc::new(Mutex::new(None)),
+            latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
+            app_id: "com.github.v2ray-rs.test".to_string(),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn second_quit_request_awaits_the_pending_exit(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let seq = shell.desktop.begin_settings_write();
+
+        let now = cx.update(|cx| request_quit(&live, &mut shell, cx));
+        assert!(!now, "first ordinary quit must wait for the writer barrier");
+        assert!(shell.desktop.pending_exit);
+        assert_eq!(shell.lifecycle.phase, WindowPhase::Quitting);
+
+        let now = cx.update(|cx| request_quit(&live, &mut shell, cx));
+        assert!(
+            !now,
+            "a second ordinary quit must await the pending exit instead of forcing it"
+        );
+        assert!(shell.desktop.pending_exit);
+
+        let now = cx.update(|cx| {
+            on_workspace_flushed(
+                &live,
+                &mut shell,
+                cx,
+                PersistenceKind::Quit,
+                Some(seq),
+                None,
+            )
+        });
+        assert!(!now, "a pending settings receipt defers the quit plan");
+        assert!(shell.desktop.pending_exit);
+        assert!(shell.desktop.settings_flush_wait.is_some());
+
+        let now = cx.update(|cx| request_quit(&live, &mut shell, cx));
+        assert!(!now, "quit still awaits the pending settings receipt");
+        assert!(shell.desktop.pending_exit);
+
+        assert!(!shell.on_settings_saved(seq, Err("disk full".into())));
+        let now = cx.update(|cx| {
+            let decision = shell.desktop.resume_deferred_flush();
+            apply_flush_decision(&live, &mut shell, cx, decision)
+        });
+        assert!(
+            !now,
+            "a failed pending settings write reopens the window instead of quitting"
+        );
+        assert!(!shell.desktop.pending_exit);
+        assert_eq!(shell.lifecycle.phase, WindowPhase::Opening);
+        assert!(
+            shell
+                .status_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Failed to save settings"))
+        );
     }
 }
