@@ -41,6 +41,7 @@ pub struct SubscriptionsPage {
     refreshing: HashSet<Uuid>,
     writes: WriteQueue,
     imports: ImportGeneration,
+    onboarding_import: Option<u64>,
     load_generation: u64,
     loading: bool,
     reset_pending: bool,
@@ -114,6 +115,7 @@ pub enum SubscriptionsOutput {
     SubscriptionsPersisted,
     ConnectNode(Uuid, Uuid),
     Notice(String),
+    OnboardingImportSettled(Result<(), String>),
 }
 
 type AutoUpdateRefreshResult = Result<(Subscription, UpdateResult), String>;
@@ -129,6 +131,7 @@ pub enum SubscriptionsMsg {
     MoveSubscription(Uuid, Direction),
     MoveNode(Uuid, Uuid, Direction),
     AddSubscription(String, SubscriptionSourceInput),
+    ImportForOnboarding(String, SubscriptionSourceInput),
     UpdateSubscription(Uuid),
     TestLatency(Uuid),
     SortByLatency(Uuid),
@@ -209,6 +212,7 @@ pub(crate) struct SubscriptionSaveOutcome {
 enum SubscriptionWrite {
     User,
     AutoRefresh,
+    Onboarding,
 }
 
 fn writer_stopped_message() -> String {
@@ -227,6 +231,7 @@ struct Settlement {
     durable: bool,
     latest: bool,
     failed: bool,
+    onboarding: bool,
     notices: Vec<String>,
 }
 
@@ -263,6 +268,11 @@ impl WriteQueue {
         result: &Result<Arc<Vec<Subscription>>, PersistenceError>,
     ) -> Settlement {
         let latest = revision == self.submitted;
+        let onboarding = self
+            .pending
+            .iter()
+            .find(|pending| pending.revision == revision)
+            .is_some_and(|pending| matches!(pending.write, SubscriptionWrite::Onboarding));
         match result {
             Ok(committed) => {
                 self.committed = (**committed).clone();
@@ -270,11 +280,7 @@ impl WriteQueue {
                     self.pending
                         .iter()
                         .find(|pending| pending.revision == revision)
-                        .map(|pending| match pending.write {
-                            SubscriptionWrite::User | SubscriptionWrite::AutoRefresh => {
-                                pending.notices.clone()
-                            }
-                        })
+                        .map(|pending| pending.notices.clone())
                         .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -290,6 +296,7 @@ impl WriteQueue {
                     durable: true,
                     latest,
                     failed: false,
+                    onboarding,
                     notices,
                 }
             }
@@ -305,6 +312,7 @@ impl WriteQueue {
                     durable: false,
                     latest,
                     failed: true,
+                    onboarding,
                     notices: Vec::new(),
                 }
             }
@@ -731,6 +739,7 @@ impl Component for SubscriptionsPage {
             refreshing: HashSet::new(),
             writes: WriteQueue::default(),
             imports: ImportGeneration::default(),
+            onboarding_import: None,
             load_generation: 0,
             loading: true,
             reset_pending: false,
@@ -915,32 +924,11 @@ impl Component for SubscriptionsPage {
                 }
             }
             SubscriptionsMsg::AddSubscription(name, source_input) => {
-                let source = match source_input {
-                    SubscriptionSourceInput::Url(url) => SubscriptionSource::Url { url },
-                    SubscriptionSourceInput::File(path) => SubscriptionSource::File { path },
-                    SubscriptionSourceInput::Paste(json) => {
-                        match write_pasted_subscription_blob(&self.paths, &json) {
-                            Ok(path) => SubscriptionSource::File {
-                                path: path.to_string_lossy().into_owned(),
-                            },
-                            Err(err) => {
-                                let _ = sender.output(SubscriptionsOutput::Notice(err));
-                                return;
-                            }
-                        }
-                    }
-                };
-                let svc = self.service.clone();
-                let generation = self.imports.current();
-                sender.oneshot_command(async move {
-                    match svc.add_and_fetch(name, source).await {
-                        Ok(outcome) => SubscriptionsCmdOutput::AddDone {
-                            generation,
-                            outcome,
-                        },
-                        Err(error) => SubscriptionsCmdOutput::AddFailed { generation, error },
-                    }
-                });
+                self.start_import(&sender, name, source_input, false);
+                return;
+            }
+            SubscriptionsMsg::ImportForOnboarding(name, source_input) => {
+                self.start_import(&sender, name, source_input, true);
                 return;
             }
             SubscriptionsMsg::UpdateSubscription(id) => {
@@ -1232,6 +1220,11 @@ impl Component for SubscriptionsPage {
                 }
                 self.reset_pending = true;
                 self.imports.invalidate();
+                if self.onboarding_import.take().is_some() {
+                    let _ = sender.output(SubscriptionsOutput::OnboardingImportSettled(Err(
+                        "subscriptions were reset".to_string(),
+                    )));
+                }
                 self.load_generation = self.load_generation.wrapping_add(1);
                 let revision = self
                     .writes
@@ -1399,12 +1392,21 @@ impl Component for SubscriptionsPage {
                         "{name}: an imported routing & DNS profile is available; enable it in the subscription menu"
                     ));
                 }
-                self.apply_edits(
-                    &sender,
-                    true,
-                    vec![SubscriptionEdit::Push(outcome.subscription)],
-                    notices,
-                );
+                let onboarding = if self.onboarding_import == Some(generation) {
+                    self.onboarding_import = None;
+                    true
+                } else {
+                    false
+                };
+                let edits = vec![SubscriptionEdit::Push(outcome.subscription)];
+                if onboarding {
+                    for edit in &edits {
+                        edit.apply(&mut self.subscriptions);
+                    }
+                    self.submit_edits(&sender, true, edits, SubscriptionWrite::Onboarding, notices);
+                } else {
+                    self.apply_edits(&sender, true, edits, notices);
+                }
             }
             SubscriptionsCmdOutput::RefreshDone(sub, result) => {
                 let id = sub.id;
@@ -1489,6 +1491,13 @@ impl Component for SubscriptionsPage {
                     return;
                 }
                 log::error!("failed to add subscription: {error}");
+                if self.onboarding_import == Some(generation) {
+                    self.onboarding_import = None;
+                    let _ = sender.output(SubscriptionsOutput::OnboardingImportSettled(Err(
+                        error.to_string()
+                    )));
+                    return;
+                }
                 let _ = sender.output(SubscriptionsOutput::Notice(format_subscription_error(
                     &error,
                 )));
@@ -1589,6 +1598,10 @@ impl Component for SubscriptionsPage {
                         for notice in settlement.notices {
                             let _ = sender.output(SubscriptionsOutput::Notice(notice));
                         }
+                        if settlement.onboarding {
+                            let _ =
+                                sender.output(SubscriptionsOutput::OnboardingImportSettled(Ok(())));
+                        }
                     }
                     Err(err) => {
                         self.subscriptions = self.writes.reconciled();
@@ -1596,6 +1609,11 @@ impl Component for SubscriptionsPage {
                             &sender,
                             self.subscriptions.iter().any(|s| s.has_enabled_nodes()),
                         );
+                        if settlement.onboarding {
+                            let _ = sender.output(SubscriptionsOutput::OnboardingImportSettled(
+                                Err(err.to_string()),
+                            ));
+                        }
                         report_subscription_persist_error(&sender, &err);
                     }
                 }
@@ -1871,6 +1889,49 @@ impl SubscriptionsPage {
         }
     }
 
+    fn start_import(
+        &mut self,
+        sender: &ComponentSender<Self>,
+        name: String,
+        source_input: SubscriptionSourceInput,
+        onboarding: bool,
+    ) {
+        let source = match source_input {
+            SubscriptionSourceInput::Url(url) => SubscriptionSource::Url { url },
+            SubscriptionSourceInput::File(path) => SubscriptionSource::File { path },
+            SubscriptionSourceInput::Paste(json) => {
+                match write_pasted_subscription_blob(&self.paths, &json) {
+                    Ok(path) => SubscriptionSource::File {
+                        path: path.to_string_lossy().into_owned(),
+                    },
+                    Err(err) => {
+                        if onboarding {
+                            let _ = sender
+                                .output(SubscriptionsOutput::OnboardingImportSettled(Err(err)));
+                        } else {
+                            let _ = sender.output(SubscriptionsOutput::Notice(err));
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+        let svc = self.service.clone();
+        let generation = self.imports.current();
+        if onboarding {
+            self.onboarding_import = Some(generation);
+        }
+        sender.oneshot_command(async move {
+            match svc.add_and_fetch(name, source).await {
+                Ok(outcome) => SubscriptionsCmdOutput::AddDone {
+                    generation,
+                    outcome,
+                },
+                Err(error) => SubscriptionsCmdOutput::AddFailed { generation, error },
+            }
+        });
+    }
+
     /// Applies edits to the local list in submission order, then enqueues the
     /// same ordered transaction on the shared writer.
     fn apply_edits(
@@ -1905,7 +1966,9 @@ impl SubscriptionsPage {
             }
         };
         let receipt = match origin {
-            SubscriptionWrite::User => self.store.enqueue_update_subscriptions(apply),
+            SubscriptionWrite::User | SubscriptionWrite::Onboarding => {
+                self.store.enqueue_update_subscriptions(apply)
+            }
             SubscriptionWrite::AutoRefresh => self.store.enqueue_refresh_subscriptions(apply),
         };
         sender.oneshot_command(async move {
@@ -3003,5 +3066,41 @@ mod tests {
             !node.enabled,
             "the pending node edit must toggle the same node after the failure"
         );
+    }
+
+    #[test]
+    fn onboarding_import_settles_on_its_durable_receipt() {
+        let sub = create_test_subscription("Onboarding", true, vec![]);
+        let mut writes = WriteQueue::default();
+
+        let rev = writes.submit(
+            vec![SubscriptionEdit::Push(sub.clone())],
+            SubscriptionWrite::Onboarding,
+            vec![],
+        );
+        let failed = writes.settle(rev, &Err(PersistenceError::NoDirs));
+        assert!(failed.onboarding);
+        assert!(failed.failed);
+
+        let rev2 = writes.submit(
+            vec![SubscriptionEdit::Push(sub.clone())],
+            SubscriptionWrite::Onboarding,
+            vec![],
+        );
+        let committed = writes.settle(rev2, &Ok(Arc::new(vec![sub.clone()])));
+        assert!(committed.onboarding);
+        assert!(!committed.failed);
+
+        let rev3 = writes.submit(
+            vec![SubscriptionEdit::Push(sub.clone())],
+            SubscriptionWrite::Onboarding,
+            vec![],
+        );
+        let later = writes.submit(Vec::new(), SubscriptionWrite::User, vec![]);
+        let settled = writes.settle(rev3, &Ok(Arc::new(vec![sub.clone()])));
+        assert!(settled.onboarding);
+        assert!(!settled.latest);
+        let done = writes.settle(later, &Ok(Arc::new(vec![sub])));
+        assert!(!done.onboarding);
     }
 }

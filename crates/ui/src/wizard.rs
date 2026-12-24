@@ -31,6 +31,7 @@ pub struct OnboardingWizard {
     custom_backend_status: Option<String>,
     validating_custom_backend: bool,
     custom_validation_generation: u64,
+    finishing: bool,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,7 @@ pub enum WizardMsg {
         result: Result<DetectedBackend, String>,
     },
     Complete,
+    FinishRejected,
 }
 
 #[derive(Debug)]
@@ -330,6 +332,8 @@ impl SimpleComponent for OnboardingWizard {
                             set_label: &tr("Finish"),
                             add_css_class: "pill",
                             add_css_class: "suggested-action",
+                            #[watch]
+                            set_sensitive: !model.finishing,
                             connect_clicked => WizardMsg::Complete,
                         },
                     },
@@ -365,6 +369,7 @@ impl SimpleComponent for OnboardingWizard {
             custom_backend_status: None,
             validating_custom_backend: false,
             custom_validation_generation: 0,
+            finishing: false,
         };
         model.detecting_backends = !model.settings.onboarding_complete;
 
@@ -392,6 +397,7 @@ impl SimpleComponent for OnboardingWizard {
             }
             WizardMsg::ResetSettings(settings) => {
                 self.settings = *settings;
+                self.finishing = false;
                 self.detected_backends.clear();
                 self.selected_backend = None;
                 self.backend_detection_error = None;
@@ -538,6 +544,10 @@ impl SimpleComponent for OnboardingWizard {
                 }
             }
             WizardMsg::Complete => {
+                if self.finishing {
+                    return;
+                }
+                self.finishing = true;
                 let mut settings = self.settings.clone();
                 settings.onboarding_complete = true;
 
@@ -552,6 +562,9 @@ impl SimpleComponent for OnboardingWizard {
                     settings,
                     subscription,
                 });
+            }
+            WizardMsg::FinishRejected => {
+                self.finishing = false;
             }
         }
     }

@@ -80,6 +80,8 @@ pub struct App {
     show_wizard: bool,
     settings_load_error: Option<String>,
     wizard: Controller<OnboardingWizard>,
+    onboarding_import: Option<AppSettings>,
+    onboarding_imported: bool,
     window: adw::ApplicationWindow,
     process_handle: Option<Arc<ConnectionHandle>>,
     tun_lifecycle: crate::connection::TunLifecycle,
@@ -150,9 +152,11 @@ pub enum AppMsg {
     /// The onboarding save finished; the wizard closes only on success.
     OnboardingCommitted {
         seq: u64,
-        subscription: Option<(String, SubscriptionSource)>,
         result: Result<Arc<AppSettings>, String>,
     },
+    /// The onboarding subscription import settled; a durable import starts the
+    /// settings save, and a failure re-enables the wizard.
+    OnboardingImportSettled(Result<(), String>),
     /// The corrupt-settings reset finished.
     SettingsReset {
         seq: u64,
@@ -837,6 +841,24 @@ impl App {
                 revision,
             );
         }
+    }
+
+    fn commit_onboarding_settings(
+        &mut self,
+        settings: AppSettings,
+        sender: &ComponentSender<Self>,
+    ) {
+        let seq = self.desktop.begin_settings_write();
+        let receipt = self.store.enqueue_save_settings(settings);
+        let s = sender.input_sender().clone();
+        self.runtime.spawn(async move {
+            let result = match receipt.await {
+                Ok(Ok(settings)) => Ok(settings),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err("workspace writer stopped".to_string()),
+            };
+            s.emit(AppMsg::OnboardingCommitted { seq, result });
+        });
     }
 
     fn commit_settings(&mut self, pending: PendingSettings, sender: &ComponentSender<Self>) {
@@ -1698,6 +1720,9 @@ impl SimpleComponent for App {
                     ConnectOrigin::User,
                 ),
                 SubscriptionsOutput::Notice(message) => AppMsg::ShowToast(message),
+                SubscriptionsOutput::OnboardingImportSettled(result) => {
+                    AppMsg::OnboardingImportSettled(result)
+                }
             });
 
         let nodes_page = NodesPage::builder()
@@ -1777,6 +1802,8 @@ impl SimpleComponent for App {
             show_wizard,
             settings_load_error,
             wizard,
+            onboarding_import: None,
+            onboarding_imported: false,
             window: root.clone(),
             process_handle: None,
             tun_lifecycle,
@@ -1864,28 +1891,33 @@ impl App {
                 Some(TrayInput::Saturated) => self.show_toast("Too many tray requests. Try again."),
                 _ => {}
             },
-            AppMsg::OnboardingComplete(settings, subscription) => {
-                let seq = self.desktop.begin_settings_write();
-                let receipt = self.store.enqueue_save_settings(settings);
-                let s = sender.input_sender().clone();
-                self.runtime.spawn(async move {
-                    let result = match receipt.await {
-                        Ok(Ok(settings)) => Ok(settings),
-                        Ok(Err(err)) => Err(err.to_string()),
-                        Err(_) => Err("workspace writer stopped".to_string()),
+            AppMsg::OnboardingComplete(settings, subscription) => match subscription {
+                Some((name, source)) if !self.onboarding_imported => {
+                    let source_input = match source {
+                        SubscriptionSource::Url { url } => SubscriptionSourceInput::Url(url),
+                        SubscriptionSource::File { path } => SubscriptionSourceInput::File(path),
                     };
-                    s.emit(AppMsg::OnboardingCommitted {
-                        seq,
-                        subscription,
-                        result,
-                    });
-                });
-            }
-            AppMsg::OnboardingCommitted {
-                seq,
-                subscription,
-                result,
-            } => {
+                    self.onboarding_import = Some(settings);
+                    self.subscriptions_page
+                        .emit(SubscriptionsMsg::ImportForOnboarding(name, source_input));
+                }
+                _ => self.commit_onboarding_settings(settings, &sender),
+            },
+            AppMsg::OnboardingImportSettled(result) => match result {
+                Ok(()) => {
+                    self.onboarding_imported = true;
+                    if let Some(settings) = self.onboarding_import.take() {
+                        self.commit_onboarding_settings(settings, &sender);
+                    }
+                }
+                Err(message) => {
+                    self.onboarding_import = None;
+                    self.onboarding_imported = false;
+                    self.show_toast(&message);
+                    self.wizard.emit(crate::wizard::WizardMsg::FinishRejected);
+                }
+            },
+            AppMsg::OnboardingCommitted { seq, result } => {
                 self.desktop.finish_settings_write(seq);
                 match result {
                     Ok(settings) => {
@@ -1895,19 +1927,9 @@ impl App {
                         }
                         self.show_wizard = false;
                         self.settings_load_error = None;
+                        self.onboarding_import = None;
+                        self.onboarding_imported = false;
                         self.nodes_page.emit(NodesMsg::Reload);
-                        if let Some((name, source)) = subscription {
-                            let source_input = match source {
-                                SubscriptionSource::Url { url } => {
-                                    SubscriptionSourceInput::Url(url)
-                                }
-                                SubscriptionSource::File { path } => {
-                                    SubscriptionSourceInput::File(path)
-                                }
-                            };
-                            self.subscriptions_page
-                                .emit(SubscriptionsMsg::AddSubscription(name, source_input));
-                        }
                     }
                     Err(err) => {
                         log::error!("save settings: {err}");
@@ -1916,6 +1938,7 @@ impl App {
                         {
                             self.show_toast(&onboarding_persist_error_message(&err));
                         }
+                        self.wizard.emit(crate::wizard::WizardMsg::FinishRejected);
                     }
                 }
                 let decision = self.desktop.resume_deferred_flush();
@@ -1993,6 +2016,8 @@ impl App {
                         self.desktop.adopt_committed_settings(seq, &settings);
                         self.settings_load_error = None;
                         self.show_wizard = true;
+                        self.onboarding_import = None;
+                        self.onboarding_imported = false;
                         self.wizard
                             .emit(crate::wizard::WizardMsg::ResetSettings(Box::new(
                                 self.desktop.settings.clone(),
