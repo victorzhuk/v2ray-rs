@@ -12,9 +12,9 @@
 #   3. On X11 (xvfb-run, WAYLAND_DISPLAY unset): window "V2Ray Manager" opens,
 #      renders non-blank pixels, responds to Ctrl+, (opening translated
 #      Preferences) with a visible frame delta, and exits 0 on SIGTERM.
-#   4. On native Wayland (headless weston, DISPLAY unset so XWayland fallback
-#      is impossible): connects to the Wayland socket, stays alive without
-#      falling back to X11, and exits 0 on SIGTERM.
+#   4. On native Wayland (Weston on Xvfb, client DISPLAY unset): focus the
+#      compositor and require the same interaction and shutdown as on X11.
+#   5. Both backends render distinct English and Russian initial views.
 set -euo pipefail
 
 bin=""
@@ -51,7 +51,19 @@ if [[ $backend != x11 && $backend != wayland ]]; then
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-rs-gpui-smoke.XXXXXX")
-trap 'rm -rf "$work"' EXIT INT TERM
+cleanup_work() {
+    trap '' INT TERM
+    rm -rf "$work"
+}
+trap cleanup_work EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Inherited overrides would redirect the app away from the isolated fixture.
+unset V2RAY_RS_CONFIG_DIR V2RAY_RS_DATA_DIR V2RAY_RS_CACHE_DIR \
+    V2RAY_RS_RUNTIME_DIR V2RAY_RS_STATE_DIR V2RAY_RS_LOCALE_DIR \
+    V2RAY_RS_INSTALL_ICONS GPUI_HEADLESS \
+    V2RAY_RS_LOG V2RAY_RS_QUAL_WORKLOAD V2RAY_RS_QUAL_STATS
 
 # Isolate all XDG directories so no host profile is touched or locked.
 export XDG_CONFIG_HOME="$work/config"
@@ -84,6 +96,21 @@ onboarding_complete = true
 [backend]
 backend_type = "xray"
 EOF
+
+other_lang_code="russian"
+if [[ $lang_code == russian ]]; then
+    other_lang_code="english"
+fi
+
+config_other="$work/config-other"
+data_other="$work/data-other"
+state_other="$work/state-other"
+cache_other="$work/cache-other"
+mkdir -p "$config_other/v2ray-rs-dev" "$data_other" "$state_other" "$cache_other"
+sed "s/^language = .*/language = \"$other_lang_code\"/" \
+    "$XDG_CONFIG_HOME/v2ray-rs-dev/settings.toml" \
+    >"$config_other/v2ray-rs-dev/settings.toml"
+frame_other="$work/frame-other.png"
 
 # 1. No-display CLI link check.
 env -u DISPLAY -u WAYLAND_DISPLAY "$bin" --help >/dev/null
@@ -185,10 +212,39 @@ smoke_stop_app() {
     return 1
 }
 
+smoke_compare_ae() {
+    local image_a=$1 image_b=$2 output rc
+    local metric_re='^([0-9]+)( \([^()[:space:]]+\))?$'
+    if output=$(compare -metric AE -precision 16 "$image_a" "$image_b" \
+        null: 2>&1 >/dev/null); then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [[ $rc -ne 0 && $rc -ne 1 ]]; then
+        echo "smoke-gpui-package: compare failed (exit $rc): $output" >&2
+        return 2
+    fi
+    if [[ ! $output =~ $metric_re ]]; then
+        echo "smoke-gpui-package: compare returned an unexpected AE metric: '$output'" >&2
+        return 2
+    fi
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return "$rc"
+}
+
 smoke_helpers=$(declare -f smoke_proc_start_ticks smoke_proc_matches \
-    smoke_apprun_child smoke_signal_app smoke_stop_app)
+    smoke_apprun_child smoke_signal_app smoke_stop_app smoke_compare_ae)
 export smoke_helpers
 
+# Overall cap for the whole backend run, not a cumulative guarantee per phase.
+# At the default 35s deadline this is 150s; with the 10s kill grace and 20s
+# left for probes and the wrapper it stays inside the 3 minute CI wrapper.
+smoke_timeout=$((deadline * 4 + 10))
+smoke_kill_after=10
+
+# Render both languages at native 2x density. Keep the 1280x800 logical
+# desktop and click position identical, without resizing captured pixels.
 if [[ $backend == x11 ]]; then
     for tool in xvfb-run xwininfo xdotool import identify compare; do
         command -v "$tool" >/dev/null 2>&1 || {
@@ -203,23 +259,37 @@ if [[ $backend == x11 ]]; then
 
     env -u WAYLAND_DISPLAY \
         LC_ALL="$locale_name" LANG="$locale_name" \
-        LIBGL_ALWAYS_SOFTWARE=1 \
-        xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" \
-        timeout "$((deadline + 25))s" bash -s -- "$bin" "$app_log" "$frame1" "$frame2" "$deadline" <<'X11_SMOKE'
+        LIBGL_ALWAYS_SOFTWARE=1 GPUI_X11_SCALE_FACTOR=2 \
+        xvfb-run --auto-servernum --server-args="-screen 0 2560x1600x24" \
+        timeout -k "${smoke_kill_after}s" "${smoke_timeout}s" bash -s -- "$bin" "$app_log" "$frame1" "$frame2" "$deadline" \
+            "$frame_other" "$config_other" "$data_other" "$state_other" "$cache_other" <<'X11_SMOKE'
 set -euo pipefail
 bin=$1
 app_log=$2
 frame1=$3
 frame2=$4
 deadline=$5
+frame_other=$6
+config_other=$7
+data_other=$8
+state_other=$9
+cache_other=${10}
 
 eval "$smoke_helpers"
 unset smoke_helpers
+
+stop_app() {
+    if ! smoke_stop_app "$deadline" "$app_log" x11 "$app_pid" "${app_start:-}"; then
+        exit 1
+    fi
+    app_pid=""
+}
 
 "$bin" --profile development >"$app_log" 2>&1 &
 app_pid=$!
 app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
 cleanup_app() {
+    trap '' INT TERM
     if [[ -n ${app_pid:-} ]]; then
         if smoke_signal_app KILL "$app_pid" "${app_start:-}"; then
             wait "$app_pid" 2>/dev/null || true
@@ -228,6 +298,8 @@ cleanup_app() {
     fi
 }
 trap cleanup_app EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ready=0
 win_id=""
@@ -262,9 +334,8 @@ if grep -q 'corrupt config file, using defaults' "$app_log"; then
     exit 1
 fi
 
-# A blank 1280x800 root compresses to a few hundred bytes, so file size says
-# nothing about pixels. Poll until the capture holds rendered content; a blank
-# capture has a single colour.
+# File size says nothing about pixels. Poll until the capture holds rendered
+# content. A blank capture has a single colour.
 rendered=0
 for _ in $(seq 1 $((deadline * 4))); do
     if ! kill -0 "$app_pid" 2>/dev/null; then
@@ -290,7 +361,7 @@ fi
 # XTest keystrokes (Ctrl+,) to open Preferences, then require a rendered
 # pixel delta rather than a byte-count change.
 xdotool windowfocus --sync "$win_id" || true
-xdotool mousemove --window "$win_id" 120 120 click 1 || true
+xdotool mousemove --window "$win_id" 240 240 click 1 || true
 sleep 0.25
 
 # Focus and click can repaint the window, so take the baseline after them and
@@ -306,45 +377,140 @@ fi
 xdotool key ctrl+comma
 delta=0
 changed=0
-for _ in $(seq 1 $((deadline * 4))); do
+until_time=$((SECONDS + deadline))
+while (( SECONDS < until_time )); do
     import -window root "$frame2" || true
     set +e
-    changed=$(compare -metric AE "$frame1" "$frame2" null: 2>&1 >/dev/null)
+    changed=$(smoke_compare_ae "$frame1" "$frame2")
     compare_rc=$?
     set -e
+    if [[ $compare_rc -gt 1 ]]; then
+        exit 1
+    fi
     # A repaint or a cursor blink is a real but sub-threshold change; keep
     # polling until the Preferences surface paints a qualifying delta.
-    if [[ $compare_rc -eq 1 && $changed =~ ^[0-9]+$ && $changed -ge 10000 ]]; then
+    if [[ $compare_rc -eq 1 && $changed -ge 10000 ]]; then
         delta=1
         break
     fi
     sleep 0.25
 done
 if [[ $delta -ne 1 ]]; then
-    if [[ $changed =~ ^[0-9]+$ && $changed -gt 0 ]]; then
-        echo "smoke-gpui-package(x11): Preferences changed only ${changed} pixels after Ctrl+," >&2
-    else
-        echo "smoke-gpui-package(x11): frame did not change after opening Preferences (Ctrl+,)" >&2
+    echo "smoke-gpui-package(x11): Preferences changed only ${changed} pixels after Ctrl+," >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+key_delta=$changed
+
+stop_app
+
+app_log="${app_log}.other"
+XDG_CONFIG_HOME="$config_other" \
+XDG_DATA_HOME="$data_other" \
+XDG_STATE_HOME="$state_other" \
+XDG_CACHE_HOME="$cache_other" \
+    "$bin" --profile development >"$app_log" 2>&1 &
+app_pid=$!
+app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
+trap cleanup_app EXIT
+
+ready=0
+win_id=""
+for _ in $(seq 1 $((deadline * 4))); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+        echo "smoke-gpui-package(x11): control app exited prematurely" >&2
+        cat "$app_log" >&2 || true
+        exit 1
     fi
+    win_id=$(xdotool search --onlyvisible --name "V2Ray Manager" | head -1 || true)
+    if [[ -n $win_id ]]; then
+        ready=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $ready -ne 1 ]]; then
+    echo "smoke-gpui-package(x11): control window 'V2Ray Manager' did not become visible" >&2
+    xwininfo -root -tree >&2 || true
     cat "$app_log" >&2 || true
     exit 1
 fi
 
-if ! smoke_stop_app "$deadline" "$app_log" x11 "$app_pid" "${app_start:-}"; then
+if grep -q 'corrupt config file, using defaults' "$app_log"; then
+    echo "smoke-gpui-package(x11): control settings fixture was rejected by the app" >&2
+    cat "$app_log" >&2 || true
     exit 1
 fi
-app_pid=""
-trap - EXIT
+
+rendered=0
+for _ in $(seq 1 $((deadline * 4))); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+        echo "smoke-gpui-package(x11): control app exited while waiting for the first frame" >&2
+        cat "$app_log" >&2 || true
+        exit 1
+    fi
+    import -window root "$frame_other" || true
+    colors=$(identify -format '%k' "$frame_other" 2>/dev/null || true)
+    if [[ $colors =~ ^[0-9]+$ && $colors -gt 2 ]]; then
+        rendered=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $rendered -ne 1 ]]; then
+    echo "smoke-gpui-package(x11): control window never rendered a non-blank frame" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+xdotool windowfocus --sync "$win_id" || true
+xdotool mousemove --window "$win_id" 240 240 click 1 || true
+sleep 0.25
+import -window root "$frame_other" || true
+base_colors=$(identify -format '%k' "$frame_other" 2>/dev/null || true)
+if [[ ! $base_colors =~ ^[0-9]+$ || $base_colors -lt 3 ]]; then
+    echo "smoke-gpui-package(x11): control frame became blank after focusing the window" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+language_changed=0
+lang_delta=0
+until_time=$((SECONDS + deadline))
+while (( SECONDS < until_time )); do
+    import -window root "$frame_other" || true
+    set +e
+    lang_delta=$(smoke_compare_ae "$frame1" "$frame_other")
+    compare_rc=$?
+    set -e
+    if [[ $compare_rc -gt 1 ]]; then
+        exit 1
+    fi
+    if [[ $compare_rc -eq 1 && $lang_delta -ge 20000 ]]; then
+        language_changed=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $language_changed -ne 1 ]]; then
+    echo "smoke-gpui-package(x11): russian and english fixtures rendered the same frame (${lang_delta} pixels); the packaged translations are not in use" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+stop_app
+printf '%s %s\n' "$key_delta" "$lang_delta" >"$(dirname "$config_other")/x11-deltas"
 exit 0
 X11_SMOKE
-    echo "ok: gpui x11 smoke ($bin, locale=$locale_name)"
+    read -r x11_key_delta x11_lang_delta <"$work/x11-deltas"
+    echo "ok: gpui x11 smoke ($bin, locale=$locale_name, preferences_delta=$x11_key_delta, language_delta=$x11_lang_delta)"
     exit 0
 fi
 
 # Native Wayland smoke: run Weston on Xvfb (pixman + kiosk shell) so it
 # provides a real wl_seat and capturable frames, while launching the GPUI
 # client with DISPLAY and XAUTHORITY unset so XWayland fallback is impossible.
-for tool in weston xvfb-run xdotool import python3; do
+for tool in weston xvfb-run xdotool import identify compare; do
     command -v "$tool" >/dev/null 2>&1 || {
         echo "smoke-gpui-package: missing required Wayland smoke tool: $tool" >&2
         exit 1
@@ -359,9 +525,10 @@ frame2="$work/wl-frame2.png"
 
 LC_ALL="$locale_name" LANG="$locale_name" \
     LIBGL_ALWAYS_SOFTWARE=1 \
-    xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -nolisten tcp" \
-    timeout "$((deadline + 30))s" bash -s -- \
-    "$bin" "$wl_socket" "$XDG_RUNTIME_DIR" "$weston_log" "$app_log" "$frame1" "$frame2" "$deadline" <<'WL_SMOKE'
+    xvfb-run --auto-servernum --server-args="-screen 0 2560x1600x24 -nolisten tcp" \
+    timeout -k "${smoke_kill_after}s" "${smoke_timeout}s" bash -s -- \
+    "$bin" "$wl_socket" "$XDG_RUNTIME_DIR" "$weston_log" "$app_log" "$frame1" "$frame2" "$deadline" \
+    "$frame_other" "$config_other" "$data_other" "$state_other" "$cache_other" <<'WL_SMOKE'
 set -euo pipefail
 bin=$1
 wl_socket=$2
@@ -371,25 +538,117 @@ app_log=$5
 frame1=$6
 frame2=$7
 deadline=$8
+frame_other=$9
+config_other=${10}
+data_other=${11}
+state_other=${12}
+cache_other=${13}
 
 eval "$smoke_helpers"
 unset smoke_helpers
 
+stop_app() {
+    if ! smoke_stop_app "$deadline" "$app_log" wayland "$app_pid" "${app_start:-}"; then
+        exit 1
+    fi
+    app_pid=""
+}
+
 weston -B x11 --renderer=pixman --shell=kiosk -S "$wl_socket" --no-config \
-    --width=1280 --height=800 >"$weston_log" 2>&1 &
+    --width=1280 --height=800 --scale=2 >"$weston_log" 2>&1 &
 weston_pid=$!
 app_pid=""
 app_start=""
 cleanup() {
+    trap '' INT TERM
     if [[ -n ${app_pid:-} ]]; then
         if smoke_signal_app KILL "$app_pid" "${app_start:-}"; then
             wait "$app_pid" 2>/dev/null || true
         fi
         app_pid=""
     fi
-    kill -TERM "$weston_pid" 2>/dev/null || true
+    if [[ -n ${weston_pid:-} ]]; then
+        kill -TERM "$weston_pid" 2>/dev/null || true
+        wait "$weston_pid" 2>/dev/null || true
+        weston_pid=""
+    fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+find_weston_window() {
+    local win_id="" _
+    for _ in $(seq 1 $((deadline * 4))); do
+        win_id=$(xdotool search --onlyvisible --class '^Weston Compositor$' | head -1 || true)
+        if [[ -n $win_id ]]; then
+            printf '%s\n' "$win_id"
+            return 0
+        fi
+        if ! kill -0 "$weston_pid" 2>/dev/null; then
+            echo "smoke-gpui-package(wayland): weston exited early" >&2
+            cat "$weston_log" >&2 || true
+            return 1
+        fi
+        sleep 0.25
+    done
+    echo "smoke-gpui-package(wayland): no visible Weston window to focus" >&2
+    cat "$app_log" >&2 || true
+    cat "$weston_log" >&2 || true
+    return 1
+}
+
+wait_rendered() {
+    local frame=$1 label=$2 colors
+    local rendered=0 _
+    for _ in $(seq 1 $((deadline * 4))); do
+        if ! kill -0 "$app_pid" 2>/dev/null; then
+            echo "smoke-gpui-package(wayland): ${label}app exited while waiting for the first frame" >&2
+            cat "$app_log" >&2 || true
+            cat "$weston_log" >&2 || true
+            return 1
+        fi
+        import -window root "$frame" || true
+        colors=$(identify -format '%k' "$frame" 2>/dev/null || true)
+        if [[ $colors =~ ^[0-9]+$ && $colors -gt 2 ]]; then
+            rendered=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [[ $rendered -ne 1 ]]; then
+        echo "smoke-gpui-package(wayland): ${label}window never rendered a non-blank frame" >&2
+        cat "$app_log" >&2 || true
+        cat "$weston_log" >&2 || true
+        return 1
+    fi
+}
+
+focus_weston() {
+    local win_id=$1 focus_id
+    xdotool windowfocus --sync "$win_id" || true
+    xdotool mousemove --window "$win_id" 240 240 click 1 || true
+    focus_id=$(xdotool getwindowfocus 2>/dev/null || true)
+    if [[ $focus_id != "$win_id" ]]; then
+        echo "smoke-gpui-package(wayland): Weston window did not take X input focus" >&2
+        cat "$app_log" >&2 || true
+        cat "$weston_log" >&2 || true
+        return 1
+    fi
+}
+
+capture_after_click() {
+    local frame=$1 label=$2 colors
+    sleep 0.25
+    import -window root "$frame" || true
+    colors=$(identify -format '%k' "$frame" 2>/dev/null || true)
+    if [[ ! $colors =~ ^[0-9]+$ || $colors -lt 3 ]]; then
+        echo "smoke-gpui-package(wayland): ${label}frame became blank after focusing the window" >&2
+        cat "$app_log" >&2 || true
+        cat "$weston_log" >&2 || true
+        return 1
+    fi
+}
 
 sock_ready=0
 for _ in $(seq 1 40); do
@@ -442,39 +701,109 @@ if grep -q 'corrupt config file, using defaults' "$app_log"; then
     exit 1
 fi
 
-# Capture initial native Wayland frame, focus Weston, trigger Ctrl+, and assert frame delta.
-sleep 0.5
-import -window root "$frame1"
-win_id=$(xdotool search --onlyvisible --name "Weston" | head -1 || true)
-if [[ -n $win_id ]]; then
-    xdotool windowfocus --sync "$win_id" || true
-    xdotool mousemove --window "$win_id" 120 120 click 1 || true
-    sleep 0.25
-fi
+# Weston sets _NET_WM_NAME but not the legacy WM_NAME that xdotool searches.
+win_id=$(find_weston_window)
+wait_rendered "$frame1" ""
+focus_weston "$win_id"
+capture_after_click "$frame1" ""
+
 xdotool key ctrl+comma
-sleep 0.75
-import -window root "$frame2"
+delta=0
+changed=0
+until_time=$((SECONDS + deadline))
+while (( SECONDS < until_time )); do
+    import -window root "$frame2" || true
+    set +e
+    changed=$(smoke_compare_ae "$frame1" "$frame2")
+    compare_rc=$?
+    set -e
+    if [[ $compare_rc -gt 1 ]]; then
+        exit 1
+    fi
+    if [[ $compare_rc -eq 1 && $changed -ge 10000 ]]; then
+        delta=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $delta -ne 1 ]]; then
+    echo "smoke-gpui-package(wayland): Preferences changed only ${changed} pixels after Ctrl+," >&2
+    cat "$app_log" >&2 || true
+    cat "$weston_log" >&2 || true
+    exit 1
+fi
+key_delta=$changed
 
-if ! python3 - "$frame1" "$frame2" <<'PY'
-import sys
-from pathlib import Path
+stop_app
 
-f1, f2 = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]).read_bytes()
-if len(f1) < 512 or len(f2) < 512:
-    raise SystemExit("captured Wayland frame is unexpectedly tiny / empty")
-if f1 == f2:
-    raise SystemExit("Wayland frame did not change after opening Preferences (Ctrl+,)")
-PY
-then
+app_log="${app_log}.other"
+env -u DISPLAY -u XAUTHORITY \
+    WAYLAND_DISPLAY="$wl_socket" \
+    XDG_RUNTIME_DIR="$runtime_dir" \
+    XDG_CONFIG_HOME="$config_other" \
+    XDG_DATA_HOME="$data_other" \
+    XDG_STATE_HOME="$state_other" \
+    XDG_CACHE_HOME="$cache_other" \
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    "$bin" --profile development >"$app_log" 2>&1 &
+app_pid=$!
+app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
+
+for _ in $(seq 1 12); do
+    if ! kill -0 "$app_pid" 2>/dev/null; then
+        echo "smoke-gpui-package(wayland): control app exited prematurely under native Wayland" >&2
+        cat "$app_log" >&2 || true
+        cat "$weston_log" >&2 || true
+        exit 1
+    fi
+    sleep 0.25
+done
+
+if grep -qiE 'xwayland|X11 display' "$app_log"; then
+    echo "smoke-gpui-package(wayland): unexpected X11/XWayland reference in native Wayland log" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+if grep -q 'corrupt config file, using defaults' "$app_log"; then
+    echo "smoke-gpui-package(wayland): control settings fixture was rejected by the app" >&2
+    cat "$app_log" >&2 || true
+    exit 1
+fi
+
+win_id=$(find_weston_window)
+wait_rendered "$frame_other" "control "
+focus_weston "$win_id"
+capture_after_click "$frame_other" "control "
+
+language_changed=0
+lang_delta=0
+until_time=$((SECONDS + deadline))
+while (( SECONDS < until_time )); do
+    import -window root "$frame_other" || true
+    set +e
+    lang_delta=$(smoke_compare_ae "$frame1" "$frame_other")
+    compare_rc=$?
+    set -e
+    if [[ $compare_rc -gt 1 ]]; then
+        exit 1
+    fi
+    if [[ $compare_rc -eq 1 && $lang_delta -ge 20000 ]]; then
+        language_changed=1
+        break
+    fi
+    sleep 0.25
+done
+if [[ $language_changed -ne 1 ]]; then
+    echo "smoke-gpui-package(wayland): russian and english fixtures rendered the same frame (${lang_delta} pixels); the packaged translations are not in use" >&2
     cat "$app_log" >&2 || true
     cat "$weston_log" >&2 || true
     exit 1
 fi
 
-if ! smoke_stop_app "$deadline" "$app_log" wayland "$app_pid" "${app_start:-}"; then
-    exit 1
-fi
-app_pid=""
+stop_app
+printf '%s %s\n' "$key_delta" "$lang_delta" >"$(dirname "$config_other")/wayland-deltas"
 exit 0
 WL_SMOKE
-echo "ok: gpui native wayland smoke ($bin, locale=$locale_name)"
+read -r wl_key_delta wl_lang_delta <"$work/wayland-deltas"
+echo "ok: gpui native wayland smoke ($bin, locale=$locale_name, preferences_delta=$wl_key_delta, language_delta=$wl_lang_delta)"
