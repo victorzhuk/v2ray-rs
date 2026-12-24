@@ -459,6 +459,21 @@ fn save_subscriptions_job(
 
 type SharedSubscriptions = Arc<Vec<Subscription>>;
 type SubscriptionsUpdate<R> = TransactionResult<(R, SharedSubscriptions)>;
+#[cfg(feature = "gpui-ui")]
+type GuardedSubscriptionsUpdate<R> = TransactionResult<Result<(R, SharedSubscriptions), String>>;
+
+fn persist_subscriptions(
+    paths: &AppPaths,
+    snapshot: &RwLock<Snapshot>,
+    subscriptions: Vec<Subscription>,
+) -> TransactionResult<SharedSubscriptions> {
+    persistence::save_subscriptions(paths, &subscriptions)?;
+    let committed = Arc::new(subscriptions);
+    publish(snapshot, |state| {
+        state.subscriptions = Some(Cached::Loaded(committed.clone()))
+    });
+    Ok(committed)
+}
 
 fn update_subscriptions_job<F, R>(
     mutate: F,
@@ -470,12 +485,27 @@ where
     move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         let mut subscriptions = (*committed_subscriptions(snapshot, paths)?).clone();
         let output = mutate(&mut subscriptions);
-        persistence::save_subscriptions(paths, &subscriptions)?;
-        let committed = Arc::new(subscriptions);
-        publish(snapshot, |state| {
-            state.subscriptions = Some(Cached::Loaded(committed.clone()))
-        });
+        let committed = persist_subscriptions(paths, snapshot, subscriptions)?;
         Ok((output, committed))
+    }
+}
+
+#[cfg(feature = "gpui-ui")]
+fn update_subscriptions_job_guarded<F, R>(
+    mutate: F,
+) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> GuardedSubscriptionsUpdate<R> + Send + 'static
+where
+    F: FnOnce(&mut Vec<Subscription>) -> Result<R, String> + Send + 'static,
+    R: Send + 'static,
+{
+    move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
+        let mut subscriptions = (*committed_subscriptions(snapshot, paths)?).clone();
+        let output = match mutate(&mut subscriptions) {
+            Ok(output) => output,
+            Err(err) => return Ok(Err(err)),
+        };
+        let committed = persist_subscriptions(paths, snapshot, subscriptions)?;
+        Ok(Ok((output, committed)))
     }
 }
 
@@ -839,6 +869,19 @@ impl WorkspaceStore {
         R: Send + 'static,
     {
         self.writer.enqueue(update_subscriptions_job(mutate))
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub(crate) fn enqueue_guarded_refresh_subscriptions<F, R>(
+        &self,
+        mutate: F,
+    ) -> PersistenceReceipt<Result<(R, Arc<Vec<Subscription>>), String>>
+    where
+        F: FnOnce(&mut Vec<Subscription>) -> Result<R, String> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.writer
+            .enqueue(update_subscriptions_job_guarded(mutate))
     }
 
     #[cfg(test)]
@@ -1267,22 +1310,56 @@ mod tests {
         let edit = store.enqueue_update_subscriptions(move |subscriptions| {
             *subscriptions = vec![edited];
         });
+        commit(edit);
 
-        let fetched = original;
-        let result = commit_refreshed_subscription(&store, fetched, expected_source).await;
+        let committed = store.subscriptions_snapshot().unwrap();
+        let path = store.paths().subscriptions_path();
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let fetched = original.clone();
+        let result = commit_refreshed_subscription(&store, fetched, expected_source.clone()).await;
 
         assert_eq!(
             result.unwrap_err(),
             "Subscription source changed during the refresh"
         );
-        commit(edit);
-        let committed = store.load_subscriptions().unwrap();
+        assert!(Arc::ptr_eq(
+            &committed,
+            &store.subscriptions_snapshot().unwrap()
+        ));
         assert_eq!(
             committed[0].source,
             SubscriptionSource::Url {
                 url: "https://example.com/s2".into()
             }
         );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &saved).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        let delete = store.enqueue_update_subscriptions(Vec::clear);
+        commit(delete);
+        let committed = store.subscriptions_snapshot().unwrap();
+        assert!(committed.is_empty());
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let result = commit_refreshed_subscription(&store, original, expected_source).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            "Subscription source changed during the refresh"
+        );
+        assert!(Arc::ptr_eq(
+            &committed,
+            &store.subscriptions_snapshot().unwrap()
+        ));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &saved).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 
     #[tokio::test]

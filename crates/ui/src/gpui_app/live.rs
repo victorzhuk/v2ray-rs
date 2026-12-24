@@ -1095,7 +1095,7 @@ pub(crate) async fn commit_refreshed_subscription(
 ) -> Result<(usize, Arc<Vec<Subscription>>), String> {
     let count = fetched.nodes.len();
     let sub_id = fetched.id;
-    let receipt = store.enqueue_refresh_subscriptions(move |subscriptions| {
+    let receipt = store.enqueue_guarded_refresh_subscriptions(move |subscriptions| {
         let Some(slot) = subscriptions.iter_mut().find(|s| s.id == sub_id) else {
             return Err("Subscription source changed during the refresh".to_string());
         };
@@ -1124,13 +1124,12 @@ pub(crate) async fn commit_refreshed_subscription(
         slot.imported_profile = imported_profile;
         Ok(count)
     });
-    let (outcome, committed) = match receipt.await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => return Err(err.to_string()),
-        Err(_) => return Err("workspace writer stopped".to_string()),
-    };
-    outcome?;
-    Ok((count, committed))
+    match receipt.await {
+        Ok(Ok(Ok(pair))) => Ok(pair),
+        Ok(Ok(Err(err))) => Err(err),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("workspace writer stopped".to_string()),
+    }
 }
 
 fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
