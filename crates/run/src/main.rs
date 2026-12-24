@@ -19,6 +19,22 @@ const ALLOWED_ENV: &[&str] = &[
     "XAUTHORITY",
 ];
 
+const LC_CATEGORIES: [&str; 13] = [
+    "ALL",
+    "CTYPE",
+    "NUMERIC",
+    "TIME",
+    "COLLATE",
+    "MONETARY",
+    "MESSAGES",
+    "PAPER",
+    "NAME",
+    "ADDRESS",
+    "TELEPHONE",
+    "MEASUREMENT",
+    "IDENTIFICATION",
+];
+
 const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 struct BypassUser {
@@ -45,7 +61,9 @@ fn main() {
     }
     let sanitized = sanitize_env(&std::env::vars_os().collect::<Vec<_>>(), &user);
     apply_env(&sanitized);
-    close_inherited_fds();
+    if let Err(e) = close_inherited_fds() {
+        die(e);
+    }
     exec_command(&command);
 }
 
@@ -58,6 +76,13 @@ fn read_argv() -> Result<Vec<CString>, &'static str> {
 fn command_argv(argv: &[CString]) -> Result<Vec<CString>, &'static str> {
     if argv.len() < 2 {
         return Err("usage: v2ray-rs-run <command> [args...]");
+    }
+    let program = argv[1].as_bytes();
+    if program.is_empty() {
+        return Err("usage: v2ray-rs-run <command> [args...]");
+    }
+    if program.contains(&b'/') && !program.starts_with(b"/") {
+        return Err("command must be an absolute path or a bare program name");
     }
     Ok(argv[1..].to_vec())
 }
@@ -136,7 +161,12 @@ fn sanitize_env(input: &[(OsString, OsString)], user: &BypassUser) -> Vec<(OsStr
                 && k != "HOME"
                 && k != "USER"
                 && k != "LOGNAME"
-                && name.is_some_and(|name| ALLOWED_ENV.contains(&name) || name.starts_with("LC_"))
+                && name.is_some_and(|name| {
+                    ALLOWED_ENV.contains(&name)
+                        || name
+                            .strip_prefix("LC_")
+                            .is_some_and(|suffix| LC_CATEGORIES.contains(&suffix))
+                })
         })
         .cloned()
         .collect();
@@ -161,7 +191,7 @@ fn apply_env(sanitized: &[(OsString, OsString)]) {
     }
 }
 
-fn close_inherited_fds() {
+fn close_inherited_fds() -> Result<(), &'static str> {
     let rc = unsafe {
         libc::syscall(
             libc::SYS_close_range,
@@ -171,16 +201,16 @@ fn close_inherited_fds() {
         )
     };
     if rc == 0 {
-        return;
+        return Ok(());
     }
-    close_fds_via_procfs();
+    close_fds_via_procfs()
 }
 
-fn close_fds_via_procfs() {
+fn close_fds_via_procfs() -> Result<(), &'static str> {
     unsafe {
         let dir = libc::opendir(c"/proc/self/fd".as_ptr());
         if dir.is_null() {
-            return;
+            return Err("cannot close inherited descriptors");
         }
         let dir_fd = libc::dirfd(dir);
         let mut to_close = Vec::new();
@@ -202,6 +232,7 @@ fn close_fds_via_procfs() {
         for fd in to_close {
             libc::close(fd);
         }
+        Ok(())
     }
 }
 
@@ -209,6 +240,9 @@ fn exec_command(command: &[CString]) -> ! {
     let mut argv: Vec<*const c_char> = command.iter().map(|s| s.as_ptr()).collect();
     argv.push(std::ptr::null());
     unsafe {
+        if libc::chdir(c"/".as_ptr()) != 0 {
+            die("chdir / failed");
+        }
         libc::execvp(argv[0], argv.as_ptr());
     }
     die("execvp failed");
@@ -405,7 +439,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            close_inherited_fds();
+            close_inherited_fds().unwrap();
             let still_open = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
             unsafe { libc::_exit(if still_open { 2 } else { 0 }) };
         }
@@ -429,7 +463,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            close_fds_via_procfs();
+            close_fds_via_procfs().unwrap();
             let still_open = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
             unsafe { libc::_exit(if still_open { 2 } else { 0 }) };
         }
@@ -439,5 +473,48 @@ mod tests {
         unsafe { libc::close(fd) };
         assert_eq!(waited, pid);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+
+    #[test]
+    fn command_argv_rejects_a_relative_path() {
+        for relative in ["./tool", "bin/tool"] {
+            let argv = cstrs(&["v2ray-rs-run", relative]);
+            assert!(command_argv(&argv).is_err(), "{relative} should be refused");
+        }
+        for accepted in ["/usr/bin/tool", "curl"] {
+            let argv = cstrs(&["v2ray-rs-run", accepted]);
+            assert_eq!(names(&command_argv(&argv).unwrap()), &[accepted]);
+        }
+    }
+
+    #[test]
+    fn sanitize_env_drops_unknown_lc_names() {
+        let user = BypassUser {
+            uid: 12345,
+            gid: 12345,
+            home: None,
+        };
+        let input: Vec<(OsString, OsString)> = [
+            ("LC_PATH", "/evil"),
+            ("LC_", "evil"),
+            ("LC_../x", "evil"),
+            ("LC_CTYPE", "C.UTF-8"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+
+        let keys: Vec<String> = sanitize_env(&input, &user)
+            .into_iter()
+            .filter_map(|(k, _)| k.to_str().map(str::to_owned))
+            .collect();
+
+        for dropped in ["LC_PATH", "LC_", "LC_../x"] {
+            assert!(
+                !keys.iter().any(|k| k == dropped),
+                "{dropped} should be dropped"
+            );
+        }
+        assert!(keys.iter().any(|k| k == "LC_CTYPE"));
     }
 }
