@@ -43,10 +43,11 @@ use crate::desktop::tun_recovery::{
     recover_tun_session, retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    ConnectOrigin, ConnectPreflight, DeferredConnect, FlushDecision, LatencyWriteState,
+    ConnectOrigin, ConnectPreflight, DeferredConnect, Desktop, FlushDecision, LatencyWriteState,
     MAX_AUTO_RECONNECTS, PersistenceKind, PreflightFailure, ProbeKind, ProbeSample, ProbeTarget,
-    QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation, RecoveryKind, SessionFollowUp,
-    SessionTarget, TUN_IPV6_DISABLED, check_connect_prerequisites, probe_targets,
+    QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation, RecoveryKind, RoutingDraft,
+    RoutingEdit, SessionFollowUp, SessionTarget, TUN_IPV6_DISABLED, check_connect_prerequisites,
+    probe_targets,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -121,6 +122,7 @@ enum UiEvent {
         result: Result<Arc<Vec<ManualNode>>, String>,
     },
     RoutingRulesSaved {
+        seq: Option<u64>,
         revision: u64,
         result: Result<(), String>,
     },
@@ -165,6 +167,7 @@ struct LiveRuntime {
     active_session: Mutex<Option<Arc<SessionHandle>>>,
     geodata_service: Mutex<Option<GeodataRefreshService>>,
     main_window: Arc<Mutex<Option<MainWindow>>>,
+    routing_completions: Mutex<HashMap<u64, (u64, Result<(), String>)>>,
     latency_writes: Arc<Mutex<LatencyWriteState>>,
     activation_token: Arc<Mutex<Option<String>>>,
     activation_pending: Arc<AtomicBool>,
@@ -444,26 +447,13 @@ impl LiveRuntime {
 
     fn flush_workspace(&self, shell: &mut ShellState, kind: PersistenceKind) {
         if let Some(draft) = shell.desktop.pending_routing.take() {
-            let revision = draft.revision;
-            let store = self.store.clone();
-            let ui_tx = self.ui_tx.clone();
-            self.rt.spawn(async move {
-                let result = match store.enqueue_save_routing_rules(draft.rules).await {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(err)) => Err(format!("{}: {err}", tr("Failed to save routing rules"))),
-                    Err(_) => Err(format!(
-                        "{}: workspace writer stopped",
-                        tr("Failed to save routing rules")
-                    )),
-                };
-                let _ = ui_tx.send(UiEvent::RoutingRulesSaved { revision, result });
-            });
+            start_routing_write(self, &mut shell.desktop, draft);
         }
         let awaiting = shell.desktop.begin_workspace_barrier(kind);
-        let store = self.store.clone();
+        let barrier = self.store.enqueue_barrier();
         let ui_tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            let error = match store.enqueue_barrier().await {
+            let error = match barrier.await {
                 Ok(Ok(())) => None,
                 Ok(Err(err)) => Some(err.to_string()),
                 Err(_) => Some("workspace writer stopped".to_string()),
@@ -741,6 +731,7 @@ pub fn run_production_gpui() -> Result<(), String> {
         active_session: Mutex::new(None),
         geodata_service: Mutex::new(None),
         main_window: Arc::new(Mutex::new(None)),
+        routing_completions: Mutex::new(HashMap::new()),
         latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
         activation_token,
         activation_pending,
@@ -1205,30 +1196,24 @@ pub(crate) async fn commit_refreshed_subscription(
     }
 }
 
-#[derive(Default)]
-struct RoutingSaveQueue {
-    pending: Option<(u64, v2ray_rs_core::models::RoutingRuleSet)>,
-    draining: bool,
-}
-
-impl RoutingSaveQueue {
-    fn push(&mut self, revision: u64, rules: v2ray_rs_core::models::RoutingRuleSet) -> bool {
-        self.pending = Some((revision, rules));
-        if self.draining {
-            false
-        } else {
-            self.draining = true;
-            true
-        }
-    }
-
-    fn pop(&mut self) -> Option<(u64, v2ray_rs_core::models::RoutingRuleSet)> {
-        let next = self.pending.take();
-        if next.is_none() {
-            self.draining = false;
-        }
-        next
-    }
+fn start_routing_write(live: &LiveRuntime, desktop: &mut Desktop, draft: RoutingDraft) -> u64 {
+    let seq = desktop.begin_routing_write();
+    let revision = draft.revision;
+    let receipt = live.store.enqueue_save_routing_rules(draft.rules);
+    let ui_tx = live.ui_tx.clone();
+    live.rt.spawn(async move {
+        let result = match receipt.await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(format!("Failed to save routing rules: {err}")),
+            Err(_) => Err("Failed to save routing rules: workspace writer stopped".to_string()),
+        };
+        let _ = ui_tx.send(UiEvent::RoutingRulesSaved {
+            seq: Some(seq),
+            revision,
+            result,
+        });
+    });
+    seq
 }
 
 fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
@@ -1417,7 +1402,6 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_save_routing_rules: {
             let live = Arc::clone(&live);
-            let queue = Arc::new(Mutex::new(RoutingSaveQueue::default()));
             Box::new(move |shell| {
                 if shell.routing_repair_error.is_some() {
                     shell.preferences_error = Some(tr(
@@ -1430,28 +1414,26 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
-                let should_drain = queue.lock().unwrap().push(revision, rules);
-                if !should_drain {
-                    return;
-                }
-                let queue = Arc::clone(&queue);
-                let store = live.store.clone();
-                let ui_tx = live.ui_tx.clone();
-                live.rt.spawn(async move {
-                    loop {
-                        let next = queue.lock().unwrap().pop();
-                        let Some((revision, rules)) = next else {
-                            break;
-                        };
-                        let result = match store.enqueue_save_routing_rules(rules).await {
-                            Ok(Ok(_)) => Ok(()),
-                            Ok(Err(err)) => Err(format!("Failed to save routing rules: {err}")),
-                            Err(_) => Err("Failed to save routing rules: workspace writer stopped"
-                                .to_string()),
-                        };
-                        let _ = ui_tx.send(UiEvent::RoutingRulesSaved { revision, result });
+                let draft = RoutingDraft {
+                    dialog_id: 0,
+                    revision,
+                    rules,
+                };
+                match shell.desktop.stage_routing(draft) {
+                    RoutingEdit::Save(draft) => {
+                        start_routing_write(&live, &mut shell.desktop, draft);
                     }
-                });
+                    RoutingEdit::Deferred => {}
+                    RoutingEdit::RestoreCommitted => {
+                        let _ = live.ui_tx.send(UiEvent::RoutingRulesSaved {
+                            seq: None,
+                            revision,
+                            result: Err(tr(
+                                "Routing changes are paused while saving before restart or quit.",
+                            )),
+                        });
+                    }
+                }
             })
         },
         on_save_custom_preset: {
@@ -1985,6 +1967,65 @@ fn on_workspace_flushed(
     apply_flush_decision(live, shell, cx, decision)
 }
 
+fn apply_routing_saved(
+    live: &Arc<LiveRuntime>,
+    shell: &mut ShellState,
+    cx: &mut gpui_kit::App,
+    seq: Option<u64>,
+    revision: u64,
+    result: Result<(), String>,
+) -> bool {
+    let Some(seq) = seq else {
+        let completion = crate::gpui_app::preferences::complete_routing_save(cx, revision, result);
+        finish_routing_completion(live, shell, completion);
+        return false;
+    };
+    live.routing_completions
+        .lock()
+        .unwrap()
+        .insert(seq, (revision, result));
+    let mut progressed = false;
+    loop {
+        let Some(first) = shell.desktop.routing_writes_in_flight.first().copied() else {
+            break;
+        };
+        let Some((revision, result)) = live.routing_completions.lock().unwrap().remove(&first)
+        else {
+            break;
+        };
+        progressed = true;
+        let error = result.as_ref().err().cloned();
+        shell.desktop.finish_routing_write(first, error.as_deref());
+        let completion = crate::gpui_app::preferences::complete_routing_save(cx, revision, result);
+        finish_routing_completion(live, shell, completion);
+        if let Some(next) = shell.desktop.take_ready_routing() {
+            start_routing_write(live, &mut shell.desktop, next);
+        }
+    }
+    if !progressed {
+        return false;
+    }
+    let decision = shell.desktop.resume_deferred_flush();
+    apply_flush_decision(live, shell, cx, decision)
+}
+
+fn finish_routing_completion(
+    live: &LiveRuntime,
+    shell: &mut ShellState,
+    completion: crate::gpui_app::preferences::RoutingSaveCompletion,
+) {
+    if let Some(err) = completion.error {
+        shell.preferences_error = Some(err.clone());
+        shell.preferences_feedback = None;
+        shell.status_notice = Some(err);
+    }
+    if let Some(routing) = completion.restored_routing {
+        shell.routing_rules = routing;
+        live.refresh_config_preview(shell);
+        live.update_restart_banner(shell);
+    }
+}
+
 fn persist_probe_samples(live: &Arc<LiveRuntime>, samples: Vec<(ConnectionNodeRef, ProbeSample)>) {
     if samples.is_empty() {
         return;
@@ -2513,19 +2554,14 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 cx.notify();
             });
         }
-        UiEvent::RoutingRulesSaved { revision, result } => {
+        UiEvent::RoutingRulesSaved {
+            seq,
+            revision,
+            result,
+        } => {
             view.update(cx, |shell, cx| {
-                let completion =
-                    crate::gpui_app::preferences::complete_routing_save(cx, revision, result);
-                if let Some(err) = completion.error {
-                    shell.state.preferences_error = Some(err.clone());
-                    shell.state.preferences_feedback = None;
-                    shell.state.status_notice = Some(err);
-                }
-                if let Some(routing) = completion.restored_routing {
-                    shell.state.routing_rules = routing;
-                    live.refresh_config_preview(&mut shell.state);
-                    live.update_restart_banner(&mut shell.state);
+                if apply_routing_saved(live, &mut shell.state, cx, seq, revision, result) {
+                    cx.quit();
                 }
                 cx.notify();
             });
@@ -2765,6 +2801,7 @@ mod tests {
             active_session: Mutex::new(None),
             geodata_service: Mutex::new(None),
             main_window: Arc::new(Mutex::new(None)),
+            routing_completions: Mutex::new(HashMap::new()),
             latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
             activation_token: Arc::new(Mutex::new(None)),
             activation_pending: Arc::new(AtomicBool::new(false)),
@@ -3013,18 +3050,222 @@ mod tests {
 
     #[test]
     fn routing_save_queue_keeps_only_the_latest_pending() {
-        let mut queue = RoutingSaveQueue::default();
+        let mut desktop = crate::desktop::Desktop::new(AppSettings::default());
+        let rules = v2ray_rs_core::models::RoutingRuleSet::default();
+        let RoutingEdit::Save(first) = desktop.stage_routing(RoutingDraft {
+            dialog_id: 0,
+            revision: 1,
+            rules: rules.clone(),
+        }) else {
+            panic!("first save must start immediately");
+        };
+        let seq = desktop.begin_routing_write();
+        assert_eq!(first.revision, 1);
 
-        assert!(queue.push(1, v2ray_rs_core::models::RoutingRuleSet::default()));
-        let active = queue.pop().expect("first save is in flight");
-        assert_eq!(active.0, 1);
+        assert!(matches!(
+            desktop.stage_routing(RoutingDraft {
+                dialog_id: 0,
+                revision: 2,
+                rules: rules.clone(),
+            }),
+            RoutingEdit::Deferred
+        ));
+        assert!(matches!(
+            desktop.stage_routing(RoutingDraft {
+                dialog_id: 0,
+                revision: 3,
+                rules: rules.clone(),
+            }),
+            RoutingEdit::Deferred
+        ));
 
-        assert!(!queue.push(2, v2ray_rs_core::models::RoutingRuleSet::default()));
-        assert!(!queue.push(3, v2ray_rs_core::models::RoutingRuleSet::default()));
+        assert!(desktop.take_ready_routing().is_none());
+        assert!(desktop.finish_routing_write(seq, None));
+        let pending = desktop
+            .take_ready_routing()
+            .expect("latest pending save remains");
+        assert_eq!(pending.revision, 3);
+        assert!(desktop.take_ready_routing().is_none());
+        assert!(matches!(
+            desktop.stage_routing(RoutingDraft {
+                dialog_id: 0,
+                revision: 4,
+                rules,
+            }),
+            RoutingEdit::Save(_)
+        ));
+    }
 
-        let pending = queue.pop().expect("latest pending save remains");
-        assert_eq!(pending.0, 3);
-        assert!(queue.pop().is_none());
-        assert!(queue.push(4, v2ray_rs_core::models::RoutingRuleSet::default()));
+    #[gpui_kit::test]
+    fn routing_save_queue_delayed_latest_save_waits_for_barrier_and_quit(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let rules = v2ray_rs_core::models::RoutingRuleSet::default();
+        let first = shell.desktop.stage_routing(RoutingDraft {
+            dialog_id: 0,
+            revision: 1,
+            rules: rules.clone(),
+        });
+        let RoutingEdit::Save(first) = first else {
+            panic!("first routing save starts immediately");
+        };
+        let seq1 = start_routing_write(&live, &mut shell.desktop, first);
+        assert!(matches!(
+            shell.desktop.stage_routing(RoutingDraft {
+                dialog_id: 0,
+                revision: 2,
+                rules: rules.clone(),
+            }),
+            RoutingEdit::Deferred
+        ));
+        assert!(matches!(
+            shell.desktop.stage_routing(RoutingDraft {
+                dialog_id: 0,
+                revision: 3,
+                rules,
+            }),
+            RoutingEdit::Deferred
+        ));
+
+        let exit = cx.update(|cx| request_quit(&live, &mut shell, cx));
+        assert!(!exit);
+        assert!(
+            shell.desktop.pending_routing.is_none(),
+            "flush drains the latest pending save before the barrier"
+        );
+        let in_flight: Vec<u64> = shell
+            .desktop
+            .routing_writes_in_flight
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(in_flight.len(), 2);
+        assert_eq!(in_flight[0], seq1);
+        let seq_latest = in_flight[1];
+        assert!(seq_latest > seq1);
+
+        let exit = cx.update(|cx| {
+            on_workspace_flushed(
+                &live,
+                &mut shell,
+                cx,
+                PersistenceKind::Quit,
+                Some(seq_latest),
+                None,
+            )
+        });
+        assert!(!exit, "barrier waits for the drained latest routing save");
+        assert_eq!(
+            shell
+                .desktop
+                .settings_flush_wait
+                .as_ref()
+                .map(|wait| wait.through),
+            Some(seq_latest)
+        );
+
+        let exit =
+            cx.update(|cx| apply_routing_saved(&live, &mut shell, cx, Some(seq_latest), 3, Ok(())));
+        assert!(
+            !exit,
+            "an out-of-order latest receipt cannot finish quit early"
+        );
+        assert_eq!(shell.desktop.routing_writes_in_flight.len(), 2);
+
+        let exit =
+            cx.update(|cx| apply_routing_saved(&live, &mut shell, cx, Some(seq1), 1, Ok(())));
+        assert!(exit, "quit proceeds only after both covered saves succeed");
+        assert!(shell.desktop.routing_writes_in_flight.is_empty());
+        assert!(shell.desktop.settings_flush_wait.is_none());
+    }
+
+    #[gpui_kit::test]
+    fn routing_save_queue_failed_latest_save_blocks_quit(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let rules = v2ray_rs_core::models::RoutingRuleSet::default();
+        let first = shell.desktop.stage_routing(RoutingDraft {
+            dialog_id: 0,
+            revision: 1,
+            rules: rules.clone(),
+        });
+        let RoutingEdit::Save(first) = first else {
+            panic!("first routing save starts immediately");
+        };
+        let seq1 = start_routing_write(&live, &mut shell.desktop, first);
+        assert!(matches!(
+            shell.desktop.stage_routing(RoutingDraft {
+                dialog_id: 0,
+                revision: 2,
+                rules,
+            }),
+            RoutingEdit::Deferred
+        ));
+
+        let exit = cx.update(|cx| request_quit(&live, &mut shell, cx));
+        assert!(!exit);
+        let in_flight: Vec<u64> = shell
+            .desktop
+            .routing_writes_in_flight
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(in_flight.len(), 2);
+        let seq_latest = in_flight[1];
+
+        let exit = cx.update(|cx| {
+            on_workspace_flushed(
+                &live,
+                &mut shell,
+                cx,
+                PersistenceKind::Quit,
+                Some(seq_latest),
+                None,
+            )
+        });
+        assert!(!exit);
+        let exit =
+            cx.update(|cx| apply_routing_saved(&live, &mut shell, cx, Some(seq1), 1, Ok(())));
+        assert!(!exit);
+        assert_eq!(shell.desktop.routing_writes_in_flight.len(), 1);
+
+        let exit = cx.update(|cx| {
+            apply_routing_saved(
+                &live,
+                &mut shell,
+                cx,
+                Some(seq_latest),
+                2,
+                Err("disk full".to_string()),
+            )
+        });
+        assert!(!exit, "a failed latest routing save must not quit");
+        assert!(shell.desktop.routing_writes_in_flight.is_empty());
+        assert!(shell.desktop.settings_flush_wait.is_none());
+        assert!(!shell.desktop.pending_exit);
+        assert!(!shell.desktop.exit_issued);
+        assert!(
+            shell
+                .status_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("disk full"))
+        );
+        assert_eq!(shell.lifecycle.phase, WindowPhase::Opening);
     }
 }
