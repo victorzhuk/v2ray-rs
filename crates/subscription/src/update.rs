@@ -3,7 +3,6 @@ use std::mem::{Discriminant, discriminant};
 use std::time::Duration;
 
 use chrono::Utc;
-use serde_json::Value;
 use thiserror::Error;
 use v2ray_rs_core::models::{
     ImportedProfile, ProxyNode, Subscription, SubscriptionNode, SubscriptionSource,
@@ -76,31 +75,9 @@ fn without_remark(node: &ProxyNode) -> ProxyNode {
 }
 
 fn connection_key(node: &ProxyNode) -> String {
-    let value = serde_json::to_value(without_remark(node)).expect("ProxyNode serializes");
-    let mut out = String::new();
-    write_canonical(&value, &mut out);
-    out
-}
-
-fn write_canonical(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_unstable_by_key(|(left, _)| *left);
-            for (key, child) in entries {
-                out.push_str(key);
-                out.push('\u{1}');
-                write_canonical(child, out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                write_canonical(item, out);
-                out.push('\u{1}');
-            }
-        }
-        _ => out.push_str(&value.to_string()),
-    }
+    let mut value = serde_json::to_value(without_remark(node)).expect("ProxyNode serializes");
+    value.sort_all_objects();
+    serde_json::to_string(&value).expect("Value serializes")
 }
 
 /// Connection equality that ignores the display remark, so a provider renaming
@@ -589,6 +566,52 @@ mod tests {
         assert_eq!(result[1].id, second_id);
         assert!(!result[0].enabled);
         assert!(result[1].enabled);
+    }
+
+    #[test]
+    fn ws_header_host_does_not_match_transport_host() {
+        let ws_node = |host: Option<&str>, header_host: Option<&str>| {
+            let mut headers = std::collections::HashMap::new();
+            if let Some(value) = header_host {
+                headers.insert("host".to_string(), value.to_string());
+            }
+            ProxyNode::Vless(VlessConfig {
+                address: "shared.example.com".into(),
+                port: 443,
+                uuid: "test-uuid".into(),
+                encryption: None,
+                flow: None,
+                transport: TransportSettings::Ws(WsSettings {
+                    path: "/ws".into(),
+                    host: host.map(str::to_string),
+                    headers,
+                }),
+                tls: None,
+                remark: None,
+            })
+        };
+
+        let mut old = SubscriptionNode::new(ws_node(Some("cdn.example.net"), None));
+        old.enabled = false;
+        old.last_latency_ms = Some(25);
+        old.last_real_delay_ms = Some(140);
+
+        let result = reconcile_nodes(
+            &[old.clone()],
+            vec![
+                ws_node(None, Some("other.example.net")),
+                ws_node(Some("cdn.example.net"), None),
+            ],
+        );
+
+        assert_eq!(result.len(), 2);
+        assert_ne!(result[0].id, old.id);
+        assert_eq!(result[0].last_latency_ms, None);
+        assert_eq!(result[0].last_real_delay_ms, None);
+        assert_eq!(result[1].id, old.id);
+        assert!(!result[1].enabled);
+        assert_eq!(result[1].last_latency_ms, Some(25));
+        assert_eq!(result[1].last_real_delay_ms, Some(140));
     }
 
     #[test]
