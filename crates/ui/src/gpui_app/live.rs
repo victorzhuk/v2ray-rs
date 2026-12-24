@@ -1205,6 +1205,32 @@ pub(crate) async fn commit_refreshed_subscription(
     }
 }
 
+#[derive(Default)]
+struct RoutingSaveQueue {
+    pending: Option<(u64, v2ray_rs_core::models::RoutingRuleSet)>,
+    draining: bool,
+}
+
+impl RoutingSaveQueue {
+    fn push(&mut self, revision: u64, rules: v2ray_rs_core::models::RoutingRuleSet) -> bool {
+        self.pending = Some((revision, rules));
+        if self.draining {
+            false
+        } else {
+            self.draining = true;
+            true
+        }
+    }
+
+    fn pop(&mut self) -> Option<(u64, v2ray_rs_core::models::RoutingRuleSet)> {
+        let next = self.pending.take();
+        if next.is_none() {
+            self.draining = false;
+        }
+        next
+    }
+}
+
 fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
     ShellCallbacks {
         on_toggle_connect: {
@@ -1388,10 +1414,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_save_routing_rules: {
             let live = Arc::clone(&live);
-            let queue = Arc::new(Mutex::new((
-                std::collections::VecDeque::<(u64, v2ray_rs_core::models::RoutingRuleSet)>::new(),
-                false,
-            )));
+            let queue = Arc::new(Mutex::new(RoutingSaveQueue::default()));
             Box::new(move |shell| {
                 if shell.routing_repair_error.is_some() {
                     shell.preferences_error = Some(tr(
@@ -1404,16 +1427,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
-                let should_drain = {
-                    let mut state = queue.lock().unwrap();
-                    state.0.push_back((revision, rules));
-                    if state.1 {
-                        false
-                    } else {
-                        state.1 = true;
-                        true
-                    }
-                };
+                let should_drain = queue.lock().unwrap().push(revision, rules);
                 if !should_drain {
                     return;
                 }
@@ -1422,17 +1436,10 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
                     loop {
-                        let next = {
-                            let mut state = queue.lock().unwrap();
-                            match state.0.pop_front() {
-                                Some(next) => next,
-                                None => {
-                                    state.1 = false;
-                                    break;
-                                }
-                            }
+                        let next = queue.lock().unwrap().pop();
+                        let Some((revision, rules)) = next else {
+                            break;
                         };
-                        let (revision, rules) = next;
                         let result = match store.enqueue_save_routing_rules(rules).await {
                             Ok(Ok(_)) => Ok(()),
                             Ok(Err(err)) => Err(format!("Failed to save routing rules: {err}")),
@@ -2924,5 +2931,22 @@ mod tests {
                 ConnectOrigin::Restart,
             ))) if target == node
         ));
+    }
+
+    #[test]
+    fn routing_save_queue_keeps_only_the_latest_pending() {
+        let mut queue = RoutingSaveQueue::default();
+
+        assert!(queue.push(1, v2ray_rs_core::models::RoutingRuleSet::default()));
+        let active = queue.pop().expect("first save is in flight");
+        assert_eq!(active.0, 1);
+
+        assert!(!queue.push(2, v2ray_rs_core::models::RoutingRuleSet::default()));
+        assert!(!queue.push(3, v2ray_rs_core::models::RoutingRuleSet::default()));
+
+        let pending = queue.pop().expect("latest pending save remains");
+        assert_eq!(pending.0, 3);
+        assert!(queue.pop().is_none());
+        assert!(queue.push(4, v2ray_rs_core::models::RoutingRuleSet::default()));
     }
 }
