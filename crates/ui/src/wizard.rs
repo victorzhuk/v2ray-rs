@@ -21,6 +21,7 @@ pub struct OnboardingWizard {
     backend_detection_error: Option<String>,
     backend_list_container: gtk::Box,
     selected_backend: Option<(BackendType, std::path::PathBuf)>,
+    preferred_path: Option<std::path::PathBuf>,
     current_page: usize,
     subscription_name: String,
     subscription_url: String,
@@ -347,18 +348,15 @@ impl SimpleComponent for OnboardingWizard {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let selected_backend = settings
-            .backend
-            .binary_path
-            .as_ref()
-            .map(|path| (settings.backend.backend_type, path.clone()));
+        let preferred_path = settings.backend.binary_path.clone();
         let mut model = OnboardingWizard {
             settings,
             detected_backends: Vec::new(),
             detecting_backends: false,
             backend_detection_error: None,
             backend_list_container: gtk::Box::new(gtk::Orientation::Vertical, 0),
-            selected_backend,
+            selected_backend: None,
+            preferred_path,
             current_page: 0,
             subscription_name: String::new(),
             subscription_url: String::new(),
@@ -401,6 +399,11 @@ impl SimpleComponent for OnboardingWizard {
                 self.detected_backends.clear();
                 self.selected_backend = None;
                 self.backend_detection_error = None;
+                self.custom_validation_generation =
+                    self.custom_validation_generation.wrapping_add(1);
+                self.validating_custom_backend = false;
+                self.custom_backend_status = None;
+                self.preferred_path = self.settings.backend.binary_path.clone();
                 self.current_page = 0;
                 sender.input(WizardMsg::LoadDetectedBackends);
             }
@@ -423,7 +426,10 @@ impl SimpleComponent for OnboardingWizard {
                 self.backend_detection_error = None;
 
                 if self.selected_backend.is_none() {
-                    self.selected_backend = auto_selected_backend(&self.detected_backends);
+                    self.selected_backend = select_detected_backend(
+                        &self.detected_backends,
+                        self.preferred_path.as_deref(),
+                    );
                     if let Some((backend_type, binary_path)) = &self.selected_backend {
                         self.settings.backend.backend_type = *backend_type;
                         self.settings.backend.binary_path = Some(binary_path.clone());
@@ -457,6 +463,10 @@ impl SimpleComponent for OnboardingWizard {
                 );
             }
             WizardMsg::BackendSelected(backend_type, binary_path) => {
+                self.custom_validation_generation =
+                    self.custom_validation_generation.wrapping_add(1);
+                self.validating_custom_backend = false;
+                self.custom_backend_status = None;
                 self.selected_backend = Some((backend_type, binary_path.clone()));
                 self.custom_backend_status = Some(format!(
                     "Using {} at {}",
@@ -796,6 +806,20 @@ fn default_subscription_name(source: &SubscriptionSource) -> Option<String> {
         SubscriptionSource::Url { url } => extract_host(url),
         SubscriptionSource::File { path } => extract_file_name(path),
     }
+}
+
+fn select_detected_backend(
+    detected_backends: &[DetectedBackend],
+    preferred_path: Option<&std::path::Path>,
+) -> Option<(BackendType, std::path::PathBuf)> {
+    if let Some(preferred_path) = preferred_path {
+        if let Some(backend) = detected_backends.iter().find(|backend| {
+            backend.is_available() && backend.binary_path.as_path() == preferred_path
+        }) {
+            return Some((backend.backend_type, backend.binary_path.clone()));
+        }
+    }
+    auto_selected_backend(detected_backends)
 }
 
 fn auto_selected_backend(
