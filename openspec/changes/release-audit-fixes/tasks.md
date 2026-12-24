@@ -135,32 +135,50 @@ Residuals:
 
 ## 3. Wave 3: GPUI controller and view (Annex H)
 
-- [ ] 3.1 UI-23: Cap application file log records at 16 KiB.
-- [ ] 3.2 UI-07: Preserve the instance lock and its ancestors during reset.
-- [ ] 3.3 UI-15: Allow geodata auto-update for a usable backend found on `PATH`.
-- [ ] 3.4 UI-16: Carry the health failover budget across replacement sessions.
-- [ ] 3.5 UI-08: Block ordinary saves over routing JSON that failed to load.
-- [ ] 3.6 UI-12: Restore discarded edits through the writer. Use `diverges_from` for the banner.
-- [ ] 3.7 UI-18: Decode import links through `desktop::decode_import_link`.
-- [ ] 3.8 UI-17: Evaluate prerequisites through `desktop::check_connect_prerequisites`.
-- [ ] 3.9 UI-09: Return the committed collection with each successful receipt.
-- [ ] 3.10 UI-03: Gate all Connect paths until startup recovery resolves.
-- [ ] 3.11 UI-04: Submit Preferences edits in order and reconcile from receipts.
-- [ ] 3.12 UI-05: Apply a subscription refresh to the latest matching source.
-- [ ] 3.13 UI-06: Route quit and recovery outcomes through the controller.
-- [ ] 3.14 UI-01: Send all ordinary exit paths through one quit action.
-- [ ] 3.15 UI-02: Stop the current generation before Apply & Restart starts another.
-- [ ] 3.16 UI-10: Retry activation on lock contention and forward the activation token through `platform::acquire_lock_or_activate`.
-- [ ] 3.17 UI-11: Hold the instance lock until runtime shutdown completes.
-- [ ] 3.18 UI-13: Retain a bounded log view. Coalesce activation and bound the subscription ticker lifecycle.
-- [ ] 3.19 UI-14: Reject obsolete probe samples and report persistence failures.
-- [ ] 3.20 UI-19: Validate the Real Delay URL before saving.
-- [ ] 3.21 UI-21: Cache list work by input revision. Apply UI-24 in this commit.
-- [ ] 3.22 UI-24: Apply the edit-bar filter inside UI-21. Verify through the UI-21 check.
-- [ ] 3.23 UI-22: Bound pending writes and skip superseded latency transactions.
-- [ ] 3.24 UI-20: Plan one preview candidate.
+- [x] 3.1 UI-23: Cap application file log records at 16 KiB. `aff604c` `record_is_capped_at_sixteen_kib`
+- [x] 3.2 UI-07: Preserve the instance lock and its ancestors during reset. `e55f9d0`, `615c843` `reset_` (13 passed). Allow exact `data/state` and `data/runtime` fallbacks. Reject other nesting and redirected fallback children.
+- [x] 3.3 UI-15: Allow geodata auto-update for a usable backend found on `PATH`. `1df5348` `auto_update_is_enabled_for_a_backend_on_path`
+- [x] 3.4 UI-16: Carry the health failover budget across replacement sessions. `ff7ae2b` `failover_budget_survives_readiness_and_resets_on_health`
+- [x] 3.5 UI-08: Block ordinary saves over routing JSON that failed to load. `8a051aa` `reset_keeps_the_unreadable_file_aside`
+- [x] 3.6 UI-12: Restore discarded edits through the writer. Use `diverges_from` for the banner. `5ac3be2` `discard_keeps_the_banner_until_the_writer_commits`
+- [x] 3.7 UI-18: Decode import links through `desktop::decode_import_link`. `d36d603` `gpui_accepts_the_gtk_encoded_link`
+- [x] 3.8 UI-17: Evaluate prerequisites through `desktop::check_connect_prerequisites`. `00607ea`, `e87d7fc` `host_without_ipv6_rejects_a_tun_ipv6_session`, GTK `missing_geodata`. The check returns the resolved backend path for launch.
+- [x] 3.9 UI-09: Return the committed collection with each successful receipt. `aeb3dd9` `superseded_receipt_does_not_move_the_baseline`
+- [x] 3.10 UI-03: Gate all Connect paths until startup recovery resolves. `9055afc` `connect_waits_for_startup_recovery_and_a_foreign_owner`. GTK startup still needs to retain the foreign PID instead of only showing its notice.
+- [x] 3.11 UI-04: Submit Preferences edits in order and reconcile from receipts. `9018348` `failed_edit_restores_the_last_committed_settings`
+- [x] 3.12 UI-05: Apply a subscription refresh to the latest matching source. `82c1dca`, `f980ae0` `refresh_does_not_replace_an_edited_source`. A changed or deleted source aborts before persistence.
+- [x] 3.13 UI-06: Route quit and recovery outcomes through the controller. `c77a681` `runner_gate_follows_cleanup_and_quit_state` passed. No pre-fix run was captured.
+- [x] 3.14 UI-01: Send all ordinary exit paths through one quit action. `95682b2` `second_quit_request_awaits_the_pending_exit` passed, including deferred receipt handling. No pre-fix run was captured.
+- [x] 3.15 UI-02: Stop the current generation before Apply & Restart starts another. `5ed7b2c` `restart_waits_for_the_barrier_then_stops`
+- [x] 3.16 UI-10: Retry activation on lock contention and forward the activation token through `platform::acquire_lock_or_activate`. `c0b4156` `lock_contention_activates_the_running_instance` passed. Accepted limitation: the token reaches `request_present`, but the pinned GPUI API cannot apply it on reopen. Wayland may deny focus.
+- [x] 3.17 UI-11: Hold the instance lock until runtime shutdown completes. `4e94a09` verified by review. `lock_outlives_runtime` selected no tests. Both `gpui_app::live` tests passed.
+- [x] 3.18 UI-13: Retain a bounded log view. Coalesce activation and bound the subscription ticker lifecycle. `d3b9f7c` `view_reports_dropped_lines_at_capacity`, `lane_drops_reach_the_view_update`. Process-lane losses arrive as notices, not numeric deltas.
+- [x] 3.19 UI-14: Reject obsolete probe samples and report persistence failures. `45eba58` `probe_result_for_an_edited_node_is_rejected`
+- [x] 3.20 UI-19: Validate the Real Delay URL before saving. `97c94f9` `real_delay_apply_rejects_a_bad_url`
+- [x] 3.21 UI-21: Cache list work by input revision. `c926359` `log_matches_are_reused_until_the_tail_moves`
+- [x] 3.22 UI-24: Apply the edit-bar filter inside UI-21. `c926359` checked with UI-21.
+- [x] 3.23 UI-22: Bound pending writes and skip superseded latency transactions. `b2db22b` `routing_save_queue_keeps_only_the_latest_pending`, `45eba58` `probe_result_for_an_edited_node_is_rejected`
+- [x] 3.24 UI-20: Plan one preview candidate. `a644fa2` `preview_uses_one_candidate` checks the winner only. Review confirmed the planner call. No visit counter or pre-fix run.
 
 Adopt the earlier geodata, recovery, bypass, lock, atomic-write, and log contracts. Add the GTK Connect barrier variants only if the shared admission gate does not already cover the recovery case. Leave UI-25 and UI-26 out of scope.
+
+Wave 3 review:
+
+- `022bd35` orders routing writes before quit and restart barriers. `routing_save_queue` (3 passed) and `desktop::persistence` (9 passed).
+- `5aabc4f` serializes startup, operator recovery and release. `recovery quit_plan` (17 passed).
+- `c7f55fd` reconciles onboarding, discard and out-of-order save receipts. `receipt discard failed_edit onboarding` (22 passed).
+- `545e270` isolates lock handoff and retains state during reopen. `dbus_activation_service_hands_off_on_private_session_bus` passed under `dbus-run-session`.
+- `2095846` counts log evictions once. `dropped lane_drops log_delivery` (6 passed).
+- `0570b54` skips unchanged geodata notifications and joins the service before runtime shutdown. `geodata_service` (9 passed).
+- `74fcd0f` restores recovery presentation after a failed quit. `make fmt clippy test-ui` passed under a private session bus (239 library tests and 2 integration tests).
+- `3e72d58` sends activation only to the unique bus owner matching the lock holder. `activat lock_contention` (13 passed under a private bus).
+- `494c839` keeps foreign TUN journals out of local quit cleanup and ignores activation during quit. `quit foreign recovery` (35 passed).
+- `4737edf` serializes discard against quit and restart and synchronizes routing rollback. `discard routing_save_queue quit` (31 passed).
+- `837f6c0` clears pending log delivery with the view. `log_delivery clear_logs log_burst` (6 passed).
+- `7e9af16` checks all reset roots before removing files. `reset_` (15 passed).
+- Final `make fmt clippy test-ui` passed under a private session bus (250 library tests and 2 integration tests).
+- The settings repair callback refreshes the form without calling `cx.quit()`. A failed manual geodata download reports its error without claiming that existing geodata is missing.
+- Low findings retained for follow-up: equal reset roots and root permissions, unreadable TUN journals during stop, decoded import control characters and URL credentials in suggested names, and bypass launcher ownership.
 
 ## 4. Wave 4: GTK frontend (Annex I)
 
