@@ -98,6 +98,73 @@ mod tests {
     }
 
     #[test]
+    fn save_routing_rules_replaces_permissive_unchanged_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (_tmp, paths) = super::super::test_paths();
+        let mut rules = RoutingRuleSet::new();
+        rules
+            .add_validated(RoutingRule {
+                id: Uuid::new_v4(),
+                match_condition: RuleMatch::GeoIp {
+                    country_code: "RU".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            })
+            .unwrap();
+        let path = paths.routing_rules_path();
+
+        save_routing_rules(&paths, &rules).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let first = std::fs::metadata(&path).unwrap().ino();
+
+        save_routing_rules(&paths, &rules).unwrap();
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_ne!(metadata.ino(), first);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn save_routing_rules_replaces_symlink_without_chmod_of_target() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (tmp, paths) = super::super::test_paths();
+        let mut rules = RoutingRuleSet::new();
+        rules
+            .add_validated(RoutingRule {
+                id: Uuid::new_v4(),
+                match_condition: RuleMatch::GeoIp {
+                    country_code: "RU".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            })
+            .unwrap();
+        paths.ensure_dirs().unwrap();
+        let external = tmp.path().join("external_routing.json");
+        std::fs::write(&external, serde_json::to_string_pretty(&rules).unwrap()).unwrap();
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let external_inode = std::fs::metadata(&external).unwrap().ino();
+        let path = paths.routing_rules_path();
+        std::os::unix::fs::symlink(&external, &path).unwrap();
+
+        save_routing_rules(&paths, &rules).unwrap();
+
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let external_metadata = std::fs::metadata(&external).unwrap();
+        assert_eq!(external_metadata.ino(), external_inode);
+        assert_eq!(external_metadata.permissions().mode() & 0o777, 0o644);
+    }
+
+    #[test]
     fn test_load_routing_rules_missing_file() {
         let (_tmp, paths) = super::super::test_paths();
         paths.ensure_dirs().unwrap();

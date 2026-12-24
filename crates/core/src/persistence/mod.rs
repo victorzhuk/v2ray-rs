@@ -194,7 +194,15 @@ impl AppPaths {
         ];
         for (i, (first, first_path)) in dirs.iter().enumerate() {
             for (second, second_path) in &dirs[i + 1..] {
-                if first_path == second_path {
+                let same_location = first_path == second_path
+                    || matches!(
+                        (
+                            resolve_path_alias(first_path),
+                            resolve_path_alias(second_path),
+                        ),
+                        (Some(first_alias), Some(second_alias)) if first_alias == second_alias
+                    );
+                if same_location {
                     return Err(PersistenceError::OverridePathCollision {
                         first: (*first).to_string(),
                         second: (*second).to_string(),
@@ -415,7 +423,9 @@ fn validate_override_path(field: &str, path: &Path) -> Result<(), PersistenceErr
         )));
     }
 
-    if path.parent().is_none() {
+    if path.parent().is_none()
+        || resolve_path_alias(path).is_some_and(|resolved| resolved.parent().is_none())
+    {
         return Err(PersistenceError::OverridePathIsRoot {
             field: field.to_string(),
             path: path.to_path_buf(),
@@ -513,26 +523,31 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
 }
 
 fn resolve_path_alias(path: &Path) -> Option<PathBuf> {
-    if let Ok(resolved) = fs::canonicalize(path) {
-        return Some(resolved);
-    }
-
     let mut missing = Vec::new();
     let mut current = path;
     loop {
-        missing.push(current.file_name()?.to_os_string());
+        if let Ok(mut resolved) = fs::canonicalize(current) {
+            for part in missing.iter().rev() {
+                if part == std::ffi::OsStr::new("..") {
+                    resolved.pop();
+                } else {
+                    resolved.push(part);
+                }
+            }
+            return Some(resolved);
+        }
+        match current.components().next_back()? {
+            std::path::Component::Normal(part) => missing.push(part.to_os_string()),
+            std::path::Component::ParentDir => missing.push(std::ffi::OsString::from("..")),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
         match fs::symlink_metadata(current) {
             Ok(_) => return None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
         current = current.parent()?;
-        if let Ok(mut resolved) = fs::canonicalize(current) {
-            for part in missing.iter().rev() {
-                resolved.push(part);
-            }
-            return Some(resolved);
-        }
     }
 }
 
@@ -549,9 +564,9 @@ fn relocation_paths_overlap(legacy_dir: &Path, new_dir: &Path) -> Option<bool> {
 
         let legacy_meta = fs::metadata(legacy_dir).ok()?;
         match fs::metadata(new_dir) {
-            Ok(new_meta) => Some(
-                legacy_meta.dev() == new_meta.dev() && legacy_meta.ino() == new_meta.ino(),
-            ),
+            Ok(new_meta) => {
+                Some(legacy_meta.dev() == new_meta.dev() && legacy_meta.ino() == new_meta.ino())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
             Err(_) => None,
         }
@@ -589,8 +604,30 @@ pub(super) fn read_file(path: &Path) -> Result<String, PersistenceError> {
     })
 }
 
+pub(super) fn read_owner_private(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return None;
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents).ok()?;
+    Some(contents)
+}
+
 pub(super) fn write_when_changed(path: &Path, data: &[u8]) -> Result<(), PersistenceError> {
-    if fs::read(path).is_ok_and(|existing| existing == data) {
+    if read_owner_private(path).is_some_and(|existing| existing == data) {
         return Ok(());
     }
     crate::fs::atomic_write(path, data).map_err(PersistenceError::Io)
@@ -956,6 +993,76 @@ mod tests {
             PersistenceError::OverridePathCollision { first, second, path }
                 if first == "data_dir" && second == "runtime_dir" && path == &dir
         ));
+    }
+
+    #[test]
+    fn with_overrides_rejects_root_aliases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_link = tmp.path().join("root");
+        std::os::unix::fs::symlink("/", &root_link).unwrap();
+        let missing_alias = PathBuf::from(format!(
+            "/v2ray-rs-missing-root-alias-{}/../..",
+            std::process::id()
+        ));
+
+        for alias in [PathBuf::from("/.."), root_link, missing_alias] {
+            let overrides = PathOverrides {
+                config_dir: Some(alias),
+                data_dir: None,
+                cache_dir: None,
+                runtime_dir: None,
+                state_dir: None,
+                install_icons: None,
+            };
+            let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+            assert!(matches!(err, PersistenceError::OverridePathIsRoot { .. }));
+        }
+    }
+
+    #[test]
+    fn with_overrides_rejects_same_location_aliases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        create_dir_with_permissions(&data).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+
+        for runtime_dir in [alias.clone(), alias.join("nested").join("..")] {
+            let overrides = PathOverrides {
+                config_dir: None,
+                data_dir: Some(data.clone()),
+                cache_dir: None,
+                runtime_dir: Some(runtime_dir),
+                state_dir: None,
+                install_icons: None,
+            };
+            let err = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap_err();
+            assert!(matches!(
+                &err,
+                PersistenceError::OverridePathCollision { first, second, .. }
+                    if first == "data_dir" && second == "runtime_dir"
+            ));
+        }
+    }
+
+    #[test]
+    fn with_overrides_allows_nested_state_and_runtime_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        let overrides = PathOverrides {
+            config_dir: Some(root.join("config")),
+            data_dir: Some(data.clone()),
+            cache_dir: Some(root.join("cache")),
+            runtime_dir: Some(data.join("runtime")),
+            state_dir: Some(data.join("state")),
+            install_icons: None,
+        };
+
+        let paths = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap();
+
+        assert_eq!(paths.runtime_dir(), data.join("runtime"));
+        assert_eq!(paths.state_dir(), data.join("state"));
     }
 
     #[test]

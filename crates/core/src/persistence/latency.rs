@@ -4,7 +4,7 @@ use crate::fs::atomic_write;
 use crate::resolve::LatencySnapshot;
 
 use super::settings::{SubscriptionNodeMap, load_subscription_node_map};
-use super::{AppPaths, PersistenceError, RefMigration, json_uuid, read_file};
+use super::{AppPaths, PersistenceError, RefMigration, json_uuid, read_file, read_owner_private};
 
 pub fn save_latency_snapshot(
     paths: &AppPaths,
@@ -12,9 +12,8 @@ pub fn save_latency_snapshot(
 ) -> Result<(), PersistenceError> {
     paths.ensure_dirs()?;
     let path = paths.latency_snapshot_path();
-    if std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<LatencySnapshot>(&contents).ok())
+    if read_owner_private(&path)
+        .and_then(|contents| serde_json::from_slice::<LatencySnapshot>(&contents).ok())
         .is_some_and(|existing| existing == *snapshot)
     {
         return Ok(());
@@ -365,6 +364,57 @@ mod tests {
         let second = fs::metadata(&path).unwrap().ino();
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn save_latency_snapshot_replaces_permissive_unchanged_snapshot() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (_tmp, paths) = super::super::test_paths();
+        let node_ref = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::new_v4(),
+        };
+        let mut snapshot = crate::resolve::LatencySnapshot::new();
+        snapshot.upsert(node_ref, 42, chrono::Utc::now());
+        let path = paths.latency_snapshot_path();
+
+        save_latency_snapshot(&paths, &snapshot).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let first = fs::metadata(&path).unwrap().ino();
+        save_latency_snapshot(&paths, &snapshot).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+
+        assert_ne!(metadata.ino(), first);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn save_latency_snapshot_replaces_symlink_without_chmod_of_target() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (tmp, paths) = super::super::test_paths();
+        paths.ensure_dirs().unwrap();
+        let node_ref = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::new_v4(),
+        };
+        let mut snapshot = crate::resolve::LatencySnapshot::new();
+        snapshot.upsert(node_ref, 42, chrono::Utc::now());
+        let json = serde_json::to_string_pretty(&snapshot).unwrap();
+        let external = tmp.path().join("external_latency.json");
+        fs::write(&external, json).unwrap();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o644)).unwrap();
+        let external_inode = fs::metadata(&external).unwrap().ino();
+        let path = paths.latency_snapshot_path();
+        std::os::unix::fs::symlink(&external, &path).unwrap();
+
+        save_latency_snapshot(&paths, &snapshot).unwrap();
+
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let external_metadata = fs::metadata(&external).unwrap();
+        assert_eq!(external_metadata.ino(), external_inode);
+        assert_eq!(external_metadata.permissions().mode() & 0o777, 0o644);
     }
 
     #[test]
