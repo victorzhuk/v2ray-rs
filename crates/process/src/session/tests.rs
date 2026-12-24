@@ -4669,23 +4669,211 @@ async fn stop_queued_before_an_empty_cleanup_tail_reports_stopped() {
 
 #[tokio::test]
 async fn host_lookup_yields_to_a_queued_stop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     cmd_tx.send(SessionCmd::Stop(StopReason::UserStop)).unwrap();
-    let lookup = tokio::spawn(std::future::pending::<HostTools>());
-    assert!(matches!(
-        resolve_host_tools(lookup, &mut cmd_rx).await,
-        HostLookup::Stopped
-    ));
+    let slot = Arc::new(HostLookupSlot::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookup_calls = Arc::clone(&calls);
+    let outcome = resolve_host_tools(
+        &slot,
+        move || {
+            lookup_calls.fetch_add(1, Ordering::Relaxed);
+            no_host_tools()
+        },
+        &mut cmd_rx,
+    )
+    .await;
+    assert!(matches!(outcome, HostLookup::Stopped));
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "a queued stop must not start the lookup"
+    );
     drop(cmd_tx);
 }
 
 #[tokio::test(start_paused = true)]
 async fn host_lookup_times_out() {
     let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let lookup = tokio::spawn(std::future::pending::<HostTools>());
-    match resolve_host_tools(lookup, &mut cmd_rx).await {
+    let slot = Arc::new(HostLookupSlot::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+    let outcome = resolve_host_tools(
+        &slot,
+        move || {
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+            no_host_tools()
+        },
+        &mut cmd_rx,
+    )
+    .await;
+    let _ = release_tx.send(());
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the detached lookup finishes after release");
+    match outcome {
         HostLookup::Failed(text) => assert!(text.contains("timed out"), "{text}"),
         HostLookup::Stopped => panic!("expected a timeout failure, got stopped"),
         HostLookup::Ready(_) => panic!("expected a timeout failure, got ready host tools"),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_lookup_shares_a_stalled_lookup_between_callers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let slot = Arc::new(HostLookupSlot::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let (_, mut first_cmd_rx) = mpsc::unbounded_channel();
+    let (_, mut second_cmd_rx) = mpsc::unbounded_channel();
+
+    let first_lookup_calls = Arc::clone(&first_calls);
+    let first = resolve_host_tools(
+        &slot,
+        move || {
+            first_lookup_calls.fetch_add(1, Ordering::Relaxed);
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+            no_host_tools()
+        },
+        &mut first_cmd_rx,
+    )
+    .await;
+    assert!(
+        matches!(first, HostLookup::Failed(_)),
+        "the stalled lookup times out"
+    );
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the lookup thread is running");
+    assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+
+    let second_lookup_calls = Arc::clone(&second_calls);
+    let second = resolve_host_tools(
+        &slot,
+        move || {
+            second_lookup_calls.fetch_add(1, Ordering::Relaxed);
+            no_host_tools()
+        },
+        &mut second_cmd_rx,
+    )
+    .await;
+    assert!(
+        matches!(second, HostLookup::Failed(_)),
+        "a later caller times out on the same stalled lookup"
+    );
+    assert_eq!(
+        second_calls.load(Ordering::Relaxed),
+        0,
+        "no second lookup starts while one is outstanding"
+    );
+
+    let _ = release_tx.send(());
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the stalled lookup completes after release");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !slot.is_idle() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lookup slot did not clear"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn host_lookup_starts_a_fresh_lookup_after_completion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let slot = Arc::new(HostLookupSlot::new());
+    let (_, mut first_cmd_rx) = mpsc::unbounded_channel();
+    let (_, mut second_cmd_rx) = mpsc::unbounded_channel();
+    let first = resolve_host_tools(&slot, no_host_tools, &mut first_cmd_rx).await;
+    assert!(matches!(first, HostLookup::Ready(_)));
+    assert!(slot.is_idle());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookup_calls = Arc::clone(&calls);
+    let second = resolve_host_tools(
+        &slot,
+        move || {
+            lookup_calls.fetch_add(1, Ordering::Relaxed);
+            no_host_tools()
+        },
+        &mut second_cmd_rx,
+    )
+    .await;
+    assert!(matches!(second, HostLookup::Ready(_)));
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "a finished lookup lets the next caller start fresh"
+    );
+}
+
+#[test]
+fn host_lookup_stalled_thread_does_not_block_runtime_shutdown() {
+    use std::sync::mpsc::TryRecvError;
+
+    let slot = Arc::new(HostLookupSlot::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let task_slot = Arc::clone(&slot);
+    runtime.spawn(async move {
+        let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let lookup = move || {
+            started_tx.send(()).expect("started receiver");
+            let _ = release_rx.recv();
+            let _ = finished_tx.send(());
+            no_host_tools()
+        };
+        let _ = resolve_host_tools(&task_slot, lookup, &mut cmd_rx).await;
+    });
+
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match started_rx.try_recv() {
+                    Ok(()) => break,
+                    Err(TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("the lookup thread exited before starting")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the lookup thread starts");
+    });
+
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+    let drop_thread = std::thread::spawn(move || {
+        drop(runtime);
+        let _ = dropped_tx.send(());
+    });
+    let dropped = dropped_rx.recv_timeout(Duration::from_secs(2));
+    let _ = release_tx.send(());
+    if dropped.is_err() {
+        let _ = finished_rx.recv_timeout(Duration::from_secs(5));
+        let _ = drop_thread.join();
+        panic!("dropping the runtime waited for the stalled host lookup");
+    }
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the stalled lookup finishes after release");
+    let _ = drop_thread.join();
 }

@@ -4,30 +4,160 @@ use super::*;
 
 const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+type HostToolsOutcome = Result<Arc<HostTools>, String>;
+
 pub(super) enum HostLookup {
-    Ready(HostTools),
+    Ready(Arc<HostTools>),
     Stopped,
     Failed(String),
 }
 
+struct HostLookupEntry {
+    result: tokio::sync::watch::Sender<Option<HostToolsOutcome>>,
+}
+
+/// Coalesces concurrent callers onto one outstanding host-tools lookup. A
+/// stalled NSS query keeps its detached thread but no later caller starts
+/// another thread or queues work behind it.
+pub(super) struct HostLookupSlot {
+    in_flight: std::sync::Mutex<Option<Arc<HostLookupEntry>>>,
+}
+
+impl HostLookupSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            in_flight: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        lookup: impl FnOnce() -> HostTools + Send + 'static,
+    ) -> tokio::sync::watch::Receiver<Option<HostToolsOutcome>> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = in_flight.as_ref() {
+            return entry.result.subscribe();
+        }
+        let (result, _) = tokio::sync::watch::channel(None);
+        let entry = Arc::new(HostLookupEntry { result });
+        let rx = entry.result.subscribe();
+        *in_flight = Some(Arc::clone(&entry));
+        drop(in_flight);
+
+        let slot = Arc::clone(self);
+        let worker = Arc::clone(&entry);
+        // The NSS query can block forever, so it must not run on a runtime's
+        // blocking pool: dropping that runtime would wait for it.
+        let spawned = std::thread::Builder::new()
+            .name("host-tools-lookup".into())
+            .spawn(move || {
+                let finish = FinishGuard {
+                    slot,
+                    entry: Arc::clone(&worker),
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lookup))
+                    .map(|host| Ok(Arc::new(host)))
+                    .unwrap_or_else(|_| Err("Resolve host tools: lookup panicked".into()));
+                // Release the slot before publishing so the next caller starts
+                // a fresh lookup only after this thread finishes its work.
+                finish.clear();
+                worker.result.send_replace(Some(outcome));
+            });
+        if let Err(err) = spawned {
+            self.clear(&entry);
+            entry
+                .result
+                .send_replace(Some(Err(format!("Resolve host tools: {err}"))));
+        }
+        rx
+    }
+
+    fn clear(&self, entry: &Arc<HostLookupEntry>) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if in_flight
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            *in_flight = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+}
+
+struct FinishGuard {
+    slot: Arc<HostLookupSlot>,
+    entry: Arc<HostLookupEntry>,
+}
+
+impl FinishGuard {
+    fn clear(&self) {
+        self.slot.clear(&self.entry);
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+static HOST_LOOKUP_SLOT: std::sync::LazyLock<Arc<HostLookupSlot>> =
+    std::sync::LazyLock::new(|| Arc::new(HostLookupSlot::new()));
+
+fn lookup_host_tools() -> HostTools {
+    HostTools {
+        bypass_uid: nix::unistd::User::from_name(crate::BYPASS_USER)
+            .ok()
+            .flatten()
+            .map(|u| u.uid.as_raw()),
+        helper_path: crate::helper_path(),
+        antidpi_path: crate::antidpi_path(),
+    }
+}
+
+async fn wait_for_lookup(
+    rx: &mut tokio::sync::watch::Receiver<Option<HostToolsOutcome>>,
+) -> Result<Arc<HostTools>, String> {
+    loop {
+        {
+            let value = rx.borrow_and_update();
+            match value.as_ref() {
+                Some(Ok(host)) => return Ok(Arc::clone(host)),
+                Some(Err(err)) => return Err(err.clone()),
+                None => {}
+            }
+        }
+        if rx.changed().await.is_err() {
+            return Err("Resolve host tools: lookup thread ended without a result".into());
+        }
+    }
+}
+
 pub(super) async fn resolve_host_tools(
-    mut lookup: tokio::task::JoinHandle<HostTools>,
+    slot: &Arc<HostLookupSlot>,
+    lookup: impl FnOnce() -> HostTools + Send + 'static,
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionCmd>,
 ) -> HostLookup {
+    if matches!(cmd_rx.try_recv(), Ok(SessionCmd::Stop(_))) {
+        return HostLookup::Stopped;
+    }
+    let mut rx = slot.begin(lookup);
     tokio::select! {
         biased;
         Some(SessionCmd::Stop(_)) = cmd_rx.recv() => HostLookup::Stopped,
-        joined = tokio::time::timeout(HOST_LOOKUP_TIMEOUT, &mut lookup) => match joined {
+        outcome = tokio::time::timeout(HOST_LOOKUP_TIMEOUT, wait_for_lookup(&mut rx)) => match outcome {
             Ok(Ok(host)) => HostLookup::Ready(host),
-            Ok(Err(join)) => HostLookup::Failed(format!("Resolve host tools: {join}")),
-            Err(_) => {
-                // Aborting stops a task that has not started; one already inside
-                // the user database query finishes on the blocking pool ignored.
-                lookup.abort();
-                HostLookup::Failed(format!(
-                    "Resolve host tools: timed out after {HOST_LOOKUP_TIMEOUT:?}"
-                ))
-            }
+            Ok(Err(text)) => HostLookup::Failed(text),
+            Err(_) => HostLookup::Failed(format!(
+                "Resolve host tools: timed out after {HOST_LOOKUP_TIMEOUT:?}"
+            )),
         }
     }
 }
@@ -169,15 +299,8 @@ pub(super) fn spawn_with(
                 Vec::new()
             };
 
-        let host = tokio::task::spawn_blocking(|| HostTools {
-            bypass_uid: nix::unistd::User::from_name(crate::BYPASS_USER)
-                .ok()
-                .flatten()
-                .map(|u| u.uid.as_raw()),
-            helper_path: crate::helper_path(),
-            antidpi_path: crate::antidpi_path(),
-        });
-        let host = match resolve_host_tools(host, &mut cmd_rx).await {
+        let host = match resolve_host_tools(&HOST_LOOKUP_SLOT, lookup_host_tools, &mut cmd_rx).await
+        {
             HostLookup::Ready(host) => host,
             HostLookup::Stopped => {
                 report(ProcessState::Stopped, None);
