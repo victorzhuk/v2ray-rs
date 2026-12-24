@@ -1887,7 +1887,7 @@ mod tests {
     }
 
     #[test]
-    fn singbox_unrepresentable_geosite_tag_omitted_from_scope() {
+    fn singbox_nonleading_bang_geosite_tag_stays_in_scope() {
         let mut settings = default_settings();
         settings.dns.enabled = true;
         settings.dns.use_custom_rules = true;
@@ -1911,7 +1911,13 @@ mod tests {
             .iter()
             .find(|e| e.address == "77.88.8.8")
             .unwrap();
-        assert_eq!(domestic.scope, DnsScope::Domains(vec!["domain:cn".into()]));
+        assert_eq!(
+            domestic.scope,
+            DnsScope::Domains(vec![
+                "geosite-geolocation-!cn".into(),
+                "domain:cn".into(),
+            ])
+        );
     }
 
     #[test]
