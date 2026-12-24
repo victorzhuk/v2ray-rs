@@ -27,7 +27,7 @@ fn redact_value(value: Value) -> Value {
                         (key, Value::String(REDACTED.to_owned()))
                     } else if is_header_map_key(&normalized) {
                         (key, redact_headers(child))
-                    } else if matches!(normalized.as_str(), "server" | "address") {
+                    } else if matches!(normalized.as_str(), "server" | "servers" | "address") {
                         (key, redact_address_value(child))
                     } else {
                         (key, redact_value(child))
@@ -427,6 +427,49 @@ mod tests {
         assert!(out.contains("dns.example"), "{out}");
         assert!(out.contains("dns2.example"), "{out}");
         assert!(out.contains("keep-public-key"), "{out}");
+    }
+
+    #[test]
+    fn redacts_servers_array_addresses_and_nested_objects() {
+        let raw = r#"{
+            "dns": {
+                "servers": [
+                    "https://user:pass@doh.example/private/resolve?token=abc#frag",
+                    "1.1.1.1",
+                    "dns.example.com",
+                    {
+                        "tag": "nested",
+                        "address": "https://nested.example/secret?k=v",
+                        "password": "nested-pass",
+                        "port": 443
+                    },
+                    [{"address": "tls://u2:p2@tls.example/private#f2"}]
+                ]
+            }
+        }"#;
+        let out = redact_json(raw).unwrap();
+        for secret in [
+            "user:pass@",
+            "private/resolve",
+            "token=abc",
+            "frag",
+            "nested-pass",
+            "/secret",
+            "k=v",
+            "u2:p2@",
+            "f2",
+        ] {
+            assert!(!out.contains(secret), "secret kept: {secret}\n{out}");
+        }
+        for visible in [
+            "doh.example",
+            "1.1.1.1",
+            "dns.example.com",
+            "nested.example",
+            "tls.example",
+        ] {
+            assert!(out.contains(visible), "host lost: {visible}\n{out}");
+        }
     }
 
     #[test]
