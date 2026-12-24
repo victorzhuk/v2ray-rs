@@ -18,6 +18,7 @@ pub struct ConfigPreviewDialog {
     reveal_raw: bool,
     preserve_reveal_on_load: bool,
     status: Option<String>,
+    load_generation: u64,
 }
 
 #[derive(Debug)]
@@ -26,12 +27,18 @@ pub enum ConfigPreviewInput {
     SetReveal(bool),
     CopyPath,
     SetPath(PathBuf),
-    Loaded(Result<String, std::io::Error>),
+    Loaded {
+        generation: u64,
+        result: std::io::Result<String>,
+    },
 }
 
 #[derive(Debug)]
 pub enum ConfigPreviewCommandOutput {
-    FileRead(Result<String, std::io::Error>),
+    FileRead {
+        generation: u64,
+        result: std::io::Result<String>,
+    },
 }
 
 #[relm4::component(pub)]
@@ -134,11 +141,16 @@ impl Component for ConfigPreviewDialog {
             reveal_raw: false,
             preserve_reveal_on_load: false,
             status: None,
+            load_generation: 0,
         };
 
         let path_for_load = model.path.clone();
+        let generation = model.load_generation;
         sender.oneshot_command(async move {
-            ConfigPreviewCommandOutput::FileRead(tokio::fs::read_to_string(&path_for_load).await)
+            ConfigPreviewCommandOutput::FileRead {
+                generation,
+                result: tokio::fs::read_to_string(&path_for_load).await,
+            }
         });
 
         let text_view = &model.text_view;
@@ -150,9 +162,14 @@ impl Component for ConfigPreviewDialog {
         match msg {
             ConfigPreviewInput::Refresh => {
                 self.preserve_reveal_on_load = true;
+                self.load_generation = self.load_generation.wrapping_add(1);
+                let generation = self.load_generation;
                 let path = self.path.clone();
                 sender.oneshot_command(async move {
-                    ConfigPreviewCommandOutput::FileRead(tokio::fs::read_to_string(&path).await)
+                    ConfigPreviewCommandOutput::FileRead {
+                        generation,
+                        result: tokio::fs::read_to_string(&path).await,
+                    }
                 });
             }
             ConfigPreviewInput::SetReveal(reveal) => {
@@ -168,9 +185,18 @@ impl Component for ConfigPreviewDialog {
                 self.path = path;
                 self.absolute_path = absolute_path_string(&self.path);
                 self.preserve_reveal_on_load = false;
+                self.reveal_raw = false;
+                self.raw_content.clear();
+                self.redacted_content = None;
+                self.status = None;
+                self.load_generation = self.load_generation.wrapping_add(1);
+                self.update_text();
                 sender.input(ConfigPreviewInput::Refresh);
             }
-            ConfigPreviewInput::Loaded(result) => {
+            ConfigPreviewInput::Loaded { generation, result } => {
+                if generation != self.load_generation {
+                    return;
+                }
                 let preserve_reveal = std::mem::take(&mut self.preserve_reveal_on_load);
                 match result {
                     Ok(raw) => {
@@ -208,8 +234,8 @@ impl Component for ConfigPreviewDialog {
         _root: &Self::Root,
     ) {
         match msg {
-            ConfigPreviewCommandOutput::FileRead(result) => {
-                sender.input(ConfigPreviewInput::Loaded(result));
+            ConfigPreviewCommandOutput::FileRead { generation, result } => {
+                sender.input(ConfigPreviewInput::Loaded { generation, result });
             }
         }
     }
