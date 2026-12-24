@@ -2,10 +2,24 @@ use crate::models::RoutingRuleSet;
 
 use super::{AppPaths, PersistenceError, read_file, write_when_changed};
 
+fn validate_duplicate_rule_ids(rules: &RoutingRuleSet) -> Result<(), PersistenceError> {
+    let mut seen = std::collections::HashSet::new();
+    for rule in rules.rules() {
+        if !seen.insert(rule.id) {
+            return Err(PersistenceError::CorruptConfig(format!(
+                "duplicate routing rule id {}",
+                rule.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn save_routing_rules(
     paths: &AppPaths,
     rules: &RoutingRuleSet,
 ) -> Result<(), PersistenceError> {
+    validate_duplicate_rule_ids(rules)?;
     paths.ensure_dirs()?;
     let json = serde_json::to_string_pretty(rules)?;
     write_when_changed(&paths.routing_rules_path(), json.as_bytes())
@@ -18,15 +32,7 @@ pub fn load_routing_rules(paths: &AppPaths) -> Result<RoutingRuleSet, Persistenc
     }
     let contents = read_file(&path)?;
     let rules: RoutingRuleSet = serde_json::from_str(&contents)?;
-    let mut seen = std::collections::HashSet::new();
-    for rule in rules.rules() {
-        if !seen.insert(rule.id) {
-            return Err(PersistenceError::CorruptConfig(format!(
-                "duplicate routing rule id {}",
-                rule.id
-            )));
-        }
-    }
+    validate_duplicate_rule_ids(&rules)?;
     Ok(rules)
 }
 
@@ -97,6 +103,36 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let loaded = load_routing_rules(&paths).unwrap();
         assert!(loaded.rules().is_empty());
+    }
+
+    #[test]
+    fn save_routing_rules_rejects_duplicate_ids_without_replacing_file() {
+        let (_tmp, paths) = super::super::test_paths();
+        let id = Uuid::new_v4();
+        let mut rules = RoutingRuleSet::new();
+        for (country_code, action) in [("RU", RuleAction::Direct), ("US", RuleAction::Proxy)] {
+            rules
+                .add_validated(RoutingRule {
+                    id: Uuid::new_v4(),
+                    match_condition: RuleMatch::GeoIp {
+                        country_code: country_code.into(),
+                    },
+                    action,
+                    enabled: true,
+                    group: None,
+                    via_node: None,
+                })
+                .unwrap();
+        }
+        save_routing_rules(&paths, &rules).unwrap();
+        let path = paths.routing_rules_path();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        rules.rules_mut()[1].id = id;
+        rules.rules_mut()[0].id = id;
+        let result = save_routing_rules(&paths, &rules);
+        assert!(matches!(result, Err(PersistenceError::CorruptConfig(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]
