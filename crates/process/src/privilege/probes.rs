@@ -69,10 +69,27 @@ pub(super) fn probe_caps_within(
     required: &[&str],
     timeout: Duration,
 ) -> Result<bool, PrivilegeError> {
+    use std::borrow::Cow;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
     let resolved = resolve_getcap_program(getcap)
         .ok_or(PrivilegeError::ProbeFailure(ProbeFailure::NotFound))?;
+    // Installed getcap rejects `--`, so a relative operand that starts with a
+    // dash is passed as `./<path>`. Raw path bytes survive the prefix, and the
+    // parser checks against that same operand.
+    let bytes = path.as_os_str().as_bytes();
+    let operand = if bytes.first() == Some(&b'-') {
+        let mut prefixed = Vec::with_capacity(bytes.len() + 2);
+        prefixed.extend_from_slice(b"./");
+        prefixed.extend_from_slice(bytes);
+        Cow::Owned(OsString::from_vec(prefixed))
+    } else {
+        Cow::Borrowed(path.as_os_str())
+    };
+    let operand: &OsStr = operand.as_ref();
     let mut child = Command::new(&resolved)
-        .arg(path)
+        .arg(operand)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -116,7 +133,7 @@ pub(super) fn probe_caps_within(
 
     Ok(caps_present(
         &String::from_utf8_lossy(&stdout),
-        path,
+        Path::new(operand),
         required,
     ))
 }

@@ -1396,6 +1396,37 @@ fn probe_reads_the_capset_from_stdout() {
 }
 
 #[test]
+fn getcap_prefixes_only_leading_dash_operands() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let record = dir.path().join("argv");
+    let fake = dir.path().join("getcap");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > '{}'\n\
+             printf '%s cap_net_admin+ep\\n' \"$1\"\n",
+            record.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(probe_net_admin_within(&fake, Path::new("-r"), GETCAP_TIMEOUT).unwrap());
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "./-r\n");
+
+    let raw = PathBuf::from(OsString::from_vec(b"-r\xff".to_vec()));
+    assert!(probe_net_admin_within(&fake, &raw, GETCAP_TIMEOUT).unwrap());
+    assert_eq!(std::fs::read(&record).unwrap(), b"./-r\xff\n");
+
+    assert!(probe_net_admin_within(&fake, Path::new("/usr/bin/xray"), GETCAP_TIMEOUT).unwrap());
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "/usr/bin/xray\n");
+}
+
+#[test]
 fn probe_output_drain_is_bounded_by_the_deadline() {
     let dir = tempfile::TempDir::new().unwrap();
     let pid_file = dir.path().join("pid");
