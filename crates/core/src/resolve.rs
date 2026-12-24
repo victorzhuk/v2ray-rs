@@ -22,36 +22,40 @@ pub fn resolve_via_nodes(
     subscriptions: &[Subscription],
     manual_nodes: &[ManualNode],
 ) -> Vec<ProxyNode> {
-    let mut nodes_by_ref: HashMap<ConnectionNodeRef, &ProxyNode> = HashMap::new();
-    for sub in subscriptions.iter().filter(|s| s.enabled) {
-        for node in sub.nodes.iter().filter(|n| n.enabled) {
-            nodes_by_ref
-                .entry(ConnectionNodeRef::Subscription {
-                    subscription_id: sub.id,
-                    node_id: node.id,
-                })
-                .or_insert(&node.node);
-        }
-    }
-    for manual in manual_nodes.iter().filter(|n| n.enabled) {
-        nodes_by_ref
-            .entry(ConnectionNodeRef::Manual { node_id: manual.id })
-            .or_insert(&manual.node);
-    }
-
     let mut resolved = HashSet::new();
     let mut nodes = Vec::new();
 
-    for rule in rules.iter().filter(|r| r.enabled) {
-        let Some(node_ref) = rule.via_node else {
-            continue;
-        };
-        if resolved.contains(&node_ref) {
-            continue;
+    if rules.iter().any(|r| r.enabled && r.via_node.is_some()) {
+        let mut nodes_by_ref: HashMap<ConnectionNodeRef, Option<&ProxyNode>> = HashMap::new();
+        for sub in subscriptions {
+            for node in &sub.nodes {
+                let candidate = (sub.enabled && node.enabled).then_some(&node.node);
+                nodes_by_ref
+                    .entry(ConnectionNodeRef::Subscription {
+                        subscription_id: sub.id,
+                        node_id: node.id,
+                    })
+                    .or_insert(candidate);
+            }
         }
-        if let Some(node) = nodes_by_ref.get(&node_ref) {
-            resolved.insert(node_ref);
-            nodes.push((*node).clone());
+        for manual in manual_nodes {
+            let candidate = manual.enabled.then_some(&manual.node);
+            nodes_by_ref
+                .entry(ConnectionNodeRef::Manual { node_id: manual.id })
+                .or_insert(candidate);
+        }
+
+        for rule in rules.iter().filter(|r| r.enabled) {
+            let Some(node_ref) = rule.via_node else {
+                continue;
+            };
+            if resolved.contains(&node_ref) {
+                continue;
+            }
+            if let Some(Some(node)) = nodes_by_ref.get(&node_ref) {
+                resolved.insert(node_ref);
+                nodes.push((*node).clone());
+            }
         }
     }
 
@@ -1038,6 +1042,78 @@ mod tests {
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].address(), "a.com");
         assert_eq!(nodes[1].address(), "b.com");
+    }
+
+    #[test]
+    fn resolve_via_nodes_keeps_the_first_duplicate_subscription() {
+        let mut first =
+            subscription_with_nodes("Alpha", vec![(vless_node("a.com", "A"), true, None)]);
+        first.enabled = false;
+        let mut second =
+            subscription_with_nodes("Alpha", vec![(vless_node("b.com", "B"), true, None)]);
+        second.id = first.id;
+        second.nodes[0].id = first.nodes[0].id;
+        let node_ref = ConnectionNodeRef::Subscription {
+            subscription_id: first.id,
+            node_id: first.nodes[0].id,
+        };
+        let mut rules = vec![via_rule(Some(node_ref))];
+
+        let nodes = resolve_via_nodes(&mut rules, &[first, second], &[]);
+
+        assert!(nodes.is_empty());
+        assert_eq!(rules[0].via_node, None);
+    }
+
+    #[test]
+    fn resolve_via_nodes_keeps_the_first_duplicate_subscription_node_id() {
+        let mut sub = subscription_with_nodes(
+            "Alpha",
+            vec![
+                (vless_node("a.com", "A"), false, None),
+                (vless_node("b.com", "B"), true, None),
+            ],
+        );
+        sub.nodes[1].id = sub.nodes[0].id;
+        let node_ref = ConnectionNodeRef::Subscription {
+            subscription_id: sub.id,
+            node_id: sub.nodes[0].id,
+        };
+        let mut rules = vec![via_rule(Some(node_ref))];
+
+        let nodes = resolve_via_nodes(&mut rules, &[sub], &[]);
+
+        assert!(nodes.is_empty());
+        assert_eq!(rules[0].via_node, None);
+    }
+
+    #[test]
+    fn resolve_via_nodes_keeps_the_first_duplicate_manual_node_id() {
+        let mut first = manual_node("a.com", "A");
+        first.enabled = false;
+        let mut second = manual_node("b.com", "B");
+        second.id = first.id;
+        let node_ref = ConnectionNodeRef::Manual { node_id: first.id };
+        let mut rules = vec![via_rule(Some(node_ref))];
+
+        let nodes = resolve_via_nodes(&mut rules, &[], &[first, second]);
+
+        assert!(nodes.is_empty());
+        assert_eq!(rules[0].via_node, None);
+    }
+
+    #[test]
+    fn resolve_via_nodes_prunes_disabled_rules_without_enabled_references() {
+        let mut rule = via_rule(Some(ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::new_v4(),
+        }));
+        rule.enabled = false;
+        let mut rules = vec![rule];
+
+        let nodes = resolve_via_nodes(&mut rules, &[], &[]);
+
+        assert!(nodes.is_empty());
+        assert_eq!(rules[0].via_node, None);
     }
 
     #[test]
