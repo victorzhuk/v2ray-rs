@@ -20,8 +20,8 @@ use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
 use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, Preset,
-    ProxyNode, Subscription, SubscriptionNode, VerdictRecord,
+    AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, ManualNode,
+    Preset, ProxyNode, Subscription, SubscriptionNode, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -99,11 +99,11 @@ enum UiEvent {
     },
     SubscriptionsSaved {
         revision: u64,
-        result: Result<(), String>,
+        result: Result<Arc<Vec<Subscription>>, String>,
     },
     ManualNodesSaved {
         revision: u64,
-        result: Result<(), String>,
+        result: Result<Arc<Vec<ManualNode>>, String>,
     },
     RoutingRulesSaved {
         revision: u64,
@@ -1236,7 +1236,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                             })
                             .await
                         {
-                            Ok(Ok(_)) => Ok(()),
+                            Ok(Ok(((), committed))) => Ok(committed),
                             Ok(Err(err)) => Err(format!("Failed to save subscriptions: {err}")),
                             Err(_) => Err("Failed to save subscriptions: workspace writer stopped"
                                 .to_string()),
@@ -1267,7 +1267,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         })
                         .await
                     {
-                        Ok(Ok(_)) => Ok(()),
+                        Ok(Ok(((), committed))) => Ok(committed),
                         Ok(Err(err)) => Err(format!("Failed to save manual nodes: {err}")),
                         Err(_) => {
                             Err("Failed to save manual nodes: workspace writer stopped".to_string())

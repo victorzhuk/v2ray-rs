@@ -6,6 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -209,10 +210,12 @@ pub struct ShellState {
     pub filter_query: String,
     pub sources: SourcesWorkflow,
     pub committed_subscriptions: Vec<Subscription>,
+    pub subscriptions_committed_revision: u64,
     pub subscriptions_save_revision: u64,
     pub pending_subscriptions_save: Option<u64>,
     pub pending_subscription_saves: HashMap<u64, Vec<Subscription>>,
     pub committed_manual_nodes: Vec<ManualNode>,
+    pub manual_nodes_committed_revision: u64,
     pub manual_nodes_save_revision: u64,
     pub pending_manual_nodes_save: Option<u64>,
     pub pending_manual_nodes_saves: HashMap<u64, Vec<ManualNode>>,
@@ -285,10 +288,12 @@ impl ShellState {
             filter_query: String::new(),
             sources: SourcesWorkflow::default(),
             committed_subscriptions: Vec::new(),
+            subscriptions_committed_revision: 0,
             subscriptions_save_revision: 0,
             pending_subscriptions_save: None,
             pending_subscription_saves: HashMap::new(),
             committed_manual_nodes: Vec::new(),
+            manual_nodes_committed_revision: 0,
             manual_nodes_save_revision: 0,
             pending_manual_nodes_save: None,
             pending_manual_nodes_saves: HashMap::new(),
@@ -674,32 +679,34 @@ impl ShellState {
         (revision, snapshot)
     }
 
-    pub fn on_subscriptions_saved(&mut self, revision: u64, result: Result<(), String>) -> bool {
-        let Some(snapshot) = self.pending_subscription_saves.remove(&revision) else {
+    pub fn on_subscriptions_saved(
+        &mut self,
+        revision: u64,
+        result: Result<Arc<Vec<Subscription>>, String>,
+    ) -> bool {
+        let Some(_snapshot) = self.pending_subscription_saves.remove(&revision) else {
             return false;
         };
-        let latest = self.pending_subscriptions_save == Some(revision);
+        if self.pending_subscriptions_save != Some(revision) {
+            return false;
+        }
+        self.pending_subscriptions_save = None;
         match result {
-            Ok(()) => {
-                self.committed_subscriptions = snapshot;
-                self.sources.committed_subscriptions = self.committed_subscriptions.clone();
-                if latest {
-                    self.pending_subscriptions_save = None;
-                    self.last_save_error = None;
+            Ok(committed) => {
+                self.last_save_error = None;
+                if revision >= self.subscriptions_committed_revision {
+                    self.committed_subscriptions = (*committed).clone();
+                    self.sources.committed_subscriptions = self.committed_subscriptions.clone();
+                    self.subscriptions_committed_revision = revision;
                 }
                 false
             }
             Err(err) => {
                 self.last_save_error = Some(err);
-                if latest {
-                    self.subscriptions = self.committed_subscriptions.clone();
-                    self.pending_subscriptions_save = None;
-                    self.recompute_active_nodes();
-                    self.bump_collection_revision();
-                    true
-                } else {
-                    false
-                }
+                self.subscriptions = self.committed_subscriptions.clone();
+                self.recompute_active_nodes();
+                self.bump_collection_revision();
+                true
             }
         }
     }
@@ -714,32 +721,34 @@ impl ShellState {
         (revision, snapshot)
     }
 
-    pub fn on_manual_nodes_saved(&mut self, revision: u64, result: Result<(), String>) -> bool {
-        let Some(snapshot) = self.pending_manual_nodes_saves.remove(&revision) else {
+    pub fn on_manual_nodes_saved(
+        &mut self,
+        revision: u64,
+        result: Result<Arc<Vec<ManualNode>>, String>,
+    ) -> bool {
+        let Some(_snapshot) = self.pending_manual_nodes_saves.remove(&revision) else {
             return false;
         };
-        let latest = self.pending_manual_nodes_save == Some(revision);
+        if self.pending_manual_nodes_save != Some(revision) {
+            return false;
+        }
+        self.pending_manual_nodes_save = None;
         match result {
-            Ok(()) => {
-                self.committed_manual_nodes = snapshot;
-                self.sources.manual_nodes = self.committed_manual_nodes.clone();
-                if latest {
-                    self.pending_manual_nodes_save = None;
-                    self.last_save_error = None;
+            Ok(committed) => {
+                self.last_save_error = None;
+                if revision >= self.manual_nodes_committed_revision {
+                    self.committed_manual_nodes = (*committed).clone();
+                    self.sources.manual_nodes = self.committed_manual_nodes.clone();
+                    self.manual_nodes_committed_revision = revision;
                 }
                 false
             }
             Err(err) => {
                 self.last_save_error = Some(err);
-                if latest {
-                    self.manual_nodes = self.committed_manual_nodes.clone();
-                    self.pending_manual_nodes_save = None;
-                    self.recompute_active_nodes();
-                    self.bump_collection_revision();
-                    true
-                } else {
-                    false
-                }
+                self.manual_nodes = self.committed_manual_nodes.clone();
+                self.recompute_active_nodes();
+                self.bump_collection_revision();
+                true
             }
         }
     }
@@ -5014,5 +5023,25 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(node_ids(&state), vec![second, third, first]);
+    }
+
+    #[test]
+    fn superseded_receipt_does_not_move_the_baseline() {
+        let (mut state, _) = state_with_subscription(Vec::new());
+        state.subscriptions[0].name = "older".to_string();
+        let (older_revision, _) = state.begin_subscriptions_save();
+        state.subscriptions[0].name = "newer".to_string();
+        let (newer_revision, newer) = state.begin_subscriptions_save();
+        assert_eq!((older_revision, newer_revision), (1, 2));
+
+        assert!(
+            !state.on_subscriptions_saved(newer_revision, Ok(std::sync::Arc::new(newer.clone())))
+        );
+        assert_eq!(state.committed_subscriptions, newer);
+
+        let mut older = newer.clone();
+        older[0].name = "older".to_string();
+        assert!(!state.on_subscriptions_saved(older_revision, Ok(std::sync::Arc::new(older))));
+        assert_eq!(state.committed_subscriptions, newer);
     }
 }
