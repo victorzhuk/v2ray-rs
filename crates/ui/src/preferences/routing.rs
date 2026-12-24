@@ -978,6 +978,14 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
         .spacing(12)
         .build();
 
+    let error_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .visible(false)
+        .build();
+    content.append(&error_label);
+
     let builtin_group = adw::PreferencesGroup::builder().title("Built-in").build();
     for preset in builtin_presets() {
         let row = adw::ActionRow::builder()
@@ -991,11 +999,15 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
             .build();
         let ctx = ctx.clone();
         let p = preset.clone();
+        let error_label = error_label.clone();
         apply_btn.connect_clicked(move |_| {
             if let Err(e) = ctx.draft.borrow_mut().apply_preset(&p) {
-                log::error!("apply preset: {e}");
+                error_label.set_text(&e.to_string());
+                error_label.set_visible(true);
+                log::warn!("apply preset: {e}");
                 return;
             }
+            error_label.set_visible(false);
             emit_routing_change(&ctx);
             render_routing_rules(&ctx);
         });
@@ -1019,11 +1031,15 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
                 .build();
             let ctx = ctx.clone();
             let p = preset.clone();
+            let error_label = error_label.clone();
             apply_btn.connect_clicked(move |_| {
                 if let Err(e) = ctx.draft.borrow_mut().apply_preset(&p) {
-                    log::error!("apply preset: {e}");
+                    error_label.set_text(&e.to_string());
+                    error_label.set_visible(true);
+                    log::warn!("apply preset: {e}");
                     return;
                 }
+                error_label.set_visible(false);
                 emit_routing_change(&ctx);
                 render_routing_rules(&ctx);
             });
