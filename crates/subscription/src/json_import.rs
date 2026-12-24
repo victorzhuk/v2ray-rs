@@ -89,9 +89,7 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
         match import_node(element) {
             Ok(node) => match node.validate() {
                 Ok(()) => result.nodes.push(SubscriptionNode::new(node)),
-                Err(e) => {
-                    result.record_error(label, ParseError::InvalidFormat(e.to_string()))
-                }
+                Err(e) => result.record_error(label, ParseError::InvalidFormat(e.to_string())),
             },
             Err(reason) => result.record_error(label, ParseError::InvalidFormat(reason)),
         }

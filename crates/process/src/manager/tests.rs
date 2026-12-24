@@ -3539,7 +3539,10 @@ async fn cancelled_launch_keeps_child_until_late_pid_write_settles() {
 
     let mut stop = Box::pin(mgr.stop());
     let stopped = tokio::time::timeout(Duration::from_millis(200), &mut stop).await;
-    assert!(stopped.is_err(), "stop must settle the pending pid record write");
+    assert!(
+        stopped.is_err(),
+        "stop must settle the pending pid record write"
+    );
     release_tx.send(()).unwrap();
     stop.await.unwrap();
 

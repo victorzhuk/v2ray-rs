@@ -1457,7 +1457,13 @@ mod tests {
             bundled
         );
         assert_eq!(
-            resolve_bin_from(HELPER_BIN, Some(bundled), false, Some(relocated), Some(path)),
+            resolve_bin_from(
+                HELPER_BIN,
+                Some(bundled),
+                false,
+                Some(relocated),
+                Some(path)
+            ),
             relocated
         );
     }

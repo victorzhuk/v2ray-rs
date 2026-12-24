@@ -109,10 +109,7 @@ fn missing_pkexec_is_an_explicit_spawn_error() {
     );
     let cmd = elevation_command(Some(PathBuf::from("/usr/bin/pkexec")), &in_place(None))
         .expect("a resolved pkexec builds a command");
-    assert_eq!(
-        cmd.get_program(),
-        std::ffi::OsStr::new("/usr/bin/pkexec")
-    );
+    assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/pkexec"));
 }
 
 #[test]

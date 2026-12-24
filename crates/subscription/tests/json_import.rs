@@ -403,7 +403,10 @@ fn dns_refusal_diagnostics_bound_huge_scheme_and_custom_doh_path() {
         "{scheme_warning}"
     );
     assert!(scheme_warning.len() <= 400, "{scheme_warning}");
-    assert!(!scheme_warning.contains(&"x".repeat(256)), "{scheme_warning}");
+    assert!(
+        !scheme_warning.contains(&"x".repeat(256)),
+        "{scheme_warning}"
+    );
 
     let path_warning = profile
         .skipped
@@ -415,10 +418,7 @@ fn dns_refusal_diagnostics_bound_huge_scheme_and_custom_doh_path() {
         "{path_warning}"
     );
     assert!(path_warning.len() <= 400, "{path_warning}");
-    assert!(
-        !path_warning.contains(&"p".repeat(256)),
-        "{path_warning}"
-    );
+    assert!(!path_warning.contains(&"p".repeat(256)), "{path_warning}");
 }
 
 #[test]
@@ -689,10 +689,7 @@ fn invalid_matcher_past_the_rule_cap_keeps_the_valid_prefix() {
 
     assert_eq!(profile.rules.len(), 1_024, "{:?}", profile.skipped);
     assert!(
-        profile
-            .skipped
-            .iter()
-            .all(|w| !w.contains("rule limit")),
+        profile.skipped.iter().all(|w| !w.contains("rule limit")),
         "{:?}",
         profile.skipped
     );
@@ -843,7 +840,12 @@ fn imported_dns_refuses_local_host_aliases_and_noncanonical_numeric_hosts() {
     let profile = import.profile.expect("profile extracted");
     let dns = profile.dns.expect("dns profile kept");
     assert_eq!(dns.servers.len(), public.len(), "{:?}", dns.servers);
-    assert_eq!(profile.skipped.len(), rejected.len(), "{:?}", profile.skipped);
+    assert_eq!(
+        profile.skipped.len(),
+        rejected.len(),
+        "{:?}",
+        profile.skipped
+    );
 }
 
 #[test]
@@ -973,10 +975,7 @@ fn huge_invalid_matchers_are_bounded_in_retained_diagnostics() {
         "{rule_warning}"
     );
     assert!(rule_warning.chars().count() <= 400, "{rule_warning}");
-    assert!(
-        !rule_warning.contains(&"x".repeat(256)),
-        "{rule_warning}"
-    );
+    assert!(!rule_warning.contains(&"x".repeat(256)), "{rule_warning}");
 
     let dns_warning = profile
         .skipped
@@ -988,10 +987,7 @@ fn huge_invalid_matchers_are_bounded_in_retained_diagnostics() {
         "{dns_warning}"
     );
     assert!(dns_warning.chars().count() <= 400, "{dns_warning}");
-    assert!(
-        !dns_warning.contains(&"d".repeat(256)),
-        "{dns_warning}"
-    );
+    assert!(!dns_warning.contains(&"d".repeat(256)), "{dns_warning}");
 }
 
 #[test]
@@ -1051,7 +1047,9 @@ fn control_characters_are_escaped_in_retained_diagnostics() {
     let profile = import.profile.expect("profile extracted");
     let all_warnings: Vec<&str> = profile.skipped.iter().map(String::as_str).collect();
     assert!(
-        all_warnings.iter().any(|w| w.contains("unsupported rule type")),
+        all_warnings
+            .iter()
+            .any(|w| w.contains("unsupported rule type")),
         "{all_warnings:?}"
     );
     assert!(
@@ -1073,9 +1071,7 @@ fn control_characters_are_escaped_in_retained_diagnostics() {
         "{all_warnings:?}"
     );
     assert!(
-        all_warnings
-            .iter()
-            .any(|w| w.contains("invalid entry")),
+        all_warnings.iter().any(|w| w.contains("invalid entry")),
         "{all_warnings:?}"
     );
     for warning in &all_warnings {

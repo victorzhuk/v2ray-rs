@@ -520,10 +520,7 @@ fn device_created_after_reservation(
 /// `Prepared` journal never reserved, and a missing reservation index must not
 /// be backfilled from the live marker because that would authorize adopting an
 /// unrelated device. Pure so tests cover the decision without netlink.
-fn attach_reservation_index(
-    phase: Phase,
-    reservation_ifindex: Option<u32>,
-) -> Result<u32, String> {
+fn attach_reservation_index(phase: Phase, reservation_ifindex: Option<u32>) -> Result<u32, String> {
     if phase == Phase::Prepared {
         return Err(
             "TUN routing reservation has not been recorded; explicit operator recovery is required"
@@ -892,14 +889,13 @@ mod tests {
     #[test]
     fn kernel_tun_kind_requires_the_tun_link_info() {
         let mut link = LinkMessage::default();
-        link.attributes.push(LinkAttribute::LinkInfo(vec![
-            LinkInfo::Kind(InfoKind::Dummy),
-        ]));
+        link.attributes
+            .push(LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
+                InfoKind::Dummy,
+            )]));
         assert!(!is_kernel_tun_link(&link));
 
-        link.attributes = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
-            InfoKind::Tun,
-        )])];
+        link.attributes = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Tun)])];
         assert!(is_kernel_tun_link(&link));
     }
 

@@ -3382,7 +3382,11 @@ async fn failover_is_traceable() {
     let next = at("candidate start 2/3 label=trace-b");
     assert!(started < failed && failed < next, "{lines:#?}");
     assert!(lines[failed].contains("reason="), "{}", lines[failed]);
-    assert!(!lines[failed].contains("trace refused"), "{}", lines[failed]);
+    assert!(
+        !lines[failed].contains("trace refused"),
+        "{}",
+        lines[failed]
+    );
     assert!(
         !capture
             .lines_containing_at(log::Level::Debug, "label=trace-a")

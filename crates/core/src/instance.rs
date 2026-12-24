@@ -273,7 +273,7 @@ fn read_holder_file(path: &std::path::Path) -> Result<String, std::io::Error> {
     use std::io::{Error, ErrorKind, Read};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let mut file = std_fs::OpenOptions::new()
+    let file = std_fs::OpenOptions::new()
         .read(true)
         .custom_flags(
             (nix::fcntl::OFlag::O_NOFOLLOW
@@ -290,7 +290,8 @@ fn read_holder_file(path: &std::path::Path) -> Result<String, std::io::Error> {
         return Err(Error::new(ErrorKind::InvalidData, "unsafe holder file"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_HOLDER_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(MAX_HOLDER_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_HOLDER_FILE_BYTES {
         return Err(Error::new(ErrorKind::InvalidData, "oversized holder file"));
     }
@@ -735,7 +736,11 @@ mod tests {
         reset_instance(&paths, &AppProfile::Test, false).unwrap();
 
         for path in lock_files(&paths) {
-            assert!(path.exists(), "{} must survive nested reset", path.display());
+            assert!(
+                path.exists(),
+                "{} must survive nested reset",
+                path.display()
+            );
         }
         assert!(paths.runtime_dir().is_dir());
         assert!(!other_data.exists());

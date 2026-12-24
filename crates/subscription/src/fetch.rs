@@ -83,9 +83,7 @@ fn parse_numeric_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     let value = match nums.as_slice() {
         [n] => *n,
         [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
-        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
-            (a << 24) | (b << 16) | c
-        }
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
         [a, b, c, d] if [a, b, c, d].iter().all(|&&n| n <= 0xff) => {
             (a << 24) | (b << 16) | (c << 8) | d
         }
@@ -107,19 +105,17 @@ fn parse_ipv4_part(part: &str) -> Option<u64> {
     if part.is_empty() {
         return None;
     }
-    let (digits, radix) = if let Some(rest) = part
-        .strip_prefix("0x")
-        .or_else(|| part.strip_prefix("0X"))
-    {
-        if rest.is_empty() {
-            return Some(0);
-        }
-        (rest, 16)
-    } else if part.len() > 1 && part.starts_with('0') {
-        (&part[1..], 8)
-    } else {
-        (part, 10)
-    };
+    let (digits, radix) =
+        if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if rest.is_empty() {
+                return Some(0);
+            }
+            (rest, 16)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (&part[1..], 8)
+        } else {
+            (part, 10)
+        };
     if !digits.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
@@ -260,9 +256,7 @@ pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
             let segments = v6.segments();
             // IPv4-compatible (::/96) and IPv4-translated (::ffff:0:0:0/96)
             // prefixes are not globally routable public unicast space.
-            if segments[..6] == [0, 0, 0, 0, 0, 0]
-                || segments[..6] == [0, 0, 0, 0, 0xffff, 0]
-            {
+            if segments[..6] == [0, 0, 0, 0, 0, 0] || segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
                 return true;
             }
             // Local-use NAT64 prefix (RFC 8215).
