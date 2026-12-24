@@ -51,6 +51,29 @@ fn dns_validation_message(err: DnsValidationError) -> String {
     format!("{prefix}{err}")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RealDelayError {
+    InvalidUrl,
+    TimeoutTooShort,
+}
+
+fn apply_real_delay(
+    settings: &AppSettings,
+    url: &str,
+    timeout: u32,
+) -> Result<AppSettings, RealDelayError> {
+    if timeout < 500 {
+        return Err(RealDelayError::TimeoutTooShort);
+    }
+    if AppSettings::validate_real_delay_url(url).is_err() {
+        return Err(RealDelayError::InvalidUrl);
+    }
+    let mut next = settings.clone();
+    next.real_delay.test_url = url.to_string();
+    next.real_delay.timeout_ms = timeout;
+    Ok(next)
+}
+
 fn validate_changed_servers(next: &DnsConfig) -> Result<(), DnsValidationError> {
     DnsConfig {
         enabled: next.enabled,
@@ -1783,9 +1806,26 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                         cx.notify();
                                         return;
                                     };
-                                    let mut next = this.state.desktop.settings.clone();
-                                    next.real_delay.test_url = url;
-                                    next.real_delay.timeout_ms = timeout.max(500);
+                                    let next = match apply_real_delay(
+                                        &this.state.desktop.settings,
+                                        &url,
+                                        timeout,
+                                    ) {
+                                        Ok(next) => next,
+                                        Err(RealDelayError::InvalidUrl) => {
+                                            this.state.preferences_error = Some(tr(
+                                                "Test URL must be an http:// or https:// URL",
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        Err(RealDelayError::TimeoutTooShort) => {
+                                            this.state.preferences_error =
+                                                Some(tr("Timeout must be at least 500 ms"));
+                                            cx.notify();
+                                            return;
+                                        }
+                                    };
                                     this.state.preferences_error = None;
                                     this.state.preferences_feedback =
                                         Some(tr("Real Delay settings saved"));
@@ -5359,14 +5399,30 @@ fn format_rule_match(cond: &RuleMatch) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        dns_change_is_valid, dns_primary_row_missing_note, dns_primary_rows,
-        dns_provider_apply_line, dns_rule_row_subtitle, dns_server_notes, fakeip_visible,
-        format_dns_protocol,
+        RealDelayError, apply_real_delay, dns_change_is_valid, dns_primary_row_missing_note,
+        dns_primary_rows, dns_provider_apply_line, dns_rule_row_subtitle, dns_server_notes,
+        fakeip_visible, format_dns_protocol,
     };
     use v2ray_rs_core::models::{
         AppSettings, BackendType, DnsProtocol, DnsRule, DnsRuleMatch, DnsServerConfig,
         RoutingRuleSet,
     };
+
+    #[test]
+    fn real_delay_apply_rejects_a_bad_url() {
+        let settings = AppSettings::default();
+        assert_eq!(
+            apply_real_delay(&settings, "ftp://x", 700),
+            Err(RealDelayError::InvalidUrl)
+        );
+        assert_eq!(
+            apply_real_delay(&settings, "https://example.com", 400),
+            Err(RealDelayError::TimeoutTooShort)
+        );
+        let saved = apply_real_delay(&settings, "https://example.com", 700).unwrap();
+        assert_eq!(saved.real_delay.test_url, "https://example.com");
+        assert_eq!(saved.real_delay.timeout_ms, 700);
+    }
 
     fn server(protocol: DnsProtocol, address: &str, detour: Option<&str>) -> DnsServerConfig {
         DnsServerConfig {
