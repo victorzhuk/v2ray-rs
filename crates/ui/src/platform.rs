@@ -185,6 +185,7 @@ pub(crate) fn reset_instance_preserving_lock(
         (ResetRootRole::Runtime, paths.runtime_dir().to_path_buf()),
         (ResetRootRole::State, paths.state_dir().to_path_buf()),
     ];
+    validate_reset_roots(&roots)?;
     reject_overlapping_roots(&roots)?;
 
     let keep = v2ray_rs_core::instance::lock_files(paths);
@@ -206,6 +207,23 @@ enum ResetRootRole {
     Cache,
     Runtime,
     State,
+}
+
+fn validate_reset_roots(roots: &[(ResetRootRole, PathBuf)]) -> Result<(), InstanceError> {
+    for (_, path) in roots {
+        validate_reset_root(path)?;
+    }
+    Ok(())
+}
+
+fn validate_reset_root(path: &Path) -> Result<(), InstanceError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(redirected_child_error(path)),
+        Ok(meta) if !meta.file_type().is_dir() => Err(non_directory_error(path)),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn reject_overlapping_roots(roots: &[(ResetRootRole, PathBuf)]) -> Result<(), InstanceError> {
@@ -312,6 +330,13 @@ fn redirected_child_error(path: &Path) -> InstanceError {
     )))
 }
 
+fn non_directory_error(path: &Path) -> InstanceError {
+    InstanceError::from(std::io::Error::other(format!(
+        "instance reset path is not a directory: {}",
+        path.display()
+    )))
+}
+
 fn resolve_reset_path(path: &Path) -> PathBuf {
     let mut resolved = path.to_path_buf();
     let attempts = path.components().count().saturating_add(8);
@@ -374,9 +399,8 @@ pub(crate) fn remove_dir_contents_except(
 
 fn remove_dir_contents_keeping(dir: &Path, keep: &[PathBuf]) -> Result<(), InstanceError> {
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(redirected_child_error(dir));
-        }
+        Ok(meta) if meta.file_type().is_symlink() => return Err(redirected_child_error(dir)),
+        Ok(meta) if !meta.file_type().is_dir() => return Err(non_directory_error(dir)),
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
@@ -1038,6 +1062,113 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn reset_rejects_a_late_symlink_before_removing_earlier_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let config = root.join("config");
+        let data = root.join("data");
+        let cache = root.join("cache");
+        let state = root.join("state");
+        let outside = root.join("outside");
+        for dir in [&config, &data, &cache, &state, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let sentinels = [
+            config.join("settings.toml"),
+            data.join("custom_nodes.json"),
+            cache.join("marker"),
+            state.join("latency_snapshot.json"),
+        ];
+        for sentinel in &sentinels {
+            std::fs::write(sentinel, b"keep").unwrap();
+        }
+        let runtime = root.join("runtime");
+        std::os::unix::fs::symlink(&outside, &runtime).unwrap();
+
+        let paths = AppPaths::with_overrides(
+            AppProfile::Test,
+            &PathOverrides {
+                config_dir: Some(config),
+                data_dir: Some(data),
+                cache_dir: Some(cache),
+                runtime_dir: Some(runtime.clone()),
+                state_dir: Some(state),
+                install_icons: None,
+            },
+        )
+        .unwrap();
+
+        let err = reset_instance_preserving_lock(&paths, &AppProfile::Test, false)
+            .expect_err("late symlink root must be rejected");
+        assert!(err.to_string().contains("redirects through a symlink"));
+        for sentinel in &sentinels {
+            assert_eq!(
+                std::fs::read(sentinel).unwrap(),
+                b"keep",
+                "{} must stay untouched",
+                sentinel.display()
+            );
+        }
+        assert!(
+            std::fs::symlink_metadata(&runtime)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn reset_rejects_a_late_non_directory_before_removing_earlier_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let config = root.join("config");
+        let data = root.join("data");
+        let cache = root.join("cache");
+        let runtime = root.join("runtime");
+        for dir in [&config, &data, &cache, &runtime] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let sentinels = [
+            config.join("settings.toml"),
+            data.join("custom_nodes.json"),
+            cache.join("marker"),
+            runtime.join("generated").join("xray.json"),
+        ];
+        for sentinel in &sentinels {
+            std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+            std::fs::write(sentinel, b"keep").unwrap();
+        }
+        let state = root.join("state");
+
+        let paths = AppPaths::with_overrides(
+            AppProfile::Test,
+            &PathOverrides {
+                config_dir: Some(config),
+                data_dir: Some(data),
+                cache_dir: Some(cache),
+                runtime_dir: Some(runtime),
+                state_dir: Some(state.clone()),
+                install_icons: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(&state, b"not a directory").unwrap();
+
+        let err = reset_instance_preserving_lock(&paths, &AppProfile::Test, false)
+            .expect_err("late non-directory root must be rejected");
+        assert!(err.to_string().contains("is not a directory"));
+        for sentinel in &sentinels {
+            assert_eq!(
+                std::fs::read(sentinel).unwrap(),
+                b"keep",
+                "{} must stay untouched",
+                sentinel.display()
+            );
+        }
+        assert_eq!(std::fs::read(&state).unwrap(), b"not a directory");
     }
 
     #[test]
