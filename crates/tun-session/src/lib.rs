@@ -111,9 +111,6 @@ impl Ownership {
         Ok(self.controller == ProcessIdentity::current()?)
     }
 
-    pub fn alias(&self) -> String {
-        format!("{ALIAS_PREFIX}{}", self.session_id)
-    }
     pub fn verify_epoch(&self) -> io::Result<()> {
         if self.version != JOURNAL_VERSION {
             return Err(io::Error::other("unsupported TUN journal version"));
@@ -128,6 +125,15 @@ impl Ownership {
 }
 
 pub fn read<B: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Session<B>> {
+    read_with_owner(path).map(|(session, _)| session)
+}
+
+/// Reads and validates the journal, returning the owner UID from the same
+/// opened inode that supplied the bytes. Callers never need a second path
+/// lookup to attribute the journal.
+pub fn read_with_owner<B: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> io::Result<(Session<B>, u32)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -144,12 +150,14 @@ pub fn read<B: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Session<B
             "TUN journal must be an owner-only regular file",
         ));
     }
+    let owner_uid = metadata.uid();
     let mut bytes = Vec::new();
     file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_JOURNAL_BYTES {
         return Err(io::Error::other("TUN journal exceeds size limit"));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    let session = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    Ok((session, owner_uid))
 }
 
 pub fn write<B: Serialize>(path: &Path, session: &Session<B>) -> io::Result<()> {

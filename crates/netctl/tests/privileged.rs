@@ -1021,7 +1021,12 @@ fn journaled_ownership_contract() {
             .status
             .success()
     );
-    let alias = session.ownership.as_ref().unwrap().alias();
+    let alias = format!(
+        "v2ray-rs:{}:{}",
+        // SAFETY: getuid has no preconditions and returns the caller's real UID.
+        unsafe { libc::getuid() },
+        session.ownership.as_ref().unwrap().session_id
+    );
     assert!(run("ip", &["link", "set", "dev", IFACE, "alias", &alias]));
     ok(&["recover", "--xray", "--iface", IFACE]);
     ok(&["recover", "--xray", "--iface", IFACE]);
@@ -1067,6 +1072,132 @@ fn journaled_ownership_contract() {
         )
         .status
         .success()
+    );
+}
+
+#[test]
+fn attach_refuses_a_device_created_before_the_reservation() {
+    const CHILD: &str = "V2RAY_RS_OLD_DEVICE_CHILD";
+    const OLD_NAME: &str = "nctltmp0";
+    if std::env::var_os(CHILD).is_none() {
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            assert!(
+                std::env::var_os("V2RAY_RS_REQUIRE_NETNS").is_none(),
+                "required TUN device is missing"
+            );
+            return;
+        }
+        let namespace = format!("nctl-olddev-{}", std::process::id());
+        if !run("ip", &["netns", "add", &namespace]) {
+            assert!(
+                std::env::var_os("V2RAY_RS_REQUIRE_NETNS").is_none(),
+                "required network namespace is unavailable"
+            );
+            return;
+        }
+        let _guard = NsGuard(&namespace);
+        let result = Command::new("timeout")
+            .arg("90s")
+            .args(["ip", "netns", "exec", &namespace])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "attach_refuses_a_device_created_before_the_reservation",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(
+                "V2RAY_RS_OLD_DEVICE_PARENT_NS",
+                v2ray_rs_tun_session::Epoch::current()
+                    .unwrap()
+                    .namespace_inode
+                    .to_string(),
+            )
+            .status()
+            .unwrap();
+        assert!(result.success(), "old device adoption refusal failed");
+        return;
+    }
+    let parent: u64 = std::env::var("V2RAY_RS_OLD_DEVICE_PARENT_NS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        parent,
+        v2ray_rs_tun_session::Epoch::current()
+            .unwrap()
+            .namespace_inode
+    );
+    use v2ray_rs_tun_session::{Ownership, Session};
+
+    assert!(run("ip", &["tuntap", "add", "dev", IFACE, "mode", "tun"]));
+    let index = std::fs::read_to_string(format!("/sys/class/net/{IFACE}/ifindex")).unwrap();
+    let index = index.trim().to_owned();
+    // Park the device under another name so the session can reserve IFACE
+    // first; renaming preserves the older ifindex.
+    assert!(run("ip", &["link", "set", "dev", IFACE, "name", OLD_NAME]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let session = Session {
+        backend: "xray".to_string(),
+        iface: IFACE.to_string(),
+        ownership: Some(Ownership::new().unwrap()),
+    };
+    let identity = session.ownership.as_ref().unwrap().session_id.to_string();
+    v2ray_rs_tun_session::write(&path, &session).unwrap();
+    let reserve = owned_command(&path, &identity, &["reserve", "--iface", IFACE]);
+    assert!(
+        reserve.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reserve.stderr)
+    );
+    assert!(run("ip", &["link", "set", "dev", OLD_NAME, "name", IFACE]));
+
+    let failure = owned_command(
+        &path,
+        &identity,
+        &[
+            "xray-up",
+            "--iface",
+            IFACE,
+            "--addr",
+            ADDR,
+            "--ifindex",
+            &index,
+            "--strict",
+        ],
+    );
+    assert!(!failure.status.success());
+    assert!(
+        String::from_utf8_lossy(&failure.stderr).contains("existed before"),
+        "{}",
+        String::from_utf8_lossy(&failure.stderr)
+    );
+    let addresses = String::from_utf8_lossy(
+        &Command::new("ip")
+            .args(["-4", "addr", "show", "dev", IFACE])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        !addresses.contains("172.31.255.1"),
+        "address installed on a device older than the reservation: {addresses}"
+    );
+    let rules = String::from_utf8_lossy(
+        &Command::new("ip")
+            .args(["-4", "rule", "show"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        !rules.contains("9000:"),
+        "routing rule installed for a device older than the reservation: {rules}"
     );
 }
 

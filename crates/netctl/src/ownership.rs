@@ -9,7 +9,7 @@ use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkInfo, LinkMessa
 use rtnetlink::packet_route::route::{RouteAttribute, RouteMessage, RouteMessageBuffer};
 use rtnetlink::packet_route::rule::{RuleAttribute, RuleMessage, RuleMessageBuffer};
 use rtnetlink::{Handle, IpVersion, LinkDummy, LinkUnspec, RouteMessageBuilder};
-use v2ray_rs_tun_session::{Ownership, Phase, RESERVATION_NAME, Resource, Session};
+use v2ray_rs_tun_session::{ALIAS_PREFIX, Ownership, Phase, RESERVATION_NAME, Resource, Session};
 
 use crate::net;
 
@@ -46,6 +46,7 @@ pub fn mutation_lock(journal: Option<&Path>) -> Result<Option<File>, String> {
 pub struct Owner {
     path: PathBuf,
     session: Session<String>,
+    owner_uid: u32,
 }
 
 impl Owner {
@@ -53,8 +54,9 @@ impl Owner {
         if iface == RESERVATION_NAME {
             return Err("TUN interface name is reserved for ownership tracking".into());
         }
-        let session: Session<String> = v2ray_rs_tun_session::read(path)
-            .map_err(|e| format!("read TUN ownership journal: {e}"))?;
+        let (session, owner_uid): (Session<String>, u32) =
+            v2ray_rs_tun_session::read_with_owner(path)
+                .map_err(|e| format!("read TUN ownership journal: {e}"))?;
         if session.backend != "xray" || session.iface != iface {
             return Err(
                 "journal backend or interface does not match the requested operation".into(),
@@ -71,7 +73,16 @@ impl Owner {
         Ok(Self {
             path: path.to_owned(),
             session,
+            owner_uid,
         })
+    }
+
+    fn alias(&self) -> String {
+        format!(
+            "{ALIAS_PREFIX}{}:{}",
+            self.owner_uid,
+            self.state().session_id
+        )
     }
 
     fn state(&self) -> &Ownership {
@@ -136,7 +147,7 @@ impl Owner {
                 .link()
                 .add(
                     LinkDummy::new(RESERVATION_NAME)
-                        .append_extra_attribute(LinkAttribute::IfAlias(self.state().alias()))
+                        .append_extra_attribute(LinkAttribute::IfAlias(self.alias()))
                         .build(),
                 )
                 .execute()
@@ -151,7 +162,7 @@ impl Owner {
                 .link()
                 .set(
                     LinkUnspec::new_with_index(marker.header.index)
-                        .append_extra_attribute(LinkAttribute::IfAlias(self.state().alias()))
+                        .append_extra_attribute(LinkAttribute::IfAlias(self.alias()))
                         .build(),
                 )
                 .execute()
@@ -167,7 +178,7 @@ impl Owner {
     }
 
     fn verify_marker(&mut self, marker: &LinkMessage) -> Result<(), String> {
-        let alias = self.state().alias();
+        let alias = self.alias();
         let dummy = marker.attributes.iter().any(|a| {
             matches!(a, LinkAttribute::LinkInfo(info)
             if info.contains(&LinkInfo::Kind(InfoKind::Dummy)))
@@ -209,7 +220,7 @@ impl Owner {
             device.header.index,
             device
                 .attributes
-                .contains(&LinkAttribute::IfAlias(self.state().alias())),
+                .contains(&LinkAttribute::IfAlias(self.alias())),
             crate::validate::is_tun_device(&self.session.iface),
         )?;
         Ok(Some(device.header.index))
@@ -227,23 +238,29 @@ impl Owner {
         crate::validate::check_ifindex(&self.session.iface, expected, device.header.index)?;
         if device.attributes.iter().any(|a| {
             matches!(a, LinkAttribute::IfAlias(alias)
-            if !alias.is_empty() && alias != &self.state().alias())
+            if !alias.is_empty() && alias != &self.alias())
         }) {
             return Err("TUN device carries another owner's identity".into());
         }
-        self.state_mut().device_ifindex = Some(expected);
-        self.state_mut().phase = Phase::Applying;
-        self.save()?;
+        check_reserve_phase(self.state().phase)?;
+        device_created_after_reservation(
+            &self.session.iface,
+            device.header.index,
+            self.state().reservation_ifindex,
+        )?;
         handle
             .link()
             .set(
                 LinkUnspec::new_with_index(expected)
-                    .append_extra_attribute(LinkAttribute::IfAlias(self.state().alias()))
+                    .append_extra_attribute(LinkAttribute::IfAlias(self.alias()))
                     .build(),
             )
             .execute()
             .await
             .map_err(|e| format!("mark TUN device ownership: {e}"))?;
+        self.state_mut().device_ifindex = Some(expected);
+        self.state_mut().phase = Phase::Applying;
+        self.save()?;
         self.verify_device(handle, false).await?;
         Ok(())
     }
@@ -445,6 +462,24 @@ fn device_identity_error(
         ));
     }
     Ok(())
+}
+
+/// A TUN device must have been created after the session's reservation dummy:
+/// an older ifindex belongs to a device that predates the session. Pure so the
+/// decision is testable without netlink.
+fn device_created_after_reservation(
+    iface: &str,
+    device: u32,
+    reservation: Option<u32>,
+) -> Result<(), String> {
+    if reservation.is_none_or(|reservation| device <= reservation) {
+        let reservation = reservation.map_or_else(|| "none".to_string(), |r| r.to_string());
+        Err(format!(
+            "TUN device {iface} (ifindex {device}) existed before this session's routing reservation (ifindex {reservation}); refusing to adopt it"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// A crash respawn may resume from any pre-cleanup phase, but a journal left
@@ -735,9 +770,10 @@ mod tests {
         // A live alias from another session is equally refused.
         assert!(
             owner
-                .verify_marker(&marker(Some(
-                    "v2ray-rs:00000000-0000-0000-0000-000000000000"
-                )))
+                .verify_marker(&marker(Some(&format!(
+                    "{ALIAS_PREFIX}{}:00000000-0000-0000-0000-000000000000",
+                    owner.owner_uid
+                ))))
                 .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -778,6 +814,13 @@ mod tests {
         }
         assert!(check_reserve_phase(Phase::Cleaning).is_err());
         assert!(check_reserve_phase(Phase::Complete).is_err());
+    }
+
+    #[test]
+    fn attach_refuses_a_device_older_than_the_reservation() {
+        let older = device_created_after_reservation("tun0", 7, Some(9)).unwrap_err();
+        assert!(older.contains("existed before"), "{older}");
+        assert!(device_created_after_reservation("tun0", 10, Some(9)).is_ok());
     }
 
     #[test]

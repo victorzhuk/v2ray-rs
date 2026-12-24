@@ -146,10 +146,13 @@ async fn run(cli: Cli) -> Result<(), String> {
         Command::Reserve { iface } => {
             validate::validate_iface(&iface)?;
             let path = cli.journal.as_deref().ok_or("reserve requires --journal")?;
+            let mut owner = ownership::Owner::open(
+                path,
+                &iface,
+                cli.session_id.as_deref().unwrap_or_default(),
+            )?;
             let handle = net::connect()?;
-            ownership::Owner::open(path, &iface, cli.session_id.as_deref().unwrap_or_default())?
-                .reserve(&handle)
-                .await
+            owner.reserve(&handle).await
         }
         Command::XrayUp {
             iface,
@@ -177,23 +180,24 @@ async fn run(cli: Cli) -> Result<(), String> {
             let v4 = validate::parse_cidr(&addr)?;
             let v6 = addr6.as_deref().map(validate::parse_cidr).transpose()?;
             validate::check_exclusion_count(exclude.len())?;
-            let handle = net::connect()?;
-            let owner = if let Some(path) = &cli.journal {
-                let mut owner = ownership::Owner::open(
+            let mut owner = if let Some(path) = &cli.journal {
+                Some(ownership::Owner::open(
                     path,
                     &iface,
                     cli.session_id.as_deref().unwrap_or_default(),
-                )?;
+                )?)
+            } else {
+                None
+            };
+            let handle = net::connect()?;
+            if let Some(owner) = owner.as_mut() {
                 owner
                     .attach(
                         &handle,
                         ifindex.ok_or("journaled xray-up requires --ifindex")?,
                     )
                     .await?;
-                Some(owner)
-            } else {
-                None
-            };
+            }
             let mut context = net::Context { handle, owner };
             net::xray_up(
                 &mut context,
@@ -218,29 +222,39 @@ async fn run(cli: Cli) -> Result<(), String> {
             {
                 validate::check_ifindex(&iface, expected, live)?;
             }
+            let mut owner = if let Some(path) = &cli.journal {
+                Some(ownership::Owner::open(
+                    path,
+                    &iface,
+                    cli.session_id.as_deref().unwrap_or_default(),
+                )?)
+            } else {
+                None
+            };
             let handle = net::connect()?;
-            if let Some(path) = &cli.journal {
-                ownership::Owner::open(path, &iface, cli.session_id.as_deref().unwrap_or_default())?
-                    .cleanup(&handle)
-                    .await
+            if let Some(owner) = owner.as_mut() {
+                owner.cleanup(&handle).await
             } else {
                 net::xray_down(&handle, &iface).await
             }
         }
         Command::Recover { iface, backend } => {
             validate::validate_iface(&iface)?;
-            let handle = net::connect()?;
-            if let Some(path) = &cli.journal {
+            let mut owner = if let Some(path) = &cli.journal {
                 if backend.singbox {
                     return Err("sing-box ownership cannot be established; explicit operator recovery is required".into());
                 }
-                return ownership::Owner::open(
+                Some(ownership::Owner::open(
                     path,
                     &iface,
                     cli.session_id.as_deref().unwrap_or_default(),
-                )?
-                .cleanup(&handle)
-                .await;
+                )?)
+            } else {
+                None
+            };
+            let handle = net::connect()?;
+            if let Some(owner) = owner.as_mut() {
+                return owner.cleanup(&handle).await;
             }
             if backend.singbox {
                 net::recover_singbox(&handle, &iface).await
