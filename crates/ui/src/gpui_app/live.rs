@@ -939,6 +939,9 @@ pub fn run_production_gpui() -> Result<(), String> {
         rt.block_on(service.shutdown());
     }
 
+    drop(_rt_guard);
+    drop(rt);
+
     if let Some(error) = startup_error.lock().ok().and_then(|mut slot| slot.take()) {
         return Err(error);
     }
