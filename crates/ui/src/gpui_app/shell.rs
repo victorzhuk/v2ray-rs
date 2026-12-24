@@ -170,6 +170,15 @@ pub struct DnsEditTarget {
     pub revision: u64,
 }
 
+pub(crate) struct ProbeInputs<'a> {
+    pub(crate) targets: &'a [ProbeTarget],
+    pub(crate) kind: ProbeKind,
+    pub(crate) delays: &'a [(Uuid, Option<u64>)],
+    pub(crate) egress: &'a [(Uuid, Option<EgressSample>)],
+    pub(crate) verdicts: &'a [(Uuid, HashMap<String, VerdictRecord>)],
+    pub(crate) revision: u64,
+}
+
 /// Complete toolkit-independent state driving [`ShellView`].
 pub struct ShellState {
     pub desktop: Desktop,
@@ -652,14 +661,17 @@ impl ShellState {
     pub(crate) fn apply_probe_results(
         &mut self,
         sub_id: Uuid,
-        targets: &[ProbeTarget],
-        kind: ProbeKind,
-        delays: &[(Uuid, Option<u64>)],
-        egress: &[(Uuid, Option<EgressSample>)],
-        verdicts: &[(Uuid, HashMap<String, VerdictRecord>)],
-        revision: u64,
+        inputs: ProbeInputs<'_>,
         latency_writes: &Arc<Mutex<LatencyWriteState>>,
     ) -> Vec<(ConnectionNodeRef, ProbeSample)> {
+        let ProbeInputs {
+            targets,
+            kind,
+            delays,
+            egress,
+            verdicts,
+            revision,
+        } = inputs;
         let delay_by_id: HashMap<Uuid, Option<u64>> = delays.iter().copied().collect();
         let egress_by_id: HashMap<Uuid, &EgressSample> = egress
             .iter()
@@ -1684,22 +1696,12 @@ struct SubListCache {
     sizes: Rc<Vec<Size<Pixels>>>,
 }
 
+#[derive(Default)]
 struct LogMatchCache {
     query: String,
     revision: usize,
     indices: Option<Rc<Vec<usize>>>,
     recomputes: u32,
-}
-
-impl Default for LogMatchCache {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            revision: 0,
-            indices: None,
-            recomputes: 0,
-        }
-    }
 }
 
 impl LogMatchCache {
@@ -5069,7 +5071,9 @@ mod tests {
     };
     use v2ray_rs_core::resolve::LatencySnapshot;
 
-    use super::{BoundedLogView, LogMatchCache, NodeFilterMode, ShellState, clear_tcp_signal};
+    use super::{
+        BoundedLogView, LogMatchCache, NodeFilterMode, ProbeInputs, ShellState, clear_tcp_signal,
+    };
 
     fn proxy_node(remark: &str) -> ProxyNode {
         ProxyNode::Vless(VlessConfig {
@@ -5293,12 +5297,14 @@ mod tests {
         let revision = writes.lock().unwrap().next_revision();
         let accepted = state.apply_probe_results(
             sub_id,
-            &targets,
-            ProbeKind::RealDelay,
-            &[(node_id, Some(12))],
-            &[],
-            &[],
-            revision,
+            ProbeInputs {
+                targets: &targets,
+                kind: ProbeKind::RealDelay,
+                delays: &[(node_id, Some(12))],
+                egress: &[],
+                verdicts: &[],
+                revision,
+            },
             &writes,
         );
         assert!(accepted.is_empty());

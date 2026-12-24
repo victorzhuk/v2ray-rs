@@ -241,8 +241,10 @@ mod tests {
             v2ray_rs_core::profile::AppProfile::Test,
             &std::env::temp_dir(),
         );
-        let mut settings = AppSettings::default();
-        settings.auto_update_geodata = true;
+        let mut settings = AppSettings {
+            auto_update_geodata: true,
+            ..Default::default()
+        };
         settings.backend.binary_path = None;
         let cfg = GeodataRefreshConfig::from_settings(
             &paths,

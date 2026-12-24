@@ -18,9 +18,9 @@ use v2ray_rs_core::instance::{
     CompatibilityResult, InstanceError, InstanceLock, InstanceStamp, check_compatibility,
 };
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, DnsRuleMatch, HostOverride,
-    ManualNode, RoutingRule, RoutingRuleSet, RuleMatch, Subscription, SubscriptionSource,
-    resolve_effective_config, uses_imported_profile,
+    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, HostOverride, ManualNode,
+    RoutingRuleSet, Subscription, SubscriptionSource, resolve_effective_config,
+    uses_imported_profile,
 };
 use v2ray_rs_core::persistence::AppPaths;
 #[cfg(test)]
@@ -2568,8 +2568,8 @@ mod tests {
     use super::*;
     use crate::workspace::keep_last_success;
     use v2ray_rs_core::models::{
-        AntiDpiConfig, AutoResolveStrategy, BackendType, DnsConfig, ProxyNode, SubscriptionNode,
-        TransportSettings, TunConfig, VlessConfig,
+        AntiDpiConfig, AutoResolveStrategy, BackendType, DnsConfig, DnsRuleMatch, ProxyNode,
+        RoutingRule, RuleMatch, SubscriptionNode, TransportSettings, TunConfig, VlessConfig,
     };
     use v2ray_rs_core::{models::LastSuccessMetadata, resolve::resolve_candidate};
 

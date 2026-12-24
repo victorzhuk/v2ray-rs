@@ -22,7 +22,7 @@ use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, ManualNode,
-    Preset, ProxyNode, Subscription, SubscriptionNode, SubscriptionSource, VerdictRecord,
+    Preset, Subscription, SubscriptionNode, SubscriptionSource, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -53,7 +53,7 @@ use crate::gpui_app::lifecycle::{
     CloseDecision, OpenDecision, ReopenFailureDecision, SignalOutcome,
 };
 use crate::gpui_app::shell::{
-    self, PrimarySurface, ShellCallbacks, ShellState, ShellView, clear_tcp_signal,
+    self, PrimarySurface, ProbeInputs, ShellCallbacks, ShellState, ShellView, clear_tcp_signal,
 };
 use crate::gpui_app::theme;
 use crate::gpui_app::workflows::{
@@ -83,7 +83,7 @@ enum UiEvent {
     StartupRecoveryFinished(Result<RecoveryOutcome, String>),
     OperatorRecoveryFinished(Result<(), String>),
     DiscardFinished {
-        result: Result<AppSettings, String>,
+        result: Box<Result<AppSettings, String>>,
         snapshot: RuntimeConfigSnapshot,
     },
     GeodataFinished(Result<(), String>),
@@ -1276,7 +1276,10 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 let ui_tx = live.ui_tx.clone();
                 live.rt.spawn(async move {
                     let result = discard_runtime_changes(&store, &snapshot, baseline).await;
-                    let _ = ui_tx.send(UiEvent::DiscardFinished { result, snapshot });
+                    let _ = ui_tx.send(UiEvent::DiscardFinished {
+                        result: Box::new(result),
+                        snapshot,
+                    });
                 });
             })
         },
@@ -1831,7 +1834,6 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             Box::new(move |shell, cx| request_quit(&live, shell, cx))
         },
-        ..ShellCallbacks::default()
     }
 }
 
@@ -2329,7 +2331,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::DiscardFinished { result, snapshot } => {
             view.update(cx, |shell, cx| {
-                match result {
+                match *result {
                     Ok(settings) => {
                         shell.state.complete_discard(Ok(()));
                         shell.state.desktop.settings = settings;
@@ -2549,12 +2551,14 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 let total = targets.len();
                 let accepted = shell.state.apply_probe_results(
                     sub_id,
-                    &targets,
-                    ProbeKind::Latency,
-                    &latencies,
-                    &[],
-                    &[],
-                    revision,
+                    ProbeInputs {
+                        targets: &targets,
+                        kind: ProbeKind::Latency,
+                        delays: &latencies,
+                        egress: &[],
+                        verdicts: &[],
+                        revision,
+                    },
                     &live.latency_writes,
                 );
                 if accepted.is_empty() {
@@ -2607,12 +2611,14 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 let total = targets.len();
                 let accepted = shell.state.apply_probe_results(
                     sub_id,
-                    &targets,
-                    kind,
-                    &delays,
-                    &egress,
-                    &verdicts,
-                    revision,
+                    ProbeInputs {
+                        targets: &targets,
+                        kind,
+                        delays: &delays,
+                        egress: &egress,
+                        verdicts: &verdicts,
+                        revision,
+                    },
                     &live.latency_writes,
                 );
                 if accepted.is_empty() {
@@ -2742,7 +2748,7 @@ mod tests {
     use crate::gpui_app::lifecycle::WindowPhase;
     use gpui_kit::TestAppContext;
     use tempfile::TempDir;
-    use v2ray_rs_core::models::{AutoResolveStrategy, VlessConfig};
+    use v2ray_rs_core::models::{AutoResolveStrategy, ProxyNode, VlessConfig};
     use v2ray_rs_core::profile::AppProfile;
 
     fn test_live(paths: AppPaths, rt: tokio::runtime::Handle) -> Arc<LiveRuntime> {
@@ -2799,15 +2805,17 @@ mod tests {
             SubscriptionNode::with_id(second_id, node(second_id, "203.0.113.3", "Second"), true),
         ];
 
-        let mut settings = AppSettings::default();
-        settings.auto_resolve_strategy = AutoResolveStrategy::LastSuccessful;
-        settings.last_success = Some(LastSuccessMetadata {
-            node_ref: ConnectionNodeRef::Subscription {
-                subscription_id: sub_id,
-                node_id: second_id,
-            },
-            connected_at: chrono::Utc::now(),
-        });
+        let settings = AppSettings {
+            auto_resolve_strategy: AutoResolveStrategy::LastSuccessful,
+            last_success: Some(LastSuccessMetadata {
+                node_ref: ConnectionNodeRef::Subscription {
+                    subscription_id: sub_id,
+                    node_id: second_id,
+                },
+                connected_at: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
         let mut shell = ShellState::new(settings);
         shell.subscriptions = vec![sub];
         shell.manual_nodes = vec![ManualNode::with_id(

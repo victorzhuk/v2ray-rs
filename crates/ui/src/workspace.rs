@@ -875,7 +875,7 @@ impl WorkspaceStore {
     pub(crate) fn enqueue_guarded_refresh_subscriptions<F, R>(
         &self,
         mutate: F,
-    ) -> PersistenceReceipt<Result<(R, Arc<Vec<Subscription>>), String>>
+    ) -> PersistenceReceipt<Result<(R, SharedSubscriptions), String>>
     where
         F: FnOnce(&mut Vec<Subscription>) -> Result<R, String> + Send + 'static,
         R: Send + 'static,
