@@ -39,7 +39,7 @@ pub struct SubscriptionsPage {
     probe_mailbox: ProbeMailbox,
     pending_latency: VecDeque<Uuid>,
     refreshing: HashSet<Uuid>,
-    writes: WriteTracker,
+    writes: WriteQueue,
     imports: ImportGeneration,
     load_generation: u64,
     loading: bool,
@@ -72,7 +72,7 @@ use rows::*;
 
 enum RenderHint {
     Full,
-    NodeToggle(Uuid, usize),
+    NodeToggle(Uuid, Uuid),
     SubscriptionToggle(Uuid),
     SubscriptionRename(Uuid),
 }
@@ -123,11 +123,11 @@ type AutoUpdateRefreshBatch = Vec<(Uuid, AutoUpdateRefreshResult)>;
 pub enum SubscriptionsMsg {
     ToggleSubscription(Uuid),
     ToggleUseImportedProfile(Uuid),
-    ToggleNode(Uuid, usize),
+    ToggleNode(Uuid, Uuid),
     DeleteSubscription(Uuid),
     RenameSubscription(Uuid, String),
     MoveSubscription(Uuid, Direction),
-    MoveNode(Uuid, usize, Direction),
+    MoveNode(Uuid, Uuid, Direction),
     AddSubscription(String, SubscriptionSourceInput),
     UpdateSubscription(Uuid),
     TestLatency(Uuid),
@@ -205,6 +205,7 @@ pub(crate) struct SubscriptionSaveOutcome {
     result: Result<Arc<Vec<Subscription>>, PersistenceError>,
 }
 
+#[derive(Clone, Copy)]
 enum SubscriptionWrite {
     User,
     AutoRefresh,
@@ -214,37 +215,114 @@ fn writer_stopped_message() -> String {
     "workspace writer stopped".to_string()
 }
 
-/// Orders subscription writes on the shared workspace writer and classifies
-/// their receipts. Runtime outputs follow a durable receipt, never enqueueing.
-#[derive(Default)]
-struct WriteTracker {
-    submitted: u64,
-    committed: u64,
-    pending: usize,
+struct PendingWrite {
+    revision: u64,
+    write: SubscriptionWrite,
+    notices: Vec<String>,
+    edits: Vec<SubscriptionEdit>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReceiptStatus {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Settlement {
     durable: bool,
     latest: bool,
+    failed: bool,
+    notices: Vec<String>,
 }
 
-impl WriteTracker {
-    fn submit(&mut self) -> u64 {
+/// Orders subscription writes on the shared workspace writer and reconciles
+/// local rows from the last committed list plus unresolved edits.
+#[derive(Default)]
+struct WriteQueue {
+    submitted: u64,
+    committed: Vec<Subscription>,
+    pending: VecDeque<PendingWrite>,
+}
+
+impl WriteQueue {
+    fn submit(
+        &mut self,
+        edits: Vec<SubscriptionEdit>,
+        write: SubscriptionWrite,
+        notices: Vec<String>,
+    ) -> u64 {
         self.submitted = self.submitted.wrapping_add(1);
-        self.pending = self.pending.saturating_add(1);
-        self.submitted
+        let revision = self.submitted;
+        self.pending.push_back(PendingWrite {
+            revision,
+            write,
+            notices,
+            edits,
+        });
+        revision
     }
 
-    fn complete(&mut self, revision: u64, durable: bool) -> ReceiptStatus {
-        self.pending = self.pending.saturating_sub(1);
-        if durable && revision > self.committed {
-            self.committed = revision;
+    fn settle(
+        &mut self,
+        revision: u64,
+        result: &Result<Arc<Vec<Subscription>>, PersistenceError>,
+    ) -> Settlement {
+        let latest = revision == self.submitted;
+        match result {
+            Ok(committed) => {
+                self.committed = (**committed).clone();
+                let notices = if latest {
+                    self.pending
+                        .iter()
+                        .find(|pending| pending.revision == revision)
+                        .map(|pending| match pending.write {
+                            SubscriptionWrite::User | SubscriptionWrite::AutoRefresh => {
+                                pending.notices.clone()
+                            }
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                while self
+                    .pending
+                    .front()
+                    .is_some_and(|pending| pending.revision <= revision)
+                {
+                    self.pending.pop_front();
+                }
+                Settlement {
+                    durable: true,
+                    latest,
+                    failed: false,
+                    notices,
+                }
+            }
+            Err(_) => {
+                if let Some(index) = self
+                    .pending
+                    .iter()
+                    .position(|pending| pending.revision == revision)
+                {
+                    self.pending.remove(index);
+                }
+                Settlement {
+                    durable: false,
+                    latest,
+                    failed: true,
+                    notices: Vec::new(),
+                }
+            }
         }
-        ReceiptStatus {
-            durable,
-            latest: revision == self.submitted,
+    }
+
+    fn reconciled(&self) -> Vec<Subscription> {
+        let mut rows = self.committed.clone();
+        for pending in &self.pending {
+            for edit in &pending.edits {
+                edit.apply(&mut rows);
+            }
         }
+        rows
+    }
+
+    fn reset_committed(&mut self, list: Vec<Subscription>) {
+        self.committed = list;
     }
 }
 
@@ -276,7 +354,7 @@ enum SubscriptionEdit {
     ToggleUseImportedProfile(Uuid),
     ToggleNodeEnabled {
         subscription: Uuid,
-        index: usize,
+        node: Uuid,
     },
     Rename {
         subscription: Uuid,
@@ -288,7 +366,7 @@ enum SubscriptionEdit {
     },
     MoveNode {
         subscription: Uuid,
-        index: usize,
+        node: Uuid,
         direction: Direction,
     },
     Delete(Uuid),
@@ -299,13 +377,13 @@ enum SubscriptionEdit {
         enabled: bool,
     },
     DragSubscription {
-        from: usize,
-        to: usize,
+        subscription: Uuid,
+        before: Option<Uuid>,
     },
     DragNode {
         subscription: Uuid,
-        from: usize,
-        to: usize,
+        node: Uuid,
+        before: Option<Uuid>,
     },
     Push(Subscription),
     Replace(Subscription),
@@ -328,15 +406,12 @@ impl SubscriptionEdit {
                 subscription.use_imported_profile = !subscription.use_imported_profile;
                 true
             }
-            Self::ToggleNodeEnabled {
-                subscription,
-                index,
-            } => {
-                let Some(node) = subscriptions
-                    .iter_mut()
-                    .find(|s| s.id == *subscription)
-                    .and_then(|s| s.nodes.get_mut(*index))
+            Self::ToggleNodeEnabled { subscription, node } => {
+                let Some(subscription) = subscriptions.iter_mut().find(|s| s.id == *subscription)
                 else {
+                    return false;
+                };
+                let Some(node) = subscription.nodes.iter_mut().find(|n| n.id == *node) else {
                     return false;
                 };
                 node.enabled = !node.enabled;
@@ -371,23 +446,22 @@ impl SubscriptionEdit {
             }
             Self::MoveNode {
                 subscription,
-                index,
+                node,
                 direction,
             } => {
-                let (index, direction) = (*index, *direction);
                 let Some(subscription) = subscriptions.iter_mut().find(|s| s.id == *subscription)
                 else {
                     return false;
                 };
-                let target = match direction {
-                    Direction::Up if index > 0 => index - 1,
-                    Direction::Down if index + 1 < subscription.nodes.len() => index + 1,
-                    _ => index,
-                };
-                if target == index {
+                let Some(position) = subscription.nodes.iter().position(|n| n.id == *node) else {
                     return false;
-                }
-                subscription.nodes.swap(index, target);
+                };
+                let target = match direction {
+                    Direction::Up if position > 0 => position - 1,
+                    Direction::Down if position + 1 < subscription.nodes.len() => position + 1,
+                    _ => return false,
+                };
+                subscription.nodes.swap(position, target);
                 true
             }
             Self::Delete(id) => {
@@ -430,32 +504,20 @@ impl SubscriptionEdit {
                 }
                 true
             }
-            Self::DragSubscription { from, to } => {
-                let (from, to) = (*from, *to);
-                if from == to || from >= subscriptions.len() || to >= subscriptions.len() {
-                    return false;
-                }
-                let subscription = subscriptions.remove(from);
-                subscriptions.insert(to, subscription);
-                true
-            }
+            Self::DragSubscription {
+                subscription,
+                before,
+            } => drag_reorder(subscriptions, *subscription, *before, |s| s.id),
             Self::DragNode {
                 subscription,
-                from,
-                to,
+                node,
+                before,
             } => {
-                let (from, to) = (*from, *to);
                 let Some(subscription) = subscriptions.iter_mut().find(|s| s.id == *subscription)
                 else {
                     return false;
                 };
-                if from == to || from >= subscription.nodes.len() || to >= subscription.nodes.len()
-                {
-                    return false;
-                }
-                let node = subscription.nodes.remove(from);
-                subscription.nodes.insert(to, node);
-                true
+                drag_reorder(&mut subscription.nodes, *node, *before, |n| n.id)
             }
             Self::Push(subscription) => {
                 subscriptions.push(subscription.clone());
@@ -471,6 +533,55 @@ impl SubscriptionEdit {
             }
         }
     }
+}
+
+fn drag_reorder<T>(
+    items: &mut Vec<T>,
+    dragged: Uuid,
+    before: Option<Uuid>,
+    id: impl Fn(&T) -> Uuid,
+) -> bool {
+    let Some(from) = items.iter().position(|item| id(item) == dragged) else {
+        return false;
+    };
+    let Some(anchor) = before else {
+        if from + 1 == items.len() {
+            return false;
+        }
+        let item = items.remove(from);
+        items.push(item);
+        return true;
+    };
+    let Some(anchor_pos) = items.iter().position(|item| id(item) == anchor) else {
+        return false;
+    };
+    let insert_at = if anchor_pos > from {
+        anchor_pos - 1
+    } else {
+        anchor_pos
+    };
+    if insert_at == from {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(insert_at, item);
+    true
+}
+
+/// Maps a drop index onto the identity anchor that reproduces the move.
+fn drag_targets<T>(
+    items: &[T],
+    from: usize,
+    to: usize,
+    id: impl Fn(&T) -> Uuid,
+) -> Option<(Uuid, Option<Uuid>)> {
+    if from == to || from >= items.len() || to >= items.len() {
+        return None;
+    }
+    let dragged = id(&items[from]);
+    let anchor_index = if from < to { to + 1 } else { to };
+    let before = items.get(anchor_index).map(|item| id(item));
+    Some((dragged, before))
 }
 
 type EgressSampleMap = HashMap<(Uuid, Uuid), EgressSample>;
@@ -618,7 +729,7 @@ impl Component for SubscriptionsPage {
             probe_mailbox: ProbeMailbox::default(),
             pending_latency: VecDeque::new(),
             refreshing: HashSet::new(),
-            writes: WriteTracker::default(),
+            writes: WriteQueue::default(),
             imports: ImportGeneration::default(),
             load_generation: 0,
             loading: true,
@@ -732,7 +843,12 @@ impl Component for SubscriptionsPage {
 
         match msg {
             SubscriptionsMsg::ToggleSubscription(id) => {
-                if self.apply_edits(&sender, true, vec![SubscriptionEdit::ToggleEnabled(id)]) {
+                if self.apply_edits(
+                    &sender,
+                    true,
+                    vec![SubscriptionEdit::ToggleEnabled(id)],
+                    vec![],
+                ) {
                     render_hint = RenderHint::SubscriptionToggle(id);
                 }
             }
@@ -741,18 +857,20 @@ impl Component for SubscriptionsPage {
                     &sender,
                     true,
                     vec![SubscriptionEdit::ToggleUseImportedProfile(id)],
+                    vec![],
                 );
             }
-            SubscriptionsMsg::ToggleNode(sub_id, idx) => {
+            SubscriptionsMsg::ToggleNode(sub_id, node_id) => {
                 if self.apply_edits(
                     &sender,
                     true,
                     vec![SubscriptionEdit::ToggleNodeEnabled {
                         subscription: sub_id,
-                        index: idx,
+                        node: node_id,
                     }],
+                    vec![],
                 ) {
-                    render_hint = RenderHint::NodeToggle(sub_id, idx);
+                    render_hint = RenderHint::NodeToggle(sub_id, node_id);
                 }
             }
             SubscriptionsMsg::RenameSubscription(id, new_name) => {
@@ -763,6 +881,7 @@ impl Component for SubscriptionsPage {
                         subscription: id,
                         name: new_name,
                     }],
+                    vec![],
                 ) {
                     render_hint = RenderHint::SubscriptionRename(id);
                 }
@@ -775,21 +894,23 @@ impl Component for SubscriptionsPage {
                         subscription: id,
                         direction,
                     }],
+                    vec![],
                 );
             }
-            SubscriptionsMsg::MoveNode(sub_id, idx, direction) => {
+            SubscriptionsMsg::MoveNode(sub_id, node_id, direction) => {
                 self.apply_edits(
                     &sender,
                     true,
                     vec![SubscriptionEdit::MoveNode {
                         subscription: sub_id,
-                        index: idx,
+                        node: node_id,
                         direction,
                     }],
+                    vec![],
                 );
             }
             SubscriptionsMsg::DeleteSubscription(id) => {
-                if self.apply_edits(&sender, true, vec![SubscriptionEdit::Delete(id)]) {
+                if self.apply_edits(&sender, true, vec![SubscriptionEdit::Delete(id)], vec![]) {
                     self.expanded_subs.remove(&id);
                 }
             }
@@ -846,7 +967,12 @@ impl Component for SubscriptionsPage {
                 }
             }
             SubscriptionsMsg::SortByLatency(id) => {
-                self.apply_edits(&sender, true, vec![SubscriptionEdit::SortByLatency(id)]);
+                self.apply_edits(
+                    &sender,
+                    true,
+                    vec![SubscriptionEdit::SortByLatency(id)],
+                    vec![],
+                );
             }
             SubscriptionsMsg::TestRealDelay(id) => {
                 if self.tun_active {
@@ -1014,7 +1140,12 @@ impl Component for SubscriptionsPage {
                 return;
             }
             SubscriptionsMsg::SortByRealDelay(id) => {
-                self.apply_edits(&sender, true, vec![SubscriptionEdit::SortByRealDelay(id)]);
+                self.apply_edits(
+                    &sender,
+                    true,
+                    vec![SubscriptionEdit::SortByRealDelay(id)],
+                    vec![],
+                );
             }
             SubscriptionsMsg::EnableAllNodes(id) => {
                 self.apply_edits(
@@ -1024,6 +1155,7 @@ impl Component for SubscriptionsPage {
                         subscription: id,
                         enabled: true,
                     }],
+                    vec![],
                 );
             }
             SubscriptionsMsg::DisableAllNodes(id) => {
@@ -1034,24 +1166,46 @@ impl Component for SubscriptionsPage {
                         subscription: id,
                         enabled: false,
                     }],
+                    vec![],
                 );
             }
             SubscriptionsMsg::DragDropSubscription(from, to) => {
+                let Some((subscription, before)) =
+                    drag_targets(&self.subscriptions, from, to, |s| s.id)
+                else {
+                    return;
+                };
                 self.apply_edits(
                     &sender,
                     true,
-                    vec![SubscriptionEdit::DragSubscription { from, to }],
+                    vec![SubscriptionEdit::DragSubscription {
+                        subscription,
+                        before,
+                    }],
+                    vec![],
                 );
             }
             SubscriptionsMsg::DragDropNode(sub_id, from, to) => {
+                let Some(nodes) = self
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.id == sub_id)
+                    .map(|s| s.nodes.as_slice())
+                else {
+                    return;
+                };
+                let Some((node, before)) = drag_targets(nodes, from, to, |n| n.id) else {
+                    return;
+                };
                 self.apply_edits(
                     &sender,
                     true,
                     vec![SubscriptionEdit::DragNode {
                         subscription: sub_id,
-                        from,
-                        to,
+                        node,
+                        before,
                     }],
+                    vec![],
                 );
             }
             SubscriptionsMsg::SetActiveNode(active) => {
@@ -1079,7 +1233,9 @@ impl Component for SubscriptionsPage {
                 self.reset_pending = true;
                 self.imports.invalidate();
                 self.load_generation = self.load_generation.wrapping_add(1);
-                let revision = self.writes.submit();
+                let revision = self
+                    .writes
+                    .submit(Vec::new(), SubscriptionWrite::User, Vec::new());
                 let receipt = self.store.enqueue_reset_subscriptions();
                 sender.oneshot_command(async move {
                     let result = match receipt.await {
@@ -1237,17 +1393,18 @@ impl Component for SubscriptionsPage {
                 let profile_available = outcome.subscription.imported_profile.is_some()
                     && matches!(outcome.subscription.source, SubscriptionSource::Url { .. });
                 let name = outcome.subscription.name.clone();
+                let mut notices = vec![summary];
+                if profile_available {
+                    notices.push(format!(
+                        "{name}: an imported routing & DNS profile is available; enable it in the subscription menu"
+                    ));
+                }
                 self.apply_edits(
                     &sender,
                     true,
                     vec![SubscriptionEdit::Push(outcome.subscription)],
+                    notices,
                 );
-                let _ = sender.output(SubscriptionsOutput::Notice(summary));
-                if profile_available {
-                    let _ = sender.output(SubscriptionsOutput::Notice(format!(
-                        "{name}: an imported routing & DNS profile is available; enable it in the subscription menu"
-                    )));
-                }
             }
             SubscriptionsCmdOutput::RefreshDone(sub, result) => {
                 let id = sub.id;
@@ -1260,10 +1417,17 @@ impl Component for SubscriptionsPage {
                     let merged = merge_refreshed_subscription(&previous, sub);
                     let changed_node_ids = changed_connection_node_ids(&previous, &merged);
                     let runtime_changed = !previous.runtime_state_eq(&merged);
+                    let mut notices = vec![format_update_summary(&name, "Updated", &result)];
+                    if lost_profile {
+                        notices.push(format!(
+                            "{name}: source no longer carries a routing profile — keeping the existing one"
+                        ));
+                    }
                     self.apply_edits(
                         &sender,
                         runtime_changed,
                         vec![SubscriptionEdit::Replace(merged)],
+                        notices,
                     );
                     if !changed_node_ids.is_empty() {
                         invalidate_node_samples(
@@ -1274,14 +1438,6 @@ impl Component for SubscriptionsPage {
                             id,
                             &changed_node_ids,
                         );
-                    }
-                    let _ = sender.output(SubscriptionsOutput::Notice(format_update_summary(
-                        &name, "Updated", &result,
-                    )));
-                    if lost_profile {
-                        let _ = sender.output(SubscriptionsOutput::Notice(format!(
-                            "{name}: source no longer carries a routing profile — keeping the existing one"
-                        )));
                     }
                 }
                 let name = self
@@ -1369,6 +1525,7 @@ impl Component for SubscriptionsPage {
                             runtime_changed,
                             edits,
                             SubscriptionWrite::AutoRefresh,
+                            Vec::new(),
                         );
                     }
                     invalidate_node_samples_batch(
@@ -1416,37 +1573,47 @@ impl Component for SubscriptionsPage {
                 }
             }
             SubscriptionsCmdOutput::SubscriptionsSaved(outcome) => {
-                let status = self
-                    .writes
-                    .complete(outcome.revision, outcome.result.is_ok());
+                let settlement = self.writes.settle(outcome.revision, &outcome.result);
                 match outcome.result {
                     Ok(committed) => {
-                        if status.durable && outcome.runtime {
+                        if settlement.durable && outcome.runtime {
                             let _ = sender.output(SubscriptionsOutput::SubscriptionsChanged);
                         }
                         let _ = sender.output(SubscriptionsOutput::SubscriptionsPersisted);
-                        if status.latest {
+                        if settlement.latest {
                             self.report_active_nodes(
                                 &sender,
                                 committed.iter().any(|s| s.has_enabled_nodes()),
                             );
                         }
+                        for notice in settlement.notices {
+                            let _ = sender.output(SubscriptionsOutput::Notice(notice));
+                        }
                     }
-                    Err(err) => report_subscription_persist_error(&sender, &err),
+                    Err(err) => {
+                        self.subscriptions = self.writes.reconciled();
+                        self.report_active_nodes(
+                            &sender,
+                            self.subscriptions.iter().any(|s| s.has_enabled_nodes()),
+                        );
+                        report_subscription_persist_error(&sender, &err);
+                    }
                 }
             }
             SubscriptionsCmdOutput::ResetSaved { revision, result } => {
-                let status = self.writes.complete(revision, result.is_ok());
+                let result = result.map(|_| Arc::new(Vec::<Subscription>::new()));
+                let settlement = self.writes.settle(revision, &result);
                 self.reset_pending = false;
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.subscriptions.clear();
+                        self.writes.reset_committed(Vec::new());
                         self.egress_samples.clear();
                         self.verdicts.clear();
                         self.load_error = None;
                         let _ = sender.output(SubscriptionsOutput::SubscriptionsChanged);
                         let _ = sender.output(SubscriptionsOutput::SubscriptionsPersisted);
-                        if status.latest {
+                        if settlement.latest {
                             self.report_active_nodes(&sender, false);
                         }
                     }
@@ -1474,6 +1641,7 @@ impl Component for SubscriptionsPage {
                             self.verdicts = verdicts;
                         }
                         self.load_error = None;
+                        self.writes.reset_committed(self.subscriptions.clone());
                         let has_active = self.subscriptions.iter().any(|s| s.has_enabled_nodes());
                         self.report_active_nodes(&sender, has_active);
                     }
@@ -1710,13 +1878,14 @@ impl SubscriptionsPage {
         sender: &ComponentSender<Self>,
         runtime: bool,
         edits: Vec<SubscriptionEdit>,
+        notices: Vec<String>,
     ) -> bool {
         let mut changed = false;
         for edit in &edits {
             changed |= edit.apply(&mut self.subscriptions);
         }
         if changed {
-            self.submit_edits(sender, runtime, edits, SubscriptionWrite::User);
+            self.submit_edits(sender, runtime, edits, SubscriptionWrite::User, notices);
         }
         changed
     }
@@ -1727,8 +1896,9 @@ impl SubscriptionsPage {
         runtime: bool,
         edits: Vec<SubscriptionEdit>,
         origin: SubscriptionWrite,
+        notices: Vec<String>,
     ) {
-        let revision = self.writes.submit();
+        let revision = self.writes.submit(edits.clone(), origin, notices);
         let apply = move |subscriptions: &mut Vec<Subscription>| {
             for edit in edits {
                 edit.apply(subscriptions);
@@ -2012,18 +2182,19 @@ mod persistence_order_tests {
 
     #[test]
     fn receipts_before_the_latest_submission_are_not_latest() {
-        let mut writes = WriteTracker::default();
-        let first = writes.submit();
-        let second = writes.submit();
+        let mut writes = WriteQueue::default();
+        let first = writes.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
+        let second = writes.submit(Vec::new(), SubscriptionWrite::User, Vec::new());
 
-        let first_status = writes.complete(first, true);
-        assert!(first_status.durable);
-        assert!(!first_status.latest);
+        let first_settlement = writes.settle(first, &Ok(Arc::new(Vec::new())));
+        assert!(first_settlement.durable);
+        assert!(!first_settlement.latest);
 
-        let second_status = writes.complete(second, false);
-        assert!(!second_status.durable);
-        assert!(second_status.latest);
-        assert_eq!(writes.committed, first);
+        let second_settlement = writes.settle(second, &Err(PersistenceError::NoDirs));
+        assert!(!second_settlement.durable);
+        assert!(second_settlement.latest);
+        assert!(second_settlement.failed);
+        assert!(writes.committed.is_empty());
     }
 
     #[tokio::test]
@@ -2771,5 +2942,66 @@ mod tests {
             "https://example.com/sub"
         );
         assert_eq!(subscription_form_error("Work", &input, "", ""), None);
+    }
+
+    #[test]
+    fn failed_write_restores_the_committed_rows() {
+        let mut a = create_test_subscription("A", true, vec![]);
+        a.enabled = true;
+        let a_id = a.id;
+        let mut writes = WriteQueue::default();
+        writes.reset_committed(vec![a, create_test_subscription("B", true, vec![])]);
+
+        let rev = writes.submit(
+            vec![SubscriptionEdit::ToggleEnabled(a_id)],
+            SubscriptionWrite::User,
+            vec![],
+        );
+        let settlement = writes.settle(rev, &Err(PersistenceError::NoDirs));
+
+        assert!(settlement.failed);
+        let rows = writes.reconciled();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows[0].enabled,
+            "a failed toggle must restore the committed row"
+        );
+    }
+
+    #[test]
+    fn node_edit_after_a_failed_delete_hits_the_same_node() {
+        let a = create_test_subscription("A", true, vec![]);
+        let b = create_test_subscription("B", true, vec![]);
+        let c = create_test_subscription("C", true, vec![create_test_node("10.0.0.3", 1003, true)]);
+        let a_id = a.id;
+        let c_id = c.id;
+        let node_id = c.nodes[0].id;
+        let mut writes = WriteQueue::default();
+        writes.reset_committed(vec![a, b, c]);
+
+        let rev1 = writes.submit(
+            vec![SubscriptionEdit::Delete(a_id)],
+            SubscriptionWrite::User,
+            vec![],
+        );
+        let _rev2 = writes.submit(
+            vec![SubscriptionEdit::ToggleNodeEnabled {
+                subscription: c_id,
+                node: node_id,
+            }],
+            SubscriptionWrite::User,
+            vec![],
+        );
+        let settlement = writes.settle(rev1, &Err(PersistenceError::NoDirs));
+
+        assert!(settlement.failed);
+        let rows = writes.reconciled();
+        assert_eq!(rows.len(), 3, "the failed delete must not drop a row");
+        let c = rows.iter().find(|s| s.id == c_id).unwrap();
+        let node = c.nodes.iter().find(|n| n.id == node_id).unwrap();
+        assert!(
+            !node.enabled,
+            "the pending node edit must toggle the same node after the failure"
+        );
     }
 }

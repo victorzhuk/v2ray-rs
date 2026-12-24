@@ -60,13 +60,13 @@ pub(super) fn latency_css_class(ms: u64) -> &'static str {
 pub(super) fn update_node_switch(
     node_widgets: &HashMap<(Uuid, Uuid), NodeWidgets>,
     sub_id: Uuid,
-    node_idx: usize,
+    node_id: Uuid,
     subscriptions: &[Subscription],
 ) -> bool {
     let Some(sub) = subscriptions.iter().find(|s| s.id == sub_id) else {
         return false;
     };
-    let Some(node) = sub.nodes.get(node_idx) else {
+    let Some(node) = sub.nodes.iter().find(|n| n.id == node_id) else {
         return false;
     };
     let Some(widgets) = node_widgets.get(&(sub_id, node.id)) else {
@@ -775,6 +775,7 @@ pub(super) fn build_node_row(
         });
     }
 
+    let node_id = node.id;
     let up_btn = gtk::Button::builder()
         .icon_name("go-up-symbolic")
         .has_frame(false)
@@ -785,7 +786,7 @@ pub(super) fn build_node_row(
     {
         let s = sender.clone();
         up_btn.connect_clicked(move |_| {
-            s.input(SubscriptionsMsg::MoveNode(sub_id, idx, Direction::Up));
+            s.input(SubscriptionsMsg::MoveNode(sub_id, node_id, Direction::Up));
         });
     }
 
@@ -799,7 +800,7 @@ pub(super) fn build_node_row(
     {
         let s = sender.clone();
         down_btn.connect_clicked(move |_| {
-            s.input(SubscriptionsMsg::MoveNode(sub_id, idx, Direction::Down));
+            s.input(SubscriptionsMsg::MoveNode(sub_id, node_id, Direction::Down));
         });
     }
 
@@ -816,7 +817,7 @@ pub(super) fn build_node_row(
     {
         let s = sender.clone();
         node_toggle.connect_active_notify(move |_| {
-            s.input(SubscriptionsMsg::ToggleNode(sub_id, idx));
+            s.input(SubscriptionsMsg::ToggleNode(sub_id, node_id));
         });
     }
     row.add_suffix(&node_toggle);
