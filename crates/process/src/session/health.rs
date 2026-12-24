@@ -70,23 +70,18 @@ impl DnsFailureWindow {
         if !line.contains(DNS_FAILURE_MARKER) {
             return;
         }
-        while self
-            .failures
-            .front()
-            .is_some_and(|&at| now.saturating_duration_since(at) >= DNS_WINDOW)
-        {
+        if self.failures.len() == DNS_FAILURE_THRESHOLD {
             self.failures.pop_front();
         }
         self.failures.push_back(now);
     }
 
     pub fn is_failing(&self, now: Instant) -> bool {
-        let recent = self
-            .failures
-            .iter()
-            .filter(|&&at| now.saturating_duration_since(at) < DNS_WINDOW)
-            .count();
-        recent >= DNS_FAILURE_THRESHOLD
+        self.failures.len() == DNS_FAILURE_THRESHOLD
+            && self
+                .failures
+                .front()
+                .is_some_and(|&at| now.saturating_duration_since(at) < DNS_WINDOW)
     }
 }
 
@@ -211,5 +206,16 @@ mod tests {
             window.observe(noise, now);
             assert!(!window.is_failing(now));
         }
+    }
+
+    #[test]
+    fn dns_window_keeps_only_the_newest_matching_lines() {
+        let now = Instant::now();
+        let mut window = DnsFailureWindow::default();
+        for _ in 0..100_000 {
+            window.observe(DNS_LINE, now);
+        }
+        assert_eq!(window.failures.len(), DNS_FAILURE_THRESHOLD);
+        assert!(window.is_failing(now));
     }
 }
