@@ -292,8 +292,12 @@ pub(super) fn spawn_with(
                 .unwrap_or(candidate.node.address())
                 .to_string();
             let candidate_address = candidate.node.address().to_string();
-            log::info!("candidate start {position}/{total} label={candidate_label}");
             let candidate_port = candidate.node.port();
+            let log_label = candidate.node.remark().unwrap_or("unnamed node");
+            log::info!("candidate start {position}/{total} label={log_label}");
+            log::debug!(
+                "candidate start {position}/{total} address={candidate_address}:{candidate_port}"
+            );
             let (mut effective_rules, mut effective_settings) = resolve_effective_config(
                 &candidate.node_ref,
                 &subscriptions,
@@ -404,6 +408,7 @@ pub(super) fn spawn_with(
                             ),
                             position,
                             total,
+                            log_label,
                         );
                         continue;
                     }
@@ -429,6 +434,7 @@ pub(super) fn spawn_with(
                         ),
                         position,
                         total,
+                        log_label,
                     );
                     continue;
                 }
@@ -652,6 +658,7 @@ pub(super) fn spawn_with(
                         ),
                         position,
                         total,
+                        log_label,
                     );
                     if let (
                         Some(classification),
@@ -845,6 +852,7 @@ pub(super) fn spawn_with(
                                     ),
                                     position,
                                     total,
+                                    log_label,
                                 );
                                 if let (Some(classification), ConnectionNodeRef::Subscription {
                                     subscription_id,

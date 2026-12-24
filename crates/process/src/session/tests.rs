@@ -243,6 +243,14 @@ fn candidate(address: &str) -> ConnectionCandidate {
     }
 }
 
+fn candidate_with_remark(address: &str, remark: &str) -> ConnectionCandidate {
+    let mut candidate = candidate(address);
+    if let ProxyNode::Shadowsocks(node) = &mut candidate.node {
+        node.remark = Some(remark.into());
+    }
+    candidate
+}
+
 fn connect(
     stub: &Stub,
     settings: AppSettings,
@@ -3274,6 +3282,29 @@ async fn dns_lines_carry_source_profile_for_imported_profile_candidate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn info_log_names_an_unremarked_candidate_by_placeholder() {
+    let capture = install_test_capture();
+    let stub = stub(
+        r#"[ "$1" = version ] && echo "sing-box version 1.13.0" && exit 0; [ "$1" = check ] && { echo "FATAL refused" >&2; exit 1; }; exec sleep 30"#,
+    );
+    let (_handle, mut rx) = connect(&stub, singbox_settings(), vec![candidate("198.51.100.77")]);
+    let (terminal, _) = drain(&mut rx).await;
+    assert_error_terminal(terminal);
+
+    let lines = capture.all_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("candidate start 1/1 label=unnamed node")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("198.51.100.77")),
+        "{lines:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn failover_is_traceable() {
     let capture = install_test_capture();
     let stub = stub(
@@ -3284,9 +3315,9 @@ async fn failover_is_traceable() {
         &stub,
         settings,
         vec![
-            candidate("198.51.100.11"),
-            candidate("198.51.100.12"),
-            candidate("198.51.100.13"),
+            candidate_with_remark("198.51.100.11", "trace-a"),
+            candidate_with_remark("198.51.100.12", "trace-b"),
+            candidate_with_remark("198.51.100.13", "trace-c"),
         ],
     );
 
@@ -3299,21 +3330,21 @@ async fn failover_is_traceable() {
     }
     let _ = handle.stop(StopReason::UserStop);
 
-    let lines = capture.lines_containing("198.51.100.1");
-    let at = |prefix: &str, address: &str| {
+    let lines = capture.lines_containing("label=trace-");
+    let at = |prefix: &str| {
         lines
             .iter()
-            .position(|line| line.starts_with(prefix) && line.contains(address))
-            .unwrap_or_else(|| panic!("no {prefix:?} line for {address}: {lines:#?}"))
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix:?} line: {lines:#?}"))
     };
-    let started = at("candidate start 1/3 ", "198.51.100.11");
-    let failed = at("candidate failed 1/3 ", "198.51.100.11");
-    let next = at("candidate start 2/3 ", "198.51.100.12");
+    let started = at("candidate start 1/3 label=trace-a");
+    let failed = at("candidate failed 1/3 label=trace-a ");
+    let next = at("candidate start 2/3 label=trace-b");
     assert!(started < failed && failed < next, "{lines:#?}");
     assert!(lines[failed].contains("reason="), "{}", lines[failed]);
     assert!(lines[failed].contains("trace refused"), "{}", lines[failed]);
     assert!(
-        !lines.iter().any(|line| line.contains("198.51.100.13")),
+        !lines.iter().any(|line| line.contains("label=trace-c")),
         "{lines:#?}"
     );
 }
@@ -3374,8 +3405,8 @@ async fn failover_resolves_every_candidate_host_before_first_start() {
         &stub,
         settings,
         vec![
-            candidate("failover-a.invalid"),
-            candidate("failover-b.invalid"),
+            candidate_with_remark("failover-a.invalid", "failover-a"),
+            candidate_with_remark("failover-b.invalid", "failover-b"),
         ],
     );
     let (tx, mut rx) = EventSender::channel();
@@ -3414,7 +3445,10 @@ async fn non_strict_tun_resolves_each_candidate_lazily() {
         settings,
         // The first candidate fails config generation, so no tunnel is
         // parked; the second's lookup must happen at its own turn.
-        vec![candidate("[::1]"), candidate("lazy-b.invalid")],
+        vec![
+            candidate("[::1]"),
+            candidate_with_remark("lazy-b.invalid", "lazy-b"),
+        ],
     );
     let (tx, mut rx) = EventSender::channel();
     let _handle = spawn_with(req, tx, capless_probe, no_subnets);
@@ -3430,7 +3464,7 @@ async fn non_strict_tun_resolves_each_candidate_lazily() {
             .unwrap_or_else(|| panic!("no {needle:?} line: {lines:#?}"))
     };
     assert!(
-        at("candidate start 2/2 label=lazy-b.invalid") < at("cannot pin lazy-b.invalid"),
+        at("candidate start 2/2 label=lazy-b") < at("cannot pin lazy-b.invalid"),
         "candidate 2 must be resolved at its own turn: {lines:#?}"
     );
 }

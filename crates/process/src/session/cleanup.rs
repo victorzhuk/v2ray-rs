@@ -189,10 +189,10 @@ pub(super) fn record_failure(
     failure: CandidateFailure,
     position: usize,
     total: usize,
+    log_label: &str,
 ) {
     log::info!(
-        "candidate failed {position}/{total} label={} reason={}",
-        failure.label,
+        "candidate failed {position}/{total} label={log_label} reason={}",
         failure.reason
     );
     failures.push(failure);
