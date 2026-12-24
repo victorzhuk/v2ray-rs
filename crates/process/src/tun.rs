@@ -84,16 +84,37 @@ pub(crate) fn resolve_bin(name: &str) -> PathBuf {
         .and_then(Path::parent)
         .is_none_or(crate::privilege::file_caps_supported);
     let relocated = relocated_bin(name);
-    let chosen = pick_bin(bundled.as_deref(), caps_ok, relocated.as_deref(), name);
-    // pick_bin returns the bare name only when neither copy exists; that is
-    // where the PATH lookup happens, so the caller still gets an absolute
-    // path whenever an executable copy is actually installed. The bare name
-    // survives only as "nothing found" for a clear spawn-time failure.
-    if chosen == Path::new(name) {
-        find_on_path(name).unwrap_or(chosen)
-    } else {
-        chosen
+    let path = std::env::var_os("PATH");
+    resolve_bin_from(
+        name,
+        bundled.as_deref(),
+        caps_ok,
+        relocated.as_deref(),
+        path.as_deref(),
+    )
+}
+
+/// Selects an absolute path for `name` from the bundled, relocated, or
+/// absolute `PATH` entries. When no copy exists it returns an absolute
+/// non-existent path: a bare name would make the spawn perform its own PATH
+/// lookup, including relative and empty entries.
+fn resolve_bin_from(
+    name: &str,
+    bundled: Option<&Path>,
+    bundled_caps_ok: bool,
+    relocated: Option<&Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let chosen = pick_bin(bundled, bundled_caps_ok, relocated, name);
+    if chosen != Path::new(name) {
+        return chosen;
     }
+    path.and_then(|dirs| find_in_absolute_path(name, dirs))
+        .unwrap_or_else(|| unresolved_bin(name))
+}
+
+fn unresolved_bin(name: &str) -> PathBuf {
+    Path::new("/nonexistent/v2ray-rs").join(name)
 }
 
 /// Absolute directory entries of a `PATH` value. Relative and empty entries
@@ -109,7 +130,13 @@ pub(crate) fn absolute_path_entries(path: &std::ffi::OsStr) -> impl Iterator<Ite
 /// the lookup can never depend on the current directory.
 pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     let dirs = std::env::var_os("PATH")?;
-    absolute_path_entries(&dirs)
+    find_in_absolute_path(name, &dirs)
+}
+
+/// Absolute path of an executable `name` found among the absolute entries of
+/// a `PATH` value, or `None`. Relative and empty entries are skipped.
+pub(crate) fn find_in_absolute_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    absolute_path_entries(path)
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable_file(candidate))
 }
@@ -1351,6 +1378,87 @@ mod tests {
         assert_eq!(
             pick_bin(None, true, None, HELPER_BIN),
             PathBuf::from(HELPER_BIN)
+        );
+    }
+
+    fn relative_path(from: &Path, to: &Path) -> PathBuf {
+        let from: Vec<_> = from.components().collect();
+        let to: Vec<_> = to.components().collect();
+        let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut rel = PathBuf::new();
+        for _ in common..from.len() {
+            rel.push("..");
+        }
+        for component in &to[common..] {
+            rel.push(component);
+        }
+        rel
+    }
+
+    #[test]
+    fn resolve_bin_never_returns_a_bare_name() {
+        let relative = resolve_bin_from(
+            HELPER_BIN,
+            None,
+            true,
+            None,
+            Some(std::ffi::OsStr::new("bin")),
+        );
+        assert!(relative.is_absolute(), "{relative:?}");
+        assert_eq!(relative, unresolved_bin(HELPER_BIN));
+        assert_eq!(
+            resolve_bin_from(HELPER_BIN, None, true, None, None),
+            unresolved_bin(HELPER_BIN)
+        );
+    }
+
+    #[test]
+    fn resolve_bin_ignores_relative_path_entries_and_uses_absolute_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let helper = bin.join(HELPER_BIN);
+        std::fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative = relative_path(&cwd, &bin);
+        let relative_only = relative.display().to_string();
+        assert_eq!(
+            resolve_bin_from(
+                HELPER_BIN,
+                None,
+                true,
+                None,
+                Some(std::ffi::OsStr::new(&relative_only))
+            ),
+            unresolved_bin(HELPER_BIN)
+        );
+        let mixed = format!("{}:{}", relative.display(), bin.display());
+        assert_eq!(
+            resolve_bin_from(
+                HELPER_BIN,
+                None,
+                true,
+                None,
+                Some(std::ffi::OsStr::new(&mixed))
+            ),
+            helper
+        );
+    }
+
+    #[test]
+    fn resolve_bin_preserves_bundled_and_relocated_choices() {
+        let bundled = Path::new("/opt/appimage/usr/bin/v2ray-rs-netctl");
+        let relocated = Path::new("/usr/local/lib/v2ray-rs/v2ray-rs-netctl");
+        let path = std::ffi::OsStr::new("/usr/bin");
+        assert_eq!(
+            resolve_bin_from(HELPER_BIN, Some(bundled), true, Some(relocated), Some(path)),
+            bundled
+        );
+        assert_eq!(
+            resolve_bin_from(HELPER_BIN, Some(bundled), false, Some(relocated), Some(path)),
+            relocated
         );
     }
 

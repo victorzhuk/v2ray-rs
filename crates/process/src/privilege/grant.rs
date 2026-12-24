@@ -405,6 +405,30 @@ pub(super) fn granted_targets(plan: &GrantPlan) -> GrantedTargets {
     }
 }
 
+/// Resolves `pkexec` among the absolute entries of a `PATH` value. Relative
+/// and empty entries are never consulted.
+pub(super) fn resolve_pkexec_program(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    crate::tun::find_in_absolute_path("pkexec", path)
+}
+
+pub(super) fn elevation_command(
+    pkexec: Option<PathBuf>,
+    plan: &GrantPlan,
+) -> Result<Command, PrivilegeError> {
+    let pkexec = pkexec.ok_or_else(|| {
+        PrivilegeError::Spawn(
+            "pkexec",
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "pkexec not found on an absolute PATH entry",
+            ),
+        )
+    })?;
+    let mut cmd = Command::new(pkexec);
+    cmd.args(grant_argv(plan));
+    Ok(cmd)
+}
+
 /// Runs the single `pkexec` elevation and captures its output so relocation
 /// can verify the identity records the script emits.
 ///
@@ -418,8 +442,9 @@ pub(super) fn granted_targets(plan: &GrantPlan) -> GrantedTargets {
 /// Opening the sources here also closes the window between validating the
 /// paths and reading them.
 pub(super) fn run_elevation(plan: &GrantPlan) -> Result<std::process::Output, PrivilegeError> {
-    let mut cmd = Command::new("pkexec");
-    cmd.args(grant_argv(plan));
+    let path = std::env::var_os("PATH");
+    let pkexec = path.as_deref().and_then(resolve_pkexec_program);
+    let mut cmd = elevation_command(pkexec, plan)?;
 
     if !matches!(plan, GrantPlan::Relocate { .. }) {
         return cmd.output().map_err(|e| PrivilegeError::Spawn("pkexec", e));

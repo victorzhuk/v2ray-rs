@@ -311,8 +311,16 @@ pub(super) fn acl_allows_mode_change(path: &Path) -> Result<(), PrivilegeError> 
     }
 }
 
+/// Resolves `getfacl` among the absolute entries of a `PATH` value. `None`
+/// means no absolute candidate exists; relative entries are never consulted.
+pub(super) fn resolve_getfacl_program(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    crate::tun::find_in_absolute_path("getfacl", path)
+}
+
 pub(super) fn getfacl_access_text(path: &Path) -> Option<String> {
-    let mut child = Command::new("getfacl")
+    let dirs = std::env::var_os("PATH")?;
+    let getfacl = resolve_getfacl_program(&dirs)?;
+    let mut child = Command::new(getfacl)
         .env("LC_ALL", "C")
         .args(["-a", "-c", "-n", "-E", "--"])
         .arg(path)

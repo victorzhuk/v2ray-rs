@@ -51,6 +51,91 @@ fn getcap_does_not_match_cap_in_path() {
     ));
 }
 
+fn write_test_script(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut rel = PathBuf::new();
+    for _ in common..from.len() {
+        rel.push("..");
+    }
+    for component in &to[common..] {
+        rel.push(component);
+    }
+    rel
+}
+
+#[test]
+fn pkexec_resolution_ignores_relative_path_entries_and_uses_absolute_entries() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let pkexec = bin.join("pkexec");
+    write_test_script(&pkexec);
+    let cwd = std::env::current_dir().unwrap();
+    let relative = relative_path(&cwd, &bin);
+    let relative_only = relative.display().to_string();
+    assert_eq!(
+        resolve_pkexec_program(std::ffi::OsStr::new(&relative_only)),
+        None
+    );
+    let mixed = format!("{}:{}", relative.display(), bin.display());
+    assert_eq!(
+        resolve_pkexec_program(std::ffi::OsStr::new(&mixed)),
+        Some(pkexec)
+    );
+}
+
+#[test]
+fn missing_pkexec_is_an_explicit_spawn_error() {
+    let err = elevation_command(None, &in_place(None)).expect_err("missing pkexec must fail");
+    assert!(
+        matches!(
+            &err,
+            PrivilegeError::Spawn("pkexec", e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("pkexec not found on an absolute PATH entry"),
+        "{err}"
+    );
+    let cmd = elevation_command(Some(PathBuf::from("/usr/bin/pkexec")), &in_place(None))
+        .expect("a resolved pkexec builds a command");
+    assert_eq!(
+        cmd.get_program(),
+        std::ffi::OsStr::new("/usr/bin/pkexec")
+    );
+}
+
+#[test]
+fn getfacl_resolution_ignores_relative_path_entries_and_uses_absolute_entries() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let getfacl = bin.join("getfacl");
+    write_test_script(&getfacl);
+    let cwd = std::env::current_dir().unwrap();
+    let relative = relative_path(&cwd, &bin);
+    let relative_only = relative.display().to_string();
+    assert_eq!(
+        resolve_getfacl_program(std::ffi::OsStr::new(&relative_only)),
+        None
+    );
+    let mixed = format!("{}:{}", relative.display(), bin.display());
+    assert_eq!(
+        resolve_getfacl_program(std::ffi::OsStr::new(&mixed)),
+        Some(getfacl)
+    );
+}
+
 fn target(path: &str, identity: &str) -> TargetId {
     TargetId {
         path: PathBuf::from(path),
