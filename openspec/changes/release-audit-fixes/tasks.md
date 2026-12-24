@@ -184,16 +184,32 @@ Wave 3 review:
 
 If `DnsServerConfig` lacks `PartialEq`, add it in the first wave commit for GT-06. Then follow Annex I order. Use the CI Xvfb job for GT-05, GT-08, and the handler part of GT-07.
 
-- [ ] 4.1 GT-01: Defer Connect during config regeneration. Preserve the active launch file.
-- [ ] 4.2 GT-02: Flush accepted edits before Connect and rebuild the plan from committed inputs.
-- [ ] 4.3 GT-03: Reconcile subscription rows from the committed snapshot.
-- [ ] 4.4 GT-04: Finish onboarding only after a durable import or explicit Skip.
-- [ ] 4.5 GT-06: Compare the original DNS server before save. Report stale saves as conflicts.
-- [ ] 4.6 GT-07: Enable DNS through the validated mutation.
-- [ ] 4.7 GT-08: Reset the preview buffer and reveal state when the path changes.
-- [ ] 4.8 GT-05: Require a verified backend before the wizard advances.
-- [ ] 4.9 GT-09: Adopt deadline-bound tray notifications. Finish runtime shutdown before dropping the runtime.
-- [ ] 4.10 GT-10: Adopt shared preflight, import decoding, startup recovery, and lock activation.
+- [x] 4.1 GT-01: Defer Connect during config regeneration. Preserve the active launch file. `a09437a` `connect_waits_for_the_running_regeneration` passed.
+- [x] 4.2 GT-02: Flush accepted edits before Connect and rebuild the plan from committed inputs. `b6b4fb5` `connect_barrier_resumes_without_restart_side_effects` passed.
+- [x] 4.3 GT-03: Reconcile subscription rows from the committed snapshot. `d4b7bb4` `failed_write_restores_the_committed_rows` and `node_edit_after_a_failed_delete_hits_the_same_node` passed.
+- [x] 4.4 GT-04: Finish onboarding only after a durable import or explicit Skip. `a7c6807` `onboarding_import_settles_on_its_durable_receipt` passed.
+- [x] 4.5 GT-06: Compare the original DNS server before save. Report stale saves as conflicts. `8ab2d59` `stale_server_save_reports_a_conflict` failed before the fix and passed afterward.
+- [x] 4.6 GT-07: Enable DNS through the validated mutation. `c26b27e` `enable_routes_through_the_validator` passed. The GTK handler awaits Xvfb CI.
+- [x] 4.7 GT-08: Reset the preview buffer and reveal state when the path changes. `3cd91dd` `config_preview::tests` passed. The GTK handler awaits Xvfb CI.
+- [x] 4.8 GT-05: Require a verified backend before the wizard advances. `cbceb34` `wizard::tests` passed (8). The GTK handler awaits Xvfb CI.
+- [x] 4.9 GT-09: Adopt deadline-bound tray notifications. `52768b7` `make test-tray` passed (17). GTK still awaits `handle.shutdown()` before dropping the runtime. Shutdown rejects new posts but cannot interrupt a D-Bus call already running on a detached thread.
+- [x] 4.10 GT-10: Adopt shared preflight, import decoding, startup recovery, and lock activation.
+  - `49c4345` `subscriptions::dialogs::tests wizard::tests preflight` passed (18).
+  - `4f729ad` `startup_recovery foreign_owner foreign_controller` passed (10).
+  - `4d71cbd` `lock_contention activat reset_` passed on a private bus (26), including wrong and missing lock holder PIDs.
+
+### Wave 4 verification
+
+- `2547889` migrated eight geodata tests to shared preflight.
+- `b4bbc32` cancels deferred starts on Disconnect and gates starts during setup. `connect_barrier config_regen deferred_connect` passed (6).
+- `d50d1c2` distinguishes local cleanup from a foreign journal and retains operator errors. `foreign_owner foreign_controller desktop::recovery operator_recovery` passed (25).
+- `c87b1f7` rejects stale subscription receipts and pre-reset refresh results. `subscriptions::tests` passed (29), `subscriptions::persistence_order_tests` passed (5).
+- `7a9d25e` keeps rejected DNS edits visible. `preferences::dns::servers` passed (3).
+- The connect barrier drains pending routing before enqueueing. Preview path changes clear raw visibility before Refresh. The wizard emits Complete on Skip.
+- GPUI window recreation moves the retained state into the replacement view. The separate GPUI disconnect timer concern falls outside the GTK changes.
+- `58402e4` preserves an explicit node switch during health failover and local cleanup on journal errors. The controller and tray gate checks passed (29).
+- `ee605bb` publishes late runtime changes without restoring stale snapshots. `subscriptions::persistence_order_tests` passed (7) and stale receipt tests passed (3).
+- Final `make fmt clippy test-ui` passed on a private session bus. GTK display checks remain part of the CI gate.
 
 ## 5. Waves 5 and 6: Integration and documentation
 
