@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use log::{LevelFilter, Log, Metadata, Record};
 use v2ray_rs_core::persistence::AppPaths;
-use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};
+use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, MAX_RECORD_BYTES, RotatingFileWriter};
 
 const LEVEL_ENV: &str = "V2RAY_RS_LOG";
 const LOG_FILE_NAME: &str = "v2ray-rs.log";
@@ -44,8 +44,7 @@ impl Log for AppLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let line = format!("{} {} {}", record.level(), record.target(), record.args())
-            .replace(['\r', '\n'], " ");
+        let line = format_record(record);
         eprintln!("{} {}", chrono::Utc::now().to_rfc3339(), line);
         if let Some(writer) = self.writer.as_ref() {
             writer.append(&line);
@@ -53,6 +52,19 @@ impl Log for AppLogger {
     }
 
     fn flush(&self) {}
+}
+
+fn format_record(record: &Record) -> String {
+    let mut line = format!("{} {} {}", record.level(), record.target(), record.args())
+        .replace(['\r', '\n'], " ");
+    if line.len() > MAX_RECORD_BYTES {
+        let mut cut = MAX_RECORD_BYTES;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+    }
+    line
 }
 
 fn parse_level(value: &str) -> Option<LevelFilter> {
@@ -298,6 +310,57 @@ mod tests {
         let lines = capture.wait_for("chain-probe", 1);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with(&format!("panic at {}:", file!())));
+    }
+
+    #[test]
+    fn record_is_capped_at_sixteen_kib() {
+        let message = "a".repeat(20_000);
+        let args = format_args!("{message}");
+        let record = Record::builder()
+            .level(Level::Warn)
+            .target("test-target")
+            .args(args)
+            .build();
+
+        let line = format_record(&record);
+
+        assert!(line.len() <= 16 * 1024);
+        assert!(line.starts_with("WARN "));
+    }
+
+    #[test]
+    fn record_is_capped_on_multibyte_boundary() {
+        let prefix = format!("{} t ", Level::Warn);
+        let padding = 16 * 1024 - prefix.len() - 1;
+        let message = format!("{}é{}", "a".repeat(padding), "b".repeat(32));
+        let args = format_args!("{message}");
+        let record = Record::builder()
+            .level(Level::Warn)
+            .target("t")
+            .args(args)
+            .build();
+
+        let line = format_record(&record);
+
+        assert_eq!(line.len(), 16 * 1024 - 1);
+        assert_eq!(line, format!("{prefix}{}", "a".repeat(padding)));
+    }
+
+    #[test]
+    fn record_is_capped_after_newline_sanitization() {
+        let message = format!("evil\nforge\r\n{}", "a".repeat(20_000));
+        let args = format_args!("{message}");
+        let record = Record::builder()
+            .level(Level::Warn)
+            .target("test-target")
+            .args(args)
+            .build();
+
+        let line = format_record(&record);
+
+        assert_eq!(line.len(), 16 * 1024);
+        assert!(!line.contains(['\r', '\n']));
+        assert!(line.starts_with("WARN test-target evil forge  a"));
     }
 
     #[test]
