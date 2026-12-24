@@ -253,18 +253,14 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
     let honors_detour = matches!(backend, BackendType::SingBox | BackendType::Xray);
     let init_detour_idx = initial_detour_index(existing.as_ref(), backend);
 
-    let dialog = adw::AlertDialog::builder()
-        .heading(if is_edit {
+    let dialog = adw::Dialog::builder()
+        .title(if is_edit {
             tr("Edit DNS Server")
         } else {
             tr("Add DNS Server")
         })
+        .width_request(420)
         .build();
-    dialog.add_response("cancel", &tr("Cancel"));
-    dialog.add_response("save", &tr(if is_edit { "Save" } else { "Add" }));
-    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-    dialog.set_default_response(Some("save"));
-    dialog.set_close_response("cancel");
 
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -351,7 +347,29 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
     content.append(&error_label);
     content.append(&warning_label);
     content.append(&private_warning_label);
-    dialog.set_extra_child(Some(&content));
+
+    let cancel_button = gtk::Button::builder().label(&tr("Cancel")).build();
+    let save_button = gtk::Button::builder()
+        .label(&tr(if is_edit { "Save" } else { "Add" }))
+        .css_classes(["suggested-action"])
+        .build();
+    let button_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .halign(gtk::Align::End)
+        .build();
+    button_row.append(&cancel_button);
+    button_row.append(&save_button);
+    content.append(&button_row);
+    dialog.set_child(Some(&content));
+    dialog.set_default_widget(Some(&save_button));
+    dialog.set_focus(Some(&tag_entry));
+    {
+        let dialog = dialog.clone();
+        cancel_button.connect_clicked(move |_| {
+            dialog.close();
+        });
+    }
 
     let update_warning: Rc<dyn Fn()> = Rc::new({
         let warning_label = warning_label.clone();
@@ -450,17 +468,17 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
     });
 
     let update_validation: Rc<dyn Fn()> = Rc::new({
-        let dialog = dialog.clone();
+        let save_button = save_button.clone();
         let error_label = error_label.clone();
         let validate = validate.clone();
         move || match validate() {
             Ok(_) => {
                 set_validation_message(&error_label, None);
-                dialog.set_response_enabled("save", true);
+                save_button.set_sensitive(true);
             }
             Err(err) => {
                 set_validation_message(&error_label, Some(&err));
-                dialog.set_response_enabled("save", false);
+                save_button.set_sensitive(false);
             }
         }
     });
@@ -529,26 +547,30 @@ pub(super) fn show_dns_server_dialog(existing: Option<DnsServerConfig>, ctx: &Dn
     let ctx = ctx.clone();
     let existing_server = existing.clone();
     let error_label_clone = error_label.clone();
-    dialog.connect_response(Some("save"), move |_, _| {
-        let server = match validate() {
-            Ok(server) => server,
-            Err(err) => {
-                set_validation_message(&error_label_clone, Some(&err));
-                return;
-            }
-        };
+    {
+        let dialog = dialog.clone();
+        save_button.connect_clicked(move |_| {
+            let server = match validate() {
+                Ok(server) => server,
+                Err(err) => {
+                    set_validation_message(&error_label_clone, Some(&err));
+                    return;
+                }
+            };
 
-        match apply_dns_mutation(&ctx, |settings| {
-            upsert_dns_server(settings, existing_server.as_ref(), server)
-        }) {
-            Ok(()) => {
-                render_dns_servers(&ctx);
-                render_dns_rules(&ctx);
-                render_primary_dns_servers(&ctx);
+            match apply_dns_mutation(&ctx, |settings| {
+                upsert_dns_server(settings, existing_server.as_ref(), server)
+            }) {
+                Ok(()) => {
+                    render_dns_servers(&ctx);
+                    render_dns_rules(&ctx);
+                    render_primary_dns_servers(&ctx);
+                    dialog.close();
+                }
+                Err(err) => set_validation_message(&error_label_clone, Some(&err)),
             }
-            Err(err) => set_validation_message(&error_label_clone, Some(&err)),
-        }
-    });
+        });
+    }
 
     dialog.present(crate::active_window().as_ref());
 }
