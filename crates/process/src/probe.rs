@@ -24,6 +24,8 @@ pub enum ProbeError {
     ExitedEarly(String),
     #[error("probe backend was killed")]
     Killed,
+    #[error("failed to wait for probe backend: {0}")]
+    Wait(std::io::Error),
 }
 
 /// An isolated, short-lived backend instance used solely for Real Delay probes.
@@ -111,19 +113,22 @@ impl ProbeRunner {
 
     /// Stops the ephemeral backend: SIGTERM, then SIGKILL after 5 seconds.
     pub async fn stop(&mut self) -> Result<(), ProbeError> {
-        let Some(mut child) = self.child.take() else {
+        let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
         if let Some(pid) = child.id() {
             let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
         }
-        if tokio::time::timeout(STOP_TIMEOUT, child.wait())
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        match tokio::time::timeout(STOP_TIMEOUT, child.wait()).await {
+            Ok(status) => {
+                status.map_err(ProbeError::Wait)?;
+            }
+            Err(_) => {
+                child.kill().await.map_err(ProbeError::Wait)?;
+                child.wait().await.map_err(ProbeError::Wait)?;
+            }
         }
+        self.child = None;
         Ok(())
     }
 
@@ -199,6 +204,44 @@ mod tests {
         runner.stop().await.unwrap();
         // Give the kernel a moment to reap.
         sleep(Duration::from_millis(100)).await;
+        assert!(!pid_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn cancelled_stop_keeps_child_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("fake-terminating-backend");
+        let mut f = std::fs::File::create(&binary).unwrap();
+        writeln!(f, "#!/bin/sh\ntrap '' TERM\n: > \"$3.ready\"\nsleep 0.5").unwrap();
+        drop(f);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.path().join("probe.json");
+        std::fs::write(&config, "{}").unwrap();
+        let ready = dir.path().join("probe.json.ready");
+
+        let mut runner = ProbeRunner::new(binary, config, 1);
+        runner.start().await.unwrap();
+        let pid = runner.child.as_ref().unwrap().id().unwrap() as i32;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "fake backend did not become ready"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), runner.stop()).await;
+        assert!(cancelled.is_err(), "stop should still wait for the child");
+        assert_eq!(
+            runner.child.as_ref().and_then(Child::id),
+            Some(pid as u32),
+            "cancelled stop must keep the child for a later stop"
+        );
+        assert!(pid_alive(pid));
+
+        runner.stop().await.unwrap();
+        assert!(runner.child.is_none());
         assert!(!pid_alive(pid));
     }
 
