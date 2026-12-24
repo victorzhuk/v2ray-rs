@@ -46,6 +46,8 @@ struct Inner {
     pending_reopen: bool,
 }
 
+const O_NOFOLLOW: i32 = 0o400000;
+
 fn rotated_path(base: &Path, generation: u32) -> PathBuf {
     let mut name = base.as_os_str().to_owned();
     name.push(format!(".{generation}"));
@@ -68,6 +70,9 @@ impl RotatingFileWriter {
         }
 
         let file = Self::open_file(&path)?;
+        for generation in 1..ROTATIONS_KEPT {
+            Self::tighten_existing_rotation(&rotated_path(&path, generation))?;
+        }
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
 
         Ok(Self {
@@ -188,6 +193,32 @@ impl RotatingFileWriter {
             }
             Err(e) => Self::report(path, &mut inner.warned, "rotate: reopen", e),
         }
+    }
+
+    fn tighten_existing_rotation(path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let file = match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                return match fs::symlink_metadata(path) {
+                    Ok(meta) if meta.file_type().is_file() => Err(e),
+                    _ => Ok(()),
+                };
+            }
+        };
+        if !file.metadata()?.file_type().is_file() {
+            return Ok(());
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
     }
 
     fn open_file(path: &Path) -> io::Result<fs::File> {
@@ -369,6 +400,51 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn open_tightens_existing_rotations_to_0600() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("x.log");
+        for generation in [1, 2] {
+            let rotation = rotated_path(&path, generation);
+            fs::write(&rotation, b"old").unwrap();
+            fs::set_permissions(&rotation, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let _writer = RotatingFileWriter::open(&path, DEFAULT_MAX_BYTES).unwrap();
+
+        for generation in [1, 2] {
+            let mode = fs::metadata(rotated_path(&path, generation))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "x.log.{generation} mode");
+        }
+    }
+
+    #[test]
+    fn open_does_not_follow_rotation_symlinks_or_create_absent_rotations() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("x.log");
+        let target = tmp.path().join("external");
+        fs::write(&target, b"outside").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, rotated_path(&path, 1)).unwrap();
+
+        let _writer = RotatingFileWriter::open(&path, DEFAULT_MAX_BYTES).unwrap();
+
+        let target_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(target_mode, 0o644);
+        assert!(
+            fs::symlink_metadata(rotated_path(&path, 1))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!rotated_path(&path, 2).exists());
+        assert!(!rotated_path(&path, 3).exists());
     }
 
     #[test]
