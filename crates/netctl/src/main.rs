@@ -196,28 +196,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                 None
             };
             let handle = net::connect()?;
-            if let Some(owner) = owner.as_mut() {
-                owner
-                    .attach(
-                        &handle,
-                        ifindex.ok_or("journaled xray-up requires --ifindex")?,
-                    )
-                    .await?;
-            }
+            let index = if let Some(owner) = owner.as_mut() {
+                let expected = ifindex.ok_or("journaled xray-up requires --ifindex")?;
+                owner.attach(&handle, expected).await?;
+                expected
+            } else {
+                net::mark_legacy_tun(&handle, &iface, ifindex).await?
+            };
             let mut context = net::Context { handle, owner };
-            if context.owner.is_none() {
-                net::mark_legacy_tun(&context.handle, &iface, ifindex).await?;
-            }
-            net::xray_up(
-                &mut context,
-                &iface,
-                v4,
-                v6,
-                bypass_uid,
-                capture_dns,
-                strict,
-            )
-            .await?;
+            net::xray_up(&mut context, index, v4, v6, bypass_uid, capture_dns, strict).await?;
             net::replace_exclusions(&mut context, &exclude).await?;
             if let Some(owner) = context.owner.as_mut() {
                 owner.active()?;

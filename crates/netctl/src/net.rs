@@ -159,17 +159,13 @@ pub fn connect() -> Result<Handle, String> {
 /// idempotent.
 pub async fn xray_up(
     handle: &mut Context,
-    iface: &str,
+    index: u32,
     v4: (IpAddr, u8),
     v6: Option<(IpAddr, u8)>,
     bypass_uid: Option<u32>,
     capture_dns: bool,
     strict: bool,
 ) -> Result<(), String> {
-    let index = link_index(handle, iface)
-        .await?
-        .ok_or_else(|| format!("interface {iface} not found"))?;
-
     handle
         .link()
         .set(LinkUnspec::new_with_index(index).up().build())
@@ -221,13 +217,14 @@ pub async fn xray_up(
 
 /// Tags a TUN device adopted by an explicit `--force-legacy` start so an
 /// operator teardown can recognize it. The target is resolved and confirmed as
-/// a TUN device by its current ifindex. An existing journal alias is preserved;
+/// a TUN device by its current ifindex, which is returned for the caller to use
+/// without resolving the name again. An existing journal alias is preserved;
 /// a foreign alias refuses the start instead of being overwritten.
 pub async fn mark_legacy_tun(
     handle: &Handle,
     iface: &str,
     expected_ifindex: Option<u32>,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let index = match expected_ifindex {
         Some(index) => index,
         None => link_index(handle, iface)
@@ -262,7 +259,7 @@ pub async fn mark_legacy_tun(
         });
     match existing {
         None | Some("") => {}
-        Some(alias) if alias.starts_with(ALIAS_PREFIX) => return Ok(()),
+        Some(alias) if alias.starts_with(ALIAS_PREFIX) => return Ok(index),
         Some(_) => {
             return Err(format!(
                 "refusing legacy marking for {iface}: link carries a foreign alias"
@@ -278,7 +275,8 @@ pub async fn mark_legacy_tun(
         )
         .execute()
         .await
-        .map_err(|e| format!("mark TUN device ownership: {e}"))
+        .map_err(|e| format!("mark TUN device ownership: {e}"))?;
+    Ok(index)
 }
 
 /// Optional-priority reconciliation for one [`xray_up`] invocation: each `Some`
