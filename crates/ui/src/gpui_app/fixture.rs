@@ -328,8 +328,31 @@ mod tests {
             "a second primary must not queue on or replace the owned bus name"
         );
 
-        let handed_off = try_activate_running_instance_async(&app_id, Some("tok-abc")).await;
-        assert!(handed_off, "secondary must hand off to running primary");
+        let pid = std::process::id();
+        let wrong_pid = pid.wrapping_add(1);
+        assert!(
+            !try_activate_running_instance_async(&app_id, Some(wrong_pid), Some("tok-wrong")).await,
+            "a bus owner with a different pid must not receive activation"
+        );
+        assert!(
+            inbox.take().is_none(),
+            "a mismatched pid must not deliver the activation token"
+        );
+        assert!(
+            !try_activate_running_instance_async(&app_id, None, Some("tok-unknown")).await,
+            "activation must not hand off to an unknown lock holder pid"
+        );
+        assert!(
+            inbox.take().is_none(),
+            "an unknown lock holder pid must not deliver the activation token"
+        );
+
+        let handed_off =
+            try_activate_running_instance_async(&app_id, Some(pid), Some("tok-abc")).await;
+        assert!(
+            handed_off,
+            "secondary must hand off to the verified running primary"
+        );
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wake_rx.recv())
             .await
@@ -341,7 +364,7 @@ mod tests {
         );
 
         primary.shutdown().await;
-        let after_shutdown = try_activate_running_instance_async(&app_id, None).await;
+        let after_shutdown = try_activate_running_instance_async(&app_id, Some(pid), None).await;
         assert!(!after_shutdown, "released bus name must not report owned");
     }
 }

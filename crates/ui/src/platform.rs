@@ -113,8 +113,8 @@ pub(crate) fn acquire_lock_or_activate(
     app_id: &str,
     activation_token: Option<&str>,
 ) -> Result<LockOutcome, String> {
-    acquire_lock_with_activation(paths, || {
-        activate_running_instance(rt, app_id, activation_token)
+    acquire_lock_with_activation(paths, |pid| {
+        activate_running_instance(rt, app_id, pid, activation_token)
     })
 }
 
@@ -122,15 +122,17 @@ pub(crate) fn acquire_lock_or_activate(
 fn activate_running_instance(
     rt: &tokio::runtime::Handle,
     app_id: &str,
+    holder_pid: Option<u32>,
     activation_token: Option<&str>,
 ) -> bool {
-    dbus_activation::try_activate_running_instance(rt, app_id, activation_token)
+    dbus_activation::try_activate_running_instance(rt, app_id, holder_pid, activation_token)
 }
 
 #[cfg(not(feature = "gpui-ui"))]
 fn activate_running_instance(
     _rt: &tokio::runtime::Handle,
     _app_id: &str,
+    _holder_pid: Option<u32>,
     _activation_token: Option<&str>,
 ) -> bool {
     false
@@ -138,13 +140,13 @@ fn activate_running_instance(
 
 fn acquire_lock_with_activation(
     paths: &AppPaths,
-    mut activate: impl FnMut() -> bool,
+    mut activate: impl FnMut(Option<u32>) -> bool,
 ) -> Result<LockOutcome, String> {
     match InstanceLock::acquire(paths) {
         Ok(lock) => Ok(LockOutcome::Acquired(lock)),
         Err(InstanceError::LockHeld { pid, profile }) => {
             for attempt in 0..ACTIVATION_ATTEMPTS {
-                if activate() {
+                if activate(pid) {
                     return Ok(LockOutcome::Activated);
                 }
                 if attempt + 1 < ACTIVATION_ATTEMPTS {
@@ -672,15 +674,21 @@ pub(crate) mod dbus_activation {
     /// Compatible with both GApplication (GTK) and `PrimaryActivationService` (GPUI).
     pub(crate) async fn try_activate_running_instance_async(
         app_id: &str,
+        holder_pid: Option<u32>,
         activation_token: Option<&str>,
     ) -> bool {
         let probe = async {
+            let holder_pid = holder_pid?;
             let connection = zbus::Connection::session().await.ok()?;
             let dbus = zbus::fdo::DBusProxy::new(&connection).await.ok()?;
             let name = zbus::names::BusName::try_from(app_id).ok()?;
-            let owned = dbus.name_has_owner(name).await.ok()?;
-            if !owned {
-                return Some(false);
+            let owner = dbus.get_name_owner(name).await.ok()?;
+            let owner_pid = dbus
+                .get_connection_unix_process_id(zbus::names::BusName::from(&owner))
+                .await
+                .ok()?;
+            if owner_pid != holder_pid {
+                return None;
             }
 
             let object_path = dbus_object_path_for_app_id(app_id);
@@ -692,7 +700,7 @@ pub(crate) mod dbus_activation {
             }
             connection
                 .call_method(
-                    Some(app_id),
+                    Some(owner.as_str()),
                     object_path.as_str(),
                     Some("org.freedesktop.Application"),
                     "Activate",
@@ -711,10 +719,12 @@ pub(crate) mod dbus_activation {
     pub(crate) fn try_activate_running_instance(
         runtime: &tokio::runtime::Handle,
         app_id: &str,
+        holder_pid: Option<u32>,
         activation_token: Option<&str>,
     ) -> bool {
         runtime.block_on(try_activate_running_instance_async(
             app_id,
+            holder_pid,
             activation_token,
         ))
     }
@@ -1090,7 +1100,7 @@ mod tests {
 
         let activations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts = std::sync::Arc::clone(&activations);
-        let outcome = acquire_lock_with_activation(&paths, || {
+        let outcome = acquire_lock_with_activation(&paths, |_| {
             let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             attempt > 0
         })
