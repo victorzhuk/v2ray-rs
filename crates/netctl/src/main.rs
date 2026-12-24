@@ -205,6 +205,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .await?;
             }
             let mut context = net::Context { handle, owner };
+            if context.owner.is_none() {
+                net::mark_legacy_tun(&context.handle, &iface, ifindex).await?;
+            }
             net::xray_up(
                 &mut context,
                 &iface,

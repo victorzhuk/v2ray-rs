@@ -219,6 +219,68 @@ pub async fn xray_up(
     Ok(())
 }
 
+/// Tags a TUN device adopted by an explicit `--force-legacy` start so an
+/// operator teardown can recognize it. The target is resolved and confirmed as
+/// a TUN device by its current ifindex. An existing journal alias is preserved;
+/// a foreign alias refuses the start instead of being overwritten.
+pub async fn mark_legacy_tun(
+    handle: &Handle,
+    iface: &str,
+    expected_ifindex: Option<u32>,
+) -> Result<(), String> {
+    let index = match expected_ifindex {
+        Some(index) => index,
+        None => link_index(handle, iface)
+            .await?
+            .ok_or_else(|| format!("interface {iface} not found"))?,
+    };
+    let link = link_by_index(handle, index)
+        .await?
+        .ok_or_else(|| format!("refusing legacy marking for {iface}: ifindex {index} is absent"))?;
+    let matches_name = link
+        .attributes
+        .iter()
+        .any(|attribute| matches!(attribute, LinkAttribute::IfName(name) if name == iface));
+    let is_tun = link.attributes.iter().any(|attribute| {
+        matches!(
+            attribute,
+            LinkAttribute::LinkInfo(info) if info.contains(&LinkInfo::Kind(InfoKind::Tun))
+        )
+    });
+    if !matches_name || !is_tun {
+        return Err(format!(
+            "refusing legacy marking for {iface}: ifindex {index} is not a TUN device"
+        ));
+    }
+    let legacy_alias = format!("{ALIAS_PREFIX}legacy");
+    let existing = link
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            LinkAttribute::IfAlias(alias) => Some(alias.as_str()),
+            _ => None,
+        });
+    match existing {
+        None | Some("") => {}
+        Some(alias) if alias.starts_with(ALIAS_PREFIX) => return Ok(()),
+        Some(_) => {
+            return Err(format!(
+                "refusing legacy marking for {iface}: link carries a foreign alias"
+            ));
+        }
+    }
+    handle
+        .link()
+        .set(
+            LinkUnspec::new_with_index(index)
+                .append_extra_attribute(LinkAttribute::IfAlias(legacy_alias))
+                .build(),
+        )
+        .execute()
+        .await
+        .map_err(|e| format!("mark TUN device ownership: {e}"))
+}
+
 /// Optional-priority reconciliation for one [`xray_up`] invocation: each `Some`
 /// entry deletes every rule at its priority whose UID is not exactly the kept
 /// one, and a `None` keep-UID removes every rule at that priority. An absent
@@ -421,6 +483,15 @@ pub fn combine_cleanup(
         Ok(())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+async fn link_by_index(handle: &Handle, index: u32) -> Result<Option<LinkMessage>, String> {
+    let mut links = handle.link().get().match_index(index).execute();
+    match links.try_next().await {
+        Ok(link) => Ok(link),
+        Err(e) if is_no_such_device(&e) => Ok(None),
+        Err(e) => Err(format!("look up interface index {index}: {e}")),
     }
 }
 
