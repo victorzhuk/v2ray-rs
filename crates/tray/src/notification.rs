@@ -70,10 +70,10 @@ impl Notifier {
 
         let generation = {
             let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((started, _)) = *in_flight {
-                if started.elapsed() < self.deadline {
-                    return;
-                }
+            if let Some((started, _)) = *in_flight
+                && started.elapsed() < self.deadline
+            {
+                return;
             }
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
             *in_flight = Some((Instant::now(), generation));
