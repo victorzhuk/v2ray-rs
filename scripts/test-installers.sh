@@ -1528,6 +1528,34 @@ else
     fail "release-gating: .github/workflows/release.yml is missing"
 fi
 
+# --- CI backend geodata ------------------------------------------------------
+
+# xray loads `geoip:` and `geosite:` rules from geoip.dat and geosite.dat beside
+# its executable or under the system share directories. ci.yml installs no xray
+# package, so each xray it unpacks needs both files beside the binary.
+note "CI backend geodata layout"
+ci_workflow="$repo/.github/workflows/ci.yml"
+if [ -f "$ci_workflow" ]; then
+    xray_dirs=$(sed -n 's#^[[:space:]]*unzip -p [^ ]*\.zip xray > \([^ ]*\)/xray[[:space:]]*$#\1#p' "$ci_workflow")
+    ci_geodata_ok=1
+    if [ -z "$xray_dirs" ]; then
+        fail "ci-geodata: ci.yml installs no xray through 'unzip -p <archive>.zip xray > <dir>/xray'"
+        ci_geodata_ok=0
+    fi
+    for xray_dir in $xray_dirs; do
+        for dat in geoip.dat geosite.dat; do
+            grep -Eq "^[^#]*[[:space:]]$xray_dir/$dat[[:space:]]*$" "$ci_workflow" && continue
+            fail "ci-geodata: $xray_dir/xray finds no $dat: nothing installs $xray_dir/$dat"
+            ci_geodata_ok=0
+        done
+    done
+    if [ "$ci_geodata_ok" -eq 1 ]; then
+        pass "ci-geodata"
+    fi
+else
+    fail "ci-geodata: .github/workflows/ci.yml is missing"
+fi
+
 # --- result ----------------------------------------------------------------
 
 if [ "$failures" -ne 0 ]; then

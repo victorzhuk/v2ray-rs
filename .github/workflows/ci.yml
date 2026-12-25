@@ -85,6 +85,19 @@ jobs:
           curl --fail --location --retry 3 --max-time 120 \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/XTLS/Xray-core/releases/assets/922447530 \
+            -o xray-26.12.22.zip
+          echo '70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e  xray-26.12.22.zip' | sha256sum -c -
+          install -d -m 0755 /opt/xray-26.12.22
+          # xray loads geoip.dat and geosite.dat from beside its executable or
+          # from system share directories the container does not provide.
+          unzip -p xray-26.12.22.zip xray > /opt/xray-26.12.22/xray
+          unzip -p xray-26.12.22.zip geoip.dat > /opt/xray-26.12.22/geoip.dat
+          unzip -p xray-26.12.22.zip geosite.dat > /opt/xray-26.12.22/geosite.dat
+          chmod 0755 /opt/xray-26.12.22/xray
+          curl --fail --location --retry 3 --max-time 120 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/v2fly/v2ray-core/releases/assets/499340613 \
             -o v2ray.zip
           echo '6bbb8aee65a57d0b12599b4b7c842b3ad0daca4436e661d94015c447cb31b4fa  v2ray.zip' | sha256sum -c -
@@ -123,6 +136,15 @@ jobs:
           V2RAY_RS_REQUIRE_BACKENDS=1 V2RAY_RS_REQUIRE_DISPLAY=1 xvfb-run -a dbus-run-session -- make test CARGO_FLAGS="--locked -j 2 --no-fail-fast" TEST_TIMEOUT=10m TEST_THREADS=2
           V2RAY_RS_REQUIRE_DISPLAY=1 xvfb-run -a dbus-run-session -- timeout 10m cargo test --locked -j 2 -p v2ray-rs-ui --no-default-features --features gtk-ui,geodata-fetch -- --test-threads=2
           TEST
+      - name: Test pinned xray 26.12.22
+        run: |
+          su builder -s /bin/bash <<'XRAY'
+          set -e
+          export PATH="/opt/xray-26.12.22:$CARGO_HOME/bin:$PATH" HOME=/github/home CARGO_TERM_COLOR=always
+          cd "$GITHUB_WORKSPACE"
+          test "$(xray version | head -n 1 | cut -d' ' -f1-2)" = "Xray 26.12.22"
+          V2RAY_RS_REQUIRE_BACKENDS=1 timeout 5m cargo test --locked -j 2 -p v2ray-rs-core --test xray_check -- --test-threads=2
+          XRAY
 
   routing-acceptance:
     name: Isolated routing acceptance
