@@ -35,7 +35,7 @@ All compiler and tooling pins MUST agree across `Cargo.toml`, `rust-toolchain.to
 
 - **Workspace compiler floor**: `Cargo.toml` sets `edition = "2024"` and `rust-version = "1.100"`, with release profile `lto = "thin"`, `codegen-units = 1`, and `strip = "debuginfo"` (preserving `.symtab` for readable backtraces).
 - **Toolchain pin**: `rust-toolchain.toml` pins `1.100.1` with `clippy` and `rustfmt`.
-- **CI and packaging**: `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `pkg/archlinux/PKGBUILD`, and `pkg/archlinux/bin/PKGBUILD` use Rust `1.100.1`.
+- **CI and packaging**: `.github/workflows/ci.yml` and `.github/workflows/release.yml` (including the `arch-packages` job) pin Rust `1.100.1`. `pkg/archlinux/PKGBUILD` honors `RUSTUP_TOOLCHAIN` (defaulting to `stable` for local `makepkg`), and `pkg/archlinux/bin/PKGBUILD` repacks the prebuilt tarball.
 - **Packaging toolchain**: `protobuf-compiler` (`protoc`; `protobuf` on Arch), `gettext` (`msgfmt` and `msgunfmt`), `pkgconf`, XCB/xkbcommon/xkbcommon-x11/fontconfig development files, and the `x86_64-unknown-linux-musl` Rust target for static helpers. `.github/workflows/release.yml` enforces `GLIBC_MAX=2.41`.
 
 ### What a Release Produces
@@ -168,7 +168,7 @@ Both generated installers fail closed before modifying the install prefix:
 - **`install-appimage.sh` (`scripts/install-appimage.sh`)**:
   - Normalizes `--version <TAG>` and `V2RAY_RS_VERSION` (accepting an optional leading `v`) and verifies the AppImage against its SHA-256 digest.
   - Extracts the desktop entry and icons from the verified squashfs via `--appimage-extract` and runs an AppImage self-check (`--help`, falling back to `APPIMAGE_EXTRACT_AND_RUN=1`) **before** prefix writes. Failed checks remove only the staging download and leave any existing installation untouched.
-  - Rewrites `Exec=v2ray-rs` to the absolute installed path as a single argument via `/bin/sh -c 'exec "$@"' sh <quoted>` without `sed` interpolation, preserving prefixes that contain spaces, shell metacharacters, or literal `%` characters through GLib desktop launch.
+  - Rewrites `Exec=v2ray-rs` to the quoted absolute installed path as a single argument without `sed` interpolation, using `/bin/sh -c "exec \"$@\"" sh <quoted>` when the prefix contains `%`, preserving spaces, shell metacharacters, and literal `%` characters through GLib desktop launch.
   - Installs optional `LICENSE` to `<prefix>/share/licenses/v2ray-rs/LICENSE` and intentionally skips `share/locale` because the AppImage bundles its own gettext catalogs.
   - `--uninstall` removes `bin/v2ray-rs.AppImage` and desktop/icon entries while leaving any relocated `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` and `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` untouched.
 
@@ -255,7 +255,7 @@ After `.github/workflows/release.yml` finishes:
 ### GTK rollback target
 
 - **Last shipped GTK release:** `v0.22.1` (`https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1`, AUR `v2ray-rs` / `v2ray-rs-bin` `0.22.1-1`).
-- **Recorded SHA-256 digests (GitHub Release `v0.22.1`, carried from prior release record; re-verify against published assets during post-release verification):**
+- **Verified SHA-256 digests (GitHub Release `v0.22.1`):**
   - `v2ray-rs-x86_64-linux.tar.gz`: `82a5f38f8e90e2147b4aaf394ff450d58dc3a76d17d87c65d171c1317b423e3b`
   - `v2ray-rs-x86_64.AppImage`: `3449921c484ace4857a757008f17077f3728b1bec049580996c1813161ee42c0`
   - `install.sh`: `6bdacc3ed27bc73c766eced044e63624fd7419fd5c02ee678fff5b3f5f65d1ba`
@@ -273,18 +273,18 @@ After `.github/workflows/release.yml` finishes:
        curl -fsSLO https://github.com/victorzhuk/v2ray-rs/releases/download/v0.22.1/install.sh
        sh install.sh
        ```
-       (With an unpinned `0.23.0` installer instead, `V2RAY_RS_VERSION=0.22.1 sh install.sh` also selects the GTK runtime check.)
-     - **AppImage (`install-appimage.sh`; `v0.22.1`'s AppImage bundles GTK/libadwaita rather than `libxkbcommon`, and `v0.22.1`'s installer omits the newer `0.23.0` pre-prefix `--help` self-check and `/bin/sh -c 'exec "$@"'` `Exec=` encoding):**
+       (With an unpinned `0.23.x` installer instead, `V2RAY_RS_VERSION=0.22.1 sh install.sh` also selects the GTK runtime check.)
+     - **AppImage (`install-appimage.sh`; `v0.22.1`'s AppImage bundles GTK/libadwaita rather than `libxkbcommon`, and `v0.22.1`'s installer omits the newer `0.23.x` pre-prefix `--help` self-check and quoted `Exec=` encoding):**
        ```bash
        curl -fsSLO https://github.com/victorzhuk/v2ray-rs/releases/download/v0.22.1/install-appimage.sh
        sh install-appimage.sh
        ```
-       (With the `0.23.0` installer instead, `sh install-appimage.sh --version v0.22.1` also downloads and installs `v0.22.1`.)
+       (With the `0.23.x` installer instead, `sh install-appimage.sh --version v0.22.1` also downloads and installs `v0.22.1`.)
      - **Arch Linux (`pacman`)**: check which package is installed (`pacman -Q v2ray-rs v2ray-rs-bin`). Because `v2ray-rs-bin` declares `provides`/`conflicts` on `v2ray-rs`, uninstall the currently installed package name first only when switching between `v2ray-rs` and `v2ray-rs-bin` (`sudo pacman -Rns v2ray-rs-bin` or `sudo pacman -Rns v2ray-rs`). Then install the matching `v0.22.1-1` package file:
        ```bash
        sudo pacman -U ./v2ray-rs-bin-0.22.1-1-x86_64.pkg.tar.zst   # for v2ray-rs-bin
        sudo pacman -U ./v2ray-rs-0.22.1-1-x86_64.pkg.tar.zst       # for v2ray-rs
        ```
        If the older package is not in `/var/cache/pacman/pkg/`, build it from the `v0.22.1` `PKGBUILD-bin` / `PKGBUILD` + `v2ray-rs.install` release assets or the AUR `v2ray-rs` / `v2ray-rs-bin` `0.22.1-1` recipe (`makepkg -si`). The Arch install hook preserves the `v2ray-rs` group and `v2ray-rs-bypass` user across reinstall.
-  5. **Handle relocated privileged helpers in `/usr/local/lib/v2ray-rs/`**: neither `--uninstall` removes `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` or `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi`. Because runtime helper selection (`pick_bin`) prefers a relocated copy when bundled helpers lack capabilities, remove stale `0.23.0` relocated helpers (`sudo rm -f /usr/local/lib/v2ray-rs/v2ray-rs-netctl /usr/local/lib/v2ray-rs/v2ray-rs-antidpi`) or, after an AppImage downgrade, re-run **Grant TUN Privileges** in `v0.22.1` so the `v0.22.1` helpers replace the newer relocated binaries.
+  5. **Handle relocated privileged helpers in `/usr/local/lib/v2ray-rs/`**: neither `--uninstall` removes `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` or `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi`. Because runtime helper selection (`pick_bin`) prefers a relocated copy when bundled helpers lack capabilities, remove stale `0.23.x` relocated helpers (`sudo rm -f /usr/local/lib/v2ray-rs/v2ray-rs-netctl /usr/local/lib/v2ray-rs/v2ray-rs-antidpi`) or, after an AppImage downgrade, re-run **Grant TUN Privileges** in `v0.22.1` so the `v0.22.1` helpers replace the newer relocated binaries.
   6. **Launch and verify**: start `v2ray-rs` against the existing profile without resetting data and confirm settings, subscriptions, manual nodes, routing rules, and backend startup behave as expected.

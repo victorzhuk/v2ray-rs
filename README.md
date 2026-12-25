@@ -42,7 +42,7 @@ Installs under `$HOME/.local` by default:
 
 | Path | Contents |
 | --- | --- |
-| `bin/` | `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-run` (`v2ray-rs-run` is skipped on non-root installs) |
+| `bin/` | `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-antidpi`, `v2ray-rs-run` (`v2ray-rs-run` is skipped on non-root installs) |
 | `share/applications/` | desktop entry |
 | `share/icons/hicolor/` | app and symbolic icons |
 | `share/locale/` | `en_US` and `ru_RU` compiled message catalogs |
@@ -110,7 +110,7 @@ Behavior and requirements:
 
 - **Self-check before prefix writes**: verifies the SHA-256 digest of the AppImage, extracts the desktop entry and icons via `--appimage-extract`, validates the payload, and runs a self-check (`--help`, falling back to `APPIMAGE_EXTRACT_AND_RUN=1`) before modifying the install prefix. A failed check cleans up only the staging download and leaves any existing installation untouched.
 - **Runtime library warning**: `install-appimage.sh` warns if `ldconfig` is available and cannot find `libxcb.so.1`.
-- **Safe desktop `Exec=` encoding**: rewrites `Exec=v2ray-rs` to the absolute installed path as a single argument encoded via `/bin/sh -c 'exec "$@"' sh <quoted>`, preserving prefixes containing spaces, shell metacharacters, or `%` without `sed` interpolation.
+- **Safe desktop `Exec=` encoding**: rewrites `Exec=v2ray-rs` to the quoted absolute installed path as a single argument without `sed` interpolation, using `/bin/sh -c "exec \"$@\"" sh <quoted>` when the prefix contains `%`.
 - **Catalogs**: `$PREFIX/share/locale` is intentionally left empty because the AppImage bundles its own gettext catalogs.
 - **TUN and Anti-DPI privileges**: `install-appimage.sh` never runs `sudo` and does not create the `v2ray-rs` group or `v2ray-rs-bypass` user. An AppImage is mounted `nosuid`, so running **Grant TUN Privileges** in **Preferences -> TUN** relocates both `v2ray-rs-netctl` and `v2ray-rs-antidpi` to `/usr/local/lib/v2ray-rs/` during the same `pkexec` prompt and grants capabilities there. Re-run the grant after updating the AppImage; the app prompts when it detects a stale helper.
 - **Run Command with Bypass**: unavailable from an AppImage because `v2ray-rs-run` and the `v2ray-rs-bypass` system user are not bundled.
@@ -168,12 +168,12 @@ cargo run -p v2ray-rs-ui
 GTK4/Relm4 remains an optional source build. With the GTK4 and libadwaita development files installed, build it with:
 
 ```bash
-cargo build --release --no-default-features --features gtk-ui,geodata-fetch
+cargo build --locked --release -p v2ray-rs-ui --no-default-features --features gtk-ui,geodata-fetch
 ```
 
 `make dist` builds the release GPUI tarball and rejects any UI binary that links GTK or libadwaita. Building the full tarball with `make dist` additionally requires `gettext` (`msgfmt` and `msgunfmt`) and the `x86_64-unknown-linux-musl` Rust target (`rustup target add x86_64-unknown-linux-musl`) to build the static helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi`).
 
-You also need at least one external proxy backend installed: `v2ray`, `xray` (**version 25.10.15 or newer**), or `sing-box`.
+You also need at least one external proxy backend installed: `v2ray`, `xray` (**25.10.15 or newer** in proxy mode; **26.1.13 or newer** in TUN mode), or `sing-box`.
 
 ---
 
@@ -198,7 +198,7 @@ Privacy details: [`docs/real-delay-privacy.md`](docs/real-delay-privacy.md).
 
 ### TUN mode
 
-TUN mode creates a virtual network interface that becomes the system default route, transparently proxying **all** traffic with no per-app configuration. It is available for **sing-box** (self-routes via `auto_route`) and **xray** (uses the external `v2ray-rs-netctl` helper to program the interface address and split routes); `v2ray` has no native TUN inbound and does not support TUN mode.
+TUN mode creates a virtual network interface that becomes the system default route, transparently proxying **all** traffic with no per-app configuration. It is available for **sing-box** (self-routes via `auto_route`) and **xray** (uses the external `v2ray-rs-netctl` helper to program the interface address and split routes; requires Xray **26.1.13 or newer**); `v2ray` has no native TUN inbound and does not support TUN mode.
 
 TUN requires `CAP_NET_ADMIN` on the backend binary (`sing-box` or `xray`) and on `v2ray-rs-netctl`. The **Preferences -> TUN -> TUN Mode & Privileges -> Grant TUN Privileges** action runs `setcap` via `pkexec` (applying `cap_net_admin,cap_net_bind_service,cap_net_raw+ep` to the selected backend binary, `cap_net_admin+ep` to `v2ray-rs-netctl`, `cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`, and mode `4750` to `v2ray-rs-run` where present) and re-checks capabilities before each start.
 
@@ -342,7 +342,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check                                      # verify formatting
 ```
 
-Makefile targets: `make build`, `make check-all`, `make test`, `make test-<crate>`, `make test-installers`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
+Makefile targets: `make build`, `make check-all`, `make test`, `make test-<crate>`, `make test-installers`, `make test-qualification`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
 
 ## Documentation
 

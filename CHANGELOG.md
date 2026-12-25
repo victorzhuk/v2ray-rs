@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.23.0] - 2026-12-24
+## [0.23.1] - 2026-12-25
+
+### Changed
+- Align `README.md`, `CONTRIBUTING.md`, and `docs/RELEASE.md` with the current installers, source-build flags, Xray TUN version floor, Rust toolchain pinning, and verified `v0.23.0` release and `v0.22.1` rollback records.
+- Ensure a trailing newline in `docs/real-delay-privacy.md`.
+
+## [0.23.0] - 2026-12-25
 
 ### Added
 - Ship the GPUI desktop frontend, bundle selected X11 and XKB libraries in the AppImage, and set the Rust 1.100 build floor.
@@ -1075,7 +1081,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Makefile for build automation
 - GitHub Actions CI configuration
 - CLAUDE.md development guidelines
-[Unreleased]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1
 [0.22.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.21.0...v0.22.0

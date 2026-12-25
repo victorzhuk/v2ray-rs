@@ -18,7 +18,7 @@ Thank you for your interest in contributing to `v2ray-rs`. This document describ
 
 All tooling floors are kept aligned across `Cargo.toml`, `rust-toolchain.toml`, CI workflows, Arch Linux packaging, `README.md`, and `docs/RELEASE.md`:
 
-- **Rust `1.100` or newer**: `Cargo.toml` sets `edition = "2024"` and `rust-version = "1.100"`, with release profile `lto = "thin"`, `codegen-units = 1`, and `strip = "debuginfo"`. `rust-toolchain.toml` pins `channel = "1.100.1"` with `clippy` and `rustfmt`. CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) and Arch packaging (`pkg/archlinux/PKGBUILD`) pin `1.100.1`.
+- **Rust `1.100` or newer**: `Cargo.toml` sets `edition = "2024"` and `rust-version = "1.100"`, with release profile `lto = "thin"`, `codegen-units = 1`, and `strip = "debuginfo"`. `rust-toolchain.toml` pins `channel = "1.100.1"` with `clippy` and `rustfmt`. CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`, including the Arch package job) pins `1.100.1`, while `pkg/archlinux/PKGBUILD` honors `RUSTUP_TOOLCHAIN` (defaulting to `stable` for local `makepkg`).
 - **Protocol Buffers compiler**: `protobuf-compiler` (Debian/Ubuntu) or `protobuf` (Arch Linux) providing `protoc`.
 - **GPUI development libraries**: `pkgconf` and development headers for `xcb`, `xkbcommon`, `xkbcommon-x11`, and `fontconfig`.
 - **Optional GTK4 build libraries**: `gtk4` and `libadwaita` development files are required only when building or testing with `--features gtk-ui,geodata-fetch` or `--all-features`.
@@ -59,6 +59,7 @@ timeout 5m cargo test --workspace --all-targets -- --test-threads=4
 The default features are `gpui-ui` and `geodata-fetch`. Use `--no-default-features` for a headless build. To run or test the optional GTK4/Relm4 frontend, install the GTK4 and libadwaita development packages and run:
 
 ```bash
+cargo build --locked --release -p v2ray-rs-ui --no-default-features --features gtk-ui,geodata-fetch
 cargo run -p v2ray-rs-ui --no-default-features --features gtk-ui,geodata-fetch
 timeout 10m cargo test -j 2 -p v2ray-rs-ui --no-default-features \
   --features gtk-ui,geodata-fetch -- --test-threads=2
