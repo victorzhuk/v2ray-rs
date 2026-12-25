@@ -45,7 +45,7 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
       ├─ [TUN] prepare tun_session.v1.json; xray checks helper_access() & runs netctl xray-up after device wait; sing-box collects connected_subnets() & uses auto_route
       ├─ [Anti-DPI] v2ray-rs-antidpi install-rules → engine child → remove-rules on stop
       ├─ tokio::process::Command::new(backend_binary) args ["run", "-c", config]
-      └─ stdout/stderr → strip_ansi → RotatingFileWriter (backend.log) + LogBuffer (10K) + EventSender (control lane + bounded lossy log lane, cap 32)
+      └─ stdout/stderr → strip_ansi + credential mask → RotatingFileWriter (backend.log) + LogBuffer (10K) + EventSender (control lane + bounded lossy log lane, cap 32)
   → SessionEvent → desktop::runner (LogDelivery 10K tail) → Desktop / UI / TraySnapshot (watch) + TrayHandle::notify_state_change()
 ```
 
@@ -926,6 +926,11 @@ directory and appended to across runs.
   window, and the backend's last output line). `core::ansi::strip_ansi`
   removes CSI and OSC escape sequences from backend, helper, and version
   output before it reaches the file, the `LogBuffer`, or the log channel.
+  Captured backend lines are masked of the generated config's credentials
+  (`config::secret_values`) at the same point, so the file, the buffer, the
+  log channel, exit reasons and warning toasts never carry them; when the
+  config cannot be read for redaction, each line is replaced by a suppression
+  notice. A Real Delay probe's early-exit stderr is masked the same way.
 
 - **Backend verbosity** — `AppSettings.logging` (`LoggingSettings`), edited in
   Preferences → System → Diagnostics, drives the generated config's `log`

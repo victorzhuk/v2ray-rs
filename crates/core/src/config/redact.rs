@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-const REDACTED: &str = "********";
+pub const REDACTED_CREDENTIAL: &str = "********";
+const REDACTED: &str = REDACTED_CREDENTIAL;
 
 const SAFE_HEADERS: &[&str] = &[
     "host",
@@ -15,6 +16,211 @@ pub fn redact_json(raw: &str) -> Option<String> {
     let value: Value = serde_json::from_str(raw).ok()?;
     let redacted = redact_value(value);
     serde_json::to_string_pretty(&redacted).ok()
+}
+
+/// Literal values that `redact_json` masks in `raw`, longest first, for
+/// removing secrets from backend diagnostics. `None` when `raw` is not JSON.
+pub fn secret_values(raw: &str) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let mut collected = Vec::new();
+    collect_secret_values(&value, &mut collected);
+    let mut values = Vec::with_capacity(collected.len());
+    for secret in collected {
+        push_secret_variants(&secret, &mut values);
+    }
+    values.retain(|value| !value.is_empty());
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    Some(values)
+}
+
+fn push_secret_variants(secret: &str, out: &mut Vec<String>) {
+    push_value_variants(secret, out);
+    if let Some(token) = bearer_token(secret) {
+        push_value_variants(token, out);
+    }
+}
+
+fn push_value_variants(value: &str, out: &mut Vec<String>) {
+    push_json_variants(value, out);
+    if is_case_normalizable_id(value) {
+        let lower = value.to_ascii_lowercase();
+        if lower != value {
+            push_json_variants(&lower, out);
+        }
+    }
+}
+
+fn push_json_variants(value: &str, out: &mut Vec<String>) {
+    if value.is_empty() {
+        return;
+    }
+    out.push(value.to_owned());
+    if let Ok(encoded) = serde_json::to_string(value) {
+        let escaped = &encoded[1..encoded.len() - 1];
+        if escaped != value {
+            out.push(escaped.to_owned());
+        }
+    }
+}
+
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+fn is_case_normalizable_id(value: &str) -> bool {
+    if value.len() >= 2 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    let mut parts = value.split('-');
+    let uuid_shape = matches!(
+        (
+            parts.next().map(str::len),
+            parts.next().map(str::len),
+            parts.next().map(str::len),
+            parts.next().map(str::len),
+            parts.next().map(str::len),
+            parts.next(),
+        ),
+        (Some(8), Some(4), Some(4), Some(4), Some(12), None)
+    );
+    uuid_shape && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+fn collect_secret_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => collect_object_secrets(map, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_values(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_object_secrets(map: &serde_json::Map<String, Value>, out: &mut Vec<String>) {
+    for (key, child) in map {
+        let normalized = key.to_ascii_lowercase();
+        if is_sensitive_key(&normalized) {
+            collect_strings(child, out);
+        } else if is_header_map_key(&normalized) {
+            collect_header_secrets(child, out);
+        } else if matches!(normalized.as_str(), "server" | "servers" | "address") {
+            collect_address_secrets(child, out);
+        } else {
+            collect_secret_values(child, out);
+        }
+    }
+}
+
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) if !text.is_empty() => out.push(text.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                collect_strings(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_header_secrets(value: &Value, out: &mut Vec<String>) {
+    let Value::Object(map) = value else {
+        collect_strings(value, out);
+        return;
+    };
+    for (key, child) in map {
+        let normalized = key.to_ascii_lowercase();
+        if SAFE_HEADERS.contains(&normalized.as_str()) && child.is_string() {
+            continue;
+        }
+        collect_strings(child, out);
+    }
+}
+
+fn collect_address_secrets(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(address) => collect_address_string_secrets(address, out),
+        Value::Object(map) => collect_object_secrets(map, out),
+        Value::Array(items) => {
+            for item in items {
+                collect_address_secrets(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_address_string_secrets(address: &str, out: &mut Vec<String>) {
+    let Ok(url) = url::Url::parse(address) else {
+        return;
+    };
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    let default_path = matches!(url.path(), "" | "/" | "/dns-query");
+    let has_query = url.query().is_some();
+    let has_fragment = url.fragment().is_some();
+    if default_path && !has_query && !has_fragment && !has_userinfo {
+        return;
+    }
+    let Some((_, rest)) = address.split_once("://") else {
+        return;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let after_authority = &rest[authority_end..];
+    if has_userinfo
+        && let Some((userinfo, _)) = authority.rsplit_once('@')
+        && !userinfo.is_empty()
+    {
+        out.push(format!("{userinfo}@"));
+        out.push(userinfo.to_owned());
+        if let Some((_, password)) = userinfo.split_once(':')
+            && !password.is_empty()
+        {
+            out.push(password.to_owned());
+        }
+    }
+    let path_end = after_authority
+        .find(['?', '#'])
+        .unwrap_or(after_authority.len());
+    let raw_path = &after_authority[..path_end];
+    if !default_path && !raw_path.is_empty() {
+        out.push(raw_path.to_owned());
+    }
+    let after_path = &after_authority[path_end..];
+    if has_query
+        && let Some(query) = after_path
+            .strip_prefix('?')
+            .map(|rest| rest.split('#').next().unwrap_or(rest))
+        && !query.is_empty()
+    {
+        out.push(query.to_owned());
+        for pair in query.split('&') {
+            if let Some((_, value)) = pair.split_once('=')
+                && !value.is_empty()
+            {
+                out.push(value.to_owned());
+            }
+        }
+    }
+    if has_fragment
+        && let Some((_, fragment)) = after_path.split_once('#')
+        && !fragment.is_empty()
+    {
+        out.push(fragment.to_owned());
+    }
 }
 
 fn redact_value(value: Value) -> Value {
@@ -136,6 +342,90 @@ mod tests {
     #[test]
     fn invalid_json_returns_none() {
         assert!(redact_json("not json").is_none());
+    }
+
+    #[test]
+    fn secret_values_is_none_for_invalid_json() {
+        assert!(secret_values("not json").is_none());
+    }
+
+    #[test]
+    fn secret_values_reuses_redaction_policy() {
+        let raw = r#"{
+            "password": "pass-secret",
+            "realitySettings": {"shortId": "sid-secret", "publicKey": "public-key"},
+            "transport": {
+                "headers": {
+                    "Host": "host.example",
+                    "Authorization": "Bearer header-secret",
+                    "X-Custom": {"value": "nested-header-secret"}
+                },
+                "requestHeaders": "raw-header-secret"
+            },
+            "dns": {"servers": [
+                "https://user:url-pass@doh.example/private?token=query-secret#frag-secret",
+                "https://dns.example/dns-query",
+                "1.1.1.1"
+            ]}
+        }"#;
+        let values = secret_values(raw).unwrap();
+        for secret in [
+            "pass-secret",
+            "sid-secret",
+            "Bearer header-secret",
+            "header-secret",
+            "nested-header-secret",
+            "raw-header-secret",
+            "user:url-pass@",
+            "user:url-pass",
+            "url-pass",
+            "/private",
+            "token=query-secret",
+            "query-secret",
+            "frag-secret",
+        ] {
+            assert!(
+                values.iter().any(|value| value == secret),
+                "{secret} missing: {values:?}"
+            );
+        }
+        for kept in [
+            "public-key",
+            "host.example",
+            "https://dns.example/dns-query",
+            "1.1.1.1",
+        ] {
+            assert!(
+                values.iter().all(|value| value != kept),
+                "{kept} must stay readable: {values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_values_includes_escaped_normalized_and_bare_variants() {
+        let raw = r#"{
+            "id": "550E8400-E29B-41D4-A716-446655440000",
+            "shortId": "A1B2C3D4",
+            "password": "q\"uote\\back\u0007ctrl",
+            "headers": {"Authorization": "Bearer token-abc"}
+        }"#;
+        let values = secret_values(raw).unwrap();
+        for secret in [
+            "q\"uote\\back\u{7}ctrl",
+            "q\\\"uote\\\\back\\u0007ctrl",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "A1B2C3D4",
+            "a1b2c3d4",
+            "Bearer token-abc",
+            "token-abc",
+        ] {
+            assert!(
+                values.iter().any(|value| value == secret),
+                "{secret} missing: {values:?}"
+            );
+        }
     }
 
     #[test]

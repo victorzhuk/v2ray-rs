@@ -200,7 +200,7 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
       ├─ [TUN] tun_session.v1.json + (xray: netctl xray-up/xray-down | sing-box: auto_route)
       ├─ [Anti-DPI] v2ray-rs-antidpi install-rules + engine child + remove-rules
       ├─ spawn backend binary (run -c <config>)
-      └─ stdout/stderr → strip_ansi → LogBuffer + RotatingFileWriter + EventSender
+      └─ stdout/stderr → strip_ansi + credential mask → LogBuffer + RotatingFileWriter + EventSender
       ↓
     SessionEvent (reliable control lane + bounded lossy log lane) → desktop::runner → Desktop + UI + TraySnapshot/notify_state_change
 ```

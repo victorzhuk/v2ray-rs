@@ -3722,6 +3722,116 @@ async fn startup_deprecation_warning_toasts_once() {
     drop(listener);
 }
 
+const RUNTIME_NODE_PASSWORD: &str = "node-password-c0de";
+const RUNTIME_WARNING: &str =
+    "WARN[0000] remote rule-sets default client is deprecated (password node-password-c0de)";
+
+fn runtime_secret_candidate() -> ConnectionCandidate {
+    ConnectionCandidate {
+        node: ProxyNode::Shadowsocks(ShadowsocksConfig {
+            address: "203.0.113.1".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: RUNTIME_NODE_PASSWORD.into(),
+            remark: None,
+        }),
+        ..candidate("203.0.113.1")
+    }
+}
+
+fn backend_log_text(stub: &Stub) -> String {
+    std::fs::read_to_string(stub.paths.logs_dir().join("backend.log"))
+        .expect("backend.log readable")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_warning_masks_credentials_in_toast_log_batch_and_file() {
+    use v2ray_rs_core::config::REDACTED_CREDENTIAL;
+    let stub = stub(&format!(
+        r#"[ "$1" = version ] && echo "sing-box 1.13.0" && exit 0; [ "$1" = check ] && exit 0; echo "{RUNTIME_WARNING}"; exec sleep 30"#
+    ));
+    let (_listener, settings) = ready_singbox_settings();
+    let (handle, mut rx) = connect(&stub, settings, vec![runtime_secret_candidate()]);
+
+    let marker = "remote rule-sets default client";
+    let mut lines: Vec<String> = Vec::new();
+    let mut toasts = Vec::new();
+    let mut running = false;
+    while !running || !lines.iter().any(|line| line.contains(marker)) {
+        tokio::select! {
+            msg = tokio::time::timeout(RECV_TIMEOUT, rx.control.recv()) => match msg
+                .expect("warning line not relayed in time")
+                .expect("connection task ended before relaying the warning")
+            {
+                SessionEvent::State(_, state, _) => {
+                    assert!(relays(&state), "reported {state:?}");
+                    running |= matches!(state, ProcessState::Running);
+                }
+                SessionEvent::Toast(toast) => toasts.push(toast),
+                _ => {}
+            },
+            batch = tokio::time::timeout(RECV_TIMEOUT, rx.logs.recv()) => {
+                let SessionLogBatch { lines: batch, .. } = batch
+                    .expect("warning line not relayed in time")
+                    .expect("connection task ended before relaying the warning");
+                lines.extend(batch);
+            },
+        }
+    }
+    let _ = handle.stop(StopReason::UserStop);
+    let (terminal, rest, remaining) = drain_within(&mut rx, RECV_TIMEOUT).await;
+    lines.extend(rest);
+    toasts.extend(remaining);
+    assert_eq!(terminal, Some(ProcessState::Stopped), "{terminal:?}");
+
+    let masked = format!(
+        "WARN[0000] remote rule-sets default client is deprecated (password {REDACTED_CREDENTIAL})"
+    );
+    assert_eq!(toasts, [format!("Backend warning: {masked}")]);
+    assert!(lines.contains(&masked), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains(RUNTIME_NODE_PASSWORD)),
+        "{lines:?}"
+    );
+
+    let log = backend_log_text(&stub);
+    assert!(!log.contains(RUNTIME_NODE_PASSWORD), "{log}");
+    assert!(log.contains(&format!("stdout {masked}")), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_before_ready_masks_credentials_in_the_terminal_error() {
+    use v2ray_rs_core::config::REDACTED_CREDENTIAL;
+    let stub = stub(
+        r#"[ "$1" = version ] && echo "sing-box 1.13.0" && exit 0; [ "$1" = check ] && exit 0; echo "FATAL[0000] start service: handshake with password node-password-c0de failed" >&2; exit 1"#,
+    );
+    let (_listener, settings) = ready_singbox_settings();
+    let (_handle, mut rx) = connect(&stub, settings, vec![runtime_secret_candidate()]);
+
+    let (terminal, lines) = drain(&mut rx).await;
+    let Some(ProcessState::Error(msg)) = terminal else {
+        panic!("no terminal Error state: {terminal:?}")
+    };
+    let masked = format!("handshake with password {REDACTED_CREDENTIAL} failed");
+    assert!(!msg.contains(RUNTIME_NODE_PASSWORD), "{msg}");
+    assert!(msg.ends_with(&masked), "{msg}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains(RUNTIME_NODE_PASSWORD)),
+        "{lines:?}"
+    );
+
+    let log = backend_log_text(&stub);
+    assert!(!log.contains(RUNTIME_NODE_PASSWORD), "{log}");
+    assert!(
+        log.contains(&format!("last_error=FATAL[0000] start service: {masked}")),
+        "{log}"
+    );
+}
+
 fn xray_tun_stub_with_probe(
     iface: &str,
 ) -> (Stub, AppSettings, tempfile::TempDir, crate::HostProbe) {

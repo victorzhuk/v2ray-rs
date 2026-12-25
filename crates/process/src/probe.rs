@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
 
+use crate::manager::{config_credentials, sanitize_backend_output};
 use crate::spawn::spawn_with_etxtbsy_retry;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,7 +88,7 @@ impl ProbeRunner {
 
     /// Polls the loopback API port until it accepts a connection or `timeout`
     /// elapses. If the child exits during the wait, returns `ExitedEarly` with
-    /// captured stderr.
+    /// the captured stderr, masked of the config's credentials.
     pub async fn wait_ready(&mut self, timeout: Duration) -> Result<(), ProbeError> {
         let deadline = Instant::now() + timeout;
         let mut backoff = Duration::from_millis(25);
@@ -96,6 +97,8 @@ impl ProbeRunner {
                 && let Ok(Some(status)) = child.try_wait()
             {
                 let stderr = self.drain_stderr().await;
+                let credentials = config_credentials(&self.config_path);
+                let stderr = sanitize_backend_output(&stderr, credentials.as_deref());
                 return Err(ProbeError::ExitedEarly(format!(
                     "exit status {status}: {stderr}"
                 )));
@@ -186,6 +189,7 @@ impl Drop for ProbeRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manager::CONFIG_DIAGNOSTIC_SUPPRESSED;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
@@ -231,6 +235,60 @@ mod tests {
         // Give the kernel a moment to reap.
         sleep(Duration::from_millis(100)).await;
         assert!(!pid_alive(pid));
+    }
+
+    // A fake backend that prints one line and fails without opening the API
+    // port.
+    fn fake_rejecting_binary(dir: &std::path::Path, line: &str) -> PathBuf {
+        let path = dir.join("fake-backend");
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "#!/bin/sh\necho '{line}' >&2\nexit 1").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    async fn exited_early(dir: &std::path::Path, line: &str, config: &str) -> String {
+        let binary = fake_rejecting_binary(dir, line);
+        let config_path = dir.join("probe.json");
+        std::fs::write(&config_path, config).unwrap();
+
+        let mut runner = ProbeRunner::new(binary, config_path, 1);
+        runner.start().await.unwrap();
+        match runner.wait_ready(Duration::from_secs(5)).await {
+            Err(ProbeError::ExitedEarly(text)) => text,
+            other => panic!("expected ExitedEarly, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exited_early_masks_config_credentials_in_stderr() {
+        use v2ray_rs_core::config::REDACTED_CREDENTIAL;
+        let dir = tempfile::tempdir().unwrap();
+
+        let text = exited_early(
+            dir.path(),
+            "FATAL[0000] initialize outbound/trojan[proxy-0]: server refused password probe-secret-91c4",
+            r#"{"outbounds":[{"type":"trojan","password":"probe-secret-91c4"}]}"#,
+        )
+        .await;
+
+        assert!(!text.contains("probe-secret-91c4"), "{text}");
+        assert!(text.contains(REDACTED_CREDENTIAL), "{text}");
+    }
+
+    #[tokio::test]
+    async fn exited_early_suppresses_stderr_when_config_cannot_be_read_for_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let text = exited_early(
+            dir.path(),
+            "FATAL leaked-probe-output",
+            r#"{"password":"leaked-probe-output""#,
+        )
+        .await;
+
+        assert!(!text.contains("leaked-probe-output"), "{text}");
+        assert!(text.ends_with(CONFIG_DIAGNOSTIC_SUPPRESSED), "{text}");
     }
 
     #[tokio::test]

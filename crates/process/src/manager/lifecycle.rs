@@ -88,23 +88,29 @@ impl ProcessManager {
             }
         }
 
-        if self.tun.is_some() {
-            if self.backend == Some(BackendType::Xray) {
-                match self.version_triple().await {
-                    Some(triple) if triple < XRAY_TUN_MIN_VERSION => {
-                        let error = too_old(BackendType::Xray, triple, XRAY_TUN_MIN_VERSION);
-                        return self.fail_with(connection.as_ref(), error);
-                    }
-                    Some(triple) if triple < XRAY_TUN_PANIC_FIX_VERSION => {
-                        self.push_notice(format!(
-                            "warning: xray {} can crash the TUN tunnel on quickly-closed connections (Xray-core #6364, fixed in 26.6.27); occasional auto-reconnects are expected until xray is upgraded",
-                            format_triple(triple)
-                        ));
-                    }
-                    Some(_) => {}
-                    None => self.push_notice(unreadable_version(BackendType::Xray)),
+        if self.backend == Some(BackendType::Xray) {
+            let required = if self.tun.is_some() {
+                XRAY_TUN_MIN_VERSION
+            } else {
+                XRAY_MIN_VERSION
+            };
+            match self.version_triple().await {
+                Some(triple) if triple < required => {
+                    let error = too_old(BackendType::Xray, triple, required);
+                    return self.fail_with(connection.as_ref(), error);
                 }
+                Some(triple) if self.tun.is_some() && triple < XRAY_TUN_PANIC_FIX_VERSION => {
+                    self.push_notice(format!(
+                        "warning: xray {} can crash the TUN tunnel on quickly-closed connections (Xray-core #6364, fixed in 26.6.27); occasional auto-reconnects are expected until xray is upgraded",
+                        format_triple(triple)
+                    ));
+                }
+                Some(_) => {}
+                None => self.push_notice(unreadable_version(BackendType::Xray)),
             }
+        }
+
+        if self.tun.is_some() {
             // On a nosuid mount the getcap probes below would report the
             // backend as unprivileged no matter what was granted.
             if !self.host_pinned()
@@ -881,8 +887,19 @@ impl ProcessManager {
         }
 
         // xray prints test failures to stdout, sing-box and v2ray to stderr.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let credentials = config_credentials(&self.config_path);
+        let stdout = sanitize_backend_output(
+            &String::from_utf8_lossy(&output.stdout),
+            credentials.as_deref(),
+        );
+        let stderr = sanitize_backend_output(
+            &String::from_utf8_lossy(&output.stderr),
+            credentials.as_deref(),
+        );
+        log::warn!(
+            "config check failed for {backend} (exit {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code().unwrap_or(-1)
+        );
         let reason = last_nonempty_line(&stderr)
             .or_else(|| last_nonempty_line(&stdout))
             .map(truncate_reason)

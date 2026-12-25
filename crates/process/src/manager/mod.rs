@@ -20,6 +20,7 @@ use crate::spawn::{MAX_LOG_LINE_BYTES, read_bounded_line};
 use crate::state::{ProcessEvent, ProcessState, StateManager, TransitionError};
 use crate::tun::{HelperRun, TunRuntime};
 use v2ray_rs_core::ansi::strip_ansi;
+use v2ray_rs_core::config::{REDACTED_CREDENTIAL, secret_values};
 use v2ray_rs_core::log_buffer::{LogBuffer, LogLine, LogSource};
 use v2ray_rs_core::models::{BackendType, ConnectionMetadata};
 use v2ray_rs_core::rotating_log::{RotatingFileWriter, local_utc_offset};
@@ -284,6 +285,9 @@ impl ProcessError {
     }
 }
 
+/// Oldest Xray-core release whose config schema the generator emits: the
+/// flat outbound settings replaced `vnext` / `servers` in 25.10.15.
+const XRAY_MIN_VERSION: (u32, u32, u32) = (25, 10, 15);
 /// First Xray-core release shipping the `tun` inbound.
 const XRAY_TUN_MIN_VERSION: (u32, u32, u32) = (26, 1, 13);
 /// Oldest sing-box whose config schema the generator emits.
@@ -445,6 +449,73 @@ fn truncate_reason(line: &str) -> String {
     } else {
         sanitized
     }
+}
+
+pub(crate) const CONFIG_DIAGNOSTIC_SUPPRESSED: &str =
+    "backend diagnostics suppressed: config could not be read for redaction";
+
+pub(crate) fn config_credentials(path: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read(path).ok()?;
+    let raw = std::str::from_utf8(&raw).ok()?;
+    secret_values(raw)
+}
+
+/// Masks the config's credentials in backend output. When the config cannot be
+/// read for redaction, the output is replaced by the suppression notice.
+pub(crate) fn sanitize_backend_output(text: &str, credentials: Option<&[String]>) -> String {
+    match credentials {
+        Some(credentials) => sanitize_config_diagnostic(text, credentials),
+        None => CONFIG_DIAGNOSTIC_SUPPRESSED.to_string(),
+    }
+}
+
+fn sanitize_config_diagnostic(text: &str, credentials: &[String]) -> String {
+    let stripped = strip_ansi(text);
+    // Redact before normalizing controls so credentials containing control
+    // characters still match the raw backend output.
+    let mut redacted = String::with_capacity(stripped.len());
+    let mut cursor = 0;
+    while cursor < stripped.len() {
+        let rest = &stripped[cursor..];
+        if rest.starts_with(REDACTED_CREDENTIAL) {
+            let longer = credentials
+                .iter()
+                .filter(|credential| {
+                    credential.len() > REDACTED_CREDENTIAL.len()
+                        && rest.starts_with(credential.as_str())
+                })
+                .max_by_key(|credential| credential.len());
+            if let Some(credential) = longer {
+                redacted.push_str(REDACTED_CREDENTIAL);
+                cursor += credential.len();
+            } else {
+                redacted.push_str(REDACTED_CREDENTIAL);
+                cursor += REDACTED_CREDENTIAL.len();
+            }
+            continue;
+        }
+        if let Some(credential) = credentials
+            .iter()
+            .filter(|credential| !credential.is_empty() && rest.starts_with(credential.as_str()))
+            .max_by_key(|credential| credential.len())
+        {
+            redacted.push_str(REDACTED_CREDENTIAL);
+            cursor += credential.len();
+        } else {
+            let ch = rest.chars().next().expect("cursor is on a char boundary");
+            redacted.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    let mut sanitized = String::with_capacity(redacted.len());
+    for c in redacted.chars() {
+        if c == '\n' || c == '\t' || !c.is_control() {
+            sanitized.push(c);
+        } else if !sanitized.ends_with(' ') {
+            sanitized.push(' ');
+        }
+    }
+    sanitized
 }
 
 fn exit_status_field(status: Option<&ExitStatus>) -> String {

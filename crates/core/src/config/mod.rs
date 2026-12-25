@@ -11,7 +11,7 @@ mod writer;
 pub(crate) mod xray;
 
 pub use dns_plan::{ResolvedDnsPlan, ResolvedDnsServer};
-pub use redact::redact_json;
+pub use redact::{REDACTED_CREDENTIAL, redact_json, secret_values};
 
 pub use probe::{
     EGRESS_TAG_PREFIX, PROBE_TAG_PREFIX, ProbeConfigGenerator, SingboxProbeGenerator,

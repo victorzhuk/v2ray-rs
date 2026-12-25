@@ -105,6 +105,297 @@ async fn config_check_failure_prevents_spawn() {
 }
 
 #[tokio::test]
+async fn config_check_failure_redacts_credentials_and_bounds_reason() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let long = "x".repeat(260);
+    let script = format!(
+        "{SINGBOX_VERSION_STUB}if [ \"$1\" = check ]; then printf '\\033[31mFATAL\\033[0m secret-dns-pass {long}\\n' >&2; exit 1; fi\nexec sleep 30\n"
+    );
+    let mut mgr = manager_for(&dir, &script).with_backend(BackendType::SingBox);
+    let config = r#"{"outbounds":[{"settings":{"vnext":[{"users":[{"id":"secret-dns-pass"}]}]}}]}"#;
+    std::fs::write(dir.path().join("config.json"), config).unwrap();
+
+    let reason = match mgr.start_with_connection(None).await {
+        Err(ProcessError::ConfigCheck(reason)) => reason,
+        other => panic!("expected ConfigCheck error, got {other:?}"),
+    };
+    assert!(!reason.contains("secret-dns-pass"), "{reason}");
+    assert!(!reason.contains('\u{1b}'), "{reason:?}");
+    assert!(reason.contains(REDACTED_CREDENTIAL), "{reason}");
+    assert!(reason.ends_with('…'), "{reason}");
+    assert!(reason.chars().count() <= REASON_MAX_CHARS + 1, "{reason:?}");
+    assert!(mgr.child.is_none(), "no backend should have been spawned");
+}
+
+#[test]
+fn config_diagnostic_strips_controls_and_keeps_full_output() {
+    let credentials = vec!["secret-dns-pass".to_string()];
+    let raw = format!(
+        "line one\u{1b}[31m secret-dns-pass\u{1b}[0m\u{7}\r\nline two {}\n",
+        "y".repeat(400)
+    );
+    let sanitized = sanitize_config_diagnostic(&raw, &credentials);
+    assert!(
+        !sanitized
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t'),
+        "{sanitized:?}"
+    );
+    assert!(!sanitized.contains("secret-dns-pass"), "{sanitized}");
+    assert!(sanitized.contains(REDACTED_CREDENTIAL), "{sanitized}");
+    assert!(sanitized.contains(&"y".repeat(400)), "output was truncated");
+    assert!(
+        sanitized.contains("line one") && sanitized.contains("line two"),
+        "{sanitized}"
+    );
+}
+
+#[test]
+fn config_credentials_reuses_core_redaction_policy() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "outbounds": [{
+                "settings": {
+                    "vnext": [{"users": [{"id": "uuid-secret", "flow": ""}]}],
+                    "password": "pass-secret",
+                    "realitySettings": {"shortId": "sid-secret", "publicKey": "public-key"}
+                },
+                "transport": {
+                    "headers": {
+                        "Host": "edge.example.com",
+                        "Authorization": "Bearer header-secret",
+                        "X-Custom": {"value": "nested-header-secret"}
+                    },
+                    "requestHeaders": "raw-header-secret"
+                }
+            }],
+            "dns": {"servers": [
+                "https://user:url-pass@doh.example/private?token=query-secret#frag-secret",
+                "https://dns.example/dns-query",
+                "1.1.1.1"
+            ]}
+        }"#,
+    )
+    .unwrap();
+
+    let credentials = config_credentials(&path).expect("valid config must be walkable");
+    for secret in [
+        "uuid-secret",
+        "pass-secret",
+        "sid-secret",
+        "Bearer header-secret",
+        "header-secret",
+        "nested-header-secret",
+        "raw-header-secret",
+        "user:url-pass@",
+        "user:url-pass",
+        "url-pass",
+        "/private",
+        "token=query-secret",
+        "query-secret",
+        "frag-secret",
+    ] {
+        assert!(
+            credentials.iter().any(|c| c == secret),
+            "{secret} missing: {credentials:?}"
+        );
+    }
+    for visible in [
+        "public-key",
+        "edge.example.com",
+        "https://dns.example/dns-query",
+        "1.1.1.1",
+    ] {
+        assert!(
+            credentials.iter().all(|c| c != visible),
+            "{visible} must stay readable: {credentials:?}"
+        );
+    }
+
+    let diagnostic = "bad header Authorization: Bearer header-secret bare header-secret host edge.example.com url https://user:url-pass@doh.example/private?token=query-secret#frag-secret standalone url-pass query-secret";
+    let sanitized = sanitize_config_diagnostic(diagnostic, &credentials);
+    for secret in [
+        "uuid-secret",
+        "pass-secret",
+        "sid-secret",
+        "Bearer header-secret",
+        "header-secret",
+        "nested-header-secret",
+        "raw-header-secret",
+        "user:url-pass@",
+        "user:url-pass",
+        "url-pass",
+        "/private",
+        "token=query-secret",
+        "query-secret",
+        "frag-secret",
+    ] {
+        assert!(!sanitized.contains(secret), "{secret} leaked: {sanitized}");
+    }
+    assert!(sanitized.contains("edge.example.com"), "{sanitized}");
+    assert!(sanitized.contains("doh.example"), "{sanitized}");
+}
+
+#[test]
+fn config_credentials_handles_flat_fields_with_escapes_and_controls() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {
+                    "address": "proxy.example.com",
+                    "port": 443,
+                    "id": "550E8400-E29B-41D4-A716-446655440000",
+                    "password": "q\"uote\\back\u0007ctrl",
+                    "shortId": "A1B2C3D4"
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let credentials = config_credentials(&path).expect("valid config");
+    for secret in [
+        "q\"uote\\back\u{7}ctrl",
+        "q\\\"uote\\\\back\\u0007ctrl",
+        "550E8400-E29B-41D4-A716-446655440000",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "A1B2C3D4",
+        "a1b2c3d4",
+    ] {
+        assert!(
+            credentials.iter().any(|c| c == secret),
+            "{secret} missing: {credentials:?}"
+        );
+    }
+
+    let raw = "bad password=q\"uote\\back\u{7}ctrl id=550E8400-E29B-41D4-A716-446655440000 short=A1B2C3D4";
+    let sanitized = sanitize_config_diagnostic(raw, &credentials);
+    for leaked in [
+        "q\"uote",
+        "uote",
+        "back\u{7}",
+        "ctrl",
+        "550E8400",
+        "550e8400",
+        "A1B2C3D4",
+        "a1b2c3d4",
+    ] {
+        assert!(!sanitized.contains(leaked), "{leaked} leaked: {sanitized}");
+    }
+    assert!(sanitized.contains(REDACTED_CREDENTIAL), "{sanitized}");
+
+    let escaped_echo = r#"bad password=q\"uote\\back\u0007ctrl id=550e8400-e29b-41d4-a716-446655440000 short=a1b2c3d4"#;
+    let sanitized = sanitize_config_diagnostic(escaped_echo, &credentials);
+    for leaked in ["q\\\"uote", "uote", "back", "ctrl", "550e8400", "a1b2c3d4"] {
+        assert!(!sanitized.contains(leaked), "{leaked} leaked: {sanitized}");
+    }
+    assert!(sanitized.contains(REDACTED_CREDENTIAL), "{sanitized}");
+}
+
+#[test]
+fn config_diagnostic_keeps_existing_markers_intact() {
+    let credentials = vec![
+        "*".to_string(),
+        "***".to_string(),
+        "********tail".to_string(),
+    ];
+    let sanitized = sanitize_config_diagnostic(
+        "existing ******** password=*** secret ********tail",
+        &credentials,
+    );
+    assert_eq!(
+        sanitized,
+        format!(
+            "existing {REDACTED_CREDENTIAL} password={REDACTED_CREDENTIAL} secret {REDACTED_CREDENTIAL}"
+        )
+    );
+}
+
+#[test]
+fn config_credentials_is_none_when_config_cannot_be_read_or_parsed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    assert!(config_credentials(&dir.path().join("missing.json")).is_none());
+
+    let invalid = dir.path().join("invalid.json");
+    std::fs::write(&invalid, r#"{"password":"secret""#).unwrap();
+    assert!(config_credentials(&invalid).is_none());
+
+    let non_utf8 = dir.path().join("binary.json");
+    std::fs::write(&non_utf8, [0xff, 0xfe]).unwrap();
+    assert!(config_credentials(&non_utf8).is_none());
+}
+
+#[test]
+fn config_diagnostic_replaces_credentials_once_without_marker_expansion() {
+    let credentials = vec![
+        "***".to_string(),
+        "**".to_string(),
+        "*".to_string(),
+        "secret".to_string(),
+        "secret-pass".to_string(),
+    ];
+    let sanitized =
+        sanitize_config_diagnostic("password=*** secret-pass token=secret lone=*", &credentials);
+    assert_eq!(
+        sanitized,
+        format!(
+            "password={REDACTED_CREDENTIAL} {REDACTED_CREDENTIAL} token={REDACTED_CREDENTIAL} lone={REDACTED_CREDENTIAL}"
+        )
+    );
+}
+
+#[test]
+fn config_credentials_and_sanitizer_handle_star_password() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, r#"{"outbounds":[{"password":"***"}]}"#).unwrap();
+
+    let credentials = config_credentials(&path).expect("valid config");
+    assert_eq!(credentials, vec!["***".to_string()]);
+    let sanitized = sanitize_config_diagnostic("bad password=*** tail", &credentials);
+    assert_eq!(
+        sanitized,
+        format!("bad password={REDACTED_CREDENTIAL} tail")
+    );
+}
+
+#[tokio::test]
+async fn config_check_invalid_config_suppresses_raw_diagnostics() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let script = format!(
+        "{SINGBOX_VERSION_STUB}if [ \"$1\" = check ]; then printf 'FATAL leaked-secret-output\\n' >&2; exit 1; fi\nexec sleep 30\n"
+    );
+    let mut mgr = manager_for(&dir, &script).with_backend(BackendType::SingBox);
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"password":"leaked-secret-output""#,
+    )
+    .unwrap();
+
+    let reason = match mgr.start_with_connection(None).await {
+        Err(ProcessError::ConfigCheck(reason)) => reason,
+        other => panic!("expected ConfigCheck error, got {other:?}"),
+    };
+    assert_eq!(reason, CONFIG_DIAGNOSTIC_SUPPRESSED);
+    assert!(!reason.contains("leaked-secret-output"));
+    match mgr.state() {
+        ProcessState::Error(msg) => {
+            assert!(!msg.contains("leaked-secret-output"), "{msg}");
+            assert!(msg.contains(CONFIG_DIAGNOSTIC_SUPPRESSED), "{msg}");
+        }
+        other => panic!("expected Error state, got {other:?}"),
+    }
+    assert!(mgr.child.is_none(), "no backend should have been spawned");
+}
+
+#[tokio::test]
 async fn config_check_success_starts_backend() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut mgr = manager_for(
@@ -117,6 +408,224 @@ async fn config_check_success_starts_backend() {
     assert_eq!(mgr.state(), ProcessState::Running);
     mgr.stop().await.unwrap();
     assert_eq!(mgr.state(), ProcessState::Stopped);
+}
+
+const RUNTIME_SECRET: &str = "run-time-secret-7f3a";
+const RUNTIME_SECRET_CONFIG: &str =
+    r#"{"outbounds":[{"settings":{"vnext":[{"users":[{"id":"run-time-secret-7f3a"}]}]}}]}"#;
+
+/// Where captured backend output lands: the `Error` state text, the log
+/// buffer, the log broadcast and the backend log file.
+struct CapturedSinks {
+    state: String,
+    buffered: Vec<String>,
+    broadcast: Vec<String>,
+    file: String,
+}
+
+fn read_sinks(
+    dir: &std::path::Path,
+    mgr: &mut ProcessManager,
+    rx: &mut broadcast::Receiver<ProcessEvent>,
+) -> CapturedSinks {
+    let mut broadcast = Vec::new();
+    while let Ok(ProcessEvent::LogLine(line)) = rx.try_recv() {
+        broadcast.push(line.content);
+    }
+    let ProcessState::Error(state) = mgr.state() else {
+        panic!("expected Error state, got {:?}", mgr.state())
+    };
+    CapturedSinks {
+        state,
+        buffered: mgr
+            .log_buffer()
+            .lock()
+            .unwrap()
+            .last_n(50)
+            .iter()
+            .map(|l| l.content.clone())
+            .collect(),
+        broadcast,
+        file: std::fs::read_to_string(dir.join("backend.log")).unwrap_or_default(),
+    }
+}
+
+impl CapturedSinks {
+    fn assert_masks(&self, text: &str) {
+        assert!(
+            !self.state.contains(text),
+            "state text leaked {text:?}: {}",
+            self.state
+        );
+        assert!(
+            self.buffered.iter().all(|line| !line.contains(text)),
+            "buffer leaked {text:?}: {:?}",
+            self.buffered
+        );
+        assert!(
+            self.broadcast.iter().all(|line| !line.contains(text)),
+            "broadcast leaked {text:?}: {:?}",
+            self.broadcast
+        );
+        assert!(
+            !self.file.contains(text),
+            "backend.log leaked {text:?}: {}",
+            self.file
+        );
+    }
+}
+
+/// A sing-box manager whose config check passes, whose `run` prints `script`
+/// before exiting, and with every output sink attached.
+fn runtime_output_manager(dir: &tempfile::TempDir, config: &str, script: &str) -> ProcessManager {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mgr = manager_for(
+        dir,
+        &format!("{SINGBOX_VERSION_STUB}[ \"$1\" = check ] && exit 0\n{script}"),
+    )
+    .with_backend(BackendType::SingBox)
+    .with_log_file(Some(backend_log(dir.path())))
+    .with_ready_probe(listener.local_addr().unwrap());
+    std::fs::write(dir.path().join("config.json"), config).unwrap();
+    mgr
+}
+
+#[tokio::test]
+async fn exit_before_ready_masks_credentials_in_every_output_sink() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = runtime_output_manager(
+        &dir,
+        RUNTIME_SECRET_CONFIG,
+        "echo 'WARN[0000] handshake for run-time-secret-7f3a' >&2\necho 'outbound run-time-secret-7f3a up'\necho 'FATAL[0000] start service: rejected run-time-secret-7f3a' >&2\nexit 1\n",
+    );
+    let mut rx = mgr.subscribe_logs();
+
+    let reason = match mgr.start_with_connection(None).await {
+        Err(ProcessError::ExitedBeforeReady(reason)) => reason,
+        other => panic!("expected ExitedBeforeReady, got {other:?}"),
+    };
+    assert!(!reason.contains(RUNTIME_SECRET), "{reason}");
+    assert!(reason.contains(REDACTED_CREDENTIAL), "{reason}");
+
+    let sinks = read_sinks(dir.path(), &mut mgr, &mut rx);
+    sinks.assert_masks(RUNTIME_SECRET);
+    for sink in [&sinks.buffered, &sinks.broadcast] {
+        assert!(
+            sink.contains(&format!("WARN[0000] handshake for {REDACTED_CREDENTIAL}")),
+            "{sink:?}"
+        );
+    }
+    assert!(
+        sinks.file.contains(&format!(
+            "stderr WARN[0000] handshake for {REDACTED_CREDENTIAL}"
+        )),
+        "{}",
+        sinks.file
+    );
+    assert!(
+        sinks.file.contains(&format!(
+            "last_error=FATAL[0000] start service: rejected {REDACTED_CREDENTIAL}"
+        )),
+        "{}",
+        sinks.file
+    );
+}
+
+#[tokio::test]
+async fn crash_after_ready_masks_credentials_in_error_state_and_exit_record() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let wait = release_wait(dir.path());
+    let mut mgr = manager_for(
+        &dir,
+        &format!(
+            "{VERSION_STUB}echo 'FATAL[0000] handshake for {RUNTIME_SECRET} failed' >&2\n{wait}exit 1\n"
+        ),
+    )
+    .with_log_file(Some(backend_log(dir.path())));
+    mgr.set_auto_restart(false);
+    std::fs::write(dir.path().join("config.json"), RUNTIME_SECRET_CONFIG).unwrap();
+    let mut rx = mgr.subscribe_logs();
+
+    mgr.start_with_connection(None).await.unwrap();
+    release_crash(dir.path());
+    let code = mgr.wait_and_handle_exit().await.unwrap();
+    assert_eq!(code, Some(1));
+
+    let sinks = read_sinks(dir.path(), &mut mgr, &mut rx);
+    sinks.assert_masks(RUNTIME_SECRET);
+    let state = sinks.state;
+    assert!(
+        state.ends_with(&format!(
+            "process exited with code 1: FATAL[0000] handshake for {REDACTED_CREDENTIAL} failed"
+        )),
+        "{state}"
+    );
+    assert!(
+        sinks.file.contains(&format!(
+            "reason=crash code=1 crashes_in_window=1 last_output=FATAL[0000] handshake for {REDACTED_CREDENTIAL} failed"
+        )),
+        "{}",
+        sinks.file
+    );
+}
+
+#[tokio::test]
+async fn runtime_output_is_suppressed_when_config_cannot_be_read_for_redaction() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut mgr = manager_for(&dir, "echo 'FATAL leaked-runtime-output' >&2\nexit 1\n")
+        .with_log_file(Some(backend_log(dir.path())))
+        .with_ready_probe(listener.local_addr().unwrap());
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"password":"leaked-runtime-output""#,
+    )
+    .unwrap();
+    let mut rx = mgr.subscribe_logs();
+
+    let reason = match mgr.start_with_connection(None).await {
+        Err(ProcessError::ExitedBeforeReady(reason)) => reason,
+        other => panic!("expected ExitedBeforeReady, got {other:?}"),
+    };
+    assert!(reason.contains(CONFIG_DIAGNOSTIC_SUPPRESSED), "{reason}");
+
+    let sinks = read_sinks(dir.path(), &mut mgr, &mut rx);
+    sinks.assert_masks("leaked-runtime-output");
+    assert_eq!(sinks.buffered, [CONFIG_DIAGNOSTIC_SUPPRESSED]);
+    assert_eq!(sinks.broadcast, [CONFIG_DIAGNOSTIC_SUPPRESSED]);
+}
+
+#[tokio::test]
+async fn credential_split_by_the_reader_line_cap_is_masked_whole() {
+    let dir = tempfile::TempDir::new().unwrap();
+    // The reader cuts a newline-free stream every MAX_LOG_LINE_BYTES; the
+    // credential starts six bytes before the first cut.
+    let mut mgr = runtime_output_manager(
+        &dir,
+        r#"{"outbounds":[{"type":"trojan","password":"node-password-c0de"}]}"#,
+        "head -c 16378 /dev/zero | tr '\\000' x\nprintf 'node-password-c0de\\n'\necho 'after the credential'\nexit 1\n",
+    );
+    let mut rx = mgr.subscribe_logs();
+
+    let result = mgr.start_with_connection(None).await;
+    assert!(
+        matches!(result, Err(ProcessError::ExitedBeforeReady(_))),
+        "{result:?}"
+    );
+
+    let sinks = read_sinks(dir.path(), &mut mgr, &mut rx);
+    for fragment in ["node-p", "ssword-c0de", "c0de"] {
+        sinks.assert_masks(fragment);
+    }
+    // The second line completes the held tail: 17 bytes minus the 6 credential
+    // bytes before the cut leave 11 filler bytes ahead of the mask.
+    assert!(
+        sinks
+            .buffered
+            .contains(&format!("{}{REDACTED_CREDENTIAL}", "x".repeat(11))),
+        "{:?}",
+        sinks.buffered
+    );
 }
 
 #[tokio::test]
@@ -2700,6 +3209,14 @@ fn parse_semver_triple_from_xray_version_output() {
 }
 
 #[test]
+fn xray_minimum_version_comparison() {
+    assert!((25, 10, 14) < XRAY_MIN_VERSION);
+    assert!((25, 10, 15) >= XRAY_MIN_VERSION);
+    assert!((25, 12, 8) >= XRAY_MIN_VERSION);
+    assert!((26, 3, 27) >= XRAY_MIN_VERSION);
+}
+
+#[test]
 fn xray_tun_minimum_version_comparison() {
     assert!((25, 12, 8) < XRAY_TUN_MIN_VERSION);
     assert!((26, 1, 12) < XRAY_TUN_MIN_VERSION);
@@ -2826,22 +3343,65 @@ async fn xray_tun_start_warns_on_unreadable_version() {
 }
 
 #[tokio::test]
-async fn xray_start_without_tun_skips_version_probe() {
+async fn xray_start_without_tun_fails_on_pre_minimum_version() {
     let dir = tempfile::TempDir::new().unwrap();
-    let probed = dir.path().join("probed");
+    let checked = dir.path().join("checked");
+    let probes = dir.path().join("probes");
     let script = format!(
-        "[ \"$1\" = version ] && {{ touch {}; exit 0; }}\n[ \"$2\" = -test ] && exit 0\nexec sleep 30\n",
-        probed.display()
+        "[ \"$1\" = version ] && {{ echo probe >> {probes}; echo 'Xray 25.10.14 (Xray, Penetrates Everything.)'; exit 0; }}\n[ \"$2\" = -test ] && {{ touch {checked}; exit 0; }}\nexec sleep 30\n",
+        probes = probes.display(),
+        checked = checked.display()
     );
     let mut mgr = manager_for(&dir, &script).with_backend(BackendType::Xray);
 
+    let result = mgr.start_with_connection(None).await;
+    assert!(
+        matches!(
+            result,
+            Err(ProcessError::BackendTooOld { backend: BackendType::Xray, ref installed, ref required })
+                if installed == "25.10.14" && required == "25.10.15"
+        ),
+        "expected BackendTooOld, got {result:?}"
+    );
+    assert_eq!(read_lines(&probes).len(), 1, "one version probe");
+    assert!(!checked.exists(), "config check must not run");
+    assert!(mgr.child.is_none(), "no backend should have been spawned");
+}
+
+#[tokio::test]
+async fn xray_start_without_tun_proceeds_on_minimum_version() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let script = "[ \"$1\" = version ] && { echo 'Xray 25.10.15 (Xray, Penetrates Everything.)'; exit 0; }\n[ \"$1\" = run ] && [ \"$2\" = -test ] && exit 0\nexec sleep 30\n";
+    let mut mgr = manager_for(&dir, script).with_backend(BackendType::Xray);
+
     mgr.start_with_connection(None).await.unwrap();
     assert_eq!(mgr.state(), ProcessState::Running);
-    assert!(
-        !probed.exists(),
-        "a non-TUN xray start must not probe the version"
-    );
     mgr.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn xray_tun_start_probes_version_once_and_keeps_tun_floor() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let probes = dir.path().join("probes");
+    let script = format!(
+        "[ \"$1\" = version ] && {{ echo probe >> {probes}; echo 'Xray 25.12.8 (Xray, Penetrates Everything.)'; exit 0; }}\nexit 1\n",
+        probes = probes.display()
+    );
+    let mut mgr = manager_for(&dir, &script)
+        .with_tun(Some(xray_on_lo(dir.path().join("missing-netctl"))))
+        .with_backend(BackendType::Xray);
+
+    let result = mgr.start_with_connection(None).await;
+    assert!(
+        matches!(
+            result,
+            Err(ProcessError::BackendTooOld { backend: BackendType::Xray, ref installed, ref required })
+                if installed == "25.12.8" && required == "26.1.13"
+        ),
+        "expected BackendTooOld, got {result:?}"
+    );
+    assert_eq!(read_lines(&probes).len(), 1, "one version probe");
+    assert!(mgr.child.is_none(), "no backend should have been spawned");
 }
 
 #[test]
