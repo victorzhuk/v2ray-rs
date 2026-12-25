@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply direct DNS detours on v2ray, give Xray excluded domains a direct domain-suffix DNS scope under TUN, and select split-horizon DNS servers by index.
 - Inherit the global update interval for new URL subscriptions, cap imported subscription lines and failures, and accept hostlist files larger than the inline Anti-DPI domain limit.
 - Validate complete installer payloads and AppImage self-checks before writing to the install prefix, accept tagged `V2RAY_RS_VERSION` values and historical GTK releases (`<= 0.22.1`) without development metadata, and handle spaces and `%` safely in installed AppImage desktop entries.
+- Require Xray 25.10.15 or newer (the first release supporting flat outbound settings) and emit flat `settings` instead of nested `settings.vnext` and `settings.servers` for VLESS, VMess, Trojan, and Shadowsocks outbounds. The TUN minimum remains Xray 26.1.13, and v2ray configs are unchanged.
 
 ### Fixed
 - Restore the GPUI window from the tray icon, application activation, and the tray menu after it was hidden.
@@ -51,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove session-owned Anti-DPI rules on every engine exit, handle `SIGQUIT` in standalone shutdown, validate hostlist files before installing rules, and ignore unknown inbound packets.
 - Bind TUN device adoption and `xray-up` teardown to verified kernel reservations and interface indices, refuse cleanup under a live foreign controller, require protected paths for privileged helpers and Run with bypass, and validate proxy ports and TUN settings before saving.
 - Validate GeoIP and GeoSite downloads and publish each pair together, reject path aliases and colliding directory overrides, preserve legacy references when subscriptions fail to load, and validate node addresses, UUIDs, ports, ALPN, fingerprints, and TLS settings before generating configs.
+- Generated Xray configs now load on Xray 26.12.22, and its `blackhole` outbound deprecation warning no longer raises a warning toast. Failed backend config checks now log complete sanitized output before truncating the reported error.
+- Omit a VLESS flow Xray rejects, such as the legacy `xtls-rprx-direct`, instead of emitting it. One such node made Xray reject the whole config and fail every node in its Real Delay batch.
+- Mask the generated config's credentials in backend output captured after launch: the log view, `backend.log`, exit reasons, warning toasts and Real Delay probe errors. Only the pre-launch config check masked them before.
+- Import VLESS, VMess, Trojan, and Shadowsocks outbounds from Xray JSON bundles in both the flat outbound settings that Xray 25.10.15 introduced and the older nested form.
 
 ### Security
 - Update `serde_json` to 1.0.157 for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659).

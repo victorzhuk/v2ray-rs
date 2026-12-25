@@ -173,7 +173,7 @@ cargo build --release --no-default-features --features gtk-ui,geodata-fetch
 
 `make dist` builds the release GPUI tarball and rejects any UI binary that links GTK or libadwaita. Building the full tarball with `make dist` additionally requires `gettext` (`msgfmt` and `msgunfmt`) and the `x86_64-unknown-linux-musl` Rust target (`rustup target add x86_64-unknown-linux-musl`) to build the static helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi`).
 
-You also need at least one external proxy backend installed: `v2ray`, `xray`, or `sing-box`.
+You also need at least one external proxy backend installed: `v2ray`, `xray` (**version 25.10.15 or newer**), or `sing-box`.
 
 ---
 
