@@ -172,6 +172,14 @@ fn vless_outbound(tag: &str, address: &str, stream: serde_json::Value) -> serde_
     })
 }
 
+fn flat_outbound(protocol: &str, settings: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "tag": "proxy",
+        "protocol": protocol,
+        "settings": settings
+    })
+}
+
 #[test]
 fn allow_insecure_json_outbound_is_skipped_with_warning() {
     let bundle = serde_json::json!([
@@ -1124,4 +1132,254 @@ fn skipped_entries_over_cap_are_summarized() {
         "{:?}",
         profile.skipped[100]
     );
+}
+
+#[test]
+fn flat_vless_outbound_is_imported() {
+    let bundle = serde_json::json!([{
+        "remarks": "Flat VLESS",
+        "outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "address": "flat-vless.example.net",
+                    "port": 443,
+                    "id": "00000000-0000-4000-8000-0000000000a1",
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "flat-vless.example.net",
+                        "fingerprint": "chrome"
+                    }
+                }
+            }
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    assert_eq!(import.result.nodes.len(), 1);
+    let ProxyNode::Vless(cfg) = &import.result.nodes[0].node else {
+        panic!("expected Vless");
+    };
+    assert_eq!(cfg.address, "flat-vless.example.net");
+    assert_eq!(cfg.port, 443);
+    assert_eq!(cfg.uuid, "00000000-0000-4000-8000-0000000000a1");
+    assert_eq!(cfg.encryption.as_deref(), Some("none"));
+    assert_eq!(cfg.flow.as_deref(), Some("xtls-rprx-vision"));
+}
+
+#[test]
+fn flat_vmess_outbound_is_imported() {
+    let bundle = serde_json::json!([{
+        "remarks": "Flat VMess",
+        "outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "vmess",
+                "settings": {
+                    "address": "flat-vmess.example.net",
+                    "port": 443,
+                    "id": "00000000-0000-4000-8000-0000000000a2",
+                    "security": "aes-128-gcm"
+                },
+                "streamSettings": {"network": "tcp"}
+            }
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    assert_eq!(import.result.nodes.len(), 1);
+    let ProxyNode::Vmess(cfg) = &import.result.nodes[0].node else {
+        panic!("expected Vmess");
+    };
+    assert_eq!(cfg.address, "flat-vmess.example.net");
+    assert_eq!(cfg.port, 443);
+    assert_eq!(cfg.uuid, "00000000-0000-4000-8000-0000000000a2");
+    assert_eq!(cfg.security, "aes-128-gcm");
+    assert_eq!(cfg.alter_id, 0);
+}
+
+#[test]
+fn flat_trojan_outbound_is_imported() {
+    let bundle = serde_json::json!([{
+        "remarks": "Flat Trojan",
+        "outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "trojan",
+                "settings": {
+                    "address": "flat-trojan.example.net",
+                    "port": 443,
+                    "password": "secret"
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "flat-trojan.example.net"}
+                }
+            }
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    assert_eq!(import.result.nodes.len(), 1);
+    let ProxyNode::Trojan(cfg) = &import.result.nodes[0].node else {
+        panic!("expected Trojan");
+    };
+    assert_eq!(cfg.address, "flat-trojan.example.net");
+    assert_eq!(cfg.port, 443);
+    assert_eq!(cfg.password, "secret");
+    let tls = cfg.tls.as_ref().expect("tls settings");
+    assert_eq!(tls.server_name.as_deref(), Some("flat-trojan.example.net"));
+}
+
+#[test]
+fn flat_shadowsocks_outbound_is_imported() {
+    let bundle = serde_json::json!([{
+        "remarks": "Flat Shadowsocks",
+        "outbounds": [
+            {
+                "tag": "proxy",
+                "protocol": "shadowsocks",
+                "settings": {
+                    "address": "flat-ss.example.net",
+                    "port": 8388,
+                    "method": "aes-256-gcm",
+                    "password": "secret"
+                }
+            }
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    assert_eq!(import.result.nodes.len(), 1);
+    let ProxyNode::Shadowsocks(cfg) = &import.result.nodes[0].node else {
+        panic!("expected Shadowsocks");
+    };
+    assert_eq!(cfg.address, "flat-ss.example.net");
+    assert_eq!(cfg.port, 8388);
+    assert_eq!(cfg.method, "aes-256-gcm");
+    assert_eq!(cfg.password, "secret");
+}
+
+#[test]
+fn nested_and_flat_outbounds_import_from_one_bundle() {
+    let bundle = serde_json::json!([
+        {
+            "remarks": "Nested VLESS",
+            "outbounds": [
+                vless_outbound(
+                    "proxy",
+                    "nested-vless.example.net",
+                    serde_json::json!({"network": "tcp"})
+                )
+            ]
+        },
+        {
+            "remarks": "Flat VMess",
+            "outbounds": [
+                flat_outbound(
+                    "vmess",
+                    serde_json::json!({
+                        "address": "flat-vmess.example.net",
+                        "port": 443,
+                        "id": "00000000-0000-4000-8000-0000000000a3",
+                        "security": "auto"
+                    })
+                )
+            ]
+        },
+        {
+            "remarks": "Nested Trojan",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "trojan",
+                    "settings": {
+                        "servers": [{
+                            "address": "nested-trojan.example.net",
+                            "port": 443,
+                            "password": "secret"
+                        }]
+                    },
+                    "streamSettings": {"network": "tcp"}
+                }
+            ]
+        },
+        {
+            "remarks": "Flat Shadowsocks",
+            "outbounds": [
+                flat_outbound(
+                    "shadowsocks",
+                    serde_json::json!({
+                        "address": "flat-ss.example.net",
+                        "port": 8388,
+                        "method": "aes-256-gcm",
+                        "password": "secret"
+                    })
+                )
+            ]
+        }
+    ]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+    assert_eq!(import.result.errors.len(), 0, "{:?}", import.result.errors);
+    let nodes: Vec<&ProxyNode> = import.result.nodes.iter().map(|n| &n.node).collect();
+    assert_eq!(
+        nodes.iter().map(|n| n.protocol_name()).collect::<Vec<_>>(),
+        ["vless", "vmess", "trojan", "shadowsocks"]
+    );
+    assert_eq!(
+        nodes.iter().map(|n| n.address()).collect::<Vec<_>>(),
+        [
+            "nested-vless.example.net",
+            "flat-vmess.example.net",
+            "nested-trojan.example.net",
+            "flat-ss.example.net"
+        ]
+    );
+}
+
+#[test]
+fn flat_outbound_without_address_or_port_is_skipped_with_existing_reason() {
+    let cases = [
+        (
+            serde_json::json!({
+                "address": "no-port.example.net",
+                "id": "00000000-0000-4000-8000-0000000000a4"
+            }),
+            "vless: missing port",
+        ),
+        (
+            serde_json::json!({
+                "port": 443,
+                "id": "00000000-0000-4000-8000-0000000000a5"
+            }),
+            "vless: missing address",
+        ),
+    ];
+
+    for (settings, reason) in cases {
+        let bundle = serde_json::json!([{
+            "remarks": "Incomplete",
+            "outbounds": [flat_outbound("vless", settings)]
+        }]);
+
+        let import = parse_json_subscription(&bundle.to_string()).expect("bundle format detected");
+        assert_eq!(import.result.nodes.len(), 0, "{reason}");
+        assert_eq!(import.result.errors.len(), 1, "{reason}");
+        assert_eq!(
+            import.result.errors[0].1.to_string(),
+            format!("invalid URI format: {reason}")
+        );
+    }
 }

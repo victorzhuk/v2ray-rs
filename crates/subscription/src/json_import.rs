@@ -226,14 +226,23 @@ fn as_port(v: &Value) -> Option<u16> {
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
+/// Xray-core 25.10.15 accepts the endpoint and user fields directly in
+/// `settings`; 26.12.22 dropped the nested `vnext`/`servers` shapes.
+fn endpoint_and_user<'a>(settings: &'a Value, nested: &str) -> (&'a Value, &'a Value) {
+    let entry = &settings[nested][0];
+    if entry.is_object() || !settings["address"].is_string() {
+        return (entry, &entry["users"][0]);
+    }
+    (settings, settings)
+}
+
 fn build_vless(
     outbound: &Value,
     remark: Option<String>,
     transport: TransportSettings,
     tls: Option<TlsSettings>,
 ) -> Result<ProxyNode, String> {
-    let vnext = &outbound["settings"]["vnext"][0];
-    let user = &vnext["users"][0];
+    let (vnext, user) = endpoint_and_user(&outbound["settings"], "vnext");
     let address = vnext["address"]
         .as_str()
         .ok_or("vless: missing address")
@@ -264,8 +273,7 @@ fn build_vmess(
     transport: TransportSettings,
     tls: Option<TlsSettings>,
 ) -> Result<ProxyNode, String> {
-    let vnext = &outbound["settings"]["vnext"][0];
-    let user = &vnext["users"][0];
+    let (vnext, user) = endpoint_and_user(&outbound["settings"], "vnext");
     let address = vnext["address"]
         .as_str()
         .ok_or("vmess: missing address")
@@ -297,7 +305,7 @@ fn build_trojan(
     transport: TransportSettings,
     tls: Option<TlsSettings>,
 ) -> Result<ProxyNode, String> {
-    let server = &outbound["settings"]["servers"][0];
+    let (server, _) = endpoint_and_user(&outbound["settings"], "servers");
     let address = server["address"]
         .as_str()
         .ok_or("trojan: missing address")
@@ -316,7 +324,7 @@ fn build_trojan(
 }
 
 fn build_ss(outbound: &Value, remark: Option<String>) -> Result<ProxyNode, String> {
-    let server = &outbound["settings"]["servers"][0];
+    let (server, _) = endpoint_and_user(&outbound["settings"], "servers");
     let address = server["address"]
         .as_str()
         .ok_or("shadowsocks: missing address")
