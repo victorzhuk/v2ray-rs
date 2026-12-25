@@ -236,6 +236,22 @@ After `.github/workflows/release.yml` finishes:
 - `tarball-smoke` on Debian 13 and `appimage-smoke` on Ubuntu 24.04 install each package via its generated installer and run `scripts/smoke-gpui-package.sh` without GTK on X11 and native Wayland (`ru_RU.UTF-8`). The Wayland check unsets `DISPLAY` to prevent XWayland fallback.
 - `arch-packages` builds and installs both recipes on `archlinux:base` without GTK and runs bounded X11 GUI smoke on `/usr/bin/v2ray-rs`.
 
+### First published GPUI release
+
+- **Version:** `v0.23.0` (`https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.23.0`, tagged commit `ab51925d021f2d0faa650cfe032e78c3d12f3f84`, annotated tag object `02a24b147e0d510a7f15434915f27285ab99ff5e`, Release run `51820895420`, published `2026-12-25T17:35:18Z`, AUR `v2ray-rs` and `v2ray-rs-bin` `0.23.0-1`).
+- **Verified SHA-256 digests:**
+  - `v2ray-rs-x86_64-linux.tar.gz`: `28a318e0bb237a3f47d514d859deb280ce10a05c35de7ebc32ac6db0d8361b0c`
+  - `v2ray-rs-x86_64-linux.tar.gz.sha256`: `307df201b5c876ebe07cb47aeadad558544b398bde1329a39c085944f428c99f`
+  - `install.sh`: `90110ba511de285c7afdd6b718b0589e8fda09cb820d9c8c5255911f038116f0`
+  - `v2ray-rs-x86_64.AppImage`: `a7ab0752bd98a342625c6ca44dc6f1834ffcd3ca85df6cccecff75cd7a0b5895`
+  - `v2ray-rs-x86_64.AppImage.sha256`: `e6b1d27a98b8af836b04597a5d8a9f6702263124145097584696dce3d10b47eb`
+  - `install-appimage.sh`: `5907183e632c542e08d3b46796dcabc5c7a9e534b5de14b1ff415667dee1820f`
+  - `PKGBUILD`: `76377cd7e7de1c86d74521e954427512ba3e9879239601fc7224cdaaaa671e63` (source archive `3850d5b1064c6e324d5804464e811382f4e73c1dd2b4bf08733e8b1386ede4e5`)
+  - `PKGBUILD-bin`: `c49523f0899848f3be6c9936acdef05836dce16ced6e6f7ea85dd6a87ef20ecf` (tarball `28a318e0bb237a3f47d514d859deb280ce10a05c35de7ebc32ac6db0d8361b0c`)
+  - `v2ray-rs.install`: `e95f566e9fd5434551f50a63603fc2244b03ad7ea8cf108056c3592db4d5fcce`
+  - Certified `bin/v2ray-rs`: `39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b` (matches `docs/qualification/v0.23.0.json`)
+  - Tagged source archive (`archive/v0.23.0.tar.gz`): `3850d5b1064c6e324d5804464e811382f4e73c1dd2b4bf08733e8b1386ede4e5`
+
 ### GTK rollback target
 
 - **Last shipped GTK release:** `v0.22.1` (`https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1`, AUR `v2ray-rs` / `v2ray-rs-bin` `0.22.1-1`).
@@ -249,7 +265,7 @@ After `.github/workflows/release.yml` finishes:
   - `v2ray-rs.install`: `e95f566e9fd5434551f50a63603fc2244b03ad7ea8cf108056c3592db4d5fcce`
 - **Rollback steps:**
   1. **Stop the running app cleanly**: disconnect or stop any active proxy session and confirm no pending cleanup or TUN recovery journal (`<state-dir>/tun_session.v1.json`, default `~/.local/state/v2ray-rs/tun_session.v1.json`) remains. Quit `v2ray-rs` completely - close the main window and exit from the system tray icon so StatusNotifierItem/D-Bus teardown finishes and `<runtime-dir>/v2ray-rs.lock` is released.
-  2. **Back up profile data**: copy `~/.config/v2ray-rs/` and `~/.local/share/v2ray-rs/` before downgrading. Static doc inspection has not executed a live `0.23.0` -> `v0.22.1` downgrade; verify settings, subscriptions, manual nodes, and routing rules against the published artifacts.
+  2. **Back up profile data**: copy `~/.config/v2ray-rs/` and `~/.local/share/v2ray-rs/` before downgrading. Live `v0.22.1 -> v0.23.0 -> v0.22.1` profile upgrade and downgrade verification passed against the published tarball and AppImage artifacts in isolated headless containers (settings, subscriptions, manual nodes, routing rules, stable IDs, and lock release intact; GTK-free `V2RAY_RS_VERSION=0.22.1` fails closed leaving the prefix unchanged).
   3. **Uninstall the current install method if switching methods**: both `install.sh` and `install-appimage.sh` write `share/applications/com.github.v2ray-rs.desktop` while installing different binaries (`bin/v2ray-rs` vs `bin/v2ray-rs.AppImage`). If switching between the tarball installer and the AppImage installer in the same prefix, run `--uninstall` on the existing method first (`V2RAY_RS_INSTALL_DIR=<prefix> sh install.sh --uninstall` or `V2RAY_RS_INSTALL_DIR=<prefix> sh install-appimage.sh --uninstall`) so no orphaned binary remains.
   4. **Reinstall `v0.22.1` using the matching method**:
      - **Tarball (`install.sh`, requires GTK4 `>= 4.18` and libadwaita `>= 1.7` runtime libraries on the host; `v0.22.1`'s installer expects `V2RAY_RS_VERSION=0.22.1` without a leading `v` when overridden, does not install `share/licenses/v2ray-rs/LICENSE`, and bakes the `v0.22.1` archive URL):**

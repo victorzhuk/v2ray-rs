@@ -239,11 +239,19 @@ Finish the Wave 5 local gates and record green CI for the pushed SHA before docu
 
 ## 7. Wave 8: Publication
 
-- [ ] 7.1 Publish the annotated `v0.23.0` tag. Verify the tag run, public assets, release flags, and both AUR versions.
+- [x] 7.1 Publish the annotated `v0.23.0` tag. Verify the tag run, public assets, release flags, and both AUR versions.
+  - Annotated tag `v0.23.0` (`02a24b147e0d510a7f15434915f27285ab99ff5e`) points to `ab51925d021f2d0faa650cfe032e78c3d12f3f84` on `origin`.
+  - Release workflow run `51820895420` (`push` `v0.23.0`) passed all 15 jobs (Static helpers, quality/{Format, Isolated routing acceptance, Advisory audit, Clippy, Test}, Tarball, Qualification report, Tarball smoke, Arch packages, AppImage, AppImage smoke, Publish release, Publish to AUR/{`v2ray-rs-bin`, `v2ray-rs`}).
+  - GitHub Release `v0.23.0` is public (`draft: false`, `prerelease: false`, `latest`, published `2026-12-25T17:35:18Z`) with all 9 assets matching sidecars and verified SHA-256 digests (`v2ray-rs-x86_64-linux.tar.gz` `28a318e0bb237a3f47d514d859deb280ce10a05c35de7ebc32ac6db0d8361b0c`, certified `bin/v2ray-rs` `39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b`, `v2ray-rs-x86_64.AppImage` `a7ab0752bd98a342625c6ca44dc6f1834ffcd3ca85df6cccecff75cd7a0b5895`, tagged source archive `3850d5b1064c6e324d5804464e811382f4e73c1dd2b4bf08733e8b1386ede4e5`, concrete non-`SKIP` `PKGBUILD`/`PKGBUILD-bin`).
+  - AUR RPC and cgit confirm both `v2ray-rs` and `v2ray-rs-bin` at `0.23.0-1` with `install=v2ray-rs.install` (`e95f566e9fd5434551f50a63603fc2244b03ad7ea8cf108056c3592db4d5fcce`) and matching concrete `sha256sums`.
 
 ## 8. Wave 9: Archive readiness
 
-- [ ] 8.1 Verify upgrade and rollback from the published artifacts. Record both linked task results. Fix the archive-relative links and verify all three changes are ready to archive.
+- [x] 8.1 Verify upgrade and rollback from the published artifacts. Record both linked task results. Fix the archive-relative links and verify all three changes are ready to archive.
+  - Headless Arch container (`v2ray-rs-qual:arch`, isolated `Xvfb` + `dbus-run-session`, `GSK_RENDERER=cairo`, `LIBGL_ALWAYS_SOFTWARE=1`) verified published tarball `v0.22.1 -> v0.23.0 -> v0.22.1` (direct launch, `desktop-file-validate`, `gio launch` desktop entry, `V2RAY_RS_VERSION=0.22.1` rollback, lock release, and intact `settings.toml`, `subscriptions.json`, `custom_nodes.json`, `routing_rules.json` UUIDs) and published AppImage `v0.22.1 -> v0.23.0 -> v0.22.1` (desktop entry `Exec=` rewrite, `gio launch`, clean `SIGTERM` exit, lock release, and `--version v0.22.1` rollback).
+  - Headless GTK-free Debian 13 container (`v023-smoke:rnayaa5h`) installed published `v0.23.0` tarball, passed `scripts/smoke-gpui-package.sh` on X11 (`preferences_delta=3014451`, `language_delta=52883`) and native Wayland (`preferences_delta=3766409`, `language_delta=52887`), and confirmed `V2RAY_RS_VERSION=0.22.1` fails closed on missing GTK4/libadwaita while leaving `bin/v2ray-rs` unchanged (`39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b`).
+  - Local checks passed: `make test-installers` (arch-hook namespace test skipped: user namespaces unavailable locally; covered in CI run `51820895420`), `cargo test --locked -p v2ray-rs-ui --test frontend_roundtrip` (2 passed), and `cargo check --locked -p v2ray-rs-ui --all-targets --no-default-features --features gtk-ui,geodata-fetch`.
+  - Linked tasks recorded in `switch-linux-releases-to-gpui` 3.3 and `retain-gtk-linux-source-build` 2.2; archive-relative links fixed in both files. All three changes are ready to archive.
 
 ## Workflow follow-up
 
