@@ -30,6 +30,22 @@ fn pid_path(dir: &TempDir) -> PathBuf {
     dir.path().join("test.pid")
 }
 
+// `Running` is published only while the child still lives, so a fixture that
+// exits at once can be gone before that check and fail the start with
+// `ExitedBeforeReady`. A crashing fixture waits for a marker the test writes
+// after `start()` returns.
+fn release_wait(dir: &std::path::Path) -> String {
+    let marker = dir.join("crash-release");
+    let marker = marker.to_string_lossy().replace('\'', "'\\''");
+    format!(
+        "marker='{marker}'\n_wait_i=0\nwhile [ ! -e \"$marker\" ] && [ \"$_wait_i\" -lt 1000 ]; do _wait_i=$((_wait_i + 1)); sleep 0.01; done\n[ -e \"$marker\" ] || exit 99\n"
+    )
+}
+
+fn release_crash(dir: &std::path::Path) {
+    fs::write(dir.join("crash-release"), b"go\n").unwrap();
+}
+
 #[tokio::test]
 async fn start_and_stop() {
     let dir = setup_dir();
@@ -161,12 +177,14 @@ async fn stop_when_already_stopped() {
 #[tokio::test]
 async fn crash_detection() {
     let dir = setup_dir();
-    let binary = create_script(&dir, "backend", "#!/bin/sh\nexit 1\n");
+    let wait = release_wait(dir.path());
+    let binary = create_script(&dir, "backend", &format!("#!/bin/sh\n{wait}exit 1\n"));
     let config = create_config(&dir);
 
     let mut mgr = ProcessManager::new(binary, config, pid_path(&dir), None);
     mgr.set_auto_restart(false);
     mgr.start().await.unwrap();
+    release_crash(dir.path());
 
     let exit_code = mgr.wait_and_handle_exit().await.unwrap();
     assert_eq!(exit_code, Some(1));
@@ -183,12 +201,14 @@ async fn signal_death_is_treated_as_crash() {
     // The script kills itself with SIGKILL, so ExitStatus::code() is None — the
     // same shape as an OOM/segfault/external kill. This must count as an
     // unexpected crash (Error), not be mistaken for a clean stop (Stopped).
-    let binary = create_script(&dir, "backend", "#!/bin/sh\nkill -9 $$\n");
+    let wait = release_wait(dir.path());
+    let binary = create_script(&dir, "backend", &format!("#!/bin/sh\n{wait}kill -9 $$\n"));
     let config = create_config(&dir);
 
     let mut mgr = ProcessManager::new(binary, config, pid_path(&dir), None);
     mgr.set_auto_restart(false);
     mgr.start().await.unwrap();
+    release_crash(dir.path());
 
     let exit_code = mgr.wait_and_handle_exit().await.unwrap();
     assert_eq!(exit_code, None);
