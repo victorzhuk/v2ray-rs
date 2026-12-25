@@ -51,16 +51,17 @@ The root `Makefile` SHALL define per-crate `build-*` and `test-*` targets for al
 - **THEN** the staged release tree SHALL contain `bin/v2ray-rs-antidpi` beside the other binaries, and the tarball installer and uninstaller SHALL treat it as one of the installed binaries
 
 ### Requirement: Repository documentation reflects workspace boundaries and release assets
-`docs/ARCHITECTURE.md`, `docs/RELEASE.md`, and `CONTRIBUTING.md` SHALL describe the nine-crate workspace and direct Cargo dependencies. They SHALL distinguish Cargo dependencies from executable invocations. They SHALL describe `process::session` supervision and connect-time DNS pinning, `WorkspaceStore` and `subscription_blobs/` storage, `v2ray-rs.install` release assets, the tested workspace Rust floor, `protobuf-compiler` setup, bounded test execution, and `.agents/skills/` paths.
+`AGENTS.md` and `docs/ARCHITECTURE.md` SHALL map source modules, identify the shared `desktop/` controller, and separate production and test-only modules. `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, and `CONTRIBUTING.md` SHALL describe the nine crates and distinguish direct Cargo dependencies from external executables. Architecture, contributor, and release notes SHALL match runtime boundaries, assets, and supported tooling.
 
 #### Scenario: Architecture and contributor docs match Cargo manifests and file tree
-- **WHEN** `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, and `CONTRIBUTING.md` are cross-checked against `Cargo.toml`, `crates/*/Cargo.toml`, and `.github/workflows/release.yml`
-- **THEN** all documented crate dependencies, module paths, Rust version floors, system build packages, and release artifact names SHALL match the repository
+- **WHEN** source modules, workspace boundaries, or release assets change
+- **THEN** documentation SHALL match module declarations, Cargo manifests, and packaged files
+- **AND** they SHALL cover process supervision, DNS pinning, `WorkspaceStore`, `subscription_blobs/`, `v2ray-rs.install`, the tested compiler floor, `protobuf-compiler`, bounded tests, and `.agents/skills/` paths
 
 #### Scenario: Renderer adoption changes the compiler requirement
-- **WHEN** a renderer requires a newer supported compiler
-- **THEN** the workspace Rust floor, toolchain pin, CI, packaging builds and contributor instructions SHALL agree on a tested combination before integration
-- **AND** default, alternate and combined feature checks SHALL build on the documented toolchain while both frontends exist
+- **WHEN** a renderer changes the supported compiler floor
+- **THEN** the workspace, toolchain pin, CI, packaging, and contributor instructions SHALL agree before integration
+- **AND** default, alternate, and combined feature selections SHALL build on that toolchain while both frontends exist
 
 ### Requirement: Installers require verified downloads
 Both release installers SHALL verify the payload SHA-256 before extraction, execution, or prefix modification.
@@ -122,26 +123,41 @@ When the AppImage installer prints post-install TUN setup instructions, the syst
 - **THEN** the installer SHALL exit with status `0` after printing TUN instructions whose system-wide install command points to `.../install.sh`
 
 ### Requirement: Release workflow verifies PKGBUILD versions and stamps release asset checksums
-Before publishing a tagged release, the release workflow SHALL verify that both Arch `PKGBUILD` `pkgver` values match the workspace and tag version, and the `PKGBUILD` and `PKGBUILD-bin` files uploaded as GitHub Release assets SHALL carry verified SHA-256 digests instead of `SKIP` placeholders.
+Before publishing a tag, the release SHALL verify that both Arch recipe versions match the workspace and tag. Version verification SHALL treat each recipe path as one argument. Stamping SHALL require successful checksum commands before parsing output. It SHALL validate both complete recipes and their digests before replacing either staged recipe. Uploaded `PKGBUILD` and `PKGBUILD-bin` SHALL contain concrete SHA-256 digests, not `SKIP`.
 
 #### Scenario: Tag push with stale PKGBUILD version fails before publication
-- **WHEN** `release.yml` runs on tag `v0.20.4` while `pkg/archlinux/PKGBUILD` or `pkg/archlinux/bin/PKGBUILD` still declares `pkgver=0.20.3`
-- **THEN** version verification SHALL fail the build before any GitHub Release or AUR push runs
+- **WHEN** either recipe fails verification or a checksum command fails
+- **THEN** neither staged recipe SHALL be replaced and no release or AUR publication SHALL run
 
 #### Scenario: Published PKGBUILD release assets contain concrete SHA-256 digests
-- **WHEN** the `release` job stages `release-assets/PKGBUILD` and `release-assets/PKGBUILD-bin` for a tag release
-- **THEN** `PKGBUILD-bin` SHALL contain the 64-hex SHA-256 of the built `v2ray-rs-x86_64-linux.tar.gz` and `PKGBUILD` SHALL contain the 64-hex SHA-256 of the tagged source archive, with neither file retaining `sha256sums=('SKIP')`
+- **WHEN** both source and binary recipes validate
+- **THEN** `PKGBUILD` SHALL carry the tagged archive's 64-hex digest
+- **AND** `PKGBUILD-bin` SHALL carry the built Linux tarball's 64-hex digest
 
 ### Requirement: Installers validate the complete payload before writing
-The tarball installer SHALL determine the complete file set required by the explicitly selected release version before the first write under the installation prefix, and SHALL validate every required binary and share file in the extracted archive first. The set SHALL include `v2ray-rs-antidpi` only for a version that ships it; an older verified archive SHALL be accepted with its own set. A damaged current archive SHALL leave every existing file under the prefix unchanged.
+Installers SHALL normalize explicit versions and use payload-specific runtime checks, required files, and guidance. The tarball installer SHALL validate all required binaries and share files before writing the prefix. The AppImage installer SHALL extract the verified payload, validate assets, and pass its self-check before prefix writes. Failed checks SHALL leave existing installations intact.
 
 #### Scenario: Older verified archive is accepted
-- **WHEN** the user selects an older release version whose checksum verifies and whose archive carries the three pre-existing binaries
-- **THEN** the installer SHALL validate that complete set and install it without requiring the newer helper
+- **WHEN** the user selects an older verified GTK payload on a host with the required runtime but without development metadata
+- **THEN** the installer SHALL accept the normalized version and install using the older release's asset set and guidance
+
+#### Scenario: Tarball helper requirements vary by version
+- **WHEN** the installer validates a tarball
+- **THEN** it SHALL require `v2ray-rs-antidpi` only for releases that ship it
 
 #### Scenario: Damaged archive changes nothing
-- **WHEN** the archive is missing a required binary or share file
-- **THEN** the installer SHALL fail before the first write and every file under the prefix SHALL remain unchanged
+- **WHEN** a required asset is missing or the AppImage self-check fails
+- **THEN** installation SHALL fail before modifying anything under the prefix
+
+#### Scenario: Prefix contains spaces or replacement metacharacters
+- **WHEN** the user installs an AppImage into such a prefix
+- **THEN** the installed desktop entry SHALL launch the exact executable path as one argument
+- **AND** the installer SHALL encode the path as one `Exec=` argument without interpolating it through `sed`
+
+#### Scenario: Prefix contains a literal percent sign
+- **WHEN** the installation prefix contains `%`
+- **THEN** the desktop entry SHALL pass the absolute AppImage path and URLs as positional arguments to a fixed `exec "$@"` command without evaluating them as shell source or environment assignments
+- **AND** the entry SHALL pass desktop validation and launch through GLib with the original path and URL arguments intact
 
 ### Requirement: Arch removal distinguishes verified revocation
 The Arch hook SHALL treat command success and the postcondition independently: a failed `setcap -r` or `chmod`, or a `getcap` invocation that cannot produce a verdict, SHALL be reported as unverified rather than as absence, for provisioning cleanup and for package removal.
@@ -174,3 +190,32 @@ CI SHALL type-check `v2ray-rs-antidpi/privileged-tests` alongside `v2ray-rs-proc
 #### Scenario: Tarball uninstaller prints valid cleanup steps
 - **WHEN** `scripts/install.sh --uninstall` removes binaries under `$PREFIX/bin`
 - **THEN** its printed follow-up commands SHALL reference `/usr/local/lib/v2ray-rs/` relocated helpers rather than `setcap -r` on deleted `$PREFIX/bin` files
+
+### Requirement: AUR publication follows the qualified release
+The AUR workflow SHALL accept only a release workflow call. The release workflow SHALL call it only after successful qualification, packaging, and release publication for the same revision and artifacts. Standalone dispatch SHALL NOT publish to AUR.
+
+#### Scenario: Publication cannot bypass qualification
+- **WHEN** qualification is missing, fails, or identifies a different revision or artifact
+- **THEN** the release SHALL NOT publish to AUR
+
+### Requirement: Package smoke exercises installed graphical clients
+Release checks SHALL install the staged tarball and AppImage with their generated installers and launch the installed entries. AppImage checks SHALL NOT substitute manual extraction. Both Arch recipes SHALL pass a bounded installed GUI launch. The tarball and AppImage SHALL pass interactive smoke on X11 and native Wayland before publication.
+
+#### Scenario: Tarball and AppImage smoke on each display backend
+- **WHEN** the release checks exercise an installed tarball or AppImage on X11 or native Wayland
+- **THEN** the check SHALL verify a rendered, nonblank client baseline
+- **AND** the check SHALL verify a visible Preferences transition and a known translated label
+- **AND** the app SHALL exit cleanly within the shutdown deadline
+
+#### Scenario: Unusable or missing display
+- **WHEN** required display support is missing or the native Wayland leg falls back to XWayland
+- **THEN** the check SHALL fail and block publication
+
+#### Scenario: Wayland window without working content
+- **WHEN** a native Wayland client window exists but has a blank baseline, cannot open Preferences, or lacks the expected translated label
+- **THEN** the package check SHALL fail
+
+#### Scenario: Installed package verification
+- **WHEN** release checks exercise the staged AppImage and Arch packages
+- **THEN** the AppImage SHALL install through its generated installer and launch through its installed entry
+- **AND** both installed Arch packages SHALL open a GUI within the deadline

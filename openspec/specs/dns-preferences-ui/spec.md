@@ -12,15 +12,20 @@ The Preferences dialog SHALL include a "DNS" page with icon `network-transmit-sy
 - **THEN** a "DNS" page SHALL appear alongside System, Network, and Routing pages
 
 ### Requirement: DNS master toggle
-The DNS page SHALL have an enable/disable toggle at the top. When disabled, all other DNS controls SHALL be insensitive (grayed out).
+The DNS page SHALL provide a master toggle. When disabled, DNS edit controls SHALL be insensitive. Read-only Effective DNS SHALL remain available. Enabling DNS SHALL use the validated settings mutation. If validation or persistence fails, the page SHALL report the error and restore the prior switch state.
 
 #### Scenario: DNS disabled hides controls
-- **WHEN** DNS is toggled off
-- **THEN** all DNS server, rule, FakeIP, and advanced controls SHALL be insensitive
+- **WHEN** DNS is turned off
+- **THEN** DNS server, rule, FakeIP, and advanced edit controls SHALL become insensitive
 
 #### Scenario: DNS enabled activates controls
-- **WHEN** DNS is toggled on
-- **THEN** all DNS controls SHALL become interactive
+- **WHEN** enabling DNS passes validation and commits
+- **THEN** the toggle SHALL remain on and DNS edit controls SHALL become interactive
+
+#### Scenario: Enabling invalid DNS
+- **WHEN** the user enables DNS with an invalid configuration
+- **THEN** the prior saved settings and switch state SHALL remain unchanged
+- **AND** the page SHALL show the validation error
 
 ### Requirement: DNS strategy selector
 The DNS page SHALL have a dropdown to select the IP query strategy (Prefer IPv4, Prefer IPv6, IPv4 Only, IPv6 Only).
@@ -56,51 +61,55 @@ Advanced DNS controls SHALL contain the full server list, the `use_custom_rules`
 - **THEN** the primary section continues to show only the standard roles and Advanced retains the full server list unchanged
 
 ### Requirement: DNS server list management
-The DNS page SHALL display the list of configured DNS servers with controls to add, edit, and remove servers. The Servers group SHALL include a "Providers" button that opens a provider picker dialog.
+The DNS page SHALL list servers and provide add, edit, remove, and provider selection controls. Server editing SHALL offer tag, protocol, address, port, and supported detour choices. An edit SHALL compare the full original server with the current entry before replacement. A stale edit SHALL report a conflict. Removing a referenced server SHALL require warning and SHALL clean up referencing rules. The full list SHALL remain in Advanced.
 
 #### Scenario: Add DNS server via dialog
-- **WHEN** the user clicks the add button in the Servers group
-- **THEN** the dialog SHALL offer tag, protocol selection, address, port and optional detour selection for supported backends
+- **WHEN** the user adds a server
+- **THEN** the editor SHALL offer tag, protocol, address, port, and supported detours
 
 #### Scenario: Edit existing DNS server
-- **WHEN** the user activates an existing server row
-- **THEN** an edit dialog SHALL appear pre-filled with the server's current settings
-
-#### Scenario: Remove DNS server
-- **WHEN** the user removes a DNS server that is referenced by a DNS rule
-- **THEN** the system SHALL warn the user before removing and clean up referencing rules
+- **WHEN** the user opens an existing server
+- **THEN** the editor SHALL be pre-filled with its current settings
 
 #### Scenario: Default servers shown on first open
-- **WHEN** the user opens DNS Preferences for the first time
-- **THEN** the server list SHALL show the two default servers (remote DoH 1.1.1.1, domestic UDP 223.5.5.5)
-
-#### Scenario: Providers button visible in Servers group
-- **WHEN** the DNS page is displayed with DNS enabled
-- **THEN** the Servers group SHALL include a "Providers" button
-
-#### Scenario: Provider picker dialog
-- **WHEN** the user clicks the "Providers" button
-- **THEN** a dialog SHALL appear listing all built-in DNS providers, each with name, description, and an "Apply" button
-
-#### Scenario: Apply shows confirmation before replacing
-- **WHEN** the user clicks "Apply" on a provider in the dialog
-- **THEN** a confirmation prompt SHALL appear asking to confirm replacing current DNS servers
-
-#### Scenario: Apply confirmed updates servers
-- **WHEN** the user confirms the apply action
-- **THEN** the DNS server list in preferences SHALL update immediately to show the provider's servers, and the strategy dropdown SHALL update to the provider's strategy
-
-#### Scenario: Apply cancelled preserves servers
-- **WHEN** the user cancels the apply confirmation
-- **THEN** the current DNS server list SHALL remain unchanged
-
-#### Scenario: Apply provider persists settings
-- **WHEN** the user confirms applying a provider preset
-- **THEN** the settings SHALL be saved via the existing auto-persist callback
+- **WHEN** the user first opens the server list with default settings
+- **THEN** it SHALL show the remote DoH server at 1.1.1.1 and domestic UDP server at 223.5.5.5
 
 #### Scenario: Server list accessible via Advanced
-- **WHEN** the user opens the DNS preferences page
-- **THEN** the full editable server list is accessible by expanding the Advanced section, not at the top level of the page
+- **WHEN** the user expands Advanced
+- **THEN** the full server list SHALL be available there
+
+#### Scenario: Same-tag edit becomes stale
+- **WHEN** another edit changes a server without changing its tag while the original editor is open
+- **THEN** a save from that editor SHALL report a conflict and keep the newer server
+
+#### Scenario: Remove DNS server
+- **WHEN** the user removes a server used by a DNS rule
+- **THEN** the UI SHALL warn before removal and clean up matching references on confirmation
+
+#### Scenario: Providers button visible in Servers group
+- **WHEN** DNS is enabled
+- **THEN** the Servers group SHALL show the Providers button
+
+#### Scenario: Provider picker dialog
+- **WHEN** the user opens Providers with DNS enabled
+- **THEN** the picker SHALL show built-in providers with name, description, and Apply
+
+#### Scenario: Apply shows confirmation before replacing
+- **WHEN** the user selects Apply for a provider
+- **THEN** the app SHALL ask for confirmation before replacing the current servers
+
+#### Scenario: Apply confirmed updates servers
+- **WHEN** the user confirms replacement
+- **THEN** the displayed list and strategy SHALL reflect the provider's values
+
+#### Scenario: Apply cancelled preserves servers
+- **WHEN** the user cancels replacement
+- **THEN** the current servers SHALL remain unchanged
+
+#### Scenario: Apply provider persists settings
+- **WHEN** the user confirms a provider
+- **THEN** the app SHALL save the new settings through the auto-save action
 
 ### Requirement: DNS rules management
 The DNS page SHALL have a rules section with a toggle between auto-derived rules (from routing) and custom rules. When custom rules mode is active, the user SHALL be able to add, edit, and remove DNS rules.

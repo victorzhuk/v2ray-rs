@@ -44,15 +44,19 @@ The main content SHALL present onboarding on first use and otherwise offer label
 - **THEN** the wizard SHALL occupy the main content directly and normal source controls SHALL become available upon completion
 
 ### Requirement: Restart-required banner
-The main window SHALL display a persistent restart banner when the persisted runtime configuration diverges from the active runtime snapshot while the backend is starting or running.
+While the backend is starting or running, the main window SHALL show a persistent banner when `RuntimeConfigSnapshot::diverges_from` reports divergence from committed settings. The banner SHALL offer Apply & Restart and Discard. Discard SHALL restore affected runtime settings through the shared writer. It SHALL dismiss the banner only after restoration commits. A successful restart or completed disconnect SHALL also resolve the banner.
 
 #### Scenario: Connected DNS or routing change
-- **WHEN** the backend is connected and the user changes a runtime-relevant DNS or routing setting
-- **THEN** a banner appears with "Apply & Restart" and "Discard" actions
+- **WHEN** a committed DNS or routing edit differs from the launched snapshot
+- **THEN** the app SHALL display Apply & Restart and Discard
+
+#### Scenario: Discard cannot save the restoration
+- **WHEN** the writer rejects restoration
+- **THEN** the app SHALL report the failure and retain the banner
 
 #### Scenario: Divergence resolved
-- **WHEN** the user applies the restart, discards the changes, or disconnects
-- **THEN** the banner is dismissed
+- **WHEN** restoration commits, restart applies the requested changes, or disconnect completes
+- **THEN** the app SHALL dismiss the banner
 
 ### Requirement: Restart-required banner for manual nodes
 The main window SHALL reuse the restart-required banner for connected manual-node changes that diverge from the launched runtime snapshot.

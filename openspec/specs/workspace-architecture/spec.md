@@ -69,15 +69,26 @@ Headless connection session supervision -- candidate failover, TUN hostname pin 
 - **THEN** `v2ray`/`xray`, `sing-box`, and `effective_dns` SHALL all derive their emitted servers and scoping from the same `ResolvedDnsPlan` value, and `ConfigGenerator::generate` SHALL reject empty node sets at the type level
 
 ### Requirement: Authoritative WorkspaceStore owns state snapshots and async persistence
-`WorkspaceStore` SHALL hold authoritative `Arc`-shared snapshots of `AppSettings`, subscriptions, manual nodes, routing rules, and latency metadata and serialize all disk writes and corrupt-store resets (including resetting unreadable `routing_rules.json` to an empty rule set) off the UI thread, eliminating direct unlocked filesystem mutations in UI components.
+`WorkspaceStore` SHALL own `Arc`-shared committed settings, subscriptions, manual nodes, routing, and latency. It SHALL serialize writes and corrupt-store resets off the UI thread. The writer SHALL bound queued work and preserve receipt and barrier order when consolidating routing writes. Collection mutations SHALL submit in UI order. Successful receipts SHALL contain committed snapshots. Superseded receipts SHALL NOT regress the rollback baseline.
 
 #### Scenario: Concurrent UI mutations serialize through WorkspaceStore without clobbering
-- **WHEN** Preferences edits `AppSettings` while a background subscription refresh or wizard completion updates subscriptions and manual nodes
-- **THEN** all mutations SHALL flow through `WorkspaceStore` in order, broadcast updated `Arc` snapshots to subscribers, and persist atomically off the UI thread without stale-file overwrites
+- **WHEN** Preferences edits overlap a subscription refresh or onboarding write
+- **THEN** the store SHALL serialize mutations in accepted order and broadcast committed snapshots without overwriting newer data
 
 #### Scenario: Corrupt routing rules reset flows through WorkspaceStore
-- **WHEN** `routing_rules.json` fails to load on startup and the user confirms "Reset to Empty" on the routing error page
-- **THEN** `WorkspaceStore` SHALL atomically persist an empty `RoutingRuleSet` on its serialized worker thread, clear the stored routing load error, and broadcast the empty snapshot without direct `std::fs::remove_file` calls on the UI thread
+- **WHEN** a store cannot be loaded and the user attempts an ordinary edit
+- **THEN** the app SHALL show the load failure and block replacement
+- **AND** a confirmed reset SHALL preserve the original bytes and publish replacement state only after commit
+- **AND** only a committed reset SHALL clear the error and publish settings defaults or an empty routing set
+
+#### Scenario: Older receipt arrives after a newer result
+- **WHEN** the UI receives a superseded collection receipt
+- **THEN** the rollback baseline SHALL stay at the latest committed revision
+
+#### Scenario: Routing writes are superseded
+- **WHEN** pending routing snapshots can be consolidated without crossing a barrier
+- **THEN** the writer SHALL persist the latest applicable state without reporting an uncommitted snapshot as committed
+- **AND** the writer SHALL serialize snapshots by reference where possible
 
 ### Requirement: Focused UI module decomposition
 Multi-concern UI god-modules (`crates/ui/src/app.rs`, `crates/ui/src/subscriptions.rs`, and `crates/ui/src/preferences/dns.rs`) SHALL be split into focused submodules separating CLI/app bootstrap, renderer-independent desktop decisions, session event delivery, list/row presentation, editor dialogs and probe actions.
@@ -94,32 +105,65 @@ Monolithic modules in `crates/process/src/` (`session/mod.rs`, `manager.rs`, `pr
 - **THEN** all existing public types and functions SHALL remain re-exported at their current crate paths and all process tests SHALL pass
 
 ### Requirement: One desktop decision owner per running instance
-The desktop client SHALL route window, tray, signal, timer, writer and session inputs through the same ordered decision layer. It SHALL retain ownership while all windows are hidden and reject superseded session, grant and timer events. A snapshot refresh SHALL NOT repeat a user action, notification or side effect.
+One ordered desktop decision layer SHALL own window, tray, signal, timer, writer, and session inputs, including when views are hidden. It SHALL reject superseded session, grant, and timer events before side effects. Snapshot refresh SHALL NOT repeat actions or notifications. Startup recovery SHALL gate every session start. Both frontends SHALL use shared prerequisites and import decoding. Logs and queued activation SHALL stay bounded.
 
 #### Scenario: Superseded session reports a late failure
-- **WHEN** a new session is active and the prior session reports a delayed health failure or reconnect timeout
-- **THEN** the current state, selected target and retry budget SHALL remain unchanged and no reconnect SHALL be issued
+- **WHEN** an older session reports a late failure, reconnect timeout, or terminal event
+- **THEN** the current target and budget SHALL remain unchanged and no side effect SHALL run
+
+#### Scenario: Recovery is pending before the first input
+- **WHEN** a window, tray, deferred, or direct start arrives during startup recovery
+- **THEN** it SHALL NOT start a session
+- **AND** live-owner and failure outcomes SHALL remain visible with recovery access
+- **AND** the controller SHALL mark recovery pending before admitting input
+- **AND** it SHALL process success, failure, and live-foreign-owner outcomes
+- **AND** it SHALL identify a live foreign controller and keep every start path blocked until recovery succeeds or ownership release is verified
+
+#### Scenario: Both frontends evaluate a connection
+- **WHEN** GTK and GPUI receive the same committed inputs
+- **THEN** they SHALL render the same prerequisites decision
 
 #### Scenario: A view is slow or closed
-- **WHEN** a log burst and a cleanup failure arrive while views are suspended
-- **THEN** the controller SHALL continue consuming events and retain the cleanup state and bounded log tail for restoration
-- **AND** a tray Connect request SHALL remain blocked until recovery succeeds
+- **WHEN** a hidden or slow view falls behind and a cleanup failure arrives
+- **THEN** the controller SHALL retain the cleanup state and bounded tail without queuing an unbounded log history
+- **AND** saturation SHALL NOT block control events
 
 #### Scenario: Notifications survive coalesced snapshots
-- **WHEN** several transitions are accepted before the next tray refresh
-- **THEN** each eligible notification SHALL be issued once, the tray SHALL converge to the latest state and the duplicate cleanup error SHALL remain suppressed
+- **WHEN** several accepted transitions and activation requests arrive before view refresh
+- **THEN** each eligible notification SHALL issue once and the tray SHALL converge to current state
+- **AND** redundant activation requests SHALL NOT accumulate
+
+#### Scenario: The desktop shuts down
+- **WHEN** desktop shutdown begins
+- **THEN** the controller SHALL stop the subscription ticker
 
 ### Requirement: Durable edits precede restart and ordinary exit
-The client SHALL wait asynchronously for earlier accepted edits and their receipts before restarting or quitting. A failed edit SHALL stay visible until resolved. A stale completion SHALL NOT replace a newer snapshot or a reopened editor. Ordinary exit SHALL also wait for required session cleanup.
+Connect and restart SHALL await earlier accepted edits and receipts asynchronously. Connect SHALL replan from committed inputs. Restart SHALL verify teardown before relaunch. Ordinary exit SHALL use one controller action after draining accepted writes and verifying stop or journal release. Failed edits SHALL stay visible. Stale completions SHALL NOT replace newer state or reopened editors.
+
+#### Scenario: Ordinary exit uses the controller action
+- **WHEN** the user requests ordinary exit or the first termination signal arrives
+- **THEN** the same controller action SHALL drain accepted writes and await verified stop or journal release before exiting
+- **AND** the controller SHALL process every quit and recovery outcome
 
 #### Scenario: A barrier completes before a failed receipt
-- **WHEN** the writer answers a quit barrier before the client observes an earlier save failure
-- **THEN** the client SHALL remain responsive, report the failure and keep editing and retry available without exiting
+- **WHEN** a quit barrier completes before the controller handles an earlier save failure
+- **THEN** the client SHALL report the failure and stay responsive with editing and retry available
+
+#### Scenario: Connect follows an accepted edit
+- **WHEN** GTK Connect arrives while an accepted edit is pending
+- **THEN** it SHALL wait for the edit and plan again from committed inputs before launch
 
 #### Scenario: Preferences is closed and reopened
-- **WHEN** the first dialog commits after a second dialog loaded an older baseline and the latter submits a conflicting change
-- **THEN** the client SHALL preserve the committed edit, reconcile the stale draft visibly and allow retry without a lost update
+- **WHEN** a reopened dialog submits a change that conflicts with a prior dialog's commit
+- **THEN** the app SHALL preserve the committed edit, reconcile the stale draft visibly, and permit retry
 
 #### Scenario: Quit overtakes a restart
-- **WHEN** an ordinary quit arrives during a restart flush and cleanup subsequently fails
-- **THEN** no reconnect SHALL run, recovery SHALL stay reachable and the pending exit SHALL finish only after edits and cleanup succeed
+- **WHEN** ordinary quit or a termination signal arrives during a restart flush and cleanup fails
+- **THEN** no reconnect SHALL start and recovery SHALL remain actionable
+- **AND** session admission SHALL stay closed until cleanup succeeds
+
+#### Scenario: Retry fails and later succeeds
+- **WHEN** cleanup fails during a pending quit and a later retry succeeds
+- **THEN** each failed retry SHALL restore retry access without allowing Connect
+- **AND** a failed retry SHALL clear its in-flight state and resynchronize the runner gate
+- **AND** the successful retry SHALL resume quit after accepted edits are reconciled

@@ -46,15 +46,27 @@ The system SHALL maintain an ordered list of routing rules, where rules are eval
 - **THEN** the first matching rule (highest priority) SHALL determine the action
 
 ### Requirement: Rule validation
-The system SHALL validate routing rules and provide feedback on errors.
+Routing validation SHALL report invalid values and reject duplicate IDs on insert and load. Presets SHALL pass rule validation and resulting ID uniqueness checks before any mutation. Port ranges SHALL start above zero. Rule values SHALL exclude controls. Domains SHALL use nonempty hostname labels with valid letter, digit, and hyphen placement. Suffix wildcards SHALL be one leading `*.` before valid labels. DNS match validation SHALL apply the same label and control checks.
 
 #### Scenario: Invalid country code
-- **WHEN** the user enters a lowercase code like "ru" as a GeoIP country code
-- **THEN** the system SHALL reject the rule with an error message (validation requires uppercase ASCII; valid examples: "RU", "CN", "GOOGLE", "NETFLIX")
+- **WHEN** a user enters lowercase `ru` as a GeoIP country code
+- **THEN** validation SHALL reject it with an error
 
 #### Scenario: Invalid IP CIDR
-- **WHEN** the user enters "999.999.999.999/32" as an IP CIDR
-- **THEN** the system SHALL reject the rule with an error message
+- **WHEN** a user enters an invalid IP CIDR
+- **THEN** validation SHALL reject it with an error
+
+#### Scenario: Duplicate IDs
+- **WHEN** an inserted or loaded rule duplicates an existing ID
+- **THEN** the rule set SHALL be rejected without publishing the duplicate
+
+#### Scenario: Invalid preset member
+- **WHEN** any preset rule is invalid or would duplicate an ID
+- **THEN** no preset rule SHALL be applied
+
+#### Scenario: Invalid range or domain
+- **WHEN** a rule starts a port range at zero, contains a control character, or uses `*.` or `*.example..com`
+- **THEN** validation SHALL reject it without saving the rule
 
 ### Requirement: Predefined rule templates
 The system SHALL support both built-in presets and user-defined custom presets.
@@ -145,3 +157,10 @@ An empty list SHALL disable Clear All.
 #### Scenario: Cancelling Clear All preserves existing rules
 - **WHEN** the user clicks Cancel after initiating `Clear All`
 - **THEN** all routing rules SHALL remain unchanged and the header SHALL return to its default `Clear All` button
+
+### Requirement: Routing edits publish only after commit
+The routing manager SHALL apply an edit to an isolated candidate state. It SHALL publish that state only when the write commits. A rejected edit SHALL leave both saved and published rules unchanged.
+
+#### Scenario: Routing write is rejected
+- **WHEN** a rule edit cannot replace the saved file
+- **THEN** the manager SHALL report the failure and continue to use the previously committed rules

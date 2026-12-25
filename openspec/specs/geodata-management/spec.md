@@ -20,30 +20,39 @@ The system SHALL download GeoIP and GeoSite data from upstream sources (v2fly Gi
 - **THEN** the next refresh pass (startup, scheduled, or manual) SHALL fetch the missing tag's `.srs` file
 
 ### Requirement: Auto-update geodata
-The system SHALL use the persisted geodata refresh settings to perform background refreshes while the app is running.
+The system SHALL perform background refreshes using persisted settings and actual backend availability. A usable backend found on `PATH` SHALL qualify without a custom binary path.
 
 #### Scenario: Startup refresh when data is missing
-- **WHEN** the app starts and the selected backend has no local geodata
-- **THEN** the app SHALL attempt a background download and reindex pass without blocking startup
+- **WHEN** the selected backend is usable and its geodata is missing
+- **THEN** the app SHALL attempt background download and indexing without blocking startup
 
 #### Scenario: Scheduled refresh while running
-- **WHEN** `auto_update_geodata` is enabled and the configured interval elapses
-- **THEN** the app SHALL check for updates and rebuild the index if new files arrive or the index is missing
+- **WHEN** `auto_update_geodata` is enabled, the interval elapses, and the selected backend is usable on `PATH`
+- **THEN** the app SHALL check for updates and rebuild a missing or outdated index
 
 ### Requirement: Backend-specific geodata format
-The system SHALL download the correct geodata format for the selected backend. For sing-box that format is per-tag binary rule-set files (`.srs`); the legacy `geoip.db`/`geosite.db` files are unsupported by sing-box 1.12+ and SHALL NOT be downloaded or kept.
+V2Fly and Xray SHALL use `geoip.dat` and `geosite.dat`. sing-box SHALL use per-tag `.srs` files in `cache_dir/geodata/rule-sets/` and remove legacy `.db` caches on refresh. Refresh SHALL stage all requested files and validate their format and nonempty contents. It SHALL publish the set together before committing matching metadata and index. Any refresh or index failure SHALL preserve the previous usable set and visible metadata.
 
 #### Scenario: v2ray/xray geodata
-- **WHEN** v2ray or xray is the selected backend
-- **THEN** the system SHALL use .dat format files (geoip.dat, geosite.dat)
+- **WHEN** refresh runs for V2Fly or Xray
+- **THEN** it SHALL validate and publish the `.dat` pair
 
 #### Scenario: sing-box geodata
-- **WHEN** sing-box is the selected backend
-- **THEN** the system SHALL download per-tag `.srs` rule-set files for the GeoIP/GeoSite tags referenced by the current routing rules into `cache_dir/geodata/rule-sets/`
+- **WHEN** refresh runs for sing-box
+- **THEN** it SHALL validate and publish the required per-tag `.srs` set
 
 #### Scenario: Stale .db files removed
-- **WHEN** a geodata refresh runs for sing-box and legacy `geoip.db`/`geosite.db` files exist in the cache
-- **THEN** the system SHALL delete them
+- **WHEN** sing-box refresh finds legacy `geoip.db` or `geosite.db` cache files
+- **THEN** it SHALL remove them
+
+#### Scenario: One required file is empty or invalid
+- **WHEN** a staged download fails format validation
+- **THEN** none of the requested set SHALL replace the active files
+- **AND** the previous index and refresh metadata SHALL remain available
+
+#### Scenario: Complete staged set
+- **WHEN** every requested file validates
+- **THEN** refresh SHALL publish the set together before publishing its metadata and index
 
 ### Requirement: GeoData UI Management
 The system SHALL provide a Preferences UI for manual geodata refresh that shows last successful refresh time and indexed tag counts for the current backend.

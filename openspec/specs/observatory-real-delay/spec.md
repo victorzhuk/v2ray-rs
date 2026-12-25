@@ -46,22 +46,20 @@ The system SHALL generate xray and v2ray observatory probe configs that run inde
 - **AND** the API inbound SHALL be routed to the API outbound tag without affecting tested proxy outbounds
 
 ### Requirement: Observatory polling is bounded and non-blocking
-The system SHALL poll xray/v2ray observatory status asynchronously with a bounded deadline derived from `RealDelaySettings::timeout_ms`, SHALL keep the subscriptions UI responsive while polling, and SHALL always stop the ephemeral probe backend after success, timeout, or error.
+The system SHALL poll Xray and V2Fly asynchronously within one absolute deadline derived from `RealDelaySettings::timeout_ms`. The deadline SHALL cover channel readiness, each RPC, and retries. Sleeps SHALL NOT extend beyond the remaining time. The subscriptions UI SHALL remain responsive. The system SHALL stop the ephemeral backend after success, timeout, or error.
 
 #### Scenario: API port accepts TCP before gRPC service is ready
-- **WHEN** the probe backend accepts a TCP connection on the API port but `GetOutboundStatus` is not yet callable
-- **THEN** the app SHALL continue polling until the observatory service responds or the session deadline expires
+- **WHEN** the API port accepts TCP before the service can answer
+- **THEN** polling SHALL retry only within the same deadline
 
 #### Scenario: observatory polling times out
-- **WHEN** no usable observatory delay status arrives before the session deadline
-- **THEN** the app SHALL stop the probe backend
-- **AND** the Real Delay result for each unfinished node SHALL remain unknown
-- **AND** the UI SHALL show a concise diagnostic rather than hanging
+- **WHEN** an RPC or retries consume the remaining polling time
+- **THEN** polling SHALL end by that deadline
+- **AND** the system SHALL stop the ephemeral backend, leave unfinished nodes unknown, and report the timeout
 
 #### Scenario: user-facing connection is running during observatory probe
-- **WHEN** the user runs xray/v2ray Real Delay while the normal proxy backend is connected
-- **THEN** the app SHALL use a separate `ProbeRunner` process
-- **AND** it SHALL NOT restart, mutate, or stop the user-facing backend process
+- **WHEN** the user starts an observatory probe while connected
+- **THEN** it SHALL use a separate probe backend without modifying the active session
 
 ### Requirement: Observatory client does not implement proxy protocols
 The system SHALL use backend-native xray/v2ray observatory APIs only for measuring Real Delay. It SHALL NOT add Rust implementations of VLESS, VMess, Trojan, Shadowsocks, REALITY, or backend transport protocols for this feature.

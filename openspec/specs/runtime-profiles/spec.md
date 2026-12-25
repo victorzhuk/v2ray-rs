@@ -45,19 +45,19 @@ The system SHALL derive both on-disk directory qualifier and desktop App ID from
 - **THEN** storage qualifier SHALL be `v2ray-rs-qa` and App ID SHALL be `com.github.v2ray-rs.qa`
 
 ### Requirement: Per-directory path overrides
-The system SHALL allow each of `config_dir`, `data_dir`, `cache_dir`, `runtime_dir`, and `state_dir` to be overridden independently. Per-directory CLI flags take precedence over per-directory env vars, which take precedence over profile-derived XDG defaults. Unspecified directories SHALL still be derived from active profile.
+The system SHALL allow independent overrides for `config_dir`, `data_dir`, `cache_dir`, `runtime_dir`, and `state_dir`. CLI flags SHALL take precedence over environment overrides, then profile-derived defaults. Unspecified paths SHALL keep their defaults. Overrides SHALL resolve to absolute paths. Validation SHALL reject the filesystem root, empty values, NUL, existing non-directory targets, and colliding directory roles, including aliases.
 
 #### Scenario: Override only runtime directory
-- **WHEN** binary is started with `--runtime-dir /tmp/v2ray-rs-runtime` and no other overrides
-- **THEN** runtime directory SHALL be `/tmp/v2ray-rs-runtime` and config, data, cache, and state directories SHALL retain their profile-derived defaults
+- **WHEN** a valid runtime override is supplied
+- **THEN** the other four roles SHALL retain their defaults
 
 #### Scenario: Env var overrides default but loses to CLI flag
-- **WHEN** binary is started with `V2RAY_RS_DATA_DIR=/srv/a` and `--data-dir /srv/b`
-- **THEN** data directory SHALL be `/srv/b`
+- **WHEN** the CLI and environment supply different valid data directories
+- **THEN** the CLI path SHALL take precedence
 
 #### Scenario: Reject relative override paths
-- **WHEN** binary is started with `--config-dir ./relative/path`
-- **THEN** system SHALL refuse to start and SHALL print a message requiring an absolute path or one starting with `~` / `$VAR`
+- **WHEN** an override is relative after expansion, resolves to `/`, is invalid, or collides with another role
+- **THEN** startup SHALL refuse it before migration and explain the invalid path or role collision
 
 ### Requirement: Tray and icon install opt-out for non-production
 The system SHALL NOT install icons into user's shared `XDG_DATA_HOME/icons/hicolor` for non-production profiles unless `--install-icons` or `V2RAY_RS_INSTALL_ICONS=1` is set.
@@ -94,19 +94,25 @@ The system SHALL resolve the runtime and state directories through an injectable
 - **THEN** the resolver SHALL return the `data_dir` fallbacks without reading or mutating the real process environment
 
 ### Requirement: Instance stamp stays accurate and legacy files are cleaned up
-The system SHALL refresh `build_version` in the instance stamp on every start, and legacy-location files (pre-XDG-split `generated/`, `geodata/`, PID and snapshot files under `data_dir`) SHALL be migrated to their current locations with the destination directory created as needed. When the destination already holds current data, the legacy copies SHALL be deleted rather than retained; generated configs contain node credentials and MUST NOT linger in abandoned locations.
+Each successful start SHALL refresh `build_version`. The app SHALL create missing destinations and atomically migrate legacy configs, geodata, PID files, and snapshots from `data_dir` one file at a time. It SHALL skip legacy paths equal to or inside the destination. It SHALL remove a source only after its destination commits or a verified current file supersedes it. Relocated generated configs SHALL be owner-only.
 
 #### Scenario: Stamp reflects the running build
-- **WHEN** the app starts with an instance stamp written by an older build
-- **THEN** after startup the stamp's `build_version` SHALL equal the running build's version
+- **WHEN** startup succeeds with an older stamp
+- **THEN** the app SHALL update `build_version` to the running build
 
 #### Scenario: Relocation into a missing destination directory
-- **WHEN** legacy `data_dir/generated/` files exist and `runtime_dir/generated/` does not yet exist
-- **THEN** the relocation SHALL create the destination directory and move the files, leaving the legacy directory removed
+- **WHEN** a legacy generated directory exists without a current destination
+- **THEN** startup SHALL create the destination and migrate each file
+- **AND** it SHALL remove the old directory only if empty
 
 #### Scenario: Populated destination still clears legacy copies
-- **WHEN** legacy `data_dir/generated/` files exist and `runtime_dir/generated/` already contains current configs
-- **THEN** the legacy files SHALL be deleted
+- **WHEN** the destination already contains a current counterpart for a legacy file
+- **THEN** the legacy counterpart MAY be removed without replacing current data
+- **AND** unrelated legacy files SHALL remain until migrated
+
+#### Scenario: Aliased or failed relocation
+- **WHEN** the legacy directory equals or lies within the destination, or a file does not commit
+- **THEN** relocation SHALL preserve the destination and every unmigrated source
 
 ### Requirement: Directory-overridden instances bypass session-bus uniqueness
 When any per-directory path override is active, the desktop application SHALL register without session-bus application uniqueness so an isolated directory-override instance starts its own window alongside a running default instance of the same profile while still enforcing the per-directory instance lock.
@@ -120,27 +126,32 @@ When any per-directory path override is active, the desktop application SHALL re
 - **THEN** startup SHALL refuse with exit code 75 naming the holding PID
 
 ### Requirement: Desktop activation preserves profile ownership across builds
-Application activation SHALL use the same profile identity and lock policy across installed and development renderers. Only the owner SHALL warm the workspace, migrate files, recover sessions or start background services. Directory overrides SHALL continue to bypass application uniqueness while honoring the runtime lock.
+Installed and development renderers SHALL use the same profile identity and lock policy. Only the owner SHALL initialize the workspace, migrate files, recover sessions, or start background services. Directory overrides SHALL bypass session-bus uniqueness while keeping the runtime lock. On default-path contention, ordinary graphical activation SHALL retry within a bounded registration window and forward the compositor activation token when supplied. Reset commands SHALL NOT be handed off.
 
 #### Scenario: A second renderer launches on default paths
-- **WHEN** a running instance accepts session-bus activation for the same profile on default paths
-- **THEN** the caller SHALL request restoration of the existing window, exit with status 0 and leave the profile data and instance stamp unchanged without requiring a second GPU window
+- **WHEN** the runtime lock is held but an ordinary launch initially finds no registered primary
+- **THEN** it SHALL retry within the deadline
+- **AND** if accepted, it SHALL forward the token, restore the existing window, and exit with code `0` without changing profile data
 
 #### Scenario: No accepting primary
-- **WHEN** activation is unavailable or bypassed and the runtime lock is held
-- **THEN** the caller SHALL exit with status 75 without modifying the stamp and report the holder PID if available or an unknown holder otherwise
+- **WHEN** activation times out or is bypassed and the runtime lock is held
+- **THEN** the caller SHALL exit with code `75` and report the holder PID or an unknown holder without changing the stamp
 
 #### Scenario: Isolated profile and icon installation
-- **WHEN** two launches use isolated directory sets and the same profile
-- **THEN** both SHALL be able to open independently with distinct tray identities and honor their own icon installation and storage options
+- **WHEN** two launches use isolated directory sets for the same profile
+- **THEN** they SHALL open independently with distinct tray identities and their own icon and storage settings
 
 ### Requirement: Non-graphical command paths
-Help, version and supported instance reset operations SHALL retain their existing output, exit, locking and confirmation semantics without requiring a graphical display or GPU.
+Help, version, and supported reset operations SHALL retain their headless output, exit, locking, and confirmation semantics. Reset SHALL reject overlapping roots before deleting anything. Every reset pass SHALL preserve the acquired lock path and its ancestors.
 
 #### Scenario: Help on a headless host
-- **WHEN** the installed command is run with `--help` or `--version` and no display
-- **THEN** it SHALL print the requested output to stdout and exit successfully without launching the desktop or backend
+- **WHEN** the installed command receives `--help` or `--version` headlessly
+- **THEN** it SHALL print the requested output and exit successfully without launching a frontend or backend
 
 #### Scenario: Reset without confirmation
-- **WHEN** a reset requiring confirmation is requested without the required acknowledgement
-- **THEN** the command SHALL refuse the reset without touching profile contents or opening a window
+- **WHEN** acknowledgement is missing or reset roots overlap
+- **THEN** reset SHALL refuse without modifying profile contents or opening a window
+
+#### Scenario: Reset traverses the runtime directory
+- **WHEN** a confirmed reset reaches the acquired lock or an ancestor
+- **THEN** reset SHALL preserve the lock and all ancestors needed to reach it

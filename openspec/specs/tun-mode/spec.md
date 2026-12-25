@@ -354,28 +354,42 @@ For a sing-box TUN connection, the system SHALL collect, without privileges, the
 - **THEN** the previously generated config file SHALL be kept, and the failure SHALL be reported in the log and as a notification
 
 ### Requirement: Failed recovery remains pending
-The system SHALL retain the TUN recovery marker when cleanup fails or times out and SHALL report the failure. Cleanup SHALL propagate enumeration and mutation failures while attempting independent cleanup operations.
+Cleanup failures, timeouts, and unverified ownership SHALL retain the journal and report failure. Cleanup SHALL propagate inspection and mutation errors while attempting independent owned operations. The journal SHALL record controller PID and start ticks. Desktop recovery, automatic `recover`, and `xray-down` SHALL refuse a live foreign controller. The desktop SHALL report that outcome before invoking the helper. Namespace snapshots SHALL reject mid-session IPv6 changes.
+
 #### Scenario: Recovery retry
-- **WHEN** cleanup fails and the application restarts
-- **THEN** recovery SHALL be attempted again and the marker SHALL clear only after successful cleanup
+- **WHEN** cleanup fails and the app restarts after the recorded owner has exited
+- **THEN** recovery SHALL retry and clear the marker only after verified success
+
+#### Scenario: Live foreign controller
+- **WHEN** another instance requests automatic cleanup while the recorded controller is alive
+- **THEN** recovery SHALL preserve the journal and kernel state
+- **AND** the desktop SHALL identify the live instance and keep Connect gated
+
+#### Scenario: IPv6 state changes mid-session
+- **WHEN** a snapshot observes IPv6 availability different from the session baseline
+- **THEN** it SHALL fail without authorizing mutation from the changed snapshot
 
 ### Requirement: Journal identity gates helper commands
-Automatic xray helper operations SHALL require a versioned journal and a separately supplied matching session identity. Broad legacy cleanup SHALL require an explicit operator override, never selected automatically by the desktop.
+Automatic Xray helper operations SHALL require a versioned journal and a separately supplied matching UUID. The helper SHALL validate both and all arguments before opening netlink. It SHALL apply core TUN interface and family rules and reject zero-prefix, loopback, and multicast addresses. A supplied bypass UID SHALL match `v2ray-rs-bypass`. Only an explicit operator override SHALL permit legacy cleanup. The desktop SHALL NOT select it.
 
 #### Scenario: Delayed stop observes a replacement journal
-- **WHEN** a stop carries a session identity different from the current journal
-- **THEN** the helper SHALL refuse without mutating kernel state or the journal
+- **WHEN** the session ID does not match the journal or an argument fails validation
+- **THEN** the helper SHALL refuse without opening netlink or changing the journal
 
 ### Requirement: Namespace reservation prevents session collisions
-The helper SHALL serialize mutations per network namespace and reserve xray routing state before backend spawn. It SHALL refuse occupied tables, reserved rule priorities, or interface names. A successful reservation SHALL bind its kernel index and session alias to the journal. Missing or mismatched reservation evidence SHALL refuse automatic mutation.
+The helper SHALL serialize mutations per network namespace and reserve Xray routing state before backend spawn. It SHALL reject occupied tables, reserved rule priorities, or interface names. The journal SHALL record the reservation's kernel index and session alias. Adoption SHALL require live evidence tied to that reservation independently of journal contents. A device that existed before reservation SHALL NOT be adopted. Missing or mismatched evidence SHALL block automatic mutation.
 
 #### Scenario: Another profile owns the routing namespace
-- **WHEN** another session already owns the kernel reservation
+- **WHEN** another session owns the kernel reservation
 - **THEN** setup SHALL fail without changing that session's routes, rules, device, or journal
 
 #### Scenario: Reservation tagging was interrupted
 - **WHEN** a reservation exists without the recorded session alias
-- **THEN** automatic recovery SHALL refuse and retain the journal
+- **THEN** the helper SHALL refuse automatic mutation
+
+#### Scenario: Journal alone cannot authorize adoption
+- **WHEN** the named device predates reservation or the live reservation identity does not match
+- **THEN** the helper SHALL refuse adoption and retain recovery evidence
 
 ### Requirement: Cleanup verifies exact ownership
 Cleanup SHALL verify the reservation, device identity, and exact recorded route/rule objects, including multiplicity, before deleting anything. Unknown effects and foreign state SHALL retain recovery state and refuse automatic mutation. Intent SHALL be written before addition and the observed object recorded after acknowledgement.
@@ -426,15 +440,15 @@ When `xray-up` runs with `--strict` and `--capture-dns` on a host with IPv6 avai
 - **THEN** no IPv6 port-53 capture rule SHALL be installed and IPv4 setup SHALL succeed
 
 ### Requirement: Legacy helper override requires root
-The route helper's `--force-legacy` flag SHALL require effective user ID 0. Invocations with `--force-legacy` by non-root accounts holding only file capabilities via the `v2ray-rs` group SHALL fail before opening netlink or mutating kernel state.
+`--force-legacy` SHALL require effective UID zero. It SHALL limit deletion to app-owned names and routing state. A non-root capability holder SHALL be refused before opening netlink or changing kernel or journal state.
 
 #### Scenario: Unprivileged group member rejected on force-legacy
-- **WHEN** a non-root user in the `v2ray-rs` group invokes `v2ray-rs-netctl --force-legacy recover --xray` directly
-- **THEN** the helper SHALL exit with a permission error and SHALL make no netlink or journal changes
+- **WHEN** a non-root `v2ray-rs` group member requests `--force-legacy`
+- **THEN** the helper SHALL report a permission error without opening netlink
 
 #### Scenario: Root operator recovery allowed on force-legacy
-- **WHEN** an operator invokes `v2ray-rs-netctl --force-legacy recover --xray` with effective UID 0
-- **THEN** the helper SHALL execute the legacy cleanup pass
+- **WHEN** a root operator explicitly requests legacy recovery
+- **THEN** cleanup SHALL leave resources outside app-owned names and routing state untouched
 
 ### Requirement: Parked TUN state tears down before incompatible connect and drops failed managers
 Before starting a non-TUN or differently-configured TUN connection, or when a follow-up connect from terminal `Error` aborts in preflight, the system SHALL tear down any parked fail-closed TUN routing state and journal first. Once a replacement TUN candidate adopts the active TUN session and reaches `Running`, parked failed candidate `ProcessManager`s SHALL drop immediately without running tunnel teardown or stop checks against the shared interface and journal.
@@ -467,19 +481,27 @@ Each `xray-up` run on an owned TUN session SHALL reconcile optional UID-bypass (
 - **THEN** the prior pref 8998 rule SHALL be removed from both kernel policy state and the ownership journal
 
 ### Requirement: Startup preflight checks nosuid on canonical backend and helper paths
-Startup preflight SHALL canonicalize the backend binary path and check `file_caps_supported` on the canonical backend, route helper, and anti-DPI helper paths, while `mount_for_path` skips blank or short mount lines and `getfacl` probes cannot deadlock on stderr.
+Preflight SHALL check file capability support on canonical backend, route helper, and anti-DPI helper paths. Helper search SHALL ignore relative directories and verify protected parents. Grant staging SHALL create parents under `umask 022`, pass `--` before `id` and `getcap` operands, and verify pinned source device and inode on open against prior inspection. Mount parsing SHALL skip malformed rows. ACL probes SHALL NOT deadlock on stderr.
 
 #### Scenario: Symlinked backend pointing onto a nosuid mount is caught at preflight
-- **WHEN** `binary_path` is a symlink whose target lies on a `nosuid` mount
-- **THEN** startup preflight SHALL reject the start with `nosuid` guidance before spawning
+- **WHEN** a backend path resolves through a symlink to a `nosuid` mount
+- **THEN** preflight SHALL refuse before spawn and report the reason
 
 #### Scenario: Helper on a nosuid mount fails preflight cleanly
-- **WHEN** `route_helper` or `antidpi.helper_path` resolves to a `nosuid` mount
-- **THEN** startup preflight SHALL refuse before spawn instead of failing later with `EPERM`
+- **WHEN** the canonical route helper or anti-DPI helper is on a `nosuid` mount
+- **THEN** preflight SHALL refuse before spawn and report the reason
+
+#### Scenario: Helper has unprotected parents
+- **WHEN** a privileged helper has unprotected parent directories
+- **THEN** preflight SHALL refuse before spawn and report the reason
+
+#### Scenario: Relative helper entry or replaced grant source
+- **WHEN** helper lookup encounters a relative search directory or grant staging observes an identity change on open
+- **THEN** lookup SHALL ignore the relative directory and staging SHALL reject the replaced source
 
 #### Scenario: Blank line in mount table does not abort parsing
-- **WHEN** `/proc/self/mounts` text contains a blank or malformed line before the matching mount
-- **THEN** `mount_for_path` SHALL skip it and still match the target mount entry
+- **WHEN** blank or short rows precede the target mount entry
+- **THEN** mount inspection SHALL still find the target entry
 
 ### Requirement: Bypass wrapper tolerates non-UTF-8 inherited environment variables
 `v2ray-rs-run` SHALL inspect inherited environment variables using `std::env::vars_os` so non-UTF-8 variables outside the allowlist never cause a panic.

@@ -18,16 +18,29 @@ The system SHALL display a setup wizard on first launch to guide the user throug
 - **THEN** the system SHALL skip the wizard and show the main window directly
 
 ### Requirement: Wizard steps
-The wizard SHALL guide the user through: welcome, backend detection, subscription import, and completion.
+The wizard SHALL guide the user through welcome, verified backend selection, optional import, and completion. A selection change SHALL invalidate pending validation for the previous selection. The wizard SHALL offer installation guidance when no backend is usable. Finish SHALL admit one submission at a time. The wizard SHALL mark onboarding complete and open the main window only after settings commit and import commits or the user explicitly skips it.
 
 #### Scenario: Backend detection step
-- **WHEN** the wizard reaches the backend step
-- **THEN** it SHALL show detected backends, let the user select one, or show installation guidance if none found
+- **WHEN** the user enters backend selection
+- **THEN** the wizard SHALL require a verified backend to advance and give installation guidance if none is usable
 
 #### Scenario: Subscription import step
-- **WHEN** the wizard reaches the subscription step
-- **THEN** it SHALL allow entering a subscription URL or skipping this step
+- **WHEN** the user reaches the subscription step
+- **THEN** the wizard SHALL accept a subscription URL or an explicit Skip
 
 #### Scenario: Completion
-- **WHEN** the wizard is completed
-- **THEN** the system SHALL save settings, mark onboarding as done, and transition to the main window
+- **WHEN** settings commit and the required import commits or is skipped
+- **THEN** the wizard SHALL mark onboarding complete and open the main window
+
+#### Scenario: Backend selection changes during validation
+- **WHEN** validation for a custom backend is pending and the user selects another backend
+- **THEN** the previous result SHALL NOT advance the wizard or validate the new selection
+
+#### Scenario: Finish overlaps an unfinished import
+- **WHEN** the user invokes Finish again while an import is pending
+- **THEN** the wizard SHALL NOT start a duplicate import or complete onboarding early
+
+#### Scenario: Import fails or is skipped
+- **WHEN** the import fails before commit
+- **THEN** the wizard SHALL remain open for retry or explicit Skip
+- **AND** Skip SHALL permit completion once settings commit

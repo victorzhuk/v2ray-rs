@@ -7,42 +7,53 @@ Defines how the application manages the lifecycle of the backend proxy process: 
 ## Requirements
 
 ### Requirement: Start backend process
-The system SHALL emit an `Error` process state when pre-launch validation fails.
+The manager SHALL accept ordinary Start only while idle and without an owned child. Internal crash recovery SHALL use its own admission path. A pre-launch validation failure after admission SHALL emit `Starting` followed by `Error` and return the validation error.
 
 #### Scenario: Binary not found
-- **WHEN** the configured binary path does not exist
-- **THEN** the process manager SHALL emit `Starting` followed by `Error`, then return the validation error
+- **WHEN** an admitted start references a missing binary
+- **THEN** it SHALL publish `Starting`, then `Error`, and return the validation failure
 
 #### Scenario: Config file missing
-- **WHEN** the config file does not exist
-- **THEN** the process manager SHALL emit `Starting` followed by `Error`, then return the validation error
+- **WHEN** an admitted start references a missing config file
+- **THEN** it SHALL publish `Starting`, then `Error`, and return the validation failure
+
+#### Scenario: Start while already running
+- **WHEN** an ordinary start reaches a non-idle manager or one that still owns a child
+- **THEN** it SHALL be rejected without replacing the child or starting another
 
 ### Requirement: Stop backend process
-The system SHALL gracefully stop the running backend process using SIGTERM, falling back to SIGKILL after a timeout. A stop request SHALL be honored from every process state — including while a crash respawn is waiting or starting, while a connection is starting, and while a route-helper call is in flight — and SHALL always end in a reported `Stopped` state with any TUN routing state released.
+Stop SHALL work in every process state and take precedence over respawn and final give-up. It SHALL send SIGTERM first and bound reap after SIGKILL. The system SHALL keep the child and its PID record until exit is confirmed. If exit cannot be confirmed, Stop SHALL report cleanup failure without tearing down routes or publishing `Stopped`. Otherwise, Stop SHALL release required routes before publishing `Stopped`.
 
 #### Scenario: Graceful stop
-- **WHEN** the user disconnects
-- **THEN** the system SHALL send SIGTERM, wait up to 5 seconds for exit, then send SIGKILL if still running
+- **WHEN** the user disconnects from a running backend
+- **THEN** the system SHALL send SIGTERM and wait up to five seconds before escalating to SIGKILL if needed
+- **AND** it SHALL verify exit before route teardown
+
+#### Scenario: Exit cannot be confirmed
+- **WHEN** the reap deadline expires after escalation
+- **THEN** stop SHALL report failure, retain child and PID ownership, and leave route teardown pending
 
 #### Scenario: Already stopped
-- **WHEN** stop is requested but no process is running
-- **THEN** the system SHALL return `Ok(())` silently and remain in Stopped state
+- **WHEN** Stop reaches an already stopped manager
+- **THEN** it SHALL return `Ok(())` silently and remain `Stopped`
 
 #### Scenario: Stop while in Error with no child
-- **WHEN** stop or shutdown is requested while the manager is in the `Error` state with no running child
-- **THEN** the system SHALL transition to `Stopped` and return `Ok(())` instead of leaving the manager parked in `Error`
+- **WHEN** Stop or shutdown reaches an `Error` manager with no child or remaining cleanup
+- **THEN** it SHALL return `Ok(())` and transition to `Stopped`
 
 #### Scenario: Stop during a crash respawn
-- **WHEN** the user disconnects while the backend has crashed and the system is waiting to respawn it or is respawning it
-- **THEN** the respawn SHALL be abandoned, any backend it spawned SHALL be stopped, TUN routing state SHALL be released, and the system SHALL report `Stopped`
+- **WHEN** Stop arrives while respawn is pending or starting, including before final give-up
+- **THEN** the manager SHALL abandon respawn and stop any backend it spawned
+- **AND** it SHALL report `Stopped` only after verified cleanup
 
 #### Scenario: Stop during start
-- **WHEN** the user disconnects while the connection is in the `Starting` state
-- **THEN** the system SHALL stop any spawned backend, cancel any in-flight route-helper call, release TUN routing state, and report `Stopped`
+- **WHEN** Stop arrives during initial startup
+- **THEN** the manager SHALL cancel an in-flight route helper and stop any owned backend
+- **AND** it SHALL report `Stopped` only after verified cleanup
 
 #### Scenario: Quit during a stop
-- **WHEN** the user quits while a stop is still in progress
-- **THEN** the application SHALL wait for the stop to report `Stopped` before exiting, so TUN teardown is not cut short
+- **WHEN** ordinary quit arrives during stop
+- **THEN** exit SHALL wait for successful cleanup or keep recovery available on failure
 
 ### Requirement: Restart backend process
 The system SHALL support restarting the backend process (stop then start) when config is regenerated or the user requests it.
@@ -56,42 +67,47 @@ The system SHALL support restarting the backend process (stop then start) when c
 - **THEN** the system SHALL perform a graceful stop followed by a start
 
 ### Requirement: Log capture
-The system SHALL capture stdout and stderr from the backend process and make log lines available to the UI in real-time.
+The system SHALL capture backend stdout and stderr. It SHALL deliver live view records through a bounded lossy log lane with drop accounting. It SHALL NOT place log batches on the reliable control lane. Without saturation, each line SHALL be available to the UI within 100 ms. The view buffer SHALL retain at most 10,000 lines.
 
 #### Scenario: Live log streaming
-- **WHEN** the backend process writes to stdout or stderr
-- **THEN** the system SHALL capture each line and make it available to the UI within 100ms
+- **WHEN** backend output fits the log lane's capacity
+- **THEN** each line SHALL become available to the UI within 100 ms
+
+#### Scenario: Log flood overlaps control input
+- **WHEN** the log consumer falls behind and a session update or cleanup error arrives
+- **THEN** log memory SHALL remain bounded and discarded records SHALL be counted
+- **AND** the control event SHALL remain deliverable
 
 #### Scenario: Log buffer limit
-- **WHEN** the log buffer exceeds 10,000 lines
-- **THEN** the oldest lines SHALL be discarded to maintain the buffer size
+- **WHEN** the view receives more than 10,000 lines
+- **THEN** it SHALL discard the oldest lines
 
 ### Requirement: Crash detection and recovery
-The system SHALL detect unexpected exits of a backend that has been reported `Running` and restart it automatically within a bounded budget. An exit before the backend was first ready is a startup failure, not a crash, and SHALL NOT be restarted in place. A respawn that fails to start, including one that exits or times out before it is ready, SHALL count as a crash and SHALL be retried while the budget allows. An in-place respawn SHALL reuse the pre-launch validation of the start it replaces, relaunching the same binary with the same config without re-probing the version, the capabilities, or the config. For xray in TUN mode the respawn SHALL NOT remove the session's routing state.
+Unexpected exit after `Running` SHALL start bounded in-place recovery. Exit before first readiness SHALL fail startup without crash accounting or respawn. A failed respawn SHALL count as a crash. Three crashes in a sliding minute or the fixed consecutive relaunch failure cap SHALL exhaust recovery. Recovery SHALL reuse the validated binary and config. Xray TUN routes SHALL remain installed during respawn.
 
 #### Scenario: Single crash
-- **WHEN** the backend process exits unexpectedly after it was reported `Running`
-- **THEN** the system SHALL wait 2 seconds and attempt to restart automatically
+- **WHEN** a running backend exits unexpectedly
+- **THEN** the system SHALL wait two seconds and attempt a respawn
 
 #### Scenario: Repeated crashes
-- **WHEN** the backend process exits unexpectedly 3 or more times within a 1-minute sliding window
-- **THEN** the system SHALL transition to Error state instead of restarting. Any exit while the backend is expected to be running counts as a crash, including a signal death (OOM, segfault, external kill); a requested stop moves the state to `Stopping` first and never reaches crash handling.
+- **WHEN** three crashes occur within one minute or consecutive relaunch failures reach the episode cap
+- **THEN** the system SHALL stop respawning and report `Error` unless Stop takes precedence
 
 #### Scenario: Exit during initial start is not a crash
-- **WHEN** the backend exits before it was ever ready during a candidate's initial start
-- **THEN** the system SHALL NOT wait, SHALL NOT respawn, SHALL NOT count a crash, and SHALL fail the start with the exit reason
+- **WHEN** the initial candidate exits before readiness
+- **THEN** startup SHALL fail with the exit reason without delay, crash accounting, or in-place restart
 
 #### Scenario: Failed respawn is retried
-- **WHEN** a respawn attempt fails to start (for example the TUN device does not appear, the route helper fails, or the respawned backend exits before it is ready) and fewer than 3 crashes are recorded in the window
-- **THEN** the failure SHALL be recorded as a crash and the system SHALL wait and respawn again instead of transitioning to Error
+- **WHEN** a respawn fails and both budgets permit another attempt
+- **THEN** it SHALL count as a crash and the system SHALL wait and respawn again
 
 #### Scenario: Respawn skips redundant preflight
-- **WHEN** the system respawns the backend after an unexpected exit
-- **THEN** it SHALL relaunch without re-running the backend version probe, the capability probe, or the backend's config check
+- **WHEN** any backend respawns after an unexpected exit
+- **THEN** it SHALL reuse the validated binary and config without repeating version, capability, or config checks
 
 #### Scenario: xray TUN routing state survives a respawn
-- **WHEN** an xray TUN backend exits unexpectedly and is respawned
-- **THEN** the policy rules installed for the session SHALL remain in place from the exit until the respawned backend's routes are programmed
+- **WHEN** Xray TUN respawns after an unexpected exit
+- **THEN** the routing state SHALL remain until the replacement is programmed
 
 ### Requirement: Process state reporting
 The system SHALL expose current process state and active connection metadata to other components via events.
@@ -135,46 +151,55 @@ The system SHALL capture an immutable snapshot of the restart-relevant settings 
 - **THEN** the app SHALL keep treating the session as engine-less until the session is restarted with the new settings
 
 ### Requirement: Apply pending runtime changes by restart
-The system SHALL apply pending runtime configuration changes by reusing the normal disconnect/reconnect flow. When the running session was started by a direct connection to a chosen node, the reconnect SHALL target that node as the sole candidate.
+Apply & Restart SHALL drain earlier accepted writes and reconcile their receipts before stopping the current generation. It SHALL start a replacement only after verified teardown. A stale terminal event SHALL NOT start, stop, or replace another generation. A directly chosen node SHALL remain the sole target when still enabled and available. Otherwise, the app SHALL notify the user and use the configured strategy.
 
 #### Scenario: Apply and restart while connected
-- **WHEN** the user chooses "Apply & Restart" from the restart-required banner
-- **THEN** the system disconnects, reconnects with the already-persisted runtime config, and replaces the active runtime snapshot with the new launched snapshot
+- **WHEN** the user selects Apply & Restart and persistence and teardown succeed
+- **THEN** the system SHALL start from committed settings and capture the new launched snapshot
+
+#### Scenario: Flush or teardown fails
+- **WHEN** an accepted save fails or teardown is unverified
+- **THEN** no replacement SHALL start and the failed edit or cleanup SHALL remain actionable
 
 #### Scenario: Apply and restart keeps a directly chosen node
-- **WHEN** the running session was started by a direct connection to a node and the user chooses "Apply & Restart"
-- **THEN** the system SHALL reconnect to that same node as the sole candidate
+- **WHEN** the user restarts a direct connection and the target remains enabled
+- **THEN** that node SHALL remain the only candidate
 
 #### Scenario: Directly chosen node no longer available
-- **WHEN** the user chooses "Apply & Restart" and the directly chosen node has been removed or disabled
-- **THEN** the system SHALL notify the user and reconnect using the configured strategy
+- **WHEN** the user restarts a direct connection whose target is removed or disabled
+- **THEN** the app SHALL notify the user and fall back to the configured strategy
 
 #### Scenario: TUN edit raises the restart banner
-- **WHEN** the user changes any TUN setting, any anti-DPI setting, the idle timeout, or the WebSocket heartbeat while connected
+- **WHEN** an active session's TUN, anti-DPI, idle-timeout, or WebSocket heartbeat setting changes
 - **THEN** the restart-required banner SHALL appear
 
 ### Requirement: Single-instance lock per profile
-The system SHALL ensure the lock parent directory exists with owner-only `0700` permissions and acquire an exclusive advisory lock on `runtime_dir/v2ray-rs.lock` without truncating existing lock/stamp files before lock acquisition, holding it for the lifetime of the process. On contention with default profile paths and an active session D-Bus primary application, a second invocation SHALL focus the primary window and exit with code 0; when per-directory overrides are active or D-Bus activation is unavailable, it SHALL report the holder PID from `instance.json` when readable -- or state that the holder PID is unknown rather than reporting the blocked caller's own PID -- without modifying `instance.json`, and exit with code 75.
+The app SHALL hold an exclusive advisory lock on `runtime_dir/v2ray-rs.lock` through runtime and writer shutdown. It SHALL verify or create an owned `0700` runtime directory first. It SHALL open an owned regular `0600` lock without following symlinks and verify the opened file. It SHALL NOT truncate the lock or stamp before acquiring the lock. It SHALL atomically write the PID sidecar and expose the acquired path to reset.
 
 #### Scenario: Second instance on default paths focuses primary window
-- **WHEN** an instance is running for a profile with default paths (no `--*-dir` or `V2RAY_RS_*_DIR` overrides) and a second invocation targets the same profile in the same graphical session
-- **THEN** the second invocation SHALL activate the running `com.github.v2ray-rs[.qualifier]` application window over session D-Bus, leave `instance.json` untouched, and exit with code 0
+- **WHEN** a second ordinary graphical launch targets the same default profile
+- **THEN** it SHALL activate the primary, leave the stamp untouched, and exit with code `0`
 
 #### Scenario: Second instance of the same profile is refused
-- **WHEN** an instance is already running for a given profile and a second invocation targets the same profile with `--*-dir` directory overrides or when session D-Bus activation is unavailable
-- **THEN** the second invocation SHALL fail to acquire the lock, SHALL print the holder PID recorded in `instance.json` without overwriting `instance.json`, and SHALL exit with code 75
+- **WHEN** the runtime lock is held, activation is unavailable or bypassed, and the stamp is readable
+- **THEN** the caller SHALL exit with code `75`, report the holder PID from `instance.json`, and leave the stamp unchanged
 
 #### Scenario: Lock contention without readable stamp does not report caller PID
-- **WHEN** an advisory lock on `v2ray-rs.lock` is held by another process while `instance.json` is missing or unreadable
-- **THEN** lock acquisition SHALL report contention with an unknown holder PID rather than claiming the blocked process's own PID holds the lock
+- **WHEN** activation cannot proceed and the contended lock has no readable stamp
+- **THEN** the caller SHALL exit with code `75` and report an unknown holder, not its own PID
+- **AND** it SHALL leave the stamp unchanged
+
+#### Scenario: Unsafe runtime directory or lock
+- **WHEN** the runtime directory fails ownership or mode checks, or the lock is a symlink or unsafe file
+- **THEN** acquisition SHALL fail without replacing the lock or PID sidecar
 
 #### Scenario: Different profiles run side-by-side
-- **WHEN** an instance is running with `--profile production` and another is started with `--profile development`
-- **THEN** both instances SHALL run concurrently without contending for the same lock file
+- **WHEN** profiles use distinct runtime directories
+- **THEN** they SHALL lock independently
 
 #### Scenario: Lock is released on shutdown
-- **WHEN** an instance exits cleanly or is killed
-- **THEN** the kernel SHALL release the advisory lock and a subsequent invocation of the same profile SHALL be able to acquire it
+- **WHEN** the runtime and writer stop or the process exits
+- **THEN** the lock SHALL become available to the next launch, but not before
 
 ### Requirement: TUN-aware connection start and stop
 The system SHALL make connection start and stop TUN-aware. For xray with TUN enabled, after spawning the backend the system SHALL wait for the TUN device to appear, bounded by a timeout, then invoke the route helper to program the address and routes before reporting `Running`; if the device does not appear or the helper fails, the system SHALL stop the backend and transition to `Error`. For sing-box with TUN enabled, the backend programs its own routes via `auto_route` and the system SHALL NOT run the route helper; the attached-network prefixes sing-box must not capture are merged into the generated config as `route_exclude_address` before the backend is spawned, so no privileged helper is introduced for them and a sing-box TUN start still succeeds without any route helper installed. Stop SHALL remain SIGTERM-first so the backend can tear down its own routes before any SIGKILL. Every route-helper invocation SHALL be bounded by a timeout and terminated if its caller is cancelled, and its output SHALL reach the process log stream. The TUN recovery marker SHALL be persisted before the route helper first changes routes, naming the backend and the interface the session actually uses.
@@ -208,34 +233,43 @@ The system SHALL make connection start and stop TUN-aware. For xray with TUN ena
 - **THEN** the TUN recovery marker SHALL be persisted, with the runtime's interface name, before the route helper is first invoked
 
 ### Requirement: Connection terminal state has a single source
-The system SHALL report a connection's terminal state (`Stopped` or `Error`) only from the component supervising the whole connection attempt, never from an individual candidate's backend. A candidate given up during failover SHALL NOT be reported as the connection stopping. When two consecutive candidates of the same connection attempt fail with the same reason — compared after removing terminal color codes, timestamps and elapsed-time counters, and each candidate's own name, address, and port — the system SHALL stop failing over and report a single `Error` stating that the same error repeated on consecutive nodes and is not node-specific, followed by that reason. Failure text reported to the user SHALL NOT contain terminal color escape sequences.
+Only the connection supervisor SHALL publish terminal `Stopped` or `Error`. Candidate failure SHALL NOT publish a connection stop. The supervisor SHALL try remaining candidates unless Stop intervenes, cleanup blocks progress, or the cause is classified as affecting the host rather than the candidate. Matching failure text alone SHALL NOT establish a host-wide cause. User-facing failure text SHALL exclude terminal escapes.
 
 #### Scenario: Failover is not reported as a stop
-- **WHEN** a candidate exhausts its crash budget and the connection fails over to the next candidate
-- **THEN** the app SHALL NOT receive `Stopped` for the connection, SHALL keep its connection handle, and SHALL keep the TUN recovery marker
+- **WHEN** a candidate exhausts its recovery budget and another candidate is eligible
+- **THEN** the connection SHALL retain its handle and TUN recovery marker without publishing `Stopped`
 
 #### Scenario: Disconnect works after failover
-- **WHEN** the connection has failed over to another candidate and reached `Running`
-- **THEN** Disconnect SHALL stop that backend and report `Stopped`
-
-#### Scenario: Last candidate fails
-- **WHEN** every candidate of a connection attempt has failed with differing reasons
-- **THEN** the app SHALL receive exactly one terminal `Error` summarizing the failures
-
-#### Scenario: Same failure on consecutive candidates stops failover
-- **WHEN** a connection attempt has seven candidates and the first two both fail with `FATAL[0000] start service: post-start inbound/tun[tun-in]: starting TUN interface: set rules: add rule 0/9: address family not supported by protocol` (one printed as `[0001]`)
-- **THEN** no third candidate SHALL be started, and the app SHALL receive exactly one terminal `Error` that names the shared reason once, says it is not node-specific, and contains no color escape sequences
+- **WHEN** the replacement reaches `Running` and the user disconnects
+- **THEN** the supervisor SHALL stop that backend and report `Stopped` after verified cleanup
 
 #### Scenario: Node-specific failures keep failing over
-- **WHEN** the first candidate fails with a TLS error naming its own server and the second fails with the same error naming a different server
-- **THEN** the connection SHALL fail over to the third candidate
+- **WHEN** two candidates fail for node-specific reasons, even with identical text
+- **THEN** the supervisor SHALL try the next candidate
+
+#### Scenario: Same failure on consecutive candidates stops failover
+- **WHEN** consecutive candidates report the same TUN route setup failure and it is classified as host-wide
+- **THEN** the supervisor SHALL stop failover and report one terminal error naming the shared reason once without terminal escapes
+
+#### Scenario: Last candidate fails
+- **WHEN** the last candidate fails without an earlier host-wide failure
+- **THEN** the supervisor SHALL report one terminal error summarizing the failures without terminal escapes
+
+#### Scenario: First candidate fails for a host-wide reason
+- **WHEN** the first candidate reports a classified host-wide failure
+- **THEN** the supervisor SHALL report one terminal error without launching another candidate
 
 ### Requirement: In-flight connection can be cancelled
-The system SHALL let the user cancel a connection that is starting, including an in-place crash respawn, from the main window and from the tray.
+A starting connection, including an in-place respawn, SHALL accept cancellation from the window and tray. Startup hostname lookup SHALL have a deadline. The supervisor SHALL remain able to receive Stop during lookup.
 
 #### Scenario: Cancel a slow connect
-- **WHEN** the connection is in the `Starting` state and the user invokes Disconnect
-- **THEN** the attempt SHALL be abandoned and the connection SHALL end in `Stopped`
+- **WHEN** the user invokes Disconnect from the window or tray while the connection is starting
+- **THEN** the attempt SHALL be abandoned and report `Stopped` after verified cleanup
+
+#### Scenario: Stop during hostname lookup
+- **WHEN** startup waits for DNS and the user disconnects
+- **THEN** the attempt SHALL abandon the lookup without waiting for resolution
+- **AND** it SHALL report `Stopped` after verified cleanup
 
 ### Requirement: sing-box minimum version is checked before spawn
 The system SHALL require sing-box 1.13.0 or newer, the oldest version the generated config targets. Starting a sing-box connection with an older installed version SHALL fail before the backend is spawned, with an error naming the installed and required versions, and SHALL end the connection attempt without trying further candidates. When the installed version cannot be read, the start SHALL proceed and a warning SHALL be written to the process log stream stating that the version could not be read and the minimum-version check was skipped.
@@ -264,31 +298,40 @@ When a TUN route-recovery pass fails or times out, the system SHALL notify the u
 - **THEN** it SHALL be killed and the user SHALL see the same notification stating that recovery timed out
 
 ### Requirement: Running is reported only once the backend is ready
-The system SHALL report a backend start, and an in-place respawn, as `Running` only after the backend is ready: its local SOCKS (or mixed) inbound accepts a TCP connection and the process is still running at least one second after it was spawned. An unspecified listen address SHALL be probed on the loopback address of the same family. For xray in TUN mode, readiness SHALL be checked after the TUN device has appeared and the route helper has programmed the routes. When the backend does not become ready within 15 seconds, the system SHALL stop it and fail the start with an error naming the probed address and the timeout. When the backend exits before it is ready during the initial start of a candidate, the start SHALL fail with an error stating the exit code or signal and the backend's last output line; the system SHALL NOT respawn it and SHALL NOT record a crash.
+`Running` SHALL require the local SOCKS or mixed inbound to accept TCP and the owned child to survive at least one second after spawn. The manager SHALL recheck the child after readiness and before publishing `Running`. Xray TUN readiness SHALL follow device discovery and `xray-up`. The manager SHALL stop the child if readiness times out. An initial exit before readiness SHALL fail without crash accounting or respawn.
 
-#### Scenario: Backend that FATALs after binding its inbound
-- **WHEN** a backend binds its inbound and exits with code 1 about 100 ms after spawn
-- **THEN** the connection SHALL NOT be reported `Running`, no respawn SHALL be attempted for that candidate, and the start SHALL fail with a reason containing the exit code and the last output line
+#### Scenario: Listener survives but the owned child does not
+- **WHEN** a listener is reachable after `xray-up` but the owned child has exited
+- **THEN** the app SHALL NOT publish `Running`
+- **AND** the candidate SHALL fail with the owned child's exit reason
 
 #### Scenario: Healthy start
-- **WHEN** the backend's inbound accepts connections and the process is still running one second after spawn
-- **THEN** the system SHALL report `Running` with the connection metadata
+- **WHEN** the listener accepts TCP and the owned backend passes the survival and final liveness checks
+- **THEN** the app SHALL report `Running` with connection metadata
+
+#### Scenario: Backend that FATALs after binding its inbound
+- **WHEN** the owned backend binds its inbound but exits before readiness
+- **THEN** startup SHALL report the exit code or signal and last output without publishing `Running` or respawning
 
 #### Scenario: Backend never listens
-- **WHEN** the backend stays alive but its inbound does not accept connections within 15 seconds
-- **THEN** the system SHALL stop the backend and fail the start with an error naming the address and the timeout
+- **WHEN** the owned backend stays alive without accepting connections before the readiness deadline
+- **THEN** the manager SHALL stop it at the 15-second deadline and report the address and timeout
 
 #### Scenario: Startup failure fails over
-- **WHEN** a candidate's backend exits before it is ready and another candidate remains
-- **THEN** the connection SHALL try the next candidate without waiting for a crash-restart delay
+- **WHEN** a candidate exits before readiness and another candidate is eligible
+- **THEN** the next candidate SHALL start without a crash-recovery delay
 
 #### Scenario: xray TUN readiness follows route setup
-- **WHEN** xray starts in TUN mode
-- **THEN** the system SHALL wait for the TUN device and run the route helper before checking readiness, and SHALL report `Running` only after all three succeed
+- **WHEN** Xray starts in TUN mode
+- **THEN** the manager SHALL wait for the device and `xray-up` before checking readiness
+
+#### Scenario: Readiness uses an unspecified listen address
+- **WHEN** the listener is configured with an unspecified address
+- **THEN** readiness SHALL probe the same address family's loopback
 
 #### Scenario: Disconnect while waiting for readiness
-- **WHEN** the user invokes Disconnect while the backend is spawned but not yet ready
-- **THEN** the system SHALL stop the backend, release TUN routing state, and report `Stopped`
+- **WHEN** the user disconnects while readiness is pending
+- **THEN** the system SHALL stop the backend and report `Stopped` only after routing cleanup succeeds
 
 ### Requirement: Termination signals and panics leave a record
 The application SHALL handle SIGTERM, SIGINT, and SIGHUP by running the same quit path as a user quit, so a running backend is stopped, its exit record is written with reason `app-quit`, and TUN state is released before the process exits. A panic in the application SHALL be written to the application log with its message and location before the default panic behavior continues.
@@ -302,15 +345,19 @@ The application SHALL handle SIGTERM, SIGINT, and SIGHUP by running the same qui
 - **THEN** the app log file SHALL contain an `error` record with the panic message and source location
 
 ### Requirement: Orphan PID verification handles setcap procfs restrictions and atomic writes
-`PidFile` SHALL write `runtime_dir/backend.pid` atomically with `0600` permissions and record process start-time ticks, binary path, and config path. When `/proc/<pid>/exe` returns `EACCES` on a capability-bearing binary, orphan detection SHALL verify `(pid, start_time_ticks, /proc/<pid>/cmdline -c <config_path>, /proc/<pid>/comm)` before signaling, and spawned children SHALL set `stdin` to null and `kill_on_drop(true)`.
+`PidFile` SHALL atomically write `runtime_dir/backend.pid` with mode `0600`, start ticks, binary, and config path. The reader SHALL refuse symlinks and verify the file's type, mode, and owner. Orphan cleanup SHALL verify the owner of `/proc/<pid>` and process identity before signaling. Managed children SHALL use null stdin and kill-on-drop. A departing manager SHALL remove only its own PID record.
 
 #### Scenario: Orphaned setcap backend under suid_dumpable=2 is terminated
-- **WHEN** the app starts with a `backend.pid` from a crashed capability-bearing backend whose `/proc/<pid>/exe` returns `EACCES`, and the start ticks, config argument, and process name all match the recorded launch
-- **THEN** orphan cleanup SHALL verify and terminate that backend process without signaling unrelated PIDs
+- **WHEN** `/proc/<pid>/exe` returns `EACCES` for a capability-bearing binary
+- **THEN** cleanup SHALL verify the expected UID, PID, start ticks, config argument in `cmdline`, and `comm` before signaling
 
 #### Scenario: Process identity cannot be confirmed
-- **WHEN** the executable link is inaccessible and any required fallback identity field differs or cannot be read
-- **THEN** orphan cleanup SHALL send no signal to that PID
+- **WHEN** the file is unsafe or the UID or required identity fields cannot be verified
+- **THEN** cleanup SHALL send no signal
+
+#### Scenario: Replacement has written its record
+- **WHEN** the prior candidate stops after the replacement publishes its PID record
+- **THEN** the prior candidate SHALL leave the replacement record intact
 
 ### Requirement: Runtime snapshot tracks imported profile state and output directory
 The launched `RuntimeSnapshot` SHALL capture the active subscription's `imported_profile` and `use_imported_profile` state alongside `backend.config_output_dir`, and `ConfigWriter` SHALL NOT alter permissions on a user-configured external `config_output_dir`.
@@ -369,3 +416,18 @@ On candidate failure, crash give-up, `Stop`, or `prepare_tun_session` error, the
 #### Scenario: Concurrent PID writes never delete each other's temp file
 - **WHEN** two tasks in the same process invoke `PidFile::write` concurrently
 - **THEN** each writer SHALL use a distinct temp file via `NamedTempFile::new_in` and leave a valid 0600 PID file
+
+### Requirement: Xray minimum version is checked before spawn
+An xray start without TUN SHALL require Xray-core 25.10.15 or newer. An xray start with TUN SHALL require 26.1.13. Each start SHALL read the installed version once, before the backend is spawned. An older version SHALL fail the start before spawn with an error naming the installed and required versions. An unreadable version SHALL let the start proceed. The process log stream SHALL carry a warning that the version could not be read and the minimum-version check was skipped.
+
+#### Scenario: Old xray blocked without TUN
+- **WHEN** the selected backend is xray, TUN is disabled, and its reported version is 25.10.14
+- **THEN** the start SHALL fail without spawning a backend or running the config check, and the error SHALL name 25.10.14 and 25.10.15
+
+#### Scenario: Supported xray starts without TUN
+- **WHEN** the selected backend is xray, TUN is disabled, and its reported version is 25.10.15 or newer
+- **THEN** the start SHALL proceed to the config check
+
+#### Scenario: TUN keeps the higher xray minimum
+- **WHEN** the selected backend is xray, TUN is enabled, and its reported version is 25.12.8
+- **THEN** the start SHALL fail without spawning a backend, and the error SHALL name 25.12.8 and 26.1.13

@@ -16,23 +16,24 @@ The system SHALL provide a user-triggered "Real Delay" latency probe that measur
 - **THEN** the system SHALL NOT stop, restart, or reconfigure the user-facing backend process, and the active connection SHALL remain established
 
 ### Requirement: Ephemeral isolated backend for probes
-The system SHALL run the Real Delay probe in an isolated, short-lived backend instance that is separate from the user-facing process. The ephemeral instance SHALL bind its API only to a loopback address on an OS-assigned port, SHALL NOT expose any user-facing proxy inbound, SHALL NOT write a persistent PID file, SHALL NOT publish process state to the tray or main UI log buffer, and SHALL be terminated at the end of the probe session.
+Real Delay SHALL use a short-lived backend separate from the user session. Its API SHALL bind only to a port assigned by binding `127.0.0.1:0`. It SHALL expose no user inbound, persist no PID file, and send no state to the tray or main log buffer. Unexpected exits SHALL be reported without restart. The runner SHALL retain the single-backend slot, temporary config, and child until bounded stop confirms reap, including after cancellation.
 
 #### Scenario: Probe session lifecycle
-- **WHEN** a probe session starts
-- **THEN** the system SHALL generate a probe config in a temporary file, spawn the backend with it, wait for the backend's API to become reachable on its loopback port within 2 seconds, run the probes, then stop the backend (SIGTERM, followed by SIGKILL after 5 seconds if needed) and remove the temporary config
-
-#### Scenario: Crash recovery is disabled for probes
-- **WHEN** the ephemeral probe backend exits unexpectedly during a session
-- **THEN** the system SHALL report the in-flight probes as failures and SHALL NOT automatically restart the ephemeral instance
+- **WHEN** the probe starts
+- **THEN** it SHALL use a temporary config and wait at most two seconds for loopback API readiness
+- **AND** on completion it SHALL send SIGTERM, escalate to SIGKILL after five seconds if needed, and remove the config after reap
 
 #### Scenario: Drop kills orphan probe
-- **WHEN** the probe runner is dropped (caller cancels, panic, app shutdown) while the ephemeral backend is still alive
-- **THEN** the system SHALL send SIGKILL to the child process before the runner is released
+- **WHEN** the probe is cancelled, panics, or shuts down with a live child
+- **THEN** the runner SHALL terminate the child and retain its slot and config until reap is confirmed
+
+#### Scenario: Crash recovery is disabled for probes
+- **WHEN** the isolated backend exits unexpectedly
+- **THEN** unfinished probes SHALL report failure without a backend restart
 
 #### Scenario: API bound only to loopback
-- **WHEN** the probe runner generates the ephemeral config
-- **THEN** the API listener SHALL be configured to bind to `127.0.0.1` on a port obtained by binding `127.0.0.1:0` and immediately closing the socket, and SHALL NOT be reachable from any non-loopback interface
+- **WHEN** an ephemeral probe backend starts
+- **THEN** its API SHALL listen only on `127.0.0.1`
 
 ### Requirement: Bulk probe per session
 The system SHALL test all selected nodes through a single ephemeral backend instance per session. The system SHALL NOT spawn one backend per node.
@@ -70,19 +71,19 @@ The system SHALL detect whether the installed backend exposes the required delay
 - **THEN** the system SHALL hide or disable the Real Delay action for that backend and SHALL show "Real Delay not supported by this backend" in the affected menus
 
 ### Requirement: Probe test URL and timeout are configurable
-The system SHALL accept a user-configured test URL and per-probe timeout. The system SHALL apply sane defaults: test URL `https://www.gstatic.com/generate_204`, timeout 5000 ms. The system SHALL validate the URL as a syntactically valid `http://` or `https://` URL with a non-empty host and no userinfo credentials or `#fragment` component before accepting it.
+Real Delay SHALL accept a configured HTTP or HTTPS test URL and timeout. Defaults SHALL be `https://www.gstatic.com/generate_204` and 5000 ms. URL validation SHALL require a valid host and refuse credentials, fragments, and malformed or control-containing input. Preferences SHALL apply that validation before saving and SHALL reject timeouts below 500 ms.
 
 #### Scenario: Default Real Delay settings
-- **WHEN** the user has never modified Real Delay settings
-- **THEN** the test URL SHALL be `https://www.gstatic.com/generate_204` and the timeout SHALL be `5000` ms
+- **WHEN** the user has no saved Real Delay settings
+- **THEN** the probe SHALL use `https://www.gstatic.com/generate_204` and 5000 ms
 
 #### Scenario: User changes test URL
-- **WHEN** the user enters `https://cp.cloudflare.com/generate_204` and saves settings
-- **THEN** subsequent Real Delay sessions SHALL use that URL and the value SHALL persist across app restarts
+- **WHEN** a valid URL and timeout commit
+- **THEN** subsequent probes SHALL use the exact saved values
 
 #### Scenario: Invalid URL rejected
-- **WHEN** the user enters `not-a-url`, `ftp://example.com/`, `https://user:secret@example.com/`, or `https://example.com/generate_204#section`
-- **THEN** the system SHALL reject the input with an inline validation error and SHALL NOT persist the change
+- **WHEN** a user enters an invalid URL or a timeout below 500 ms
+- **THEN** Preferences SHALL report validation failure without persisting the edit
 
 ### Requirement: Per-node Real Delay result persistence
 The system SHALL persist the most recent Real Delay sample per subscription node and per manual node in the latency snapshot file alongside the existing TCP sample, keyed by stable node identity. A missing or stale sample SHALL be representable as "unknown" without conflating it with a successful zero-ms result.

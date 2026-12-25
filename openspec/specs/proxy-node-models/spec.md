@@ -26,15 +26,21 @@ The system SHALL define Rust types for VLESS, VMess, Shadowsocks, and Trojan pro
 - **THEN** it SHALL contain: address, port, password, TLS settings, transport settings, and an optional remark/alias
 
 ### Requirement: Proxy node enum
-The system SHALL use a Rust enum to represent proxy nodes, with one variant per supported protocol. The enum SHALL support serde serialization with tagged representation.
+The system SHALL use one serde-tagged enum variant per proxy protocol. Connection and probe generation SHALL validate nodes before emitting outbounds. Validation SHALL reject controls in all strings, including map keys and values, and check address, UUID, method, XHTTP mode, ALPN, fingerprint, and REALITY short ID as applicable. Errors SHALL name fields without values. Invalid candidates SHALL NOT prevent emission of valid probe peers.
 
 #### Scenario: Exhaustive protocol matching
-- **WHEN** code handles a proxy node
-- **THEN** the Rust compiler SHALL enforce handling of all protocol variants via exhaustive match
+- **WHEN** a caller matches a proxy node without a catch-all
+- **THEN** the compiler SHALL require exhaustive variant handling
 
 #### Scenario: Serialization round-trip
-- **WHEN** a proxy node is serialized to JSON and deserialized back
-- **THEN** the result SHALL be identical to the original
+- **WHEN** a node is round-tripped through JSON
+- **THEN** serialization SHALL preserve the node's values
+
+#### Scenario: Invalid node in a mixed batch
+- **WHEN** a candidate has a malformed UUID, control character, or invalid transport or TLS field
+- **THEN** generation SHALL NOT emit that outbound
+- **AND** the diagnostic SHALL identify the field without exposing its value
+- **AND** valid batch peers SHALL retain their original indices
 
 ### Requirement: Subscription model
 The system SHALL define a subscription type containing: unique ID, name, source URL or file path, list of parsed proxy nodes, last update timestamp, auto-update interval, and enabled/disabled status.

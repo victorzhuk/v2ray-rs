@@ -108,13 +108,15 @@ The system SHALL minimize on close only when the preference is enabled, the tray
 - **THEN** the client SHALL present the window with the failure and recovery actions and remain available for retry
 
 ### Requirement: Tray notifications
-The system SHALL support optional desktop notifications for tray-visible connection state changes.
-The app SHALL produce notifications from accepted state transitions, independent of the coalescing tray snapshot.
-It SHALL suppress the error notification that duplicates pending cleanup, while retaining ordinary error notifications.
+The system SHALL offer optional desktop notifications based on accepted connection state transitions, independent of coalesced tray snapshots. It SHALL suppress the duplicate pending-cleanup error while retaining ordinary error notifications. Delivery SHALL run asynchronously under a deadline. Desktop shutdown SHALL cancel pending delivery without waiting for the notification service.
 
 #### Scenario: Notifications enabled
-- **WHEN** notifications are enabled and the connection state changes to Running or Error
-- **THEN** the tray integration SHALL emit a desktop notification describing the state change, except for a duplicate pending-cleanup error
+- **WHEN** notifications are enabled and the accepted state becomes `Running` or `Error`
+- **THEN** the integration SHALL issue a notification unless it duplicates pending cleanup
+
+#### Scenario: Notification service is slow
+- **WHEN** ordinary shutdown starts with notification delivery outstanding
+- **THEN** both desktop frontends SHALL cancel delivery without delaying exit
 
 ### Requirement: Tray snapshot converges and cleans icon resources
 `TrayService` SHALL consume the UI's `watch` snapshot for state, connection metadata, and cleanup status.

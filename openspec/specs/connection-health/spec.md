@@ -44,18 +44,18 @@ When a session becomes unhealthy, the system SHALL show a notification in the ma
 - **THEN** no new notification SHALL be shown
 
 ### Requirement: xray DNS through the proxy is flagged when failing
-When the backend is xray, the system SHALL count backend log lines reporting `app/dns: failed to retrieve response` and SHALL mark DNS through the proxy as failing when at least 20 such lines occur within 60 seconds; the mark SHALL clear after 60 seconds without such a line. Log lines that carry no destination, such as `proxy/tun: connection reset by peer` and `proxy/tun: connection was refused`, SHALL NOT affect health. The DNS mark SHALL NOT make the session unhealthy. Other backends SHALL NOT be classified from their log output.
+For Xray, the system SHALL retain at most the newest 20 timestamps for log lines reporting `app/dns: failed to retrieve response`. It SHALL mark DNS through the proxy as failing when the oldest of those 20 timestamps is within the last 60 seconds. It SHALL clear the mark after 60 seconds without a match. Destination-free tunnel reset and refusal messages SHALL NOT affect health. This mark SHALL NOT make the session unhealthy. Other backends SHALL NOT be classified from their log output.
 
 #### Scenario: Sustained DNS failures
-- **WHEN** an xray session logs 30 `app/dns: failed to retrieve response` lines within one minute
-- **THEN** DNS through the proxy SHALL be marked failing
+- **WHEN** Xray emits 30 matching DNS failures within one minute
+- **THEN** the system SHALL mark DNS as failing and retain only the latest 20 timestamps
 
 #### Scenario: Tunnel noise ignored
-- **WHEN** an xray session logs 500 `proxy/tun: connection reset by peer` lines within one minute and probes succeed
-- **THEN** the session SHALL stay healthy and DNS SHALL NOT be marked failing
+- **WHEN** Xray emits destination-free resets or refusals and health probes succeed
+- **THEN** the session SHALL stay healthy without a DNS failure mark
 
 #### Scenario: Mark clears
-- **WHEN** DNS is marked failing and 60 seconds pass without an `app/dns: failed to retrieve response` line
+- **WHEN** no matching line arrives for 60 seconds after the mark is set
 - **THEN** the mark SHALL clear
 
 ### Requirement: Health probe validates target URLs and HTTP Host headers

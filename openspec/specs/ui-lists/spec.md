@@ -148,19 +148,28 @@ Add and edit dialogs for routing rules, manual nodes, and subscriptions SHALL va
 - **THEN** the dialog SHALL remain open with inline validation feedback and all user-typed fields intact
 
 ### Requirement: Node widgets update by ID and wizard preserves loaded state
-The subscription view SHALL update latency and egress by subscription and node ID. The wizard SHALL preserve loaded settings, strip `v2raytun://import/` URL prefixes and synchronize the manual node view on completion.
+The subscription view SHALL apply latency and egress by subscription and node ID. The controller SHALL discard removed or changed samples before persistence and report failed writes without marking them committed. Bulk completion SHALL index results by node ID, traverse each affected subscription once, and leave unrelated rows intact. Both frontends SHALL share one toolkit-independent import-link decoder. The wizard SHALL preserve settings and synchronize manual nodes on completion.
 
 #### Scenario: Subscription node latency badge updates in place via widget map
-- **WHEN** a TCP ping or Real Delay result arrives for an expanded subscription node
-- **THEN** the view SHALL update the matching row by stable identity without rebuilding unrelated rows or relying on a toolkit's child hierarchy
-
-#### Scenario: Wizard strips v2raytun import prefix and preserves settings
-- **WHEN** the user pastes `v2raytun://import/https://example.com/sub` in the wizard and finishes setup
-- **THEN** the wizard SHALL import `https://example.com/sub`, retain pre-existing `AppSettings` fields, and synchronize the manual node view
+- **WHEN** a current probe sample arrives for a visible node
+- **THEN** the visible row SHALL update in place by stable node ID
 
 #### Scenario: An off-screen node receives a result
-- **WHEN** a result arrives after a sort or while a matching row is off screen
-- **THEN** the latest value SHALL appear on that node when visible and SHALL NOT attach to a recycled row or another source with the same label
+- **WHEN** a current probe sample arrives for an off-screen node
+- **THEN** the row SHALL show that sample when it next becomes visible
+
+#### Scenario: Late result after configuration change
+- **WHEN** a probe returns after the measured node, connection settings, or backend changed
+- **THEN** the result SHALL NOT be saved or overwrite a newer sample
+
+#### Scenario: Probe result cannot be saved
+- **WHEN** sample persistence fails
+- **THEN** the app SHALL report the failure without presenting the result as committed
+
+#### Scenario: Wizard strips v2raytun import prefix and preserves settings
+- **WHEN** the same import link is supplied in GTK or GPUI onboarding or subscription editing
+- **THEN** every entry point SHALL produce the same source or validation error
+- **AND** successful onboarding SHALL retain existing settings and synchronize manual nodes
 
 ### Requirement: Workspace toolbar filters items by status
 GPUI SHALL combine text search with All, Enabled or Reachable across both tabs.

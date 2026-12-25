@@ -5,59 +5,72 @@ Defines how the system generates backend-specific JSON configurations for sing-b
 ## Requirements
 
 ### Requirement: Generate v2ray-compatible configuration
-The system SHALL generate a valid JSON configuration file for v2ray/xray containing inbound, outbound, routing, and DNS sections. When DNS is enabled, the DNS section SHALL reflect the full DNS configuration model including multiple servers, query strategy, hosts, cache settings, and client IP. Inbound `listen` SHALL be taken from `AppSettings::listen_address` (default `127.0.0.1`), and the SOCKS-capable inbound SHALL declare `settings.udp = true`. TLS outbounds SHALL carry `allowInsecure` only for the v2ray backend; for xray, which rejects `allowInsecure: true` as a removed feature, the field SHALL NOT be emitted and a node with certificate verification disabled SHALL fail config generation for that candidate with an error naming the node.
+V2Fly and Xray SHALL generate valid JSON for inbounds, outbounds, routing, and DNS. Enabled DNS SHALL map servers, strategy, scopes, hosts, cache, and client IP. Both listeners SHALL use `AppSettings::listen_address`, defaulting to `127.0.0.1`. SOCKS SHALL enable UDP. Protocol rules SHALL enable sniffing on both listeners. V2Fly MAY emit `allowInsecure`. Xray SHALL omit it and reject disabled verification and legacy HTTP/2.
 
 #### Scenario: Basic SOCKS5 + HTTP inbound with single proxy outbound
-- **WHEN** the user has one enabled VLESS node and default settings (SOCKS5 port 1080, HTTP port 1081, listen address 127.0.0.1)
-- **THEN** the system SHALL generate a JSON config with SOCKS5 inbound on 127.0.0.1:1080, HTTP inbound on 127.0.0.1:1081, a VLESS outbound, and a "freedom" direct outbound
+- **WHEN** the config contains one enabled VLESS node with default listeners
+- **THEN** it SHALL contain VLESS and freedom outbounds, SOCKS on `127.0.0.1:1080`, and HTTP on `127.0.0.1:1081`
 
 #### Scenario: Custom listen address propagated to both inbounds
-- **WHEN** the user sets `listen_address` to `0.0.0.0`
-- **THEN** both the SOCKS and HTTP inbounds in the generated v2ray/xray config SHALL have `"listen": "0.0.0.0"` while ports remain unchanged
+- **WHEN** the user sets a custom listen address
+- **THEN** it SHALL apply to both inbounds without changing their ports
 
 #### Scenario: SOCKS inbound has UDP enabled
-- **WHEN** the system generates a v2ray or xray config
-- **THEN** the SOCKS inbound SHALL contain `"settings": { "udp": true }`
+- **WHEN** generation configures a SOCKS inbound
+- **THEN** the inbound SHALL contain `settings.udp: true`
+
+#### Scenario: Protocol rules enable sniffing
+- **WHEN** generation emits a protocol-based routing rule
+- **THEN** both local inbounds SHALL enable sniffing
 
 #### Scenario: Multiple proxy nodes with auto-resolve
-- **WHEN** the user has multiple enabled nodes and an auto-resolve strategy selected
-- **THEN** the system SHALL generate a config for the active connection candidate and refresh it for each candidate attempt
+- **WHEN** another candidate is attempted
+- **THEN** generation SHALL use that candidate's configuration
 
 #### Scenario: DNS with multiple servers and query strategy
-- **WHEN** DNS is enabled with 3 servers (remote DoH, domestic UDP, adblock DoT) and strategy Ipv4Only
-- **THEN** the v2ray config SHALL include a "dns" section with all 3 servers mapped to v2ray address format, queryStrategy "UseIPv4", and per-server domains from DNS rules
+- **WHEN** DNS includes three servers with scoped rules and an IPv4-only strategy
+- **THEN** the config SHALL map each server and its scopes and emit `UseIPv4`
 
 #### Scenario: DNS with hosts overrides
-- **WHEN** DNS is enabled with host overrides {"ads.example.com": "127.0.0.1"}
-- **THEN** the v2ray config DNS section SHALL include a "hosts" object with the mapping
+- **WHEN** enabled DNS has host overrides
+- **THEN** the configuration SHALL emit the mappings in `dns.hosts`
 
 #### Scenario: DNS with cache disabled and client IP
-- **WHEN** DNS is enabled with disable_cache=true and client_subnet="203.0.113.1"
-- **THEN** the v2ray config DNS section SHALL include "disableCache": true and "clientIp": "203.0.113.1"
+- **WHEN** enabled DNS disables cache and sets a client subnet
+- **THEN** the configuration SHALL emit `disableCache` and `clientIp`
 
 #### Scenario: DNS protocol fallback for v2ray (DoT/DoQ/H3)
-- **WHEN** a DNS server uses DoT, DoQ, or H3 protocol and backend is v2ray
-- **THEN** the system SHALL fall back to DoH format for that server and log a warning
+- **WHEN** V2Fly receives DoT, DoQ, or H3
+- **THEN** generation SHALL emit DoH for that resolver and log a warning
 
 #### Scenario: DNS protocol fallback for xray (H3)
-- **WHEN** a DNS server uses H3 protocol and backend is xray
-- **THEN** the system SHALL fall back to DoH format for that server and log a warning
+- **WHEN** Xray receives H3
+- **THEN** generation SHALL emit DoH for that resolver and log a warning
 
 #### Scenario: Detour ignored for v2ray/xray
-- **WHEN** a DNS server has a detour configured and backend is v2ray or xray
-- **THEN** the generated DNS config SHALL NOT include any detour field
+- **WHEN** an active V2Fly or Xray DNS server requests explicit direct dialing, with or without TUN
+- **THEN** generation SHALL tag that server `dns-direct` and route the tag to the direct outbound before other routing rules
 
 #### Scenario: xray TLS outbound omits allowInsecure
-- **WHEN** the backend is xray and a TLS node has certificate verification enabled
-- **THEN** its `tlsSettings` SHALL NOT contain `allowInsecure`
+- **WHEN** Xray generates an outbound for a TLS node with verification enabled
+- **THEN** the outbound SHALL omit `allowInsecure`
 
 #### Scenario: xray refuses a node with verification disabled
-- **WHEN** the backend is xray and the candidate is a TLS node with certificate verification disabled
-- **THEN** config generation for that candidate SHALL fail with an error naming the node and stating that the backend does not support disabled verification, and connection planning SHALL continue with the next candidate
+- **WHEN** an Xray TLS candidate disables verification
+- **THEN** generation SHALL fail with an error naming the node and unsupported setting, and planning SHALL try the next candidate
 
 #### Scenario: v2ray keeps allowInsecure
-- **WHEN** the backend is v2ray and a TLS node has certificate verification disabled
-- **THEN** its `tlsSettings` SHALL contain `"allowInsecure": true`
+- **WHEN** a V2Fly TLS candidate disables verification
+- **THEN** generation SHALL emit `allowInsecure: true`
+
+#### Scenario: Legacy HTTP/2 on Xray
+- **WHEN** an Xray connection candidate uses the legacy HTTP/2 transport
+- **THEN** generation SHALL report an explicit candidate error instead of emitting `h2`
+- **AND** the error SHALL name the unsupported transport
+
+#### Scenario: Legacy HTTP/2 remains available on V2Fly and sing-box
+- **WHEN** a V2Fly or sing-box connection candidate uses legacy HTTP/2
+- **THEN** generation SHALL retain support for that transport
 
 ### Requirement: Generate sing-box configuration
 The system SHALL generate a valid JSON configuration file in sing-box's configuration schema. When DNS is enabled, the DNS section SHALL include typed server objects, DNS rules, strategy, FakeIP, cache settings, and client subnet, and the route section SHALL include `default_domain_resolver` set to the tag of the first DNS server whose address is a literal IP and whose detour is absent or `"direct"`, falling back to a generated bootstrap DNS server (`sys-dns-bootstrap`) emitted in `dns.servers`. When TUN is enabled, the bootstrap SHALL be a direct-dialed DoH server at an IP-literal endpoint, `{"tag": "sys-dns-bootstrap", "type": "https", "server": "1.1.1.1", "server_port": 443, "path": "/dns-query"}` with no `detour`, and no `local` server SHALL be emitted. When TUN is disabled, the bootstrap SHALL be `{"tag": "sys-dns-bootstrap", "type": "local"}`. Inbound `listen` SHALL be taken from `AppSettings::listen_address` (default `127.0.0.1`), and the `mixed` inbound SHALL NOT emit `udp_disabled: true` so UDP remains enabled.
@@ -160,44 +173,54 @@ The system SHALL write generated config files atomically (write to temp file, th
 - **THEN** the previously valid config file SHALL remain intact
 
 ### Requirement: Reactive config regeneration
-The system SHALL automatically regenerate the config file when subscription data, manual nodes, routing rules, or DNS settings change, with behavior depending on connection state.
-- When the backend is stopped, changes SHALL regenerate the config immediately.
-- When the backend is starting or running, changes SHALL be persisted but SHALL NOT replace the active runtime config until the user applies restart or reconnects.
+Changes to subscriptions, manual nodes, routing, or DNS SHALL trigger regeneration. Regeneration SHALL start immediately when stopped and finish within one second of a subscription update when no session owns the launch path. Launch SHALL await current regeneration. Background and preview regeneration SHALL NOT replace the launch file from launch preparation through session release. Running-session edits SHALL persist and apply after restart or reconnect.
 
 #### Scenario: Subscription update triggers regen
-- **WHEN** a subscription is updated with new nodes
-- **THEN** the system SHALL regenerate the config within 1 second
+- **WHEN** a subscription update commits and no session owns the config path
+- **THEN** regeneration SHALL run within one second
 
 #### Scenario: Disconnected routing change triggers regen
-- **WHEN** the backend is stopped and the user changes a routing rule
-- **THEN** the system regenerates the config immediately
-
-#### Scenario: Connected DNS change waits for restart
-- **WHEN** the backend is connected and the user changes DNS settings
-- **THEN** the new settings are persisted, the active runtime config is marked as restart-required, and the running backend continues using the previous launched config
+- **WHEN** a routing edit commits while disconnected
+- **THEN** regeneration SHALL start immediately
 
 #### Scenario: Disconnected manual node change triggers regen
-- **WHEN** the backend is stopped and the user adds, edits, deletes, or toggles the enabled state of a manual node
-- **THEN** the system SHALL regenerate the config immediately
+- **WHEN** a manual-node edit commits while disconnected
+- **THEN** regeneration SHALL start immediately
+
+#### Scenario: Launch overlaps regeneration
+- **WHEN** Connect is requested during background regeneration
+- **THEN** launch SHALL wait for regeneration before preparing its owned config
+
+#### Scenario: Active launch configuration
+- **WHEN** preview or regeneration runs while a session owns the launch file
+- **THEN** it SHALL leave that file unchanged
+
+#### Scenario: Connected DNS change waits for restart
+- **WHEN** a DNS edit commits while a session is active
+- **THEN** it SHALL take effect only on restart or reconnect
 
 #### Scenario: Connected manual node change waits for restart
-- **WHEN** the backend is connected and the user adds, edits, deletes, or toggles the enabled state of a manual node
-- **THEN** the change is persisted, but the active runtime config is not replaced until the user applies restart or reconnects later
+- **WHEN** a manual-node edit commits while a session is active
+- **THEN** it SHALL take effect only on restart or reconnect
 
 ### Requirement: Generated configs live in runtime directory
-The system SHALL write generated backend config files to the active profile's `runtime_dir/generated/` by default. The existing `backend.config_output_dir` user setting SHALL continue to override the output directory when set.
+Generated configs SHALL use the active profile's `runtime_dir/generated/` unless `backend.config_output_dir` is set. Relocated app-owned generated configs SHALL have mode `0600` before relocation is reported complete.
 
 #### Scenario: Default output path
-- **WHEN** the user has not set `backend.config_output_dir` and the active profile is `Production`
-- **THEN** the generated `xray.json`/`v2ray.json`/`sing-box.json` SHALL be written under `runtime_dir/generated/`
+- **WHEN** the user generates a backend config without an override
+- **THEN** it SHALL use the active profile's `runtime_dir/generated/` directory
 
 #### Scenario: User override still wins
-- **WHEN** the user has set `backend.config_output_dir` to `/etc/v2ray-rs/configs`
-- **THEN** the generated config SHALL be written under `/etc/v2ray-rs/configs/`
+- **WHEN** `backend.config_output_dir` is set
+- **THEN** generation SHALL use that directory instead
 
 #### Scenario: Generated configs are profile-isolated
-- **WHEN** the same user runs the binary with `--profile production` and `--profile development` at different times
-- **THEN** each profile SHALL maintain its own generated config files in its own `runtime_dir/generated/`
+- **WHEN** production and development generate files without an override
+- **THEN** each SHALL use its own runtime directory
+
+#### Scenario: Legacy generated config is relocated
+- **WHEN** an app-owned legacy config with loose permissions is migrated
+- **THEN** the installed config SHALL have mode `0600`
 
 ### Requirement: Generate sing-box TUN inbound
 When TUN is enabled and the backend is sing-box, the system SHALL add a native `tun` inbound to the generated config alongside the existing `mixed`/`http` inbounds. The inbound SHALL set `auto_route: true`, the configured interface name, address(es), MTU, `stack`, `strict_route`, and `exclude_routes` → `route_exclude_address`. The legacy `sniff`/`dns_mode` inbound fields SHALL NOT be emitted (removed in sing-box 1.13.0); instead the route section SHALL be prepended with a `{ "inbound": ["tun-in"], "action": "sniff" }` rule, and, when DNS is enabled and `dns_hijack` is `Hijack`, a `{ "protocol": "dns", "action": "hijack-dns" }` rule immediately after it. The route section SHALL set `auto_detect_interface: true`.
@@ -241,108 +264,120 @@ When the backend is v2ray, the system SHALL NOT emit a TUN inbound regardless of
 - **THEN** the generated v2ray config SHALL contain only the socks and http inbounds and no tun inbound
 
 ### Requirement: Exclude traffic from the TUN tunnel
-When TUN is enabled, the system SHALL generate backend rules that keep configured processes and destinations out of the tunnel, mapped to each backend's native mechanism. Process-name exclusion SHALL be emitted for sing-box only. Destination exclusion (CIDR and domain) SHALL be emitted for both backends and SHALL precede user routing rules. Excluded DNS SHALL resolve directly through the first DNS server detoured to `direct`, or the first configured server when none is detoured. Excluded domains SHALL match the named domain and its subdomains: sing-box SHALL emit `domain_suffix`; xray SHALL emit `domain:<name>` in routing rules and DNS server `domains` lists, never the unprefixed name.
+TUN destination CIDR and domain exclusions SHALL precede user rules. Only sing-box SHALL exclude processes by name. Domain exclusions SHALL match the domain and subdomains. sing-box SHALL use `domain_suffix`. Xray SHALL use `domain:<name>` in routing and DNS. Excluded DNS SHALL prefer a usable direct server and MAY use another only with direct dispatch. Generation SHALL fail before connection if it cannot provide a direct scope.
 
 #### Scenario: xray excluded domains resolve directly
-- **WHEN** TUN is enabled with xray, `exclude_domains` is `["example.com"]`, and DNS is enabled
-- **THEN** `domain:example.com` SHALL be bound to the DNS server detoured to `direct`, or to the first configured server when none is detoured
+- **WHEN** enabled Xray TUN DNS has excluded domains
+- **THEN** generation SHALL route their `domain:<name>` scope through `dns-direct`
+- **AND** if the selected server does not detour directly, the generator SHALL copy it into a direct scope without changing its original scope
 
 #### Scenario: Xray excluded domain does not match by substring
-- **WHEN** TUN is enabled with xray and `exclude_domains` is `["wb.ru"]`
-- **THEN** no generated routing rule or DNS server `domains` list SHALL contain the unprefixed string `wb.ru`
-
-#### Scenario: sing-box process-name exclusion
-- **WHEN** TUN is enabled with sing-box and `exclude_processes` is `["cloudflared"]`
-- **THEN** sing-box `route.rules` SHALL include, ahead of user rules, `{ "process_name": ["cloudflared"], "outbound": "direct" }`
-
-#### Scenario: sing-box domain exclusion with direct DNS
-- **WHEN** TUN is enabled with sing-box, `exclude_domains` is `["example.com"]`, and DNS is enabled
-- **THEN** `route.rules` SHALL include `{ "domain_suffix": ["example.com"], "outbound": "direct" }` ahead of user rules and `dns.rules` SHALL route those domains to the direct-detoured server, or the first configured server when none is detoured
+- **WHEN** the user excludes `wb.ru` under Xray TUN
+- **THEN** neither routing nor DNS scopes SHALL contain bare `wb.ru` as an exclusion matcher
 
 #### Scenario: xray destination exclusion via the direct outbound
-- **WHEN** TUN is enabled with xray, `exclude_routes` is `["104.16.0.0/13"]`, and `exclude_domains` is `["example.com"]`
-- **THEN** `routing.rules` SHALL include, ahead of user rules, direct rules for the CIDR and `domain:example.com`
+- **WHEN** the user excludes a CIDR and a domain under Xray TUN
+- **THEN** rules for the CIDR and the `domain:<name>` matcher SHALL route directly before user rules
+
+#### Scenario: sing-box process-name exclusion
+- **WHEN** sing-box TUN excludes `cloudflared`
+- **THEN** its route rules SHALL send that process directly before user rules
+
+#### Scenario: sing-box domain exclusion with direct DNS
+- **WHEN** sing-box TUN excludes `example.com` with DNS enabled
+- **THEN** its route rules SHALL send the suffix directly before user rules
+- **AND** the DNS rule SHALL use a direct resolver scope or report an error
 
 #### Scenario: No exclusion rules when TUN disabled
 - **WHEN** TUN is disabled
-- **THEN** neither generator SHALL emit exclusions derived from `exclude_processes`, `exclude_domains`, or `exclude_routes`
+- **THEN** neither generator SHALL emit exclusions from TUN settings
 
 ### Requirement: TUN mode DNS resolution is self-contained
-When TUN is enabled, the generated config SHALL NOT depend on the operating-system resolver for any resolution that feeds routing decisions or direct dials. When the DNS feature is disabled in settings, the generator SHALL derive a minimal DNS configuration — a DoH server at an IP-literal endpoint (`https://1.1.1.1/dns-query`) whose queries travel through the first proxy outbound — for the duration of config generation, without mutating settings. For xray this means: a `dns` section with `tag: "dns-internal"` plus a routing rule sending `inboundTag: ["dns-internal"]` to the first proxy outbound ahead of all user rules, and the `freedom` direct outbound resolving through the built-in resolver via `streamSettings.sockopt.domainStrategy`, set from the query strategy like every other dialing outbound; the deprecated `settings.domainStrategy` SHALL NOT be emitted, because current Xray-core copies it over the `sockopt` value. For sing-box this means: the `dns` section, `dns.final`, and `route.default_domain_resolver` are emitted with the derived server (detour = first proxy outbound) even though the DNS feature is off.
-
-Static host overrides, cache control and the EDNS client subnet SHALL be emitted on both the derived and the user-configured path, for both backends, so a connect-time host pin reaches the generated config regardless of whether the DNS feature is enabled. For xray, host overrides SHALL be filtered to the address family the query strategy selects, and a domain left with no address of that family SHALL be omitted rather than emitted empty, because xray answers a `hosts` hit authoritatively against a single-family strategy. For sing-box every pinned address SHALL be carried when `PreferIpv4` or `PreferIpv6` is active so fallback families survive, whereas `Ipv4Only` and `Ipv6Only` SHALL keep only matching-family addresses, and the `hosts` DNS rule domain list SHALL deduplicate repeated domain names while preserving first-seen order.
-
-For sing-box, dial-time name resolution does not consult `dns.rules`, so a pinned hostname reaches a dial only when the outbound names the pin directly. A proxy outbound whose server address is a hostname carried by the emitted `hosts` server with at least one address usable under the configured query strategy SHALL therefore carry `domain_resolver` naming the `hosts` server. An outbound whose hostname has no usable override address under the configured strategy, or that is addressed by an IP literal, SHALL NOT name it, because that server answers empty/NXDOMAIN rather than falling through.
-
-For xray under TUN the generator SHALL emit bootstrap DNS servers for every name that must resolve before the tunnel carries traffic — each hostname-addressed proxy node and each hostname-addressed DNS server. The bootstrap SHALL be one server object per transport, plain UDP before DoH, each carrying `tag: "dns-direct"`, `skipFallback: true` and a `domains` list scoped to those names, with `finalQuery: true` on the last one only so the pair is tried in order and nothing falls back past it. The routing rules SHALL begin with `{"inboundTag": ["dns-direct"], "outboundTag": "direct"}` so those queries leave through the marked direct outbound instead of the tunnel. When every such address is an IP literal the generator SHALL emit neither the bootstrap server nor the rule. When no server would otherwise be emitted, xray under TUN SHALL fall back to the derived DoH endpoint rather than the operating-system resolver, which bypasses the outbound stack onto an unmarked socket.
+TUN SHALL resolve routing decisions and direct dials without the OS resolver. With user DNS off, generation SHALL derive proxy-routed DoH without changing settings. Xray SHALL dispatch bootstrap DNS directly. sing-box SHALL assign a direct bootstrap resolver to unpinned proxy hostnames on the derived path. Both backends SHALL preserve static overrides, cache control, and client subnet for configured and derived DNS.
 
 #### Scenario: xray TUN with DNS settings off derives a DNS plane
-- **WHEN** TUN is enabled, the DNS feature is disabled, and the backend is xray
-- **THEN** the generated config SHALL contain a `dns` section with `"tag": "dns-internal"` and a DoH server `https://1.1.1.1/dns-query`, and `routing.rules` SHALL contain `{"inboundTag": ["dns-internal"], "outboundTag": <first proxy tag>}` ahead of all user rules
+- **WHEN** Xray TUN starts with user DNS disabled
+- **THEN** the config SHALL contain `dns-internal` DoH at `https://1.1.1.1/dns-query` and route it to the first proxy before user rules
+
+#### Scenario: Xray TUN has no usable configured resolver
+- **WHEN** Xray TUN would otherwise emit no resolver
+- **THEN** generation SHALL emit the derived DoH resolver
 
 #### Scenario: Host overrides survive the derived path
-- **WHEN** TUN is enabled, the DNS feature is disabled, the backend is xray, and settings carry a host override for the connected node's hostname
-- **THEN** the generated `dns` section SHALL contain a `hosts` object mapping that hostname to the override address
-
-#### Scenario: Host overrides are filtered to the query strategy's family
-- **WHEN** a host override maps a domain to both an IPv4 and an IPv6 address and the query strategy is IPv4-only
-- **THEN** the emitted `hosts` entry SHALL contain only the IPv4 address, and a domain left with no IPv4 address SHALL be absent from `hosts` entirely
+- **WHEN** the derived Xray TUN path has a usable static pin for the connected node
+- **THEN** its DNS `hosts` SHALL preserve the mapping
 
 #### Scenario: Hostname-addressed node gets direct bootstrap resolvers
-- **WHEN** TUN is enabled, the backend is xray, and a proxy node is addressed by hostname
-- **THEN** `dns.servers` SHALL begin with a plain-UDP entry and then a DoH entry, both `{"tag": "dns-direct", "domains": ["full:<node hostname>"], "skipFallback": true}`, with `finalQuery: true` on the DoH entry only, and `routing.rules[0]` SHALL be `{"inboundTag": ["dns-direct"], "outboundTag": "direct"}`
+- **WHEN** an Xray TUN proxy node uses a hostname
+- **THEN** `dns.servers` SHALL begin with UDP and then DoH for the exact hostname, both tagged `dns-direct` with `skipFallback: true`
+- **AND** only DoH SHALL set `finalQuery: true`, and direct DNS dispatch SHALL be the first rule
 
 #### Scenario: A dead bootstrap transport falls through to the next
-- **WHEN** the first bootstrap entry cannot answer
-- **THEN** the second SHALL be queried over the same direct route, and the query SHALL NOT fall back onto a resolver that is only reachable through the proxy being resolved
+- **WHEN** direct UDP cannot answer a bootstrap query
+- **THEN** direct DoH SHALL be tried without falling back through the proxy being resolved
 
 #### Scenario: Hostname-addressed DNS servers are bootstrapped too
-- **WHEN** TUN is enabled, the backend is xray, and a configured DNS server is addressed by hostname
-- **THEN** that hostname SHALL appear in the bootstrap server's `domains` list
+- **WHEN** an Xray TUN resolver uses a hostname
+- **THEN** its exact hostname SHALL be included in the bootstrap scopes
 
 #### Scenario: IP-literal configuration needs no bootstrap
-- **WHEN** TUN is enabled, the backend is xray, and every proxy node and DNS server is addressed by an IP literal
-- **THEN** the config SHALL contain no `dns-direct` server and no `dns-direct` routing rule
+- **WHEN** all proxy and DNS addresses are IP literals
+- **THEN** no hostname bootstrap scope SHALL be emitted
+- **AND** the direct routing rule SHALL be absent if no other scope uses it
 
 #### Scenario: The direct DNS rule precedes the port-53 hijack
-- **WHEN** TUN is enabled, the backend is xray, DNS hijack is on, and a `dns-direct` server is emitted
-- **THEN** the `dns-direct` routing rule SHALL appear before the `{"network": "tcp,udp", "port": 53, "outboundTag": "dns-out"}` rule, so a direct plain-UDP resolver is not captured back into the internal resolver
+- **WHEN** Xray TUN emits a `dns-direct` scope with DNS hijack enabled
+- **THEN** direct dispatch SHALL precede the port-53 hijack rule
 
 #### Scenario: xray direct outbound never uses the OS resolver under TUN
-- **WHEN** TUN is enabled and the backend is xray
-- **THEN** the `freedom` outbound SHALL carry `streamSettings.sockopt.domainStrategy` of `"UseIPv6"` when the query strategy prefers or requires IPv6 and `"UseIPv4"` otherwise, SHALL NOT carry `settings.domainStrategy`, and SHALL carry neither when TUN is disabled
+- **WHEN** Xray TUN uses an IPv6 preference or IPv6-only query strategy
+- **THEN** the direct outbound SHALL use `UseIPv6` under `sockopt`, not under `settings`
+- **AND** IPv4 strategies SHALL use `UseIPv4`
+- **AND** other Xray TUN dialing outbounds SHALL also use `streamSettings.sockopt.domainStrategy` for the selected family
+
+#### Scenario: Xray direct dial without TUN
+- **WHEN** Xray runs without TUN
+- **THEN** the direct outbound SHALL omit the domain strategy fields under both `sockopt` and `settings`
 
 #### Scenario: sing-box TUN with DNS settings off derives a DNS plane
-- **WHEN** TUN is enabled, the DNS feature is disabled, and the backend is sing-box
-- **THEN** the generated config SHALL contain `dns.servers` with the derived DoH server (detour = first proxy outbound tag), `dns.final` pointing at it, and `route.default_domain_resolver` set
+- **WHEN** sing-box TUN starts with user DNS disabled
+- **THEN** `dns.final` and `route.default_domain_resolver` SHALL point to the derived proxy-routed DoH resolver
+- **AND** an unpinned proxy hostname SHALL instead use the direct `sys-dns-bootstrap` resolver for its dial
+- **AND** the bootstrap endpoint SHALL be an IP literal
+- **AND** the derived DoH server SHALL use `https://1.1.1.1/dns-query` through the first proxy outbound
 
 #### Scenario: The pin survives the sing-box derived path
-- **WHEN** TUN is enabled, the DNS feature is disabled, the backend is sing-box, and settings carry a host override for the connected node's hostname
-- **THEN** `dns.servers` SHALL contain a `hosts` server whose `predefined` maps that hostname to the override address, and `dns.rules` SHALL begin with a rule sending that domain to it
-
-#### Scenario: Dual-stack host overrides deduplicate sing-box hosts rule domains
-- **WHEN** the backend is sing-box and `dns.hosts` maps `edge.example.com` to both `203.0.113.10` and `2001:db8::10` under `PreferIpv4`
-- **THEN** the `hosts` rule `domain` array SHALL list `"edge.example.com"` once while `predefined["edge.example.com"]` carries both addresses
+- **WHEN** the derived sing-box path has a static host override
+- **THEN** it SHALL emit the hosts mapping and place its exact-host rule first
 
 #### Scenario: A pinned proxy outbound resolves from the pin
-- **WHEN** the backend is sing-box, a `hosts` server is emitted, and a proxy node's server address is a hostname whose overrides include an address matching the configured query strategy
-- **THEN** that outbound SHALL carry `domain_resolver` naming the `hosts` server, so the dial does not depend on a resolver reachable only through the proxy
+- **WHEN** the proxy hostname has a usable pin
+- **THEN** the outbound SHALL use `hosts` for its dial
 
 #### Scenario: Wrong-family pin under single-family strategy does not bind domain_resolver to hosts
-- **WHEN** the backend is sing-box, `dns.strategy` is `Ipv4Only`, and `dns.hosts` maps the proxy node's hostname only to `2001:db8::10`
-- **THEN** the proxy outbound SHALL NOT set `domain_resolver` to `"hosts"`
+- **WHEN** a proxy hostname's only pin belongs to the excluded address family
+- **THEN** the outbound SHALL NOT use `hosts`
 
 #### Scenario: An unpinned outbound is not pointed at the pin
-- **WHEN** the backend is sing-box and a proxy node's hostname has no host override, or the configuration has no DNS section at all
-- **THEN** that outbound SHALL NOT carry `domain_resolver`
-
-#### Scenario: User-configured DNS is preserved and hardened
-- **WHEN** TUN is enabled and the DNS feature is enabled with user servers
-- **THEN** the user's servers SHALL be emitted as today, and (xray) the `dns-internal` inboundTag rule SHALL still be present so internal queries traverse the proxy
+- **WHEN** the proxy hostname has no static pin or the configuration has no DNS section
+- **THEN** the outbound SHALL NOT use `hosts`
 
 #### Scenario: Cache control and client subnet survive the sing-box derived path
-- **WHEN** TUN is enabled, the DNS feature is disabled, the backend is sing-box, and settings carry `disable_cache = true` and `client_subnet = "203.0.113.1"`
-- **THEN** the derived `dns` section SHALL contain `"disable_cache": true` and the derived DoH server SHALL contain `"client_subnet": "203.0.113.1"`, matching the user-configured path
+- **WHEN** the derived path has disabled cache and a client subnet
+- **THEN** it SHALL preserve both settings
+
+#### Scenario: Host overrides are filtered to the query strategy's family
+- **WHEN** a single-family strategy applies to static host overrides
+- **THEN** only matching addresses SHALL be emitted and hosts without a usable address SHALL be omitted
+
+#### Scenario: Dual-stack host overrides deduplicate sing-box hosts rule domains
+- **WHEN** a host has IPv4 and IPv6 overrides under a sing-box preference strategy
+- **THEN** the hosts mapping SHALL preserve both addresses and the rule SHALL list each domain once in first-seen order
+
+#### Scenario: User-configured DNS is preserved and hardened
+- **WHEN** TUN starts with configured DNS servers
+- **THEN** generation SHALL keep supported user resolvers
+- **AND** Xray SHALL retain proxy dispatch for internal queries not assigned a direct scope
 
 ### Requirement: sing-box rule-sets prefer local cached files
 When generating a sing-box config, each referenced GeoIP/GeoSite rule-set SHALL be emitted as `type: "local"` with `format: "binary"` and the absolute path of the cached `.srs` file when that file exists in the geodata cache, and as `type: "remote"` otherwise.
@@ -386,75 +421,92 @@ For a WebSocket node, every generator SHALL send the node's host as the HTTP `Ho
 - **THEN** every backend SHALL send `front.example.com` as the Host
 
 ### Requirement: v2ray backend refuses xray-only node features
-When the backend is v2ray, config generation for a candidate SHALL fail with an error naming the node when the node uses REALITY security or the XHTTP transport — naming REALITY for the former, and stating that the backend does not support the node's transport for the latter — because both are Xray-core features, and connection planning SHALL continue with the next candidate. The v2ray Real Delay probe SHALL leave such nodes out of the probe batch instead of failing it. xray and sing-box behavior SHALL NOT change.
+V2Fly SHALL reject connection candidates that use REALITY or XHTTP. It SHALL name the node and unsupported feature and continue to the next candidate. V2Fly Real Delay SHALL omit these unsupported candidates and preserve remaining batch indices. For an otherwise supported node with a TLS fingerprint, V2Fly SHALL warn and omit the ignored field without rejecting the node. This requirement SHALL NOT change Xray or sing-box feature support.
 
 #### Scenario: REALITY node on v2ray
-- **WHEN** the backend is v2ray and the candidate is a VLESS node with REALITY enabled
-- **THEN** config generation SHALL fail with an error naming the node and REALITY, and no `realitySettings` SHALL be written
+- **WHEN** a V2Fly candidate uses REALITY
+- **THEN** generation SHALL reject it and name the unsupported feature
 
 #### Scenario: XHTTP node on v2ray
-- **WHEN** the backend is v2ray and the candidate uses the XHTTP transport
-- **THEN** config generation SHALL fail with an error naming the node and stating that the backend does not support its transport
+- **WHEN** a V2Fly candidate uses XHTTP
+- **THEN** generation SHALL reject it and name the unsupported feature
+
+#### Scenario: Unsupported TLS fingerprint on V2Fly
+- **WHEN** a V2Fly candidate uses a TLS fingerprint
+- **THEN** generation SHALL warn and keep the candidate without emitting the unsupported field
 
 #### Scenario: Probe batch with a REALITY node on v2ray
-- **WHEN** a v2ray Real Delay probe covers a REALITY node and a plain TLS node
-- **THEN** the probe config SHALL contain an outbound for the TLS node only, tagged with its original batch index
+- **WHEN** a batch contains a REALITY node and a supported TLS node
+- **THEN** the probe config SHALL contain only the TLS node with its original index
 
 #### Scenario: xray keeps REALITY and XHTTP
-- **WHEN** the backend is xray and the candidate uses REALITY or XHTTP
-- **THEN** the config SHALL be generated as before
+- **WHEN** an Xray candidate uses REALITY or XHTTP
+- **THEN** generation SHALL retain those features
 
 ### Requirement: Generated configs apply the backend log settings
-The generated connection config SHALL set the backend's log verbosity from the backend log level setting. For v2ray and xray, `log.loglevel` SHALL be the level (`error`, `warning`, `info`, `debug`), and `log.access` SHALL be `"none"` unless the connection log setting is on, in which case `log.access` SHALL be omitted. For sing-box, `log.level` SHALL be `error`, `warn`, `info`, or `debug` for the respective level, and the connection log setting SHALL have no effect on the generated config. Probe configs used for latency testing SHALL keep their fixed log settings.
+The connection config SHALL apply the selected backend log level. V2Fly and Xray SHALL map it to `log.loglevel` and set `log.access` to `none` when connection logging is off. When enabled, access output SHALL go to a stream captured into the rotated backend log. It SHALL NOT create `access.log` in the working directory. sing-box SHALL map the levels to `error`, `warn`, `info`, and `debug` and ignore the connection log switch. Probe configurations SHALL retain fixed log settings.
 
 #### Scenario: Defaults silence xray access lines
-- **WHEN** a config is generated for xray with default settings
-- **THEN** the `log` object SHALL be `{"loglevel": "warning", "access": "none"}`
+- **WHEN** Xray uses default logging settings
+- **THEN** `log.loglevel` SHALL be `warning` and `log.access` SHALL be `none`
 
 #### Scenario: Connection log on for v2ray
-- **WHEN** a config is generated for v2ray with level `info` and the connection log on
-- **THEN** `log.loglevel` SHALL be `"info"` and `log.access` SHALL be absent
+- **WHEN** connection logging is enabled on V2Fly or Xray
+- **THEN** access output SHALL reach the rotated backend log without a working-directory access file
 
 #### Scenario: sing-box level mapping
-- **WHEN** a config is generated for sing-box with level `warning` and the connection log on
-- **THEN** the `log` object SHALL be `{"level": "warn"}`
+- **WHEN** sing-box uses the warning level and connection logging is on
+- **THEN** it SHALL emit `log.level` as `warn` without a separate access log setting
 
 ### Requirement: Domain matchers keep their meaning on every backend
-Every generator SHALL emit suffix-meaning domain conditions with backend matchers that match the named domain and all its subdomains, in routing rules, DNS rules, derived DNS server domain lists, and TUN exclusions. Xray and v2ray SHALL emit `domain:<name>`; sing-box SHALL emit `domain_suffix` with `<name>`. A leading `*.` SHALL be removed before emission. A domain keyword SHALL remain a substring matcher, and a full domain SHALL remain an exact matcher. No emitted suffix value SHALL contain `*`.
+Suffix conditions SHALL match the named domain and subdomains in routing, DNS, derived scopes, and TUN exclusions. Xray and V2Fly SHALL emit `domain:<name>`. sing-box SHALL emit `domain_suffix`. A leading `*.` SHALL be stripped. Emitted suffixes SHALL NOT contain `*`. A full-domain condition SHALL match exactly. A domain keyword SHALL remain a literal substring. Xray and V2Fly SHALL encode it explicitly in both routing and DNS rather than treating its value as matcher syntax.
 
 #### Scenario: Wildcard domain pattern on xray
-- **WHEN** a routing rule has domain pattern `*.google.com` and the backend is xray or v2ray
-- **THEN** the routing rule SHALL contain `"domain": ["domain:google.com"]`
+- **WHEN** an Xray or V2Fly routing rule uses `*.example.com`
+- **THEN** generation SHALL emit `domain:example.com`
 
 #### Scenario: Wildcard domain pattern on sing-box
-- **WHEN** a routing rule has domain pattern `*.google.com` and the backend is sing-box
-- **THEN** the route rule SHALL contain `"domain_suffix": ["google.com"]`
+- **WHEN** a sing-box routing rule uses `*.example.com`
+- **THEN** generation SHALL emit a `domain_suffix` condition with `example.com`
 
 #### Scenario: Derived DNS domains use the same matcher
-- **WHEN** DNS is enabled with auto-derived rules and a direct routing rule has domain pattern `*.example.com`
-- **THEN** xray's domestic server SHALL contain `domain:example.com` and sing-box's domestic DNS rule SHALL contain `domain_suffix` `example.com`
+- **WHEN** a derived DNS scope comes from a wildcard suffix
+- **THEN** it SHALL use the backend's suffix matcher with the wildcard removed
+
+#### Scenario: Keyword resembles matcher syntax
+- **WHEN** a domain keyword is `full:example.com`
+- **THEN** both Xray and V2Fly SHALL match the literal substring, not exact host `example.com`
 
 #### Scenario: Keyword stays a substring matcher
-- **WHEN** a routing rule has domain keyword `sina`
-- **THEN** xray and v2ray SHALL emit `"domain": ["sina"]` and sing-box SHALL emit `"domain_keyword": ["sina"]`
+- **WHEN** a domain keyword is `sina`
+- **THEN** each backend SHALL preserve substring matching
 
 ### Requirement: sing-box DNS GeoSite rules register route rule-sets
-When generating a sing-box configuration with DNS enabled, every GeoSite category referenced by active custom DNS rules or auto-derived DNS rules SHALL register a corresponding lowercased `geosite-<category>` entry in `route.rule_set` (using local cached `.srs` when present, else remote) and enable `experimental.cache_file` whenever any remote rule-set is emitted.
+Every active custom or derived DNS GeoSite rule SHALL register its canonical lowercased `geosite-<category>` tag in `route.rule_set`. The generator SHALL use cached binary rule-sets when available and remote rule-sets otherwise. Any remote entry SHALL enable `experimental.cache_file`. Validation and emission SHALL use the same canonical tag rules. The generator SHALL report a config error instead of omitting any enabled routing or DNS rule it cannot represent.
 
 #### Scenario: Custom DNS GeoSite rule without routing GeoSite rule
-- **WHEN** DNS is enabled on sing-box with `use_custom_rules = true`, a DNS rule matches GeoSite `Google` -> `remote`, and routing rules contain no GeoSite rules
-- **THEN** `dns.rules` SHALL reference `rule_set: ["geosite-google"]` and `route.rule_set` SHALL contain a matching `geosite-google` definition so `sing-box check` succeeds
+- **WHEN** a custom DNS rule references `Google` without a separate routing reference
+- **THEN** the DNS rule SHALL reference the registered `geosite-google` definition
 
 #### Scenario: Auto-derived DNS GeoSite rule uses lowercased tag
-- **WHEN** DNS is enabled on sing-box with `use_custom_rules = false` and an enabled routing rule matches GeoSite `CN` -> `direct`
-- **THEN** both `dns.rules` and `route.rule_set` SHALL use the canonical lowercased tag `geosite-cn`
+- **WHEN** an auto-derived DNS rule references `CN`
+- **THEN** its reference and registered definition SHALL both use `geosite-cn`
+
+#### Scenario: Unsupported GeoSite value
+- **WHEN** an enabled rule cannot produce a valid canonical sing-box rule-set tag
+- **THEN** generation SHALL report the rule and fail without emitting a config that silently drops it
 
 ### Requirement: TUN excluded domains preserve unrestricted DNS servers
-When TUN is enabled on v2ray or xray with `exclude_domains` and the selected direct-capable DNS server is not already domain-scoped, the generator SHALL emit a dedicated domain-scoped `skipFallback` entry for the excluded domains while keeping the user's unrestricted server intact for general queries.
+Xray TUN SHALL create an excluded-domain `skipFallback` entry from the selected resolver's identity. It SHALL retain that resolver's effective transport, port, and address. It SHALL retain a selected unrestricted server separately for general queries. Effective DNS SHALL use the same selection and report both scopes and paths accurately.
 
 #### Scenario: Unrestricted direct server stays available alongside excluded domains
-- **WHEN** TUN is enabled on xray with `exclude_domains = ["corp.example.com"]` and DNS has a single unrestricted server `1.1.1.1` with detour `direct`
-- **THEN** `dns.servers` SHALL contain both a `domain:corp.example.com`-scoped `skipFallback` entry and the unrestricted `1.1.1.1` server without `skipFallback`, and `Effective DNS` SHALL list both entries accurately
+- **WHEN** Xray TUN excludes `corp.example.com` and selects an unrestricted resolver
+- **THEN** generation SHALL keep the unrestricted resolver and emit a separate direct `skipFallback` scope
+- **AND** Effective DNS SHALL report both entries
+
+#### Scenario: Two resolvers share an address
+- **WHEN** the selected resolver shares its address with another server using a different protocol or port
+- **THEN** the scoped entry and Effective DNS SHALL use the selected resolver's protocol and port
 
 ### Requirement: sing-box auto-derived DNS rules preserve domain matcher kind
 When DNS is enabled with `use_custom_rules = false` on sing-box, auto-derived DNS rules SHALL preserve each routing rule's matcher kind: `Domain` maps to `domain_suffix`, `DomainKeyword` maps to `domain_keyword`, `DomainFull` maps to `domain`, and `GeoSite` maps to `rule_set`.
@@ -464,11 +516,11 @@ When DNS is enabled with `use_custom_rules = false` on sing-box, auto-derived DN
 - **THEN** `dns.rules` SHALL emit `{"domain_keyword": ["yandex"], "server": "domestic"}` and `{"domain": ["api.example.com"], "server": "remote"}` without converting either to `domain_suffix`
 
 ### Requirement: Xray probe batches omit unverified TLS nodes
-When generating an xray Real Delay probe configuration, TLS nodes with certificate verification disabled (`verify = false`) SHALL be omitted from the probe config while preserving original batch indices on remaining outbounds, matching v2ray's omission of unsupported REALITY and XHTTP nodes.
+Xray Real Delay SHALL omit nodes with disabled TLS verification or legacy HTTP/2 transport. Retained outbounds SHALL keep their original batch indices. An omitted node SHALL have an unknown result and SHALL NOT cause a supported candidate to fail.
 
 #### Scenario: Mixed batch with unverified TLS node on xray
-- **WHEN** an xray Real Delay batch contains node 0 (`verify = false`) and node 1 (`verify = true`)
-- **THEN** the generated probe config SHALL omit node 0, emit node 1 as `probe-1`, and report node 0's delay as unknown rather than failing the whole batch
+- **WHEN** nodes 0 and 1 use unverified TLS and legacy HTTP/2 respectively, and node 2 is supported
+- **THEN** the probe config SHALL emit only `probe-2` and leave nodes 0 and 1 unknown
 
 ### Requirement: Outbound TCP keepalive
 Every dialing outbound (proxy, detour, and direct/freedom; excluding blackhole, block, and dns) SHALL emit TCP keepalive from `tcp_keepalive_secs` regardless of TUN state. When positive, v2ray/xray SHALL set `streamSettings.sockopt.tcpKeepAliveIdle` and `tcpKeepAliveInterval`, and sing-box SHALL set `tcp_keep_alive` and `tcp_keep_alive_interval`. When 0, v2ray/xray SHALL omit both fields and sing-box SHALL set `disable_tcp_keep_alive`.
@@ -500,3 +552,26 @@ Every dialing outbound (proxy, detour, and direct/freedom; excluding blackhole, 
 #### Scenario: Real Delay probe configs remain unaffected
 - **WHEN** a Real Delay probe config is generated for `xray`, `v2ray`, or `sing-box`
 - **THEN** the probe generator SHALL NOT inject persistent TCP keepalive fields
+
+### Requirement: Xray outbound settings are flat
+Xray SHALL put the endpoint and user fields of every VLESS, VMess, Trojan, and Shadowsocks outbound directly in `settings`. It SHALL NOT emit the nested `vnext` or `servers` entries. `settings` SHALL hold `address` and `port` with `id` and `encryption`, or `id` and `security`, or `password`, or `method` and `password`. A VLESS `flow` SHALL sit at the `settings` level and only for `xtls-rprx-vision` or `xtls-rprx-vision-udp443`. V2Fly SHALL keep the nested form.
+
+#### Scenario: VLESS outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a VLESS node with flow `xtls-rprx-vision`
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, `id`, `encryption`, and `flow`, and SHALL contain no `vnext`
+
+#### Scenario: VMess outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a VMess node
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, `id`, and `security`, and SHALL contain no `vnext`
+
+#### Scenario: Trojan outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a Trojan node
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, and `password`, and SHALL contain no `servers`
+
+#### Scenario: Shadowsocks outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a Shadowsocks node
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, `method`, and `password`, and SHALL contain no `servers`
+
+#### Scenario: V2Fly keeps the nested form
+- **WHEN** the backend is v2ray and the candidate is a VLESS, VMess, Trojan, or Shadowsocks node
+- **THEN** VLESS and VMess `settings` SHALL keep `vnext[0].users[0]`, with a VLESS `flow` inside the user entry, and Trojan and Shadowsocks `settings` SHALL keep `servers[0]`

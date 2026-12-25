@@ -7,55 +7,87 @@ TBD - created by archiving change add-antidpi-integration. Update Purpose after 
 ## Requirements
 
 ### Requirement: Anti-DPI engine lifecycle is session-scoped
-The system SHALL start and stop the anti-DPI engine as part of a connection when anti-DPI is enabled in the effective settings, and SHALL NOT invoke any anti-DPI helper when it is disabled. When enabled, before any backend is spawned the system SHALL run a one-shot helper invocation that first parses every configured strategy chain and loads the configured hostlist, and only then installs the NFQUEUE rules in an nftables table owned by the helper (`v2ray_rs_<euid>`, one table per address family) through the helper's own netlink client; no system firewall command SHALL be executed. If that invocation fails, the system SHALL NOT spawn the backend, SHALL NOT try further candidates, and SHALL end the connection attempt with an error naming the failure. After the backend spawn and after TUN route setup completes (after the route helper's `xray-up` under xray with TUN, otherwise directly after the backend spawn), the system SHALL spawn the engine child process with `run`, the configured queue, `--no-fw` (the app owns rule installation), one `--strategy` argument per configured strategy — omitting the flag entirely when no strategies are configured so the helper applies its built-in defaults — and `--hosts` with the configured hostlist path when one is set. The system SHALL NOT report the connection start as successful until the engine child has reported readiness on stdout after binding the queue; an engine exit before readiness SHALL be a startup failure that also stops the backend, while an exit after readiness SHALL be the unexpected-engine-exit signal. A live engine child from a previous launch attempt of the same connection SHALL be reused rather than double-spawned; a delivered exit record SHALL release the stale handle so the next launch re-installs and re-spawns. When a connection is parked after a failed candidate or the candidate loop gives up, the system SHALL release that manager's engine and remove its rules so a superseded or abandoned manager can never delete the replacement's table or leave an orphan engine bound to the queue; a replacement manager that already adopted the rules SHALL disarm the superseded manager's obligation before its teardown. On stop, the system SHALL terminate the engine SIGTERM-first with a SIGKILL fallback after a bounded window, then run a one-shot `remove-rules` helper invocation as a safeguard (with `--sweep` when the engine died unexpectedly), and SHALL attempt removal even when the engine itself failed to exit cleanly. Every anti-DPI helper invocation SHALL be bounded by a timeout, terminated if its caller is cancelled, and its output and failures SHALL reach the process log stream. The engine SHALL run for every backend — v2ray, xray, and sing-box — and with TUN on or off.
+Anti-DPI SHALL run for every backend only when enabled, with or without TUN. A one-shot helper SHALL validate input and install owned rules before backend spawn. The managed engine SHALL report readiness before connection success. Teardown SHALL remove only owned rules and retain unverified cleanup. All helper calls SHALL have deadlines, terminate on cancellation, and send output and failures to the process log.
+
+#### Scenario: Rule installation failure blocks the start
+- **WHEN** strategy, hostlist, helper, capability, or netlink validation prevents rule installation
+- **THEN** no backend or further candidate SHALL start
+- **AND** the system SHALL report the failure and retain any unresolved cleanup state
 
 #### Scenario: Rules are installed before any backend traffic
 - **WHEN** the user connects with anti-DPI enabled
-- **THEN** the system SHALL install the NFQUEUE rules via a one-shot helper invocation before the backend process is spawned
-
-#### Scenario: Rule installation failure blocks the start
-- **WHEN** the one-shot `install-rules` invocation fails (malformed strategy chain, unreadable hostlist, missing binary, missing capability, or netlink error)
-- **THEN** the connection SHALL fail with an error naming the failure, no backend process SHALL be spawned, no rules SHALL remain from the failed attempt, and no further candidate SHALL be tried
+- **THEN** the one-shot helper SHALL install owned rules before backend spawn
+- **AND** the helper SHALL parse strategies and validate domains before installing NFQUEUE rules through netlink without firewall commands
 
 #### Scenario: Ready state follows the queue bind
-- **WHEN** the engine child is spawned but has not yet bound the queue
-- **THEN** the connection SHALL remain in the starting state; an exit or timeout before the readiness line SHALL fail the start and stop the backend, and no "connected" state SHALL be reported
+- **WHEN** the managed engine has not reported readiness after queue bind
+- **THEN** the connection SHALL remain starting
+- **AND** an exit or timeout before readiness SHALL fail startup and stop the backend
+- **AND** readiness SHALL arrive on stdout only after queue bind and successful fail-open setup
+
+#### Scenario: Managed engine arguments reflect session settings
+- **WHEN** the manager starts the engine child
+- **THEN** it SHALL pass `run`, the selected queue, `--no-fw`, and the session's strategy and domain inputs
+- **AND** an empty strategy list SHALL select helper defaults
 
 #### Scenario: Post-readiness engine death is distinct from startup failure
-- **WHEN** the engine exits after reporting readiness
-- **THEN** the system SHALL log the unexpected exit and mark the stop path for a sweep, rather than treating it as a failed start
+- **WHEN** the managed engine exits after readiness
+- **THEN** the app SHALL log an unexpected exit, not a startup failure
 
 #### Scenario: Engine starts after route setup under xray TUN
-- **WHEN** the user connects with xray, TUN enabled, and anti-DPI enabled
-- **THEN** the system SHALL wait for the TUN device, run `xray-up`, and only then spawn the engine child
+- **WHEN** Xray TUN starts with anti-DPI enabled
+- **THEN** engine spawn SHALL follow backend spawn, device discovery, and `xray-up`
 
 #### Scenario: Engine starts after spawn when TUN is off
-- **WHEN** the user connects with anti-DPI enabled and TUN disabled
-- **THEN** the system SHALL spawn the engine child directly after the backend spawn, with no route-helper invocation in between
+- **WHEN** a connection starts with anti-DPI enabled and TUN disabled
+- **THEN** engine spawn SHALL follow backend spawn without a route helper between them
+
+#### Scenario: Standalone signal handling precedes rules
+- **WHEN** the standalone engine starts
+- **THEN** it SHALL register SIGINT, SIGTERM, and SIGHUP handlers before installing rules
+
+#### Scenario: Standalone teardown
+- **WHEN** the standalone session returns, receives a handled shutdown signal, or unwinds after a panic
+- **THEN** the engine SHALL attempt removal of its own rules without removing foreign rules
+
+#### Scenario: Queue setup fails
+- **WHEN** the engine binds the queue but cannot enable fail-open
+- **THEN** it SHALL unbind and fail startup without publishing readiness
 
 #### Scenario: Disconnect stops the engine and removes rules
 - **WHEN** the user disconnects from a session with a live engine
-- **THEN** the system SHALL send SIGTERM to the engine first, escalate to SIGKILL only after the timeout, and run the one-shot `remove-rules` safeguard with the same controller identity, leaving both `v2ray_rs_<euid>` nftables tables absent
+- **THEN** the manager SHALL send SIGTERM first and escalate to SIGKILL only after its timeout
+- **AND** it SHALL attempt same-owner removal even if engine exit is unverified
 
 #### Scenario: Failed removal keeps the obligation
-- **WHEN** the one-shot `remove-rules` fails or removes only one family
-- **THEN** the helper SHALL keep the journal in its cleaning phase, the system SHALL report the failure, and the manager SHALL retain its rule-cleanup obligation so a later stop retries it
+- **WHEN** same-owner removal fails or completes for only one family
+- **THEN** the manager SHALL report the failure and retain the journal and retry obligation
+- **AND** sweep SHALL be reserved for a verified dead controller
 
 #### Scenario: Engine dies unexpectedly mid-session
-- **WHEN** the engine child exits without a stop request
-- **THEN** the system SHALL log the exit to the process log stream and record it; the stop path removes the recorded rules with the controller's own identity (no sweep while the controller lives), and a later launch of the same manager SHALL treat the dead engine as gone and re-install and re-spawn it. (Traffic stays unaffected in the interim because every NFQUEUE rule carries `--queue-bypass`.)
+- **WHEN** the engine exits without a stop request
+- **THEN** stop SHALL remove the recorded rules under the live controller identity without sweeping
+- **AND** a later launch SHALL release the stale handle and install and start again
 
 #### Scenario: Crash respawn reuses the live engine
-- **WHEN** the backend crashes and is respawned while the engine child from the previous attempt is still running
-- **THEN** the system SHALL NOT run a second `install-rules` for the same queue and SHALL NOT spawn a second engine child
+- **WHEN** the backend respawns while its engine is live
+- **THEN** the manager SHALL reuse the engine without installing another set of rules
+
+#### Scenario: A replacement adopts the rules
+- **WHEN** a replacement manager adopts the current rules
+- **THEN** the replaced manager SHALL NOT remove those rules on teardown
+
+#### Scenario: No replacement adopts the rules
+- **WHEN** the manager parks a failed candidate or abandons the connection without a replacement taking ownership
+- **THEN** it SHALL release the engine and remove only its owned rules
 
 #### Scenario: Disabled anti-DPI invokes nothing
-- **WHEN** the user connects with anti-DPI disabled in the effective settings
-- **THEN** no anti-DPI helper invocation SHALL be made and no engine process SHALL exist
+- **WHEN** anti-DPI is disabled
+- **THEN** no helper SHALL run and no engine process SHALL exist
 
 #### Scenario: v2ray backend still gets the engine
-- **WHEN** the user connects with the v2ray backend (which has no TUN support) and anti-DPI enabled
-- **THEN** the engine SHALL start and cover the proxied flows, since NFQUEUE operates on host egress regardless of backend
+- **WHEN** V2Fly connects with anti-DPI enabled
+- **THEN** the engine SHALL start even without TUN
 
 ### Requirement: Rule ownership is journaled and session-scoped
 The system SHALL record every installed nftables table in a write-ahead ownership journal keyed by session id, boot id, network-namespace identity, PID-namespace identity, controller process identity (pid and start time), queue, fwmark, and the families installed. Installation SHALL write the journal before the first mutation, SHALL require both owned family table names to be absent before recording fresh intent, SHALL create tables exclusively (never adopting or replacing a same-named table, whatever marker it carries), and SHALL update the journal after each family installs. A verified same-owner reinstall SHALL perform no kernel mutation and SHALL repair only a family flag the journal failed to record, persisted atomically; a confirmed creation conflict SHALL drop only the attempted family's unacquired obligation, and ambiguous replies SHALL keep every obligation. Removal SHALL verify the journal's PID namespace, epoch, and controller identity before touching any table, SHALL refuse a journal without matching PID-namespace evidence, SHALL keep the journal on any removal failure or exhausted exchange budget, and SHALL clear it only after every recorded family is confirmed gone. Transactions SHALL serialize on one per-effective-UID, per-network-namespace lock independent of any journal path override, failing closed when that runtime directory is unusable, and readiness verification SHALL hold the lock through queue bind and teardown. A same-epoch journal whose controller is provably dead SHALL be recovered before a new install; a journal from another boot SHALL be handled only by `remove-rules --sweep`, which retires the stale local record once both owned table names are confirmed absent in the current namespace, refuses while either name exists, refuses a same-boot foreign network namespace while naming it, and preserves records without PID-namespace evidence for operator inspection; cross-epoch table deletion SHALL stay forbidden. `remove-rules --sweep` SHALL refuse while the recorded controller is alive (a live controller never sweeps after engine death) and SHALL refuse a `v2ray_rs_<euid>` table that has no journal instead of guessing ownership. No automatic path SHALL delete a table it cannot attribute to a dead same-boot, same-namespace session. Because the table name carries the effective UID, one account's table is never visible to, or removable by, another account's helper.
@@ -165,16 +197,16 @@ The system SHALL filter eligible traffic against the union of inline and file do
 - **THEN** no domains SHALL match
 
 ### Requirement: Inline domains are validated before firewall setup
-The system SHALL validate both configured domain sources before installing firewall rules. Invalid inline entries or an unreadable configured file SHALL fail startup before the backend starts. Apply & Restart SHALL use the updated inline list.
+The helper SHALL validate inline and file domain sources before installing rules. It SHALL enforce finite hostlist entry-count and line-byte limits. Every non-ignored file line SHALL be a valid domain. An unreadable file or invalid entry SHALL fail startup before firewall installation or backend spawn. Apply & Restart SHALL use the updated inline list.
 
 #### Scenario: An unreadable file is not ignored
-- **WHEN** inline domains are valid but the configured file is unreadable
-- **THEN** the next connection attempt SHALL fail with the file error before installing rules or starting the backend
+- **WHEN** a configured domain file is unreadable, exceeds a hostlist limit, or contains an invalid domain
+- **THEN** setup SHALL report the offending source without installing rules or starting the backend
 
 #### Scenario: Invalid inline input does not install rules
-- **WHEN** invalid inline domain input reaches the helper
-- **THEN** the helper SHALL reject it before installing rules
+- **WHEN** an inline domain is invalid
+- **THEN** setup SHALL report the invalid input without installing rules or starting the backend
 
 #### Scenario: Apply & Restart uses the edited list
-- **WHEN** the user removes the last inline domain while connected with no file configured and chooses Apply & Restart
+- **WHEN** the user removes the last inline domain and restarts a session with no file configured
 - **THEN** the new session SHALL process eligible traffic without a domain filter

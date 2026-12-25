@@ -5,44 +5,38 @@ Let selected process traffic bypass the xray TUN tunnel via a dedicated unprivil
 ## Requirements
 
 ### Requirement: Dedicated bypass user and per-UID policy rule
-The system SHALL provide a dedicated unprivileged system user `v2ray-rs-bypass`
-whose traffic bypasses the xray TUN tunnel. When xray TUN is brought up and the
-bypass user exists, the privileged route helper SHALL install a policy rule that
-diverts traffic owned by that user's UID to the main routing table, at a priority
-evaluated ahead of the unmarked-to-main rule, for each address family in use; the
-rule SHALL be removed on TUN down and on recovery. The UID SHALL be resolved by
-the application (`getpwnam`) and passed to the helper as an integer argument; the
-helper SHALL remain dependency-light (pure rtnetlink, `RuleAttribute::UidRange`)
-and SHALL NOT resolve users itself.
+The system SHALL provide an unprivileged `v2ray-rs-bypass` account. The app SHALL pass its UID when present. Before opening netlink, the route helper SHALL verify any supplied UID against that account. It SHALL route that UID to the main table before the unmarked-to-main rule for each applicable family and remove the bypass rule on down or recovery. An absent account without a supplied UID SHALL NOT block connection.
 
 #### Scenario: Bypass rule installed on xray TUN up
-- **WHEN** xray TUN is brought up, the bypass user exists, and its UID is passed to the route helper
-- **THEN** the helper SHALL install a `uidrange` policy rule for that UID pointing at the main table, at a priority ahead of the unmarked-to-main rule, for IPv4 and (when an IPv6 address is configured) IPv6
+- **WHEN** Xray TUN starts with the bypass account UID
+- **THEN** the helper SHALL install the rule for IPv4 and for IPv6 when an IPv6 tunnel address is configured
 
-#### Scenario: Bypass rule removed on down and recover
-- **WHEN** the route helper tears down or recovers the xray TUN
-- **THEN** the per-UID bypass rule SHALL be removed alongside the other helper-installed policy rules, leaving no leftover rule
+#### Scenario: Incorrect bypass UID
+- **WHEN** the helper receives a UID that is not the dedicated account
+- **THEN** it SHALL reject the request before opening netlink
 
 #### Scenario: Bypass user absent
-- **WHEN** the `v2ray-rs-bypass` user does not exist (e.g. an unpackaged or dev install)
-- **THEN** no bypass rule SHALL be installed and the TUN connection SHALL proceed normally without error
+- **WHEN** the dedicated account is absent and no bypass UID was supplied
+- **THEN** TUN startup SHALL proceed without a bypass rule
+
+#### Scenario: Bypass rule removed on down and recover
+- **WHEN** the helper tears down owned Xray TUN routing
+- **THEN** it SHALL remove the owned per-UID rule with the other owned rules
 
 ### Requirement: Launch tools outside the tunnel via a setuid wrapper
-The system SHALL provide a minimal setuid-root wrapper binary `v2ray-rs-run` that
-drops its real, effective, and saved UID and GID to the `v2ray-rs-bypass` user
-before executing the requested command, so the command and its child processes
-carry the bypass UID and match the per-UID policy rule. The wrapper SHALL be
-minimal and SHALL NOT pass any elevated privilege to the target command. It SHALL
-be located the same way as the route helper — a sibling of the running executable,
-falling back to `$PATH`.
+The setuid `v2ray-rs-run` wrapper SHALL require an absolute executable path. It SHALL change its working directory to `/` before `execvp`. It SHALL drop real, effective, and saved UID and GID to `v2ray-rs-bypass` and SHALL pass no elevated privileges. The target and its descendants SHALL inherit the bypass identity. Wrapper lookup SHALL prefer the executable sibling and otherwise use eligible absolute search directories.
 
 #### Scenario: Wrapper drops privilege then executes
-- **WHEN** `v2ray-rs-run <command>` is invoked
-- **THEN** the wrapper SHALL set its UID and GID to the `v2ray-rs-bypass` user and only then `execvp` the command, so the command never runs as root
+- **WHEN** the wrapper receives an absolute command and the privilege drop succeeds
+- **THEN** it SHALL execute from `/` under the bypass account
 
 #### Scenario: Children inherit the bypass identity
-- **WHEN** a command launched through the wrapper spawns child processes
-- **THEN** those children SHALL inherit the bypass UID and their traffic SHALL also match the per-UID policy rule
+- **WHEN** the target creates a child process
+- **THEN** the child SHALL inherit the bypass identity
+
+#### Scenario: Relative command
+- **WHEN** `command[0]` is relative or a bare name
+- **THEN** the wrapper SHALL reject it without executing the target
 
 ### Requirement: Run-with-bypass UI action
 The TUN preferences page SHALL offer an action to launch a user-supplied command
@@ -71,15 +65,15 @@ sing-box capability.
 - **THEN** its traffic SHALL continue through the tunnel, and the documented way to bypass it on xray SHALL be to relaunch it via Run-with-bypass or to use the sing-box backend
 
 ### Requirement: Setuid wrapper verifies identity drop and sanitizes environment
-Before executing the target command, `v2ray-rs-run` SHALL verify that real, effective, and saved UID and GID match the `v2ray-rs-bypass` account and that supplementary groups are cleared. It SHALL clear the inherited environment except for an explicit allowlist of safe session variables.
+The wrapper SHALL verify all real, effective, and saved IDs and cleared supplementary groups before executing the target. It SHALL preserve only allowlisted environment variables. The allowlist SHALL include `PATH`, `HOME`, `USER`, `LOGNAME`, `TERM`, `LANG`, valid `LC_*` names, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, and `XAUTHORITY`. Identity-related values SHALL reflect the dropped context.
 
 #### Scenario: Wrapper verifies UID and GID drop
-- **WHEN** `v2ray-rs-run` drops privileges to `v2ray-rs-bypass`
-- **THEN** it SHALL read back real, effective, and saved UID and GID and abort without calling `execvp` if any ID differs from `v2ray-rs-bypass`
+- **WHEN** any required identity check fails
+- **THEN** the wrapper SHALL refuse to execute the target
 
 #### Scenario: Untrusted environment variables stripped
-- **WHEN** `v2ray-rs-run` is invoked with `PYTHONPATH`, `LD_AUDIT`, `GIO_EXTRA_MODULES`, `GTK_MODULES`, or `BASH_ENV` set alongside `PATH` and `WAYLAND_DISPLAY`
-- **THEN** the executed child SHALL receive only allowlisted variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `TERM`, `LANG`, `LC_*`, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY`) with `HOME`, `USER`, and `LOGNAME` consistent with the dropped execution context
+- **WHEN** the inherited environment includes unsafe variables
+- **THEN** the wrapper SHALL drop them without removing allowed desktop session variables
 
 ### Requirement: Privileged setup provisions bypass user and archive modes stay unprivileged
 One-time `pkexec` privilege grant and distribution post-install hooks SHALL ensure the `v2ray-rs-bypass` system user exists when `v2ray-rs-run` is present. Package payloads and release archives SHALL ship `v2ray-rs-run` with mode `0755` and apply `root:v2ray-rs` `4750` only in root install hooks or `pkexec` grant.
@@ -93,8 +87,12 @@ One-time `pkexec` privilege grant and distribution post-install hooks SHALL ensu
 - **THEN** `/usr/bin/v2ray-rs-run` in the archive payload SHALL have mode `0755`, and `post_install` / `post_upgrade` SHALL set `root:v2ray-rs` and mode `4750` after `systemd-sysusers` creates the group and bypass user
 
 ### Requirement: Setuid wrapper closes inherited file descriptors before execution
-Before invoking `execvp`, `v2ray-rs-run` SHALL close all inherited open file descriptors greater than `2` (`stderr`) so non-`FD_CLOEXEC` descriptors held by the caller are never inherited by the `v2ray-rs-bypass` target process.
+Before `execvp`, the wrapper SHALL close inherited descriptors greater than two using `close_range` or its procfs fallback. If neither method succeeds, it SHALL abort without executing the target.
 
 #### Scenario: Open caller descriptor >= 3 is closed across wrapper execution
-- **WHEN** a caller opens a file or socket descriptor `>= 3` without `FD_CLOEXEC` and spawns a command via `v2ray-rs-run`
-- **THEN** the executed target process SHALL observe only standard descriptors `0`, `1`, and `2` open from the caller
+- **WHEN** the caller supplies an open descriptor greater than two
+- **THEN** the target SHALL inherit no such caller descriptor
+
+#### Scenario: Both closure methods fail
+- **WHEN** neither `close_range` nor the procfs fallback can close inherited descriptors
+- **THEN** the wrapper SHALL report failure without executing the target

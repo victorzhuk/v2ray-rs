@@ -21,23 +21,29 @@ The system SHALL provide a "View Generated Config" action in the main window men
 - **THEN** the file's absolute path SHALL be copied to the clipboard (not the file contents)
 
 ### Requirement: Credential redaction with explicit reveal
-The preview SHALL mask credential values by default -- JSON values at keys `id`, `uuid`, `password`, `short_id`, and `shortId`, sensitive custom transport headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, matched case-insensitively), and non-default URL path or query tokens on DoH and H3 DNS server addresses -- while keeping `public_key` visible. Toggling reveal and activating Refresh SHALL preserve the active reveal state, and the on-disk file SHALL never be modified.
+The preview SHALL mask credentials by default without changing the file. It SHALL preserve `public_key` and mask transport headers except explicit safe allowlist entries, regardless of the containing key. It SHALL remove resolver URL userinfo and mask non-default DoH and H3 path or query tokens. Explicit reveal SHALL show unmodified disk contents. Refresh SHALL preserve the reveal choice for the same file. Consumers SHALL NOT fall back to raw text on redaction failure.
 
 #### Scenario: Redacted by default
-- **WHEN** the preview opens on a generated config containing proxy credentials, a custom `Authorization` WebSocket header, and a tokenized DoH URL `https://dns.example.com/secret-token?key=abc`
-- **THEN** values at `id`, `uuid`, `password`, `short_id`, `shortId`, the `Authorization` header value, and the DoH URL path/query token SHALL be masked while `public_key` remains visible
+- **WHEN** a config contains mixed-case secret keys, a custom credential header, and a tokenized resolver URL with userinfo
+- **THEN** the default view SHALL mask the secrets, header value, and URL credentials and tokens
+- **AND** it SHALL keep `public_key` visible
+- **AND** `id`, `uuid`, `password`, `short_id`, `shortId`, `secret`, `token`, `api_key`, and `auth` SHALL match regardless of key case
+
+#### Scenario: Diagnostics mask transport credentials
+- **WHEN** diagnostics format `WsSettings` or `TlsSettings`
+- **THEN** they SHALL NOT expose custom header values or TLS short IDs
 
 #### Scenario: Explicit reveal
-- **WHEN** the user activates the reveal toggle
-- **THEN** the view SHALL show the unmodified file contents
+- **WHEN** the user explicitly reveals the file
+- **THEN** the preview SHALL show its unmodified disk contents
 
 #### Scenario: Refresh preserves reveal state
-- **WHEN** the user activates the reveal toggle and then clicks Refresh
-- **THEN** the reloaded on-disk file SHALL remain unredacted until the user turns the reveal toggle off
+- **WHEN** the user refreshes the same file
+- **THEN** the preview SHALL show current contents without changing the reveal choice
 
 #### Scenario: Redaction failure falls back safely
-- **WHEN** the file is not valid JSON and cannot be walked for redaction
-- **THEN** the preview SHALL NOT show raw contents by default; it SHALL show an explanatory notice and allow viewing only via the explicit reveal toggle
+- **WHEN** the file cannot be parsed for redaction
+- **THEN** the default view SHALL show a notice rather than raw contents
 
 ### Requirement: Empty state when no config exists
 The preview SHALL show a distinct empty state explaining why no file exists when the generated config is absent.
@@ -47,16 +53,18 @@ The preview SHALL show a distinct empty state explaining why no file exists when
 - **THEN** the dialog SHALL show an empty state naming the expected file location instead of an error
 
 ### Requirement: Reveal is scoped to one open preview and file
-A preview SHALL start masked when opened, reopened or redirected to a different file. It SHALL preserve the current reveal choice on explicit refresh of the same file. Only the latest request for the active view and path SHALL be allowed to publish content, errors or clipboard targets.
+The preview SHALL start masked when opened or reopened. A path change SHALL immediately clear the previous buffer and reset reveal before the new read starts. Only the latest request for the active view and path SHALL publish content, errors, or a clipboard target. Refresh of the same file SHALL preserve the current reveal choice.
 
 #### Scenario: A slow read completes after a backend switch
-- **WHEN** a revealed preview of file A switches to file B and A completes last
-- **THEN** only B SHALL be shown, masked by default, and Copy Path SHALL copy B's absolute path
+- **WHEN** a revealed preview changes from file A to B and A completes last
+- **THEN** A SHALL disappear immediately
+- **AND** only masked B SHALL be shown when its read completes
+- **AND** Copy Path SHALL target only B
 
 #### Scenario: An old request completes after reopening
-- **WHEN** a preview closes with a read outstanding and the user reopens the same file
-- **THEN** the old result SHALL be ignored and the new preview SHALL start masked, including its accessible text
+- **WHEN** the user reopens the same file before the old read completes
+- **THEN** the old result SHALL be ignored and the new preview SHALL start masked, including accessible text
 
 #### Scenario: Refresh and mask overlap
-- **WHEN** a user starts a same-file refresh while revealed and then turns reveal off before the read completes
-- **THEN** the refreshed preview SHALL remain masked and no raw content SHALL be exposed through its accessible text
+- **WHEN** a refresh starts while revealed and the user turns reveal off before it completes
+- **THEN** the refreshed content and accessible text SHALL remain masked
