@@ -6,6 +6,8 @@ use super::strip_leading_timestamp;
 
 const MAX_QUOTE_CHARS: usize = 160;
 
+const XRAY_BLACKHOLE_DEPRECATION: &str = "common/errors: This feature \"blackhole\" outbound is deprecated, will be removed soon and being migrated to \"freedom\" outbound with a blocking \"firewall\" rule.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PatternId {
     Deprecated,
@@ -32,6 +34,9 @@ const PATTERNS: &[(BackendType, PatternId, &[&str])] = &[
 ];
 
 pub fn match_backend_warning(backend: BackendType, line: &str) -> Option<PatternId> {
+    if backend == BackendType::Xray && line.contains(XRAY_BLACKHOLE_DEPRECATION) {
+        return None;
+    }
     PATTERNS
         .iter()
         .find(|(b, _, needles)| *b == backend && needles.iter().all(|n| line.contains(n)))
@@ -122,6 +127,7 @@ mod tests {
     use super::*;
 
     const XRAY_WEBSOCKET: &str = "2026/09/15 08:51:54.138024 [Warning] common/errors: The feature WebSocket transport (with ALPN http/1.1, etc.) is deprecated, not recommended for using and might be removed. Please migrate to XHTTP H2 & H3 as soon as possible.";
+    const XRAY_BLACKHOLE: &str = "2026/12/22 10:00:00.000000 [Warning] common/errors: This feature \"blackhole\" outbound is deprecated, will be removed soon and being migrated to \"freedom\" outbound with a blocking \"firewall\" rule.";
     const XRAY_REALITY: &str = "2026/09/14 09:57:30.532567 [Error] [1944052120] transport/internet/reality: REALITY: received real certificate (potential MITM or redirection)";
     const SINGBOX_DEPRECATED: &str = "WARN[0000] implicit default HTTP client using default outbound for remote rule-sets is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0.";
 
@@ -133,6 +139,29 @@ mod tests {
         );
         assert_eq!(
             match_backend_warning(BackendType::V2ray, "[Warning] feature X is deprecated"),
+            Some(PatternId::Deprecated)
+        );
+    }
+
+    #[test]
+    fn ignores_exact_xray_blackhole_deprecation_only() {
+        assert_eq!(
+            match_backend_warning(BackendType::Xray, XRAY_BLACKHOLE),
+            None
+        );
+        assert_eq!(
+            match_backend_warning(
+                BackendType::Xray,
+                "[Warning] common/errors: This feature \"blackhole\" outbound is deprecated, will be removed soon."
+            ),
+            Some(PatternId::Deprecated)
+        );
+        assert_eq!(
+            match_backend_warning(BackendType::V2ray, XRAY_BLACKHOLE),
+            Some(PatternId::Deprecated)
+        );
+        assert_eq!(
+            match_backend_warning(BackendType::Xray, XRAY_WEBSOCKET),
             Some(PatternId::Deprecated)
         );
     }

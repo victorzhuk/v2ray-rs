@@ -199,12 +199,10 @@ fn migrate_ws_host(outbound: &mut Value) {
 }
 
 fn apply_xray_vless_extensions(outbound: &mut Value, c: &VlessConfig) {
-    if let Some(ref flow) = c.flow
+    if let Some(flow) = &c.flow
         && is_xtls_flow(flow)
-        && let Some(users) = outbound["settings"]["vnext"][0]["users"].as_array_mut()
-        && let Some(user) = users.first_mut()
     {
-        user["flow"] = serde_json::json!(flow);
+        outbound["settings"]["flow"] = serde_json::json!(flow);
     }
 }
 
@@ -217,8 +215,10 @@ fn tun_domain_strategy(settings: &AppSettings) -> &'static str {
     }
 }
 
+/// Xray accepts only these two flows; a legacy one such as `xtls-rprx-direct`
+/// makes it reject the whole config.
 fn is_xtls_flow(flow: &str) -> bool {
-    flow.starts_with("xtls-rprx-")
+    matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
 }
 
 #[cfg(test)]
@@ -451,9 +451,148 @@ mod tests {
             .unwrap();
 
         let outbound = &config["outbounds"][0];
-        let user = &outbound["settings"]["vnext"][0]["users"][0];
-        assert_eq!(user["flow"], "xtls-rprx-vision");
+        assert_eq!(outbound["settings"]["flow"], "xtls-rprx-vision");
+        assert!(outbound["settings"].get("vnext").is_none(), "{outbound}");
         assert_eq!(outbound["streamSettings"]["security"], "tls");
+    }
+
+    #[test]
+    fn test_xray_flat_outbound_settings_for_all_protocols() {
+        let nodes = vec![
+            xray_vless_with_xtls(),
+            ProxyNode::Vmess(VmessConfig {
+                address: "vmess.example.com".into(),
+                port: 8443,
+                uuid: "550e8400-e29b-41d4-a716-44665544000a".into(),
+                alter_id: 0,
+                security: "auto".into(),
+                transport: TransportSettings::Tcp,
+                tls: Some(TlsSettings::default()),
+                remark: Some("VMess".into()),
+            }),
+            ProxyNode::Trojan(TrojanConfig {
+                address: "trojan.example.com".into(),
+                port: 443,
+                password: "trojan-pass".into(),
+                transport: TransportSettings::Tcp,
+                tls: Some(TlsSettings::default()),
+                remark: Some("Trojan".into()),
+            }),
+            ProxyNode::Shadowsocks(ShadowsocksConfig {
+                address: "ss.example.com".into(),
+                port: 8388,
+                method: "aes-256-gcm".into(),
+                password: "ss-pass".into(),
+                remark: Some("SS".into()),
+            }),
+        ];
+
+        let config = XrayGenerator
+            .generate(&nodes, &[], &AppSettings::default())
+            .unwrap();
+        let outbounds = config["outbounds"].as_array().unwrap();
+
+        let vless = &outbounds[0]["settings"];
+        assert_eq!(
+            vless,
+            &serde_json::json!({
+                "address": "xray.example.com",
+                "port": 443,
+                "id": "550e8400-e29b-41d4-a716-446655440007",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+            })
+        );
+        assert_eq!(outbounds[0]["streamSettings"]["security"], "tls");
+
+        let vmess = &outbounds[1]["settings"];
+        assert_eq!(
+            vmess,
+            &serde_json::json!({
+                "address": "vmess.example.com",
+                "port": 8443,
+                "id": "550e8400-e29b-41d4-a716-44665544000a",
+                "security": "auto",
+            })
+        );
+        assert_eq!(outbounds[1]["protocol"], "vmess");
+
+        let trojan = &outbounds[2]["settings"];
+        assert_eq!(
+            trojan,
+            &serde_json::json!({
+                "address": "trojan.example.com",
+                "port": 443,
+                "password": "trojan-pass",
+            })
+        );
+        assert_eq!(outbounds[2]["protocol"], "trojan");
+
+        let ss = &outbounds[3]["settings"];
+        assert_eq!(
+            ss,
+            &serde_json::json!({
+                "address": "ss.example.com",
+                "port": 8388,
+                "method": "aes-256-gcm",
+                "password": "ss-pass",
+            })
+        );
+        assert_eq!(outbounds[3]["protocol"], "shadowsocks");
+    }
+
+    #[test]
+    fn test_xray_drops_non_xtls_flow_and_keeps_flat_settings() {
+        let ProxyNode::Vless(mut cfg) = xray_vless_with_xtls() else {
+            unreachable!()
+        };
+        cfg.flow = Some("not-an-xtls-flow".into());
+        let outbound = build_xray_outbound(&ProxyNode::Vless(cfg), "probe-0");
+
+        assert_eq!(outbound["settings"]["address"], "xray.example.com");
+        assert_eq!(outbound["settings"]["port"], 443);
+        assert_eq!(
+            outbound["settings"]["id"],
+            "550e8400-e29b-41d4-a716-446655440007"
+        );
+        assert_eq!(outbound["settings"]["encryption"], "none");
+        assert!(outbound["settings"].get("flow").is_none(), "{outbound}");
+        assert!(outbound["settings"].get("vnext").is_none(), "{outbound}");
+    }
+
+    #[test]
+    fn test_xray_emits_only_supported_vless_flows() {
+        for (flow, emitted) in [
+            ("xtls-rprx-vision", Some("xtls-rprx-vision")),
+            ("xtls-rprx-vision-udp443", Some("xtls-rprx-vision-udp443")),
+            ("xtls-rprx-direct", None),
+            ("xtls-rprx-origin", None),
+            ("xtls-rprx-splice", None),
+        ] {
+            let ProxyNode::Vless(mut cfg) = xray_vless_with_xtls() else {
+                unreachable!()
+            };
+            cfg.flow = Some(flow.into());
+            let node = ProxyNode::Vless(cfg);
+
+            let probed = build_xray_outbound(&node, "probe-0");
+            assert_eq!(
+                probed["settings"].get("flow").and_then(Value::as_str),
+                emitted,
+                "probe outbound for flow {flow}: {probed}"
+            );
+
+            let config = XrayGenerator
+                .generate(std::slice::from_ref(&node), &[], &AppSettings::default())
+                .unwrap();
+            assert_eq!(
+                config["outbounds"][0]["settings"]
+                    .get("flow")
+                    .and_then(Value::as_str),
+                emitted,
+                "outbound for flow {flow}"
+            );
+        }
     }
 
     #[test]

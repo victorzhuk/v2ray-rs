@@ -560,6 +560,36 @@ mod tests {
         assert_eq!(outbounds[0]["protocol"], "vless");
         assert_eq!(outbounds[1]["protocol"], "vmess");
 
+        let settings = [
+            json!({
+                "address": "vless.example.com",
+                "port": 443,
+                "id": "550e8400-e29b-41d4-a716-446655440001",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+            }),
+            json!({
+                "address": "vmess.example.com",
+                "port": 443,
+                "id": "123e4567-e89b-12d3-a456-426614174001",
+                "security": "auto",
+            }),
+            json!({
+                "address": "trojan.example.com",
+                "port": 443,
+                "password": "secret",
+            }),
+            json!({
+                "address": "ss.example.com",
+                "port": 8388,
+                "method": "aes-256-gcm",
+                "password": "pass",
+            }),
+        ];
+        for (i, expected) in settings.iter().enumerate() {
+            assert_eq!(outbounds[i]["settings"], *expected, "probe-{i}");
+        }
+
         // Valid JSON.
         let s = serde_json::to_string(&config).unwrap();
         let _: Value = serde_json::from_str(&s).unwrap();

@@ -1,11 +1,15 @@
 use std::io::Write;
 use std::process::Command;
 
-use v2ray_rs_core::config::XrayGenerator;
+use serde_json::json;
+use v2ray_rs_core::config::{
+    ProbeConfigGenerator, XrayGenerator, XrayProbeGenerator, pick_free_loopback_ports, probe_tag,
+};
 use v2ray_rs_core::models::{
     AppSettings, BackendLogLevel, ConnectionNodeRef, DnsHijackMode, DnsProtocol, DnsRule,
     DnsRuleMatch, DnsServerConfig, HostOverride, ProxyNode, RoutingRule, RuleAction, RuleMatch,
-    ShadowsocksConfig, TlsSettings, TransportSettings, VlessConfig, WsSettings,
+    ShadowsocksConfig, SubscriptionNode, TlsSettings, TransportSettings, TrojanConfig, VlessConfig,
+    VmessConfig, WsSettings,
 };
 
 fn xray_available() -> bool {
@@ -60,12 +64,17 @@ fn check_with_nodes(
     settings: &AppSettings,
     rules: &[RoutingRule],
     nodes: &[ProxyNode],
-) {
+) -> serde_json::Value {
     let settings = &isolate(name, settings);
     let config = XrayGenerator
         .generate(nodes, rules, settings)
         .unwrap_or_else(|err| panic!("{name}: generate failed: {err}"));
-    let json = serde_json::to_string_pretty(&config).unwrap();
+    check_config(name, &config);
+    config
+}
+
+fn check_config(name: &str, config: &serde_json::Value) {
+    let json = serde_json::to_string_pretty(config).unwrap();
 
     let mut file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
     file.write_all(json.as_bytes()).unwrap();
@@ -190,15 +199,24 @@ fn generated_xray_configs_pass_xray_test() {
 
 // Upstream deprecates these protocols; they come from the user's node, and a
 // generator cannot remove them.
-const DEPRECATED_NODE_FEATURES: &[&str] = &["Shadowsocks", "WebSocket transport"];
+const DEPRECATED_NODE_FEATURES: &[&str] = &[
+    "Shadowsocks",
+    "VMess (with no Forward Secrecy, etc.)",
+    "Trojan (with no Flow, etc.)",
+    "WebSocket transport",
+];
+
+// Kept until upstream removes blackhole; Block rules need it for older xray.
+const XRAY_BLACKHOLE_DEPRECATION: &str = "common/errors: This feature \"blackhole\" outbound is deprecated, will be removed soon and being migrated to \"freedom\" outbound with a blocking \"firewall\" rule.";
 
 fn deprecated_node_feature(line: &str) -> bool {
-    line.split_once("The feature ").is_some_and(|(_, rest)| {
-        DEPRECATED_NODE_FEATURES.iter().any(|name| {
-            rest.strip_prefix(name)
-                .is_some_and(|tail| tail.starts_with([' ', '(']))
+    line.contains(XRAY_BLACKHOLE_DEPRECATION)
+        || line.split_once("The feature ").is_some_and(|(_, rest)| {
+            DEPRECATED_NODE_FEATURES.iter().any(|name| {
+                rest.strip_prefix(name)
+                    .is_some_and(|tail| tail.starts_with([' ', '(']))
+            })
         })
-    })
 }
 
 fn reality_node() -> ProxyNode {
@@ -497,4 +515,161 @@ fn udp_dns_servers_use_bare_host_and_optional_port() {
     );
 
     check_with_nodes("udp-dns-bare-host-endpoint", &settings, &[], &[ss_node()]);
+}
+
+fn vmess_node() -> ProxyNode {
+    ProxyNode::Vmess(VmessConfig {
+        address: "vmess.example.com".into(),
+        port: 8443,
+        uuid: "550e8400-e29b-41d4-a716-44665544000a".into(),
+        alter_id: 0,
+        security: "auto".into(),
+        transport: TransportSettings::Tcp,
+        tls: Some(TlsSettings::default()),
+        remark: Some("VMess".into()),
+    })
+}
+
+fn trojan_node() -> ProxyNode {
+    ProxyNode::Trojan(TrojanConfig {
+        address: "trojan.example.com".into(),
+        port: 443,
+        password: "trojan-pass".into(),
+        transport: TransportSettings::Tcp,
+        tls: Some(TlsSettings::default()),
+        remark: Some("Trojan".into()),
+    })
+}
+
+fn vless_node_with_flow(flow: &str) -> ProxyNode {
+    ProxyNode::Vless(VlessConfig {
+        address: "vless.example.com".into(),
+        port: 443,
+        uuid: "550e8400-e29b-41d4-a716-446655440002".into(),
+        encryption: Some("none".into()),
+        flow: Some(flow.into()),
+        transport: TransportSettings::Tcp,
+        tls: Some(TlsSettings {
+            server_name: Some("vless.example.com".into()),
+            ..Default::default()
+        }),
+        remark: Some("VLESS XTLS".into()),
+    })
+}
+
+#[test]
+fn flat_vmess_and_trojan_outbounds_pass_xray_test() {
+    if !xray_available() {
+        eprintln!("xray not found in PATH, skipping");
+        return;
+    }
+
+    let config = check_with_nodes(
+        "flat-vmess-trojan-outbounds",
+        &AppSettings::default(),
+        &[],
+        &[vmess_node(), trojan_node()],
+    );
+
+    // Xray loads nested `settings.vnext` and `settings.servers` until 26.12.22,
+    // so only the shape tells a flat config from a nested one on older binaries.
+    let outbounds = config["outbounds"].as_array().unwrap();
+    assert_eq!(
+        outbounds[0]["settings"],
+        json!({
+            "address": "vmess.example.com",
+            "port": 8443,
+            "id": "550e8400-e29b-41d4-a716-44665544000a",
+            "security": "auto",
+        })
+    );
+    assert_eq!(
+        outbounds[1]["settings"],
+        json!({
+            "address": "trojan.example.com",
+            "port": 443,
+            "password": "trojan-pass",
+        })
+    );
+}
+
+#[test]
+fn legacy_vless_flow_is_dropped_and_passes_xray_test() {
+    if !xray_available() {
+        eprintln!("xray not found in PATH, skipping");
+        return;
+    }
+
+    let nodes = [vless_node_with_flow("xtls-rprx-direct"), ss_node()];
+    let config = check_with_nodes("legacy-vless-flow", &AppSettings::default(), &[], &nodes);
+
+    let settings = &config["outbounds"][0]["settings"];
+    assert!(
+        settings.get("flow").is_none(),
+        "xray rejects the legacy flow: {settings}"
+    );
+}
+
+#[test]
+fn flat_probe_outbounds_pass_xray_test() {
+    if !xray_available() {
+        eprintln!("xray not found in PATH, skipping");
+        return;
+    }
+
+    let nodes = [
+        vless_node_with_flow("xtls-rprx-direct"),
+        vmess_node(),
+        trojan_node(),
+        ss_node(),
+    ]
+    .map(SubscriptionNode::new);
+    let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
+    let mut ports = pick_free_loopback_ports(nodes.len() + 1).unwrap();
+    let api_port = ports.remove(0);
+
+    let config = XrayProbeGenerator.generate_with_secret(
+        &refs,
+        api_port,
+        "https://cp.cloudflare.com/generate_204",
+        4000,
+        &ports,
+        None,
+    );
+
+    // One Real Delay batch: a legacy flow on the first node must not take the
+    // whole batch down.
+    let expected = [
+        json!({
+            "address": "vless.example.com",
+            "port": 443,
+            "id": "550e8400-e29b-41d4-a716-446655440002",
+            "encryption": "none",
+        }),
+        json!({
+            "address": "vmess.example.com",
+            "port": 8443,
+            "id": "550e8400-e29b-41d4-a716-44665544000a",
+            "security": "auto",
+        }),
+        json!({
+            "address": "trojan.example.com",
+            "port": 443,
+            "password": "trojan-pass",
+        }),
+        json!({
+            "address": "ss.example.com",
+            "port": 8388,
+            "method": "aes-256-gcm",
+            "password": "secret",
+        }),
+    ];
+    let outbounds = config["outbounds"].as_array().unwrap();
+    assert_eq!(outbounds.len(), expected.len());
+    for (i, settings) in expected.iter().enumerate() {
+        assert_eq!(outbounds[i]["tag"], probe_tag(i));
+        assert_eq!(outbounds[i]["settings"], *settings, "probe-{i}");
+    }
+
+    check_config("flat-probe-outbounds", &config);
 }

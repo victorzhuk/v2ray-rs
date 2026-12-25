@@ -341,7 +341,7 @@ fn build_outbound(node: &ProxyNode, tag: &str, backend: V2rayFamilyBackend) -> V
     match node {
         ProxyNode::Vless(c) => build_vless_outbound(c, tag, backend),
         ProxyNode::Vmess(c) => build_vmess_outbound(c, tag, backend),
-        ProxyNode::Shadowsocks(c) => build_ss_outbound(c, tag),
+        ProxyNode::Shadowsocks(c) => build_ss_outbound(c, tag, backend),
         ProxyNode::Trojan(c) => build_trojan_outbound(c, tag, backend),
     }
 }
@@ -357,52 +357,91 @@ pub(crate) fn build_family_outbound(
 }
 
 fn build_vless_outbound(c: &VlessConfig, tag: &str, backend: V2rayFamilyBackend) -> Value {
-    let mut user = json!({
-        "id": c.uuid,
-        "encryption": c.encryption.as_deref().unwrap_or("none"),
-    });
-    if let Some(flow) = &c.flow {
-        user["flow"] = json!(flow);
-    }
-
-    let mut outbound = json!({
-        "tag": tag,
-        "protocol": "vless",
-        "settings": {
-            "vnext": [{
+    let encryption = c.encryption.as_deref().unwrap_or("none");
+    let mut outbound = if backend == V2rayFamilyBackend::Xray {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {
                 "address": c.address,
                 "port": c.port,
-                "users": [user],
-            }],
-        },
-    });
+                "id": c.uuid,
+                "encryption": encryption,
+            },
+        })
+    } else {
+        let mut user = json!({
+            "id": c.uuid,
+            "encryption": encryption,
+        });
+        if let Some(flow) = &c.flow {
+            user["flow"] = json!(flow);
+        }
+
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": c.address,
+                    "port": c.port,
+                    "users": [user],
+                }],
+            },
+        })
+    };
 
     apply_stream_settings(&mut outbound, &c.transport, c.tls.as_ref(), backend);
     outbound
 }
 
 fn build_vmess_outbound(c: &VmessConfig, tag: &str, backend: V2rayFamilyBackend) -> Value {
-    let mut outbound = json!({
-        "tag": tag,
-        "protocol": "vmess",
-        "settings": {
-            "vnext": [{
+    let mut outbound = if backend == V2rayFamilyBackend::Xray {
+        json!({
+            "tag": tag,
+            "protocol": "vmess",
+            "settings": {
                 "address": c.address,
                 "port": c.port,
-                "users": [{
-                    "id": c.uuid,
-                    "alterId": c.alter_id,
-                    "security": c.security,
+                "id": c.uuid,
+                "security": c.security,
+            },
+        })
+    } else {
+        json!({
+            "tag": tag,
+            "protocol": "vmess",
+            "settings": {
+                "vnext": [{
+                    "address": c.address,
+                    "port": c.port,
+                    "users": [{
+                        "id": c.uuid,
+                        "alterId": c.alter_id,
+                        "security": c.security,
+                    }],
                 }],
-            }],
-        },
-    });
+            },
+        })
+    };
 
     apply_stream_settings(&mut outbound, &c.transport, c.tls.as_ref(), backend);
     outbound
 }
 
-fn build_ss_outbound(c: &ShadowsocksConfig, tag: &str) -> Value {
+fn build_ss_outbound(c: &ShadowsocksConfig, tag: &str, backend: V2rayFamilyBackend) -> Value {
+    if backend == V2rayFamilyBackend::Xray {
+        return json!({
+            "tag": tag,
+            "protocol": "shadowsocks",
+            "settings": {
+                "address": c.address,
+                "port": c.port,
+                "method": c.method,
+                "password": c.password,
+            },
+        });
+    }
     json!({
         "tag": tag,
         "protocol": "shadowsocks",
@@ -418,17 +457,29 @@ fn build_ss_outbound(c: &ShadowsocksConfig, tag: &str) -> Value {
 }
 
 fn build_trojan_outbound(c: &TrojanConfig, tag: &str, backend: V2rayFamilyBackend) -> Value {
-    let mut outbound = json!({
-        "tag": tag,
-        "protocol": "trojan",
-        "settings": {
-            "servers": [{
+    let mut outbound = if backend == V2rayFamilyBackend::Xray {
+        json!({
+            "tag": tag,
+            "protocol": "trojan",
+            "settings": {
                 "address": c.address,
                 "port": c.port,
                 "password": c.password,
-            }],
-        },
-    });
+            },
+        })
+    } else {
+        json!({
+            "tag": tag,
+            "protocol": "trojan",
+            "settings": {
+                "servers": [{
+                    "address": c.address,
+                    "port": c.port,
+                    "password": c.password,
+                }],
+            },
+        })
+    };
 
     apply_stream_settings(&mut outbound, &c.transport, c.tls.as_ref(), backend);
     outbound
