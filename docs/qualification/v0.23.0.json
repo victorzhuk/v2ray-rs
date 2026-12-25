@@ -1,8 +1,8 @@
 {
-  "generated": "2026-12-25T13:11:16+00:00",
-  "attempt_id": "bac4a439019a-39ecfbb399c7",
+  "generated": "2026-12-25T16:07:50+00:00",
+  "attempt_id": "b452596a2324-39ecfbb399c7",
   "filter": "ALL",
-  "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+  "revision": "b452596a23247312d579a0a8409f863e04b53d38",
   "candidate": {
     "path": "/work/bin/candidate/v2ray-rs",
     "sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b"
@@ -18,7 +18,7 @@
       "rc": "0",
       "reason": "display-gates.sh G1 (gpu=1)",
       "log": "G1.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -30,7 +30,7 @@
       "rc": "0",
       "reason": "display-gates.sh G2 (gpu=1)",
       "log": "G2.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -42,7 +42,7 @@
       "rc": "0",
       "reason": "display-gates.sh G3 (gpu=0)",
       "log": "G3.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -54,7 +54,7 @@
       "rc": "0",
       "reason": "display-gates.sh G4 (gpu=0)",
       "log": "G4.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -66,7 +66,7 @@
       "rc": "0",
       "reason": "display-gates.sh G5 (gpu=0)",
       "log": "G5.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -78,7 +78,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G6.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -90,7 +90,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G7.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "/work/bin/gtk-0.22.1/v2ray-rs",
       "baseline_sha256": "3cc77a6e76b2b29ee546d953059105df9a00f8f53fd7629828ba20c1a4d772c0"
@@ -102,7 +102,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G8.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -114,7 +114,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G9.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -126,7 +126,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G10.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -138,7 +138,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G11.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -150,7 +150,7 @@
       "rc": "0",
       "reason": "backends: xvfb=pass xwayland=pass niri=pass sway=pass",
       "log": "G12.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -162,7 +162,7 @@
       "rc": "0",
       "reason": "lifecycle.sh suspend",
       "log": "G13.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -174,7 +174,7 @@
       "rc": "0",
       "reason": "lifecycle.sh sigterm",
       "log": "G14.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -186,7 +186,7 @@
       "rc": "0",
       "reason": "latency.sh soft; {\"backend\":\"xvfb\",\"absolute\":true,\"zero_lost\":true,\"relative\":\"pass\",\"budget\":\"pass\",\"baseline_saturated\":false,\"baseline_main_cpu_pct_mean\":null,\"gate\":\"recorded\"} {\"backend\":\"sway\",\"absolute\":true,\"zero_lost\":true,\"relative\":\"pass\",\"budget\":\"pass\",\"baseline_saturated\":false,\"baseline_main_cpu_pct_mean\":null,\"gate\":\"recorded\"}",
       "log": "G15-soft.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "/work/bin/gtk-keyed/v2ray-rs",
       "baseline_sha256": "8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec"
@@ -196,9 +196,9 @@
       "item": "input latency under load (q2.5)",
       "status": "pass",
       "rc": "0",
-      "reason": "latency.sh hard; {\"backend\":\"xwayland\",\"absolute\":true,\"zero_lost\":true,\"relative\":\"pass\",\"budget\":\"pass\",\"baseline_saturated\":false,\"baseline_main_cpu_pct_mean\":null,\"gate\":\"pass\"} {\"backend\":\"niri\",\"absolute\":true,\"zero_lost\":true,\"relative\":\"pass\",\"budget\":\"pass\",\"baseline_saturated\":false,\"baseline_main_cpu_pct_mean\":null,\"gate\":\"pass\"}",
+      "reason": "latency.sh hard; {\"backend\":\"xwayland\",\"absolute\":true,\"zero_lost\":true,\"relative\":\"pass\",\"budget\":\"pass\",\"baseline_saturated\":false,\"baseline_main_cpu_pct_mean\":null,\"gate\":\"pass\"} {\"backend\":\"niri\",\"absolute\":true,\"zero_lost\":true,\"relative\":\"unmeasured\",\"budget\":\"pass\",\"baseline_saturated\":true,\"baseline_main_cpu_pct_mean\":95.49,\"gate\":\"pass\"}",
       "log": "G15-hard.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "/work/bin/gtk-keyed/v2ray-rs",
       "baseline_sha256": "8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec"
@@ -210,7 +210,7 @@
       "rc": "0",
       "reason": "perf.sh",
       "log": "G16.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "/work/bin/gtk-keyed/v2ray-rs",
       "baseline_sha256": "8a8a2ba190d92ea84eb017d64ee149e3c1dbed71db1ca1c925e2a472e44187ec"
@@ -220,9 +220,9 @@
       "item": "dependency control set (q1.4)",
       "status": "pass",
       "rc": "0",
-      "reason": "host bash deps.sh, outputs $SCRATCH/out/attempts/bac4a439019a-39ecfbb399c7/deps",
+      "reason": "host bash deps.sh, outputs $SCRATCH/out/attempts/b452596a2324-39ecfbb399c7/deps",
       "log": "G17.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -232,9 +232,9 @@
       "item": "compiler on 1.100.0 (q1.5)",
       "status": "pass",
       "rc": "0",
-      "reason": "host bash compiler.sh, outputs $SCRATCH/out/attempts/bac4a439019a-39ecfbb399c7/compiler",
+      "reason": "host bash compiler.sh, outputs $SCRATCH/out/attempts/b452596a2324-39ecfbb399c7/compiler",
       "log": "G18.log",
-      "revision": "bac4a439019a46e235802a7c669089dae3b04270",
+      "revision": "b452596a23247312d579a0a8409f863e04b53d38",
       "candidate_sha256": "39ecfbb399c7903b798ca949bd09cdd723d58f91980b7fcdf13bd89b8e94601b",
       "baseline_path": "-",
       "baseline_sha256": "-"
@@ -242,8 +242,8 @@
   ],
   "ci": {
     "workflow": "Release",
-    "run_id": 51776255778,
-    "commit": "bac4a439019a46e235802a7c669089dae3b04270",
-    "tarball_sha256": "537cac94fb76a02c9343ff05b71b50d8d916f48e872318228f7cc055f92f3787"
+    "run_id": 51798393680,
+    "commit": "b452596a23247312d579a0a8409f863e04b53d38",
+    "tarball_sha256": "c3a38c2d05ed4af44667c4311976db18e3c93be95c08d910f1c28c5b329e2e70"
   }
 }
