@@ -1,3 +1,20 @@
+## ADDED Requirements
+
+### Requirement: Xray JSON import reads flat and nested outbound settings
+`parse_json_subscription` SHALL read a VLESS, VMess, Trojan, or Shadowsocks outbound from both outbound settings shapes. The flat shape holds the endpoint and user fields directly in `settings`, as Xray-core introduced in 25.10.15. The nested shape holds them under `vnext` or `servers`. One bundle MAY mix both shapes. A flat outbound without an address or port SHALL be skipped with the reason the nested shape already yields.
+
+#### Scenario: Flat bundle imports all four protocols
+- **WHEN** an Xray JSON bundle holds one flat VLESS, VMess, Trojan, and Shadowsocks outbound
+- **THEN** import SHALL produce four nodes with each outbound's address, port, and credentials and SHALL report no error
+
+#### Scenario: Mixed bundle imports both shapes
+- **WHEN** an Xray JSON bundle holds nested and flat outbounds
+- **THEN** import SHALL produce one node per outbound in bundle order and SHALL report no error
+
+#### Scenario: Flat outbound without a port is skipped with a reason
+- **WHEN** a flat VLESS outbound carries no port
+- **THEN** import SHALL produce no node for it and SHALL report the existing reason `vless: missing port`
+
 ## MODIFIED Requirements
 
 ### Requirement: Manual subscription update

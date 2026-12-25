@@ -1,3 +1,28 @@
+## ADDED Requirements
+
+### Requirement: Xray outbound settings are flat
+Xray SHALL put the endpoint and user fields of every VLESS, VMess, Trojan, and Shadowsocks outbound directly in `settings`. It SHALL NOT emit the nested `vnext` or `servers` entries. `settings` SHALL hold `address` and `port` with `id` and `encryption`, or `id` and `security`, or `password`, or `method` and `password`. A VLESS `flow` SHALL sit at the `settings` level and only for `xtls-rprx-vision` or `xtls-rprx-vision-udp443`. V2Fly SHALL keep the nested form.
+
+#### Scenario: VLESS outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a VLESS node with flow `xtls-rprx-vision`
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, `id`, `encryption`, and `flow`, and SHALL contain no `vnext`
+
+#### Scenario: VMess outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a VMess node
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, `id`, and `security`, and SHALL contain no `vnext`
+
+#### Scenario: Trojan outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a Trojan node
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, and `password`, and SHALL contain no `servers`
+
+#### Scenario: Shadowsocks outbound is flat on xray
+- **WHEN** the backend is xray and the candidate is a Shadowsocks node
+- **THEN** the outbound `settings` SHALL equal `address`, `port`, `method`, and `password`, and SHALL contain no `servers`
+
+#### Scenario: V2Fly keeps the nested form
+- **WHEN** the backend is v2ray and the candidate is a VLESS, VMess, Trojan, or Shadowsocks node
+- **THEN** VLESS and VMess `settings` SHALL keep `vnext[0].users[0]`, with a VLESS `flow` inside the user entry, and Trojan and Shadowsocks `settings` SHALL keep `servers[0]`
+
 ## MODIFIED Requirements
 
 ### Requirement: Generate v2ray-compatible configuration

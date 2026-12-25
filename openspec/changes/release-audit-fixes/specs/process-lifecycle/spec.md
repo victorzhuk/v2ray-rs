@@ -1,3 +1,20 @@
+## ADDED Requirements
+
+### Requirement: Xray minimum version is checked before spawn
+An xray start without TUN SHALL require Xray-core 25.10.15 or newer. An xray start with TUN SHALL require 26.1.13. Each start SHALL read the installed version once, before the backend is spawned. An older version SHALL fail the start before spawn with an error naming the installed and required versions. An unreadable version SHALL let the start proceed. The process log stream SHALL carry a warning that the version could not be read and the minimum-version check was skipped.
+
+#### Scenario: Old xray blocked without TUN
+- **WHEN** the selected backend is xray, TUN is disabled, and its reported version is 25.10.14
+- **THEN** the start SHALL fail without spawning a backend or running the config check, and the error SHALL name 25.10.14 and 25.10.15
+
+#### Scenario: Supported xray starts without TUN
+- **WHEN** the selected backend is xray, TUN is disabled, and its reported version is 25.10.15 or newer
+- **THEN** the start SHALL proceed to the config check
+
+#### Scenario: TUN keeps the higher xray minimum
+- **WHEN** the selected backend is xray, TUN is enabled, and its reported version is 25.12.8
+- **THEN** the start SHALL fail without spawning a backend, and the error SHALL name 25.12.8 and 26.1.13
+
 ## MODIFIED Requirements
 
 ### Requirement: Start backend process
