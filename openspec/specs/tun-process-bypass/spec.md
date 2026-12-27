@@ -24,18 +24,22 @@ The system SHALL provide an unprivileged `v2ray-rs-bypass` account. The app SHAL
 - **THEN** it SHALL remove the owned per-UID rule with the other owned rules
 
 ### Requirement: Launch tools outside the tunnel via a setuid wrapper
-The setuid `v2ray-rs-run` wrapper SHALL require an absolute executable path. It SHALL change its working directory to `/` before `execvp`. It SHALL drop real, effective, and saved UID and GID to `v2ray-rs-bypass` and SHALL pass no elevated privileges. The target and its descendants SHALL inherit the bypass identity. Wrapper lookup SHALL prefer the executable sibling and otherwise use eligible absolute search directories.
+The setuid `v2ray-rs-run` wrapper SHALL require an absolute executable path or a bare program name resolved strictly against `SAFE_PATH` (rejecting relative paths containing `/`). It SHALL set `PR_SET_DUMPABLE=0`, close inherited FDs `>= 3`, and scrub the environment before calling `getpwnam_r`. It SHALL change its working directory to `/` before `execvp`. It SHALL drop real, effective, and saved UID and GID to `v2ray-rs-bypass` and SHALL pass no elevated privileges. Error output before privilege drop SHALL write directly via `libc::write(2, ...)` without panicking. The target and its descendants SHALL inherit the bypass identity. Wrapper lookup SHALL prefer the executable sibling and otherwise use eligible absolute search directories.
 
 #### Scenario: Wrapper drops privilege then executes
-- **WHEN** the wrapper receives an absolute command and the privilege drop succeeds
-- **THEN** it SHALL execute from `/` under the bypass account
+- **WHEN** the wrapper receives an absolute command or bare program name and the privilege drop succeeds
+- **THEN** it SHALL execute from `/` under the bypass account (resolving bare names strictly via `SAFE_PATH`)
+
+#### Scenario: Closed or full stderr never panics as root
+- **WHEN** `v2ray-rs-run` fails before dropping privileges with FD 2 closed or returning `EPIPE`/`ENOSPC` and `RUST_BACKTRACE=1`
+- **THEN** `die()` SHALL invoke `libc::write` ignoring errors and exit immediately via `libc::_exit(1)` without unwinding
 
 #### Scenario: Children inherit the bypass identity
 - **WHEN** the target creates a child process
 - **THEN** the child SHALL inherit the bypass identity
 
 #### Scenario: Relative command
-- **WHEN** `command[0]` is relative or a bare name
+- **WHEN** `command[0]` is a relative path containing `/` (such as `./tool` or `bin/tool`)
 - **THEN** the wrapper SHALL reject it without executing the target
 
 ### Requirement: Run-with-bypass UI action
@@ -65,15 +69,15 @@ sing-box capability.
 - **THEN** its traffic SHALL continue through the tunnel, and the documented way to bypass it on xray SHALL be to relaunch it via Run-with-bypass or to use the sing-box backend
 
 ### Requirement: Setuid wrapper verifies identity drop and sanitizes environment
-The wrapper SHALL verify all real, effective, and saved IDs and cleared supplementary groups before executing the target. It SHALL preserve only allowlisted environment variables. The allowlist SHALL include `PATH`, `HOME`, `USER`, `LOGNAME`, `TERM`, `LANG`, valid `LC_*` names, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, and `XAUTHORITY`. Identity-related values SHALL reflect the dropped context.
+The wrapper SHALL verify all real, effective, and saved IDs and cleared supplementary groups before executing the target. It SHALL scrub the inherited environment via `libc::clearenv()` before NSS lookup and preserve only allowlisted environment variables. The allowlist SHALL include `PATH`, `HOME`, `USER`, `LOGNAME`, `TERM`, `LANG`, valid `LC_*` names, `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, and `XAUTHORITY`. Identity-related values SHALL reflect the dropped context and be applied after user lookup.
 
 #### Scenario: Wrapper verifies UID and GID drop
 - **WHEN** any required identity check fails
 - **THEN** the wrapper SHALL refuse to execute the target
 
 #### Scenario: Untrusted environment variables stripped
-- **WHEN** the inherited environment includes unsafe variables
-- **THEN** the wrapper SHALL drop them without removing allowed desktop session variables
+- **WHEN** the inherited environment includes unsafe or malformed `envp` entries (missing `=` or empty key)
+- **THEN** `libc::clearenv()` SHALL remove them before `getpwnam_r` runs while preserving allowed desktop session variables
 
 ### Requirement: Privileged setup provisions bypass user and archive modes stay unprivileged
 One-time `pkexec` privilege grant and distribution post-install hooks SHALL ensure the `v2ray-rs-bypass` system user exists when `v2ray-rs-run` is present. Package payloads and release archives SHALL ship `v2ray-rs-run` with mode `0755` and apply `root:v2ray-rs` `4750` only in root install hooks or `pkexec` grant.
@@ -84,7 +88,7 @@ One-time `pkexec` privilege grant and distribution post-install hooks SHALL ensu
 
 #### Scenario: Arch package payload contains no setuid bit
 - **WHEN** `pkg/archlinux/PKGBUILD` or `pkg/archlinux/bin/PKGBUILD` builds a package archive
-- **THEN** `/usr/bin/v2ray-rs-run` in the archive payload SHALL have mode `0755`, and `post_install` / `post_upgrade` SHALL set `root:v2ray-rs` and mode `4750` after `systemd-sysusers` creates the group and bypass user
+- **THEN** `/usr/bin/v2ray-rs-run` in the archive payload SHALL have mode `0755`, and `post_install` / `post_upgrade` SHALL set `root:v2ray-rs` and mode `4750` after `groupadd`/`useradd` creates the group and bypass user
 
 ### Requirement: Setuid wrapper closes inherited file descriptors before execution
 Before `execvp`, the wrapper SHALL close inherited descriptors greater than two using `close_range` or its procfs fallback. If neither method succeeds, it SHALL abort without executing the target.

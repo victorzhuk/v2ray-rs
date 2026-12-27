@@ -197,7 +197,11 @@ The system SHALL filter eligible traffic against the union of inline and file do
 - **THEN** no domains SHALL match
 
 ### Requirement: Inline domains are validated before firewall setup
-The helper SHALL validate inline and file domain sources before installing rules. It SHALL enforce finite hostlist entry-count and line-byte limits. Every non-ignored file line SHALL be a valid domain. An unreadable file or invalid entry SHALL fail startup before firewall installation or backend spawn. Apply & Restart SHALL use the updated inline list.
+The helper SHALL validate inline and file domain sources consistently before installing rules, stripping one trailing dot before checking `HOSTLIST_MAX_LINE_BYTES` (253) so `--hosts` matches `--host`. It SHALL enforce finite hostlist entry-count and line-byte limits. Every non-ignored file line SHALL be a valid domain. An unreadable file or invalid entry SHALL fail startup before firewall installation or backend spawn. Apply & Restart SHALL use the updated inline list.
+
+#### Scenario: 253-byte FQDN with trailing dot accepted in both --host and --hosts
+- **WHEN** a 253-byte FQDN with one trailing dot (254 bytes raw) is passed via `--hosts` or `--host`
+- **THEN** both sources SHALL accept it consistently
 
 #### Scenario: An unreadable file is not ignored
 - **WHEN** a configured domain file is unreadable, exceeds a hostlist limit, or contains an invalid domain
