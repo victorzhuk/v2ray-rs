@@ -27,9 +27,9 @@
 //! (`NFTA_DATA_VALUE` inside immediate, bitwise mask/xor, and cmp data) are
 //! raw bytes. The kernel stores `meta mark` in
 //! host byte order, so its blobs travel native-endian. It stores
-//! `ct packets` in host byte order too, so the TCP rules pass it through a
-//! `byteorder` expression and compare the network-order result against
-//! big-endian bounds. Payload-derived port comparisons stay network-order.
+//! `ct packets` in host byte order too, so the TCP and UDP rules pass it
+//! through a `byteorder` expression and compare the network-order result
+//! against big-endian bounds. Payload-derived port comparisons stay network-order.
 //! Wire choices are exercised against the real kernel by the privileged
 //! install/remove and traffic tests in `tests/privileged.rs`. Every
 //! mismatch surfaces as an errno that names the offending operation. Table,
@@ -883,10 +883,17 @@ impl<'a> InstallPlan<'a> {
             );
             seq += 1;
         }
-        for offset in [2u32, 0u32] {
+        for (direction, offset) in [
+            (IP_CT_DIR_ORIGINAL, 2u32), // udp dport: original direction
+            (IP_CT_DIR_REPLY, 0u32),    // udp sport: reply direction
+        ] {
             raw.extend(
-                self.rule_msg(seq, GUARD_CHAIN, &udp_rule_exprs(offset, self.queue))
-                    .into_raw(),
+                self.rule_msg(
+                    seq,
+                    GUARD_CHAIN,
+                    &udp_rule_exprs(direction, offset, self.queue),
+                )
+                .into_raw(),
             );
             seq += 1;
         }
@@ -1187,9 +1194,15 @@ fn tcp_rule_exprs(direction: u8, port_offset: u32, queue: u16) -> Vec<Vec<u8>> {
     ]
 }
 
-/// l4proto udp, dport/sport 443, queue bypass (no conntrack gate).
-fn udp_rule_exprs(port_offset: u32, queue: u16) -> Vec<Vec<u8>> {
+/// `ct packets` 1..=12 (direction) converted in place to network order
+/// before the big-endian bounds compare, l4proto udp, dport/sport 443,
+/// queue bypass.
+fn udp_rule_exprs(direction: u8, port_offset: u32, queue: u16) -> Vec<Vec<u8>> {
     vec![
+        ct_pkts(direction, NFT_REG32_00),
+        byteorder_hton(NFT_REG32_00, 8),
+        cmp(NFT_REG32_00, NFT_CMP_GTE, &CT_PACKET_LOW.to_be_bytes()),
+        cmp(NFT_REG32_00, NFT_CMP_LTE, &CT_PACKET_HIGH.to_be_bytes()),
         meta_load(NFT_REG32_00, NFT_META_L4PROTO),
         cmp(NFT_REG32_00, NFT_CMP_EQ, &[17]),
         payload_load(NFT_REG32_00, port_offset, 2),
@@ -1204,23 +1217,35 @@ fn strict_messages(buf: &[u8]) -> std::result::Result<Vec<NlMsg<'_>>, String> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off < buf.len() {
-        if off + 16 > buf.len() {
+        let hdr_end = off
+            .checked_add(16)
+            .ok_or_else(|| "netlink header offset overflow".to_string())?;
+        if hdr_end > buf.len() {
             return Err("truncated netlink header".into());
         }
         let len = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         if len < 16 {
             return Err(format!("netlink length {len} below header size"));
         }
-        if off + len > buf.len() {
+        let msg_end = off
+            .checked_add(len)
+            .ok_or_else(|| "netlink message length overflow".to_string())?;
+        if msg_end > buf.len() {
             return Err("truncated netlink message".into());
         }
         out.push(NlMsg {
             type_: u16::from_ne_bytes([buf[off + 4], buf[off + 5]]),
             flags: u16::from_ne_bytes([buf[off + 6], buf[off + 7]]),
             seq: u32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]),
-            payload: &buf[off + 16..off + len],
+            payload: &buf[hdr_end..msg_end],
         });
-        off += (len + NLA_ALIGNTO - 1) & !(NLA_ALIGNTO - 1);
+        let aligned = len
+            .checked_add(NLA_ALIGNTO - 1)
+            .map(|n| n & !(NLA_ALIGNTO - 1))
+            .ok_or_else(|| "netlink aligned length overflow".to_string())?;
+        off = off
+            .checked_add(aligned)
+            .ok_or_else(|| "netlink next offset overflow".to_string())?;
         if off > buf.len() {
             return Err("truncated netlink padding".into());
         }
@@ -1241,7 +1266,10 @@ fn parse_attrs(payload: &[u8]) -> std::result::Result<Vec<(u16, &[u8])>, String>
     let mut out = Vec::new();
     let mut off = 0usize;
     while off < payload.len() {
-        if off + 4 > payload.len() {
+        let hdr_end = off
+            .checked_add(4)
+            .ok_or_else(|| "attribute header offset overflow".to_string())?;
+        if hdr_end > payload.len() {
             return Err("truncated attribute header".into());
         }
         let len = u16::from_ne_bytes([payload[off], payload[off + 1]]) as usize;
@@ -1249,11 +1277,20 @@ fn parse_attrs(payload: &[u8]) -> std::result::Result<Vec<(u16, &[u8])>, String>
             return Err(format!("attribute length {len} below header size"));
         }
         let type_ = u16::from_ne_bytes([payload[off + 2], payload[off + 3]]);
-        if off + len > payload.len() {
+        let attr_end = off
+            .checked_add(len)
+            .ok_or_else(|| "attribute length overflow".to_string())?;
+        if attr_end > payload.len() {
             return Err("truncated attribute payload".into());
         }
-        out.push((type_, &payload[off + 4..off + len]));
-        off += (len + NLA_ALIGNTO - 1) & !(NLA_ALIGNTO - 1);
+        out.push((type_, &payload[hdr_end..attr_end]));
+        let aligned = len
+            .checked_add(NLA_ALIGNTO - 1)
+            .map(|n| n & !(NLA_ALIGNTO - 1))
+            .ok_or_else(|| "attribute aligned length overflow".to_string())?;
+        off = off
+            .checked_add(aligned)
+            .ok_or_else(|| "attribute next offset overflow".to_string())?;
         if off > payload.len() {
             return Err("truncated attribute padding".into());
         }
@@ -1956,20 +1993,36 @@ mod tests {
             &443u16.to_be_bytes()
         );
 
-        // Rules 4/5: udp, no conntrack gate.
-        let rule = &msgs[10];
-        assert_eq!(expr_count(rule.payload), 5);
-        let exprs: Vec<_> = (0..5).map(|i| expr_of(rule.payload, i)).collect();
-        assert_eq!(
-            find(&attr_map(find(&exprs[1].1, NFTA_CMP_DATA)), NFTA_DATA_VALUE),
-            &[17]
-        );
-        assert_eq!(u32be(find(&exprs[2].1, NFTA_PAYLOAD_OFFSET)), 2);
-        assert_eq!(u16be(find(&exprs[4].1, NFTA_QUEUE_NUM)), 200);
-        let rule = &msgs[11];
-        assert_eq!(expr_count(rule.payload), 5);
-        let exprs: Vec<_> = (0..5).map(|i| expr_of(rule.payload, i)).collect();
-        assert_eq!(u32be(find(&exprs[2].1, NFTA_PAYLOAD_OFFSET)), 0);
+        // Rules 4/5: udp, ct packets 1..=12 converted to network order.
+        for (idx, direction, offset) in [
+            (10usize, IP_CT_DIR_ORIGINAL, 2u32),
+            (11usize, IP_CT_DIR_REPLY, 0u32),
+        ] {
+            let rule = &msgs[idx];
+            assert_eq!(expr_count(rule.payload), 9);
+            let exprs: Vec<_> = (0..9).map(|i| expr_of(rule.payload, i)).collect();
+            assert_eq!(exprs[0].0, b"ct\0");
+            assert_eq!(find(&exprs[0].1, NFTA_CT_DIRECTION), &[direction]);
+            assert_eq!(exprs[1].0, b"byteorder\0");
+            assert_eq!(
+                find(&attr_map(find(&exprs[2].1, NFTA_CMP_DATA)), NFTA_DATA_VALUE),
+                &[0, 0, 0, 0, 0, 0, 0, 1]
+            );
+            assert_eq!(
+                find(&attr_map(find(&exprs[3].1, NFTA_CMP_DATA)), NFTA_DATA_VALUE),
+                &[0, 0, 0, 0, 0, 0, 0, 12]
+            );
+            assert_eq!(
+                find(&attr_map(find(&exprs[5].1, NFTA_CMP_DATA)), NFTA_DATA_VALUE),
+                &[17]
+            );
+            assert_eq!(u32be(find(&exprs[6].1, NFTA_PAYLOAD_OFFSET)), offset);
+            assert_eq!(
+                find(&attr_map(find(&exprs[7].1, NFTA_CMP_DATA)), NFTA_DATA_VALUE),
+                &443u16.to_be_bytes()
+            );
+            assert_eq!(u16be(find(&exprs[8].1, NFTA_QUEUE_NUM)), 200);
+        }
 
         // Base chains jump to the guard chain.
         for (i, chain) in [
@@ -2551,8 +2604,8 @@ mod tests {
         let dport = attr_map(find(&attr_map(&exprs[7]), NFTA_EXPR_DATA));
         let dport = attr_map(find(&dport, NFTA_CMP_DATA));
         assert_eq!(find(&dport, NFTA_DATA_VALUE), &443u16.to_be_bytes());
-        let udp = udp_rule_exprs(2, 200);
-        let udp_dport = attr_map(find(&attr_map(&udp[3]), NFTA_EXPR_DATA));
+        let udp = udp_rule_exprs(IP_CT_DIR_ORIGINAL, 2, 200);
+        let udp_dport = attr_map(find(&attr_map(&udp[7]), NFTA_EXPR_DATA));
         let udp_dport = attr_map(find(&udp_dport, NFTA_CMP_DATA));
         assert_eq!(find(&udp_dport, NFTA_DATA_VALUE), &[0x01, 0xbb]);
     }
@@ -2735,5 +2788,20 @@ mod tests {
         );
         let after = budget.remaining().expect("budget not yet exhausted");
         assert!(after < before, "remaining shrank: {before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn strict_messages_and_parse_attrs_reject_overflowing_and_truncated_lengths() {
+        let mut msg = vec![0u8; 16];
+        msg[0..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(strict_messages(&msg).is_err());
+        msg[0..4].copy_from_slice(&15u32.to_ne_bytes());
+        assert!(strict_messages(&msg).is_err());
+
+        let mut attr = vec![0u8; 4];
+        attr[0..2].copy_from_slice(&u16::MAX.to_ne_bytes());
+        assert!(parse_attrs(&attr).is_err());
+        attr[0..2].copy_from_slice(&3u16.to_ne_bytes());
+        assert!(parse_attrs(&attr).is_err());
     }
 }

@@ -1,12 +1,17 @@
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::ffi::CString;
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use futures::TryStreamExt;
-use rtnetlink::packet_core::{Emitable, Parseable};
-use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkInfo, LinkMessage};
-use rtnetlink::packet_route::route::{RouteAttribute, RouteMessage, RouteMessageBuffer};
+use rtnetlink::packet_core::{Emitable, Nla, Parseable};
+use rtnetlink::packet_route::link::{
+    InfoData, InfoKind, InfoTun, LinkAttribute, LinkInfo, LinkMessage,
+};
+use rtnetlink::packet_route::route::{
+    RouteAttribute, RouteFlags, RouteMessage, RouteMessageBuffer,
+};
 use rtnetlink::packet_route::rule::{RuleAttribute, RuleMessage, RuleMessageBuffer};
 use rtnetlink::{Handle, IpVersion, LinkDummy, LinkUnspec, RouteMessageBuilder};
 use v2ray_rs_tun_session::{
@@ -15,34 +20,95 @@ use v2ray_rs_tun_session::{
 
 use crate::net;
 
-/// Serializes helper operations on one journal: the lock file lives beside the
-/// journal (`<journal>.lock`, created 0600, never through a symlink) and is
-/// held for the caller's process lifetime. With no journal (`--force-legacy`
-/// operator recovery) there is nothing to key a lock on, so the legacy path
-/// stays uncoordinated, as it was before.
-pub fn mutation_lock(journal: Option<&Path>) -> Result<Option<File>, String> {
-    let Some(journal) = journal else {
-        return Ok(None);
-    };
-    let path = journal.with_extension("lock");
-    let file = OpenOptions::new()
+const IFLA_TUN_TYPE: u16 = 3;
+const IFF_TUN_TYPE: u8 = 1;
+
+fn open_verified_runtime_dir(dir: &Path, euid: u32) -> Result<File, String> {
+    let opened = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| format!("open route helper lock {}: {e}", path.display()))?;
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| format!("open route helper lock dir {}: {e}", dir.display()))?;
+    let meta = opened
+        .metadata()
+        .map_err(|e| format!("stat route helper lock dir {}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "route helper lock dir {} must be an owner-only 0700 directory",
+            dir.display()
+        ));
+    }
+    Ok(opened)
+}
+
+pub(crate) fn mutation_lock_in(dir: &Path, euid: u32, netns_inode: u64) -> Result<File, String> {
+    let dir_file = open_verified_runtime_dir(dir, euid)?;
+    let name = format!("v2ray-rs-netctl-{netns_inode}.lock");
+    let name_c = CString::new(name.as_str()).map_err(|_| "invalid lock file name".to_string())?;
+    // SAFETY: dir_file is an open directory fd and name_c is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            name_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(format!(
+            "open route helper lock {}/{name}: {error}",
+            dir.display()
+        ));
+    }
+    // SAFETY: openat returned a fresh owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat route helper lock {}/{name}: {e}", dir.display()))?;
+    if !meta.is_file() || meta.uid() != euid || meta.nlink() != 1 || meta.mode() & 0o777 != 0o600 {
+        return Err(format!(
+            "route helper lock {}/{name} must be an owner-only 0600 regular file",
+            dir.display()
+        ));
+    }
     // SAFETY: `file` is a valid open descriptor; flock reports every failure
     // through its return value and errno.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         return Err(format!(
-            "another route helper operation holds the lock on {}: {error}",
-            path.display()
+            "another route helper operation holds the lock on {}/{name}: {error}",
+            dir.display()
         ));
     }
-    Ok(Some(file))
+    Ok(file)
+}
+
+/// Serializes route helper mutations per effective UID and per network
+/// namespace under a verified owner-only `0700` runtime directory. Fails
+/// closed on symlinks, hardlinks, wrong owners, and permissive modes without
+/// modifying the existing file.
+pub fn mutation_lock() -> Result<File, String> {
+    // SAFETY: geteuid has no preconditions and leaves credentials unchanged.
+    let euid = unsafe { libc::geteuid() };
+    let netns_inode = std::fs::metadata("/proc/self/ns/net")
+        .map_err(|e| format!("read network namespace inode: {e}"))?
+        .ino();
+    let dir = if euid == 0 {
+        let path = PathBuf::from("/run/v2ray-rs-netctl");
+        if let Err(e) = DirBuilder::new().mode(0o700).create(&path)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(format!(
+                "create route helper lock dir {}: {e}",
+                path.display()
+            ));
+        }
+        path
+    } else {
+        PathBuf::from(format!("/run/user/{euid}"))
+    };
+    mutation_lock_in(&dir, euid, netns_inode)
 }
 
 pub struct Owner {
@@ -158,6 +224,7 @@ impl Owner {
             let marker = link(handle, RESERVATION_NAME)
                 .await?
                 .ok_or("TUN reservation disappeared")?;
+            check_new_marker(&marker, &self.alias())?;
             self.state_mut().reservation_ifindex = Some(marker.header.index);
             self.save()?;
             handle
@@ -257,6 +324,9 @@ impl Owner {
             device.header.index,
             Some(reservation),
         )?;
+        self.state_mut().device_ifindex = Some(expected);
+        self.state_mut().phase = Phase::Applying;
+        self.save()?;
         handle
             .link()
             .set(
@@ -267,9 +337,6 @@ impl Owner {
             .execute()
             .await
             .map_err(|e| format!("mark TUN device ownership: {e}"))?;
-        self.state_mut().device_ifindex = Some(expected);
-        self.state_mut().phase = Phase::Applying;
-        self.save()?;
         self.verify_device(handle, false).await?;
         Ok(())
     }
@@ -307,7 +374,10 @@ impl Owner {
         }
         let observed = matches[0].clone();
         let mut owned = self.state().resources.clone();
-        if !owned.contains(&observed) {
+        if !owned
+            .iter()
+            .any(|existing| resource_semantically_eq(existing, &observed))
+        {
             owned.push(observed);
         }
         verify_inventory(&owned, &live)?;
@@ -347,7 +417,7 @@ impl Owner {
                     remove(handle, &resource).await?;
                     self.state_mut()
                         .resources
-                        .retain(|owned| owned != &resource);
+                        .retain(|owned| !resource_semantically_eq(owned, &resource));
                     self.save()?;
                 }
             }
@@ -368,7 +438,7 @@ impl Owner {
         if !stale.is_empty() {
             self.state_mut()
                 .resources
-                .retain(|owned| !stale.contains(owned));
+                .retain(|owned| !stale.iter().any(|s| resource_semantically_eq(s, owned)));
             self.save()?;
         }
         Ok(())
@@ -421,7 +491,9 @@ impl Owner {
             match remove(handle, resource).await {
                 Err(error) => failures.push(error),
                 Ok(()) => {
-                    self.state_mut().resources.retain(|owned| owned != resource);
+                    self.state_mut()
+                        .resources
+                        .retain(|owned| !resource_semantically_eq(owned, resource));
                     self.save()?;
                 }
             }
@@ -432,14 +504,14 @@ impl Owner {
         if !snapshot(handle).await?.is_empty() {
             return Err("routing state remains after cleanup".into());
         }
-        if let Some(index) = device {
-            self.verify_device(handle, true).await?;
-            handle
-                .link()
-                .del(index)
-                .execute()
-                .await
-                .map_err(|e| format!("delete owned TUN device: {e}"))?;
+        if device.is_some()
+            && let Some(index) = self.verify_device(handle, true).await?
+        {
+            match handle.link().del(index).execute().await {
+                Ok(()) => {}
+                Err(e) if net::is_no_such_device(&e) => {}
+                Err(e) => return Err(format!("delete owned TUN device: {e}")),
+            }
         }
         if link(handle, &self.session.iface).await?.is_some() {
             return Err("TUN device remains after cleanup".into());
@@ -487,14 +559,52 @@ fn device_identity_error(
     Ok(())
 }
 
-/// Whether a link reports the kernel TUN kind. The interface name alone does
-/// not prove the link is a TUN device.
-fn is_kernel_tun_link(link: &LinkMessage) -> bool {
+fn check_new_marker(marker: &LinkMessage, expected_alias: &str) -> Result<(), String> {
+    let dummy = marker.attributes.iter().any(|a| {
+        matches!(a, LinkAttribute::LinkInfo(info)
+        if info.contains(&LinkInfo::Kind(InfoKind::Dummy)))
+    });
+    if !dummy {
+        return Err("routing reservation is not a dummy link".into());
+    }
+    let alias_ok = marker
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            LinkAttribute::IfAlias(alias) => Some(alias.as_str()),
+            _ => None,
+        })
+        .is_none_or(|alias| alias.is_empty() || alias == expected_alias);
+    if !alias_ok {
+        return Err("routing reservation alias belongs to another session".into());
+    }
+    Ok(())
+}
+
+/// Whether a link reports the kernel TUN kind with `IFLA_TUN_TYPE == IFF_TUN`
+/// (rejecting TAP devices and links lacking `InfoData::Tun`).
+pub(crate) fn is_kernel_tun_link(link: &LinkMessage) -> bool {
     link.attributes.iter().any(|attribute| {
-        matches!(
-            attribute,
-            LinkAttribute::LinkInfo(info) if info.contains(&LinkInfo::Kind(InfoKind::Tun))
-        )
+        let LinkAttribute::LinkInfo(info) = attribute else {
+            return false;
+        };
+        let is_tun_kind = info.contains(&LinkInfo::Kind(InfoKind::Tun));
+        let is_iff_tun = info.iter().any(|item| match item {
+            LinkInfo::Data(InfoData::Tun(attrs)) => attrs.iter().any(|attr| {
+                let InfoTun::Other(nla) = attr else {
+                    return false;
+                };
+                if nla.kind() == IFLA_TUN_TYPE && nla.value_len() == 1 {
+                    let mut val = [0u8; 1];
+                    nla.emit_value(&mut val);
+                    val == [IFF_TUN_TYPE]
+                } else {
+                    false
+                }
+            }),
+            _ => false,
+        });
+        is_tun_kind && is_iff_tun
     })
 }
 
@@ -629,14 +739,96 @@ fn matches_intent(intent: &Resource, live: &Resource) -> bool {
     }
 }
 
+fn multiset_eq<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut matched = vec![false; b.len()];
+    for item in a {
+        let Some(index) = b
+            .iter()
+            .enumerate()
+            .find_map(|(i, other)| (!matched[i] && other == item).then_some(i))
+        else {
+            return false;
+        };
+        matched[index] = true;
+    }
+    true
+}
+
+fn resource_semantically_eq(a: &Resource, b: &Resource) -> bool {
+    match (a, b) {
+        (Resource::Rule(a), Resource::Rule(b)) => {
+            let (Ok(a), Ok(b)) = (decode_rule(a), decode_rule(b)) else {
+                return false;
+            };
+            let a_attrs: Vec<_> = a
+                .attributes
+                .iter()
+                .filter(|attr| !matches!(attr, RuleAttribute::Table(_)))
+                .collect();
+            let b_attrs: Vec<_> = b
+                .attributes
+                .iter()
+                .filter(|attr| !matches!(attr, RuleAttribute::Table(_)))
+                .collect();
+            a.header.family == b.header.family
+                && a.header.dst_len == b.header.dst_len
+                && a.header.src_len == b.header.src_len
+                && a.header.tos == b.header.tos
+                && a.header.action == b.header.action
+                && a.header.flags == b.header.flags
+                && net::rule_table(&a) == net::rule_table(&b)
+                && multiset_eq(&a_attrs, &b_attrs)
+        }
+        (Resource::Route(a), Resource::Route(b)) => {
+            let (Ok(a), Ok(b)) = (decode_route(a), decode_route(b)) else {
+                return false;
+            };
+            let a_flags = a.header.flags.difference(RouteFlags::Linkdown);
+            let b_flags = b.header.flags.difference(RouteFlags::Linkdown);
+            let a_attrs: Vec<_> = a
+                .attributes
+                .iter()
+                .filter(|attr| {
+                    !matches!(
+                        attr,
+                        RouteAttribute::Table(_) | RouteAttribute::CacheInfo(_)
+                    )
+                })
+                .collect();
+            let b_attrs: Vec<_> = b
+                .attributes
+                .iter()
+                .filter(|attr| {
+                    !matches!(
+                        attr,
+                        RouteAttribute::Table(_) | RouteAttribute::CacheInfo(_)
+                    )
+                })
+                .collect();
+            a.header.address_family == b.header.address_family
+                && a.header.destination_prefix_length == b.header.destination_prefix_length
+                && a.header.source_prefix_length == b.header.source_prefix_length
+                && a.header.tos == b.header.tos
+                && a.header.protocol == b.header.protocol
+                && a.header.scope == b.header.scope
+                && a.header.kind == b.header.kind
+                && a_flags == b_flags
+                && route_table(&a) == route_table(&b)
+                && multiset_eq(&a_attrs, &b_attrs)
+        }
+        _ => false,
+    }
+}
+
 pub fn verify_inventory(owned: &[Resource], live: &[Resource]) -> Result<(), String> {
     let mut matched = vec![false; owned.len()];
     for resource in live {
-        let Some(index) = owned
-            .iter()
-            .enumerate()
-            .find_map(|(index, owned)| (!matched[index] && owned == resource).then_some(index))
-        else {
+        let Some(index) = owned.iter().enumerate().find_map(|(index, owned)| {
+            (!matched[index] && resource_semantically_eq(owned, resource)).then_some(index)
+        }) else {
             return Err(
                 "foreign or unacknowledged routing state found. Automatic mutation refused".into(),
             );
@@ -722,11 +914,64 @@ async fn link(handle: &Handle, name: &str) -> Result<Option<LinkMessage>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtnetlink::packet_core::DefaultNla;
+    use rtnetlink::packet_route::route::{RouteCacheInfo, RouteCacheInfoBuffer};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn rule_resource(priority: u32, table: u32) -> Resource {
+        let mut rule = RuleMessage::default();
+        rule.attributes.push(RuleAttribute::Priority(priority));
+        rule.attributes.push(RuleAttribute::Table(table));
+        Resource::Rule(encode(&rule))
+    }
+
+    fn private_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn mutation_lock_checks_runtime_dir_file_safety_and_contention() {
+        let dir = private_tempdir();
+        let euid = unsafe { libc::geteuid() };
+        let ns = 4242u64;
+
+        let lock = mutation_lock_in(dir.path(), euid, ns).unwrap();
+        assert!(mutation_lock_in(dir.path(), euid, ns).is_err());
+        drop(lock);
+
+        let lock_path = dir.path().join(format!("v2ray-rs-netctl-{ns}.lock"));
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(mutation_lock_in(dir.path(), euid, ns).is_err());
+        assert_eq!(
+            std::fs::metadata(&lock_path).unwrap().mode() & 0o777,
+            0o644,
+            "refusal must not chmod a pre-existing permissive lock"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &lock_path).unwrap();
+        assert!(mutation_lock_in(dir.path(), euid, ns).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+
+        std::fs::hard_link(&target, &lock_path).unwrap();
+        assert!(mutation_lock_in(dir.path(), euid, ns).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+
+        let bad_dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bad_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(mutation_lock_in(bad_dir.path(), euid, ns).is_err());
+    }
 
     #[test]
     fn inventory_refuses_foreign_and_duplicate_objects() {
-        let own = Resource::Rule(vec![0]);
-        let foreign = Resource::Rule(vec![1]);
+        let own = rule_resource(8997, 254);
+        let foreign = rule_resource(8998, 254);
         assert!(
             verify_inventory(std::slice::from_ref(&own), std::slice::from_ref(&foreign)).is_err()
         );
@@ -735,8 +980,67 @@ mod tests {
     }
 
     #[test]
+    fn inventory_ignores_volatile_route_fields_and_rejects_mismatches_or_corrupt_bytes() {
+        let base = RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+            .destination_prefix(std::net::Ipv4Addr::UNSPECIFIED, 0)
+            .output_interface(7)
+            .table_id(net::XRAY_ROUTE_TABLE)
+            .build();
+        let mut live = base.clone();
+        live.header.flags.insert(RouteFlags::Linkdown);
+        live.attributes.push(RouteAttribute::CacheInfo(
+            RouteCacheInfo::parse(&RouteCacheInfoBuffer::new(&[1u8; 32])).unwrap(),
+        ));
+        let owned = Resource::Route(encode(&base));
+        let observed = Resource::Route(encode(&live));
+        assert!(verify_inventory(std::slice::from_ref(&owned), &[observed]).is_ok());
+
+        let mut wrong = base;
+        wrong.attributes.push(RouteAttribute::Priority(99));
+        assert!(
+            verify_inventory(
+                std::slice::from_ref(&owned),
+                &[Resource::Route(encode(&wrong))]
+            )
+            .is_err()
+        );
+        assert!(verify_inventory(&[owned], &[Resource::Route(vec![0xff])]).is_err());
+        assert!(verify_inventory(&[Resource::Rule(vec![0])], &[Resource::Rule(vec![0])]).is_err());
+    }
+
+    #[test]
+    fn check_new_marker_requires_dummy_with_empty_or_matching_alias() {
+        let mut link = LinkMessage::default();
+        link.attributes
+            .push(LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
+                InfoKind::Dummy,
+            )]));
+        assert!(check_new_marker(&link, "v2ray-rs:1:s").is_ok());
+
+        link.attributes.push(LinkAttribute::IfAlias(String::new()));
+        assert!(check_new_marker(&link, "v2ray-rs:1:s").is_ok());
+
+        link.attributes = vec![
+            LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Dummy)]),
+            LinkAttribute::IfAlias("v2ray-rs:1:s".into()),
+        ];
+        assert!(check_new_marker(&link, "v2ray-rs:1:s").is_ok());
+
+        link.attributes = vec![
+            LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Dummy)]),
+            LinkAttribute::IfAlias("v2ray-rs:2:other".into()),
+        ];
+        assert!(check_new_marker(&link, "v2ray-rs:1:s").is_err());
+
+        link.attributes = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
+            InfoKind::Bridge,
+        )])];
+        assert!(check_new_marker(&link, "v2ray-rs:1:s").is_err());
+    }
+
+    #[test]
     fn journal_identity_and_epoch_are_required_before_mutation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let path = dir.path().join("journal.json");
         let mut session = Session {
             backend: "xray".to_string(),
@@ -789,7 +1093,7 @@ mod tests {
 
     #[test]
     fn marker_without_owned_alias_is_refused_without_journal_writes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let path = dir.path().join("journal.json");
         let session = Session {
             backend: "xray".to_string(),
@@ -833,8 +1137,8 @@ mod tests {
 
     #[test]
     fn inventory_accepts_a_live_subset_of_owned() {
-        let kept = Resource::Rule(vec![0]);
-        let removed = Resource::Rule(vec![1]);
+        let kept = rule_resource(8997, 254);
+        let removed = rule_resource(8998, 254);
         let owned = [kept.clone(), removed];
         let live = std::slice::from_ref(&kept);
         assert!(verify_inventory(&owned, live).is_ok());
@@ -896,6 +1200,24 @@ mod tests {
         assert!(!is_kernel_tun_link(&link));
 
         link.attributes = vec![LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Tun)])];
+        assert!(!is_kernel_tun_link(&link));
+
+        link.attributes = vec![LinkAttribute::LinkInfo(vec![
+            LinkInfo::Kind(InfoKind::Tun),
+            LinkInfo::Data(InfoData::Tun(vec![InfoTun::Other(DefaultNla::new(
+                IFLA_TUN_TYPE,
+                vec![2],
+            ))])),
+        ])];
+        assert!(!is_kernel_tun_link(&link));
+
+        link.attributes = vec![LinkAttribute::LinkInfo(vec![
+            LinkInfo::Kind(InfoKind::Tun),
+            LinkInfo::Data(InfoData::Tun(vec![InfoTun::Other(DefaultNla::new(
+                IFLA_TUN_TYPE,
+                vec![IFF_TUN_TYPE],
+            ))])),
+        ])];
         assert!(is_kernel_tun_link(&link));
     }
 

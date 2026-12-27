@@ -244,12 +244,7 @@ pub async fn mark_legacy_tun(
         .attributes
         .iter()
         .any(|attribute| matches!(attribute, LinkAttribute::IfName(name) if name == iface));
-    let is_tun = link.attributes.iter().any(|attribute| {
-        matches!(
-            attribute,
-            LinkAttribute::LinkInfo(info) if info.contains(&LinkInfo::Kind(InfoKind::Tun))
-        )
-    });
+    let is_tun = crate::ownership::is_kernel_tun_link(&link);
     if !matches_name || !is_tun {
         return Err(format!(
             "refusing legacy marking for {iface}: ifindex {index} is not a TUN device"
@@ -377,7 +372,11 @@ pub(crate) fn host_has_ipv6() -> bool {
 /// deletes the interface (which drops its addresses and device-scoped routes).
 /// The rules and the strict fallback routes outlive the device, so they are torn
 /// down explicitly. A no-op when all are already absent.
-pub async fn xray_down(handle: &Handle, iface: &str) -> Result<(), String> {
+pub async fn xray_down(
+    handle: &Handle,
+    iface: &str,
+    expected_ifindex: Option<u32>,
+) -> Result<(), String> {
     let rules_result = del_xray_rules(handle).await;
     // Flushed before the device delete, so a failing delete cannot leave the
     // fallback routes blackholing traffic after the session ended.
@@ -385,11 +384,28 @@ pub async fn xray_down(handle: &Handle, iface: &str) -> Result<(), String> {
 
     // Only ever delete a TUN device that carries our ownership alias. If the
     // name resolves to something else (a bridge, a WireGuard link, a physical
-    // NIC) leave it alone — rules are still torn down above, which is all
-    // that's needed once the device is gone.
+    // NIC, or a TAP device) leave it alone — rules are still torn down above,
+    // which is all that's needed once the device is gone.
     let device_result = async {
-        if crate::validate::is_tun_device(iface)
-            && let Some(link) = link_by_name(handle, iface).await?
+        let target = match expected_ifindex {
+            Some(index) => match link_by_index(handle, index).await? {
+                Some(link) => {
+                    let matches_name = link.attributes.iter().any(|attribute| {
+                        matches!(attribute, LinkAttribute::IfName(name) if name == iface)
+                    });
+                    if !matches_name {
+                        return Err(format!(
+                            "refusing to delete {iface}: ifindex {index} belongs to another interface"
+                        ));
+                    }
+                    Some(link)
+                }
+                None => None,
+            },
+            None => link_by_name(handle, iface).await?,
+        };
+        if let Some(link) = target
+            && crate::ownership::is_kernel_tun_link(&link)
         {
             let marked = link.attributes.iter().any(|attribute| {
                 matches!(
@@ -417,17 +433,16 @@ pub async fn xray_down(handle: &Handle, iface: &str) -> Result<(), String> {
 /// Recovers leftover xray TUN state: removes the policy rules and the device,
 /// then flushes any routes orphaned in the dedicated table after a SIGKILL.
 pub async fn recover_xray(handle: &Handle, iface: &str) -> Result<(), String> {
-    let down = xray_down(handle, iface).await;
+    let down = xray_down(handle, iface, None).await;
     let routes = flush_table_routes(handle, XRAY_ROUTE_TABLE).await;
     combine_cleanup([down, routes])
 }
 
-/// Recovers leftover sing-box routing state.
-pub async fn recover_singbox(handle: &Handle, iface: &str) -> Result<(), String> {
-    let down = xray_down(handle, iface).await;
+/// Recovers leftover sing-box routing state (table 2022 only; never touches xray state).
+pub async fn recover_singbox(handle: &Handle, _iface: &str) -> Result<(), String> {
     let rules = flush_table_rules(handle, SINGBOX_ROUTE_TABLE).await;
     let routes = flush_table_routes(handle, SINGBOX_ROUTE_TABLE).await;
-    combine_cleanup([down, rules, routes])
+    combine_cleanup([rules, routes])
 }
 
 /// Removes the `v2ray-rs-own` reservation dummy left by a session with no
@@ -703,6 +718,9 @@ async fn del_rules_matching(
 ) -> Result<(), String> {
     let mut results = Vec::new();
     for version in [IpVersion::V4, IpVersion::V6] {
+        if version == IpVersion::V6 && !host_has_ipv6() {
+            continue;
+        }
         let mut rules = handle.rule().get(version).execute();
         loop {
             let rule = match rules.try_next().await {
@@ -745,6 +763,9 @@ pub(crate) fn rule_uid(rule: &RuleMessage) -> Option<u32> {
 async fn flush_table_rules(handle: &Handle, table: u32) -> Result<(), String> {
     let mut results = Vec::new();
     for version in [IpVersion::V4, IpVersion::V6] {
+        if version == IpVersion::V6 && !host_has_ipv6() {
+            continue;
+        }
         let mut rules = handle.rule().get(version).execute();
         loop {
             let rule = match rules.try_next().await {
@@ -768,6 +789,9 @@ async fn flush_table_routes(handle: &Handle, table: u32) -> Result<(), String> {
     let v4 = RouteMessageBuilder::<Ipv4Addr>::new().build();
     let v6 = RouteMessageBuilder::<Ipv6Addr>::new().build();
     for query in [v4, v6] {
+        if query.header.address_family == AddressFamily::Inet6 && !host_has_ipv6() {
+            continue;
+        }
         let mut routes = handle.route().get(query).execute();
         loop {
             let route = match routes.try_next().await {
@@ -1042,8 +1066,12 @@ mod tests {
             .block_on(async {
                 use rtnetlink::packet_route::rule::{RuleAttribute, RuleMessage};
                 use rtnetlink::{LinkUnspec, RouteMessageBuilder};
+                use std::os::unix::fs::PermissionsExt;
                 use v2ray_rs_tun_session::{Ownership, Phase, ProcessIdentity, Session};
-                let dir = tempfile::tempdir().unwrap();
+                let dir = tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()
+                    .unwrap();
                 let path = dir.path().join("journal.json");
                 let session = Session {
                     backend: "xray".to_string(),

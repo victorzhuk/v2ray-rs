@@ -16,13 +16,28 @@ pub fn validate_iface(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reports whether `iface` is a TUN/TAP device. Only such devices expose the
-/// `tun_flags` sysfs attribute — `lo`, physical NICs, bridges, WireGuard and
-/// veth do not. Used to refuse operating on interfaces this helper did not
-/// create, so an unprivileged caller can't black-hole `lo` or delete another
-/// tunnel's link.
+/// Parses a sysfs `tun_flags` attribute (hex with optional `0x` prefix).
+/// Requires `IFF_TUN` (`0x0001`) and rejects `IFF_TAP` (`0x0002`).
+pub(crate) fn parse_tun_flags(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let Ok(flags) = u32::from_str_radix(hex, 16) else {
+        return false;
+    };
+    (flags & 0x0001 != 0) && (flags & 0x0002 == 0)
+}
+
+/// Reports whether `iface` is a TUN (L3) device by checking `tun_flags` in
+/// sysfs (`IFF_TUN` set and `IFF_TAP` clear). Non-TUN links (`lo`, NICs,
+/// bridges, WireGuard, veth) and TAP devices return false.
 pub fn is_tun_device(iface: &str) -> bool {
-    std::path::Path::new(&format!("/sys/class/net/{iface}/tun_flags")).exists()
+    let Ok(raw) = std::fs::read_to_string(format!("/sys/class/net/{iface}/tun_flags")) else {
+        return false;
+    };
+    parse_tun_flags(&raw)
 }
 
 /// Parses a sysfs `ifindex` value: positive decimal, whitespace-trimmed.
@@ -94,15 +109,28 @@ pub fn parse_tun_address(cidr: &str, flag: &str, v6: bool) -> Result<(IpAddr, u8
             if v6 { "IPv6" } else { "IPv4" }
         ));
     }
-    let non_unicast = match ip {
+    if prefix == 0 {
+        return Err(format!("{flag} {cidr:?}: prefix length 0 is refused"));
+    }
+    let invalid = match ip {
         IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_loopback() || v4.is_multicast() || v4.is_broadcast()
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()
         }
-        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback() || v6.is_multicast(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some()
+        }
     };
-    if non_unicast {
+    if invalid {
         return Err(format!(
-            "{flag} {cidr:?}: unspecified, loopback, broadcast, and multicast addresses are refused"
+            "{flag} {cidr:?}: unspecified, loopback, broadcast, multicast, link-local, and IPv4-mapped addresses are refused"
         ));
     }
     Ok((ip, prefix))
@@ -185,25 +213,42 @@ mod tests {
     }
 
     #[test]
+    fn parse_tun_flags_accepts_tun_and_rejects_tap() {
+        assert!(parse_tun_flags("0x1001\n"));
+        assert!(parse_tun_flags("0x0001"));
+        assert!(!parse_tun_flags("0x1002\n"));
+        assert!(!parse_tun_flags("0x1003"));
+        assert!(!parse_tun_flags("0x0"));
+        assert!(!parse_tun_flags("garbage"));
+    }
+
+    #[test]
     fn tun_address_requires_the_requested_family() {
         assert!(parse_tun_address("fd00::1/126", "--addr", false).is_err());
         assert!(parse_tun_address("172.19.0.1/30", "--addr6", true).is_err());
     }
 
     #[test]
-    fn tun_address_refuses_non_unicast_addresses() {
+    fn tun_address_refuses_non_unicast_zero_link_local_and_v4_mapped() {
         for (cidr, flag, v6) in [
             ("0.0.0.0/0", "--addr", false),
+            ("172.19.0.1/0", "--addr", false),
             ("127.0.0.1/8", "--addr", false),
+            ("169.254.1.1/16", "--addr", false),
             ("224.0.0.0/4", "--addr", false),
             ("255.255.255.255/32", "--addr", false),
             ("::/0", "--addr6", true),
+            ("fd00::1/0", "--addr6", true),
             ("::1/128", "--addr6", true),
+            ("fe80::1/64", "--addr6", true),
+            ("::ffff:172.19.0.1/126", "--addr6", true),
             ("ff00::/8", "--addr6", true),
         ] {
             let err = parse_tun_address(cidr, flag, v6).unwrap_err();
             assert!(err.contains(flag), "{cidr}: {err}");
         }
+        assert!(parse_tun_address("172.19.0.1/30", "--addr", false).is_ok());
+        assert!(parse_tun_address("fd00::1/126", "--addr6", true).is_ok());
     }
 
     #[test]

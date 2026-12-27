@@ -72,6 +72,14 @@ fn private_passwd_args(fixture: &PasswdFixture, program: &OsStr) -> Vec<OsString
     ]
 }
 
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn run(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd)
         .args(args)
@@ -892,9 +900,10 @@ fn exclusions_replaced_on_reup_and_cleared_on_teardown() {
         &["recover", "--singbox", "--iface", IFACE]
     ));
     let excl = exclusion_lines(NS_EXCL_REUP);
-    assert!(
-        excl.is_empty(),
-        "exclusions leaked after recover --singbox: {excl:?}"
+    assert_eq!(
+        excl.len(),
+        2,
+        "recover --singbox must leave xray exclusions intact: {excl:?}"
     );
 }
 
@@ -973,7 +982,7 @@ fn journaled_ownership_contract() {
             .namespace_inode
     );
     use v2ray_rs_tun_session::{Ownership, Phase, RESERVATION_NAME, Resource, Session};
-    let root = tempfile::tempdir().unwrap();
+    let root = private_tempdir();
     let path = root.path().join("session.json");
     let mut session = Session {
         backend: "xray".to_string(),
@@ -1210,7 +1219,7 @@ fn attach_refuses_a_device_created_before_the_reservation() {
     // first; renaming preserves the older ifindex.
     assert!(run("ip", &["link", "set", "dev", IFACE, "name", OLD_NAME]));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let path = dir.path().join("session.json");
     let session = Session {
         backend: "xray".to_string(),
@@ -1308,7 +1317,7 @@ fn journal_reservation_cli_without_tun() {
         .parse()
         .unwrap();
     assert_ne!(parent, Epoch::current().unwrap().namespace_inode);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let path = dir.path().join("journal.json");
     let session = Session {
         backend: "xray".to_string(),
@@ -1448,7 +1457,7 @@ fn legacy_up_refuses_active_journal_and_journal_alias() {
     );
     use v2ray_rs_tun_session::{Ownership, RESERVATION_NAME, Session};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let path = dir.path().join("session.json");
     let session = Session {
         backend: "xray".to_string(),
@@ -1659,7 +1668,7 @@ fn journaled_rerun_without_optional_flags_removes_stale_rules() {
             .collect()
     };
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let path = dir.path().join("session.json");
     let session = Session {
         backend: "xray".to_string(),

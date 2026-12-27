@@ -229,7 +229,7 @@ fn sni_blocked(block: &HashSet<String>, sni: &str) -> bool {
 
 fn decode_hex(h: &str) -> Option<Vec<u8>> {
     let h = h.trim().trim_start_matches("0x").replace('_', "");
-    if h.is_empty() || !h.len().is_multiple_of(2) {
+    if h.is_empty() || !h.is_ascii() || !h.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(h.len() / 2);
@@ -632,5 +632,11 @@ mod tests {
             Verdict::Accept,
             "decided flow short-circuits"
         );
+    }
+
+    #[test]
+    fn decode_hex_rejects_non_ascii_without_panic() {
+        assert_eq!(decode_hex("é"), None);
+        assert_eq!(decode_hex("0xdeadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
     }
 }

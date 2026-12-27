@@ -159,7 +159,7 @@ fn load_hosts(path: &std::path::Path) -> Result<Vec<String>> {
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
+        .map(|l| l.strip_suffix('.').unwrap_or(l).to_string())
         .collect();
     if lines.iter().any(|l| l.len() > HOSTLIST_MAX_LINE_BYTES) {
         return Err(Error::Strategy(format!(
@@ -815,6 +815,23 @@ mod tests {
         };
         let err = validate_inputs(&[], &filter).unwrap_err();
         assert!(err.to_string().contains("253"), "{err}");
+    }
+
+    #[test]
+    fn load_hosts_accepts_253_byte_fqdn_with_trailing_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        let fqdn = format!(
+            "{}.{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(58),
+            "ex"
+        );
+        assert_eq!(fqdn.len(), 253);
+        std::fs::write(&hosts, format!("{fqdn}.\n")).unwrap();
+        assert_eq!(load_hosts(&hosts).unwrap(), vec![fqdn]);
     }
 
     #[test]

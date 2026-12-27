@@ -10,16 +10,18 @@ use crate::tls::rand_bytes::Rng;
 pub const QUIC_VERSION_V1: u32 = 0x0000_0001;
 pub const QUIC_VERSION_V2: u32 = 0x6b33_43cf;
 
-/// Long-header Initial of QUIC v1/v2: fixed bit set, type bits 0, known
-/// version. (RFC 9000 §17.2.2: bits 4-5 of byte 0 are 0b00 for Initial.)
+/// Long-header Initial of QUIC v1 (RFC 9000 §17.2.2, type `0b00`) or
+/// QUIC v2 (RFC 9369 §3.2, type `0b01`), with the fixed bit set.
 pub fn looks_like_quic_initial(data: &[u8]) -> bool {
-    data.len() >= 6
-        && data[0] & 0xC0 == 0xC0
-        && data[0] & 0x30 == 0x00
-        && matches!(
-            u32::from_be_bytes([data[1], data[2], data[3], data[4]]),
-            QUIC_VERSION_V1 | QUIC_VERSION_V2
-        )
+    if data.len() < 6 || data[0] & 0xC0 != 0xC0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let packet_type = data[0] & 0x30;
+    matches!(
+        (version, packet_type),
+        (QUIC_VERSION_V1, 0x00) | (QUIC_VERSION_V2, 0x10)
+    )
 }
 
 /// Destination connection id of a long-header packet.
@@ -84,7 +86,8 @@ mod tests {
 
     #[test]
     fn quic_v2_initial_is_detected_and_the_fixed_bit_is_required() {
-        assert!(looks_like_quic_initial(&[0xC3, 0x6b, 0x33, 0x43, 0xCF, 8]));
+        assert!(looks_like_quic_initial(&[0xD3, 0x6b, 0x33, 0x43, 0xCF, 8]));
+        assert!(!looks_like_quic_initial(&[0xC3, 0x6b, 0x33, 0x43, 0xCF, 8]));
         assert!(!looks_like_quic_initial(&[0x83, 0, 0, 0, 1, 8]));
     }
 }

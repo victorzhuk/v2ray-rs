@@ -29,7 +29,7 @@ const FILE_MODE: u32 = 0o600;
 pub const MAX_OWNER_PID: u32 = i32::MAX as u32;
 
 fn owner_pid_valid(pid: u32) -> bool {
-    (1..=MAX_OWNER_PID).contains(&pid)
+    (2..=MAX_OWNER_PID).contains(&pid)
 }
 
 /// `phase` moves `applying` -> `active` on a successful install and
@@ -136,6 +136,11 @@ fn state_path_from(
     home: Option<&str>,
 ) -> io::Result<PathBuf> {
     if let Some(p) = override_path.filter(|p| !p.is_empty()) {
+        if !Path::new(p).is_absolute() {
+            return Err(io::Error::other(
+                "V2RAYRS_ANTIDPI_STATE must be an absolute path",
+            ));
+        }
         return Ok(PathBuf::from(p));
     }
     let base = if let Some(x) = xdg.filter(|x| !x.is_empty()) {
@@ -350,13 +355,47 @@ fn verify_private_dir(path: &Path, md: &std::fs::Metadata, caller_uid: u32) -> i
     Ok(())
 }
 
-/// Removes the journal; an absent file is already the desired state.
+/// Removes the journal through its pinned owner-only parent directory; an
+/// absent parent or file is already the desired state and creates nothing.
 pub fn remove_journal(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("anti-DPI journal path must end in a file name"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .ok_or_else(|| io::Error::other("anti-DPI journal parent must be an absolute path"))?;
+    let caller_uid = unsafe { libc::geteuid() };
+    let checked = match std::fs::symlink_metadata(parent) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(md) => {
+            verify_private_dir(parent, &md, caller_uid)?;
+            md
+        }
+    };
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)?;
+    let opened = dir.metadata()?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+        return Err(io::Error::other(
+            "anti-DPI journal parent changed while it was being opened",
+        ));
     }
+    let name_c = CString::new(name)
+        .map_err(|_| io::Error::other("anti-DPI journal path must end in a file name"))?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), name_c.as_ptr(), 0) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    dir.sync_all()
 }
 
 /// The anti-DPI transaction lock: one per-effective-UID, per-network-
@@ -659,6 +698,7 @@ mod tests {
         // Pid 0 has no /proc entry and `kill(0, 0)` probes the process
         // group instead, so death cannot be established.
         assert_eq!(owner_liveness(&owner(0, 1)), Liveness::Unknown);
+        assert_eq!(owner_liveness(&owner(1, 1)), Liveness::Unknown);
         // A pid `libc::kill` cannot address is never probed.
         assert_eq!(
             owner_liveness(&owner(i32::MAX as u32 + 1, 1)),
@@ -743,6 +783,7 @@ mod tests {
         assert!(state_path_from(None, None, Some("")).is_err());
         assert!(state_path_from(None, Some("rel/state"), None).is_err());
         assert!(state_path_from(None, None, Some("rel")).is_err());
+        assert!(state_path_from(Some("rel/j.json"), None, Some("/home/u")).is_err());
         // An empty override is ignored; the home fallback applies.
         assert_eq!(
             state_path_from(Some(""), None, Some("/home/u")).unwrap(),
@@ -758,5 +799,41 @@ mod tests {
         write_journal(&path, &sample_journal(owner(2_000_000_000, 1))).unwrap();
         let entries = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(entries, 1, "only the journal itself remains");
+    }
+
+    #[test]
+    fn remove_journal_pins_parent_and_skips_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing/antidpi.v1.json");
+        remove_journal(&missing).unwrap();
+        assert!(!dir.path().join("missing").exists());
+
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = state_dir.join("antidpi.v1.json");
+        write_journal(&path, &sample_journal(owner(2_000_000_000, 1))).unwrap();
+        remove_journal(&path).unwrap();
+        assert!(!path.exists());
+        remove_journal(&path).unwrap();
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&state_dir, &link).unwrap();
+        write_journal(&path, &sample_journal(owner(2_000_000_000, 1))).unwrap();
+        assert!(remove_journal(&link.join("antidpi.v1.json")).is_err());
+        assert!(path.exists());
+
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(remove_journal(&path).is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn journal_with_pid_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("journal.json");
+        write_journal(&path, &sample_journal(owner(1, 1))).unwrap();
+        assert!(read_journal(&path).is_err());
     }
 }

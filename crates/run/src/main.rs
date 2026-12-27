@@ -44,6 +44,15 @@ struct BypassUser {
 }
 
 fn main() {
+    if let Err(e) = disable_dumpable() {
+        die(e);
+    }
+    if let Err(e) = close_inherited_fds() {
+        die(e);
+    }
+    if let Err(e) = scrub_env_with_clearenv() {
+        die(e);
+    }
     let argv = match read_argv() {
         Ok(v) => v,
         Err(e) => die(e),
@@ -59,12 +68,18 @@ fn main() {
     if let Err(e) = drop_privileges(user.uid, user.gid) {
         die(e);
     }
-    let sanitized = sanitize_env(&std::env::vars_os().collect::<Vec<_>>(), &user);
-    apply_env(&sanitized);
-    if let Err(e) = close_inherited_fds() {
+    if let Err(e) = apply_identity_env(&user) {
         die(e);
     }
     exec_command(&command);
+}
+
+fn disable_dumpable() -> Result<(), &'static str> {
+    // SAFETY: PR_SET_DUMPABLE takes a scalar flag and touches no memory.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err("prctl PR_SET_DUMPABLE failed");
+    }
+    Ok(())
 }
 
 fn read_argv() -> Result<Vec<CString>, &'static str> {
@@ -189,8 +204,45 @@ fn drop_privileges(uid: uid_t, gid: gid_t) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn sanitize_env(input: &[(OsString, OsString)], user: &BypassUser) -> Vec<(OsString, OsString)> {
-    let mut out: Vec<(OsString, OsString)> = input
+unsafe extern "C" {
+    static environ: *const *const c_char;
+}
+
+fn parse_env_entry(entry: &[u8]) -> Option<(OsString, OsString)> {
+    let pos = entry.iter().position(|&b| b == b'=')?;
+    if pos == 0 {
+        return None;
+    }
+    Some((
+        OsString::from_vec(entry[..pos].to_vec()),
+        OsString::from_vec(entry[pos + 1..].to_vec()),
+    ))
+}
+
+unsafe fn collect_environ(mut ptr: *const *const c_char) -> Vec<(OsString, OsString)> {
+    let mut entries = Vec::new();
+    if ptr.is_null() {
+        return entries;
+    }
+    loop {
+        // SAFETY: caller passes a NULL-terminated argv-style environ array.
+        let item = unsafe { *ptr };
+        if item.is_null() {
+            break;
+        }
+        // SAFETY: each non-null environ entry is NUL-terminated.
+        let bytes = unsafe { CStr::from_ptr(item) }.to_bytes();
+        if let Some(pair) = parse_env_entry(bytes) {
+            entries.push(pair);
+        }
+        // SAFETY: advancing within the NULL-terminated array.
+        ptr = unsafe { ptr.add(1) };
+    }
+    entries
+}
+
+fn filter_session_env(input: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    input
         .iter()
         .filter(|(k, _)| {
             // Only a UTF-8 key can match the allowlist; any other key is
@@ -208,7 +260,11 @@ fn sanitize_env(input: &[(OsString, OsString)], user: &BypassUser) -> Vec<(OsStr
                 })
         })
         .cloned()
-        .collect();
+        .collect()
+}
+
+fn identity_env(user: &BypassUser) -> Vec<(OsString, OsString)> {
+    let mut out = Vec::with_capacity(4);
     out.push((OsString::from("PATH"), OsString::from(SAFE_PATH)));
     if let Some(home) = &user.home {
         out.push((OsString::from("HOME"), OsString::from(home)));
@@ -218,16 +274,42 @@ fn sanitize_env(input: &[(OsString, OsString)], user: &BypassUser) -> Vec<(OsStr
     out
 }
 
-fn apply_env(sanitized: &[(OsString, OsString)]) {
-    let keys: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).collect();
-    unsafe {
-        for k in keys {
-            std::env::remove_var(k);
-        }
-        for (k, v) in sanitized {
-            std::env::set_var(k, v);
-        }
+#[cfg(test)]
+fn sanitize_env(input: &[(OsString, OsString)], user: &BypassUser) -> Vec<(OsString, OsString)> {
+    let mut out = filter_session_env(input);
+    out.extend(identity_env(user));
+    out
+}
+
+fn set_env_var(key: &OsString, value: &OsString) -> Result<(), &'static str> {
+    let k = CString::new(key.clone().into_vec()).map_err(|_| "invalid env key")?;
+    let v = CString::new(value.clone().into_vec()).map_err(|_| "invalid env value")?;
+    // SAFETY: k and v are NUL-terminated; program is single-threaded here.
+    if unsafe { libc::setenv(k.as_ptr(), v.as_ptr(), 1) } != 0 {
+        return Err("setenv failed");
     }
+    Ok(())
+}
+
+fn scrub_env_with_clearenv() -> Result<(), &'static str> {
+    // SAFETY: single-threaded startup before any helper threads exist.
+    let raw = unsafe { collect_environ(environ) };
+    let kept = filter_session_env(&raw);
+    // SAFETY: clearenv clears the process environment atomically in-process.
+    if unsafe { libc::clearenv() } != 0 {
+        return Err("clearenv failed");
+    }
+    for (k, v) in &kept {
+        set_env_var(k, v)?;
+    }
+    Ok(())
+}
+
+fn apply_identity_env(user: &BypassUser) -> Result<(), &'static str> {
+    for (k, v) in &identity_env(user) {
+        set_env_var(k, v)?;
+    }
+    Ok(())
 }
 
 fn close_inherited_fds() -> Result<(), &'static str> {
@@ -292,8 +374,31 @@ fn exec_command(command: &[CString]) -> ! {
     die("execvp failed");
 }
 
+fn write_stderr_best_effort(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: bytes points to readable memory for bytes.len() bytes.
+        let rc = unsafe {
+            libc::write(
+                libc::STDERR_FILENO,
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+            )
+        };
+        if rc > 0 {
+            bytes = &bytes[rc as usize..];
+            continue;
+        }
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
 fn die(msg: &str) -> ! {
-    eprintln!("v2ray-rs-run: {msg}");
+    write_stderr_best_effort(b"v2ray-rs-run: ");
+    write_stderr_best_effort(msg.as_bytes());
+    write_stderr_best_effort(b"\n");
     unsafe {
         libc::_exit(1);
     }
@@ -599,5 +704,100 @@ mod tests {
             );
         }
         assert!(keys.iter().any(|k| k == "LC_CTYPE"));
+    }
+
+    #[test]
+    fn parse_env_entry_skips_malformed_entries() {
+        assert_eq!(parse_env_entry(b"MALFORMED_NO_EQUALS"), None);
+        assert_eq!(parse_env_entry(b"=value"), None);
+        assert_eq!(
+            parse_env_entry(b"LANG=C.UTF-8"),
+            Some((OsString::from("LANG"), OsString::from("C.UTF-8")))
+        );
+        assert_eq!(
+            parse_env_entry(b"LC_CTYPE=x\xfe"),
+            Some((
+                OsString::from("LC_CTYPE"),
+                OsString::from_vec(vec![b'x', 0xfe])
+            ))
+        );
+    }
+
+    #[test]
+    fn scrub_env_handles_malformed_environ_in_child() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe extern "C" {
+                static mut environ: *const *const c_char;
+            }
+            let fake: [*const c_char; 5] = [
+                c"MALFORMED_NO_EQUALS".as_ptr(),
+                c"=value".as_ptr(),
+                c"LD_PRELOAD=/evil.so".as_ptr(),
+                c"LANG=C.UTF-8".as_ptr(),
+                std::ptr::null(),
+            ];
+            unsafe {
+                environ = fake.as_ptr();
+            }
+            if scrub_env_with_clearenv().is_err() {
+                unsafe { libc::_exit(2) };
+            }
+            let ok_lang = std::env::var_os("LANG").is_some_and(|v| v == "C.UTF-8");
+            let no_preload = std::env::var_os("LD_PRELOAD").is_none();
+            let no_path = std::env::var_os("PATH").is_none();
+            unsafe {
+                libc::_exit(if ok_lang && no_preload && no_path {
+                    0
+                } else {
+                    3
+                })
+            };
+        }
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+
+    #[test]
+    fn die_exits_one_with_closed_or_epipe_stderr_and_backtrace() {
+        // Case 1: closed stderr with RUST_BACKTRACE=1.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                libc::setenv(c"RUST_BACKTRACE".as_ptr(), c"1".as_ptr(), 1);
+                libc::close(libc::STDERR_FILENO);
+            }
+            die("boom");
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1);
+
+        // Case 2: broken pipe on stderr with SIGPIPE ignored.
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                libc::setenv(c"RUST_BACKTRACE".as_ptr(), c"1".as_ptr(), 1);
+                libc::close(fds[0]);
+                libc::dup2(fds[1], libc::STDERR_FILENO);
+                libc::close(fds[1]);
+            }
+            die("boom");
+        }
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1);
     }
 }

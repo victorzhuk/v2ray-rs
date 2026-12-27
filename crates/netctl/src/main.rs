@@ -125,6 +125,71 @@ fn validate_invocation(cli: &Cli, euid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn prevalidate_command(cli: &Cli) -> Result<(), String> {
+    let session_id = cli.session_id.as_deref().unwrap_or_default();
+    match &cli.command {
+        Command::Reserve { iface } => {
+            validate::validate_iface(iface)?;
+            let path = cli.journal.as_deref().ok_or("reserve requires --journal")?;
+            let _ = ownership::Owner::open(path, iface, session_id)?;
+        }
+        Command::XrayUp {
+            iface,
+            addr,
+            addr6,
+            bypass_uid,
+            exclude,
+            ifindex,
+            ..
+        } => {
+            validate::validate_iface(iface)?;
+            if !validate::is_tun_device(iface) {
+                return Err(format!("refusing xray-up on {iface}: not a TUN device"));
+            }
+            if let Some(expected) = *ifindex {
+                let live = validate::read_ifindex(iface)?.ok_or_else(|| {
+                    format!(
+                        "refusing xray-up on {iface}: interface is absent, expected ifindex {expected}"
+                    )
+                })?;
+                validate::check_ifindex(iface, expected, live)?;
+            }
+            let _ = validate::parse_tun_address(addr, "--addr", false)?;
+            if let Some(addr6) = addr6.as_deref() {
+                let _ = validate::parse_tun_address(addr6, "--addr6", true)?;
+            }
+            if let Some(uid) = *bypass_uid {
+                validate::check_bypass_uid(uid, validate::resolve_bypass_uid()?)?;
+            }
+            validate::check_exclusion_count(exclude.len())?;
+            if let Some(path) = &cli.journal {
+                let _ = ownership::Owner::open(path, iface, session_id)?;
+            }
+        }
+        Command::XrayDown { iface, ifindex } => {
+            validate::validate_iface(iface)?;
+            if let Some(expected) = *ifindex
+                && let Some(live) = validate::read_ifindex(iface)?
+            {
+                validate::check_ifindex(iface, expected, live)?;
+            }
+            if let Some(path) = &cli.journal {
+                let _ = ownership::Owner::open(path, iface, session_id)?;
+            }
+        }
+        Command::Recover { iface, backend } => {
+            validate::validate_iface(iface)?;
+            if let Some(path) = &cli.journal {
+                if backend.singbox {
+                    return Err("sing-box ownership cannot be established; explicit operator recovery is required".into());
+                }
+                let _ = ownership::Owner::open(path, iface, session_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads the effective UID from the kernel's process identity table; the route
 /// helper gains `CAP_NET_ADMIN` without a root effective UID.
 fn effective_uid() -> Result<u32, String> {
@@ -141,7 +206,8 @@ fn effective_uid() -> Result<u32, String> {
 #[tokio::main(flavor = "current_thread")]
 async fn run(cli: Cli) -> Result<(), String> {
     validate_invocation(&cli, effective_uid()?)?;
-    let _mutation_lock = ownership::mutation_lock(cli.journal.as_deref())?;
+    prevalidate_command(&cli)?;
+    let _mutation_lock = ownership::mutation_lock()?;
     match cli.command {
         Command::Reserve { iface } => {
             validate::validate_iface(&iface)?;
@@ -233,7 +299,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| format!("identify the calling controller: {e}"))?;
                 owner.cleanup(&handle, &caller).await
             } else {
-                net::xray_down(&handle, &iface).await
+                net::xray_down(&handle, &iface, ifindex).await
             }
         }
         Command::Recover { iface, backend } => {
