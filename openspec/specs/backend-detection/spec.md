@@ -7,7 +7,11 @@ Detect installed v2ray/xray/sing-box binaries, query their versions, validate cu
 ## Requirements
 
 ### Requirement: Auto-detect installed backends
-The system SHALL keep detected backend binaries visible even when version probing fails, marking them unavailable instead of silently omitting the failure.
+The system SHALL keep detected backend binaries visible even when version probing fails, marking them unavailable instead of silently omitting the failure. Executable detection SHALL require regular files (not directories) and ignore empty or relative `PATH` segments.
+
+#### Scenario: Directory named xray in PATH does not shadow real binary
+- **WHEN** a directory named `xray` with mode `0755` precedes `/usr/bin/xray` in `PATH`, or `PATH` contains empty or `.` segments
+- **THEN** `find_in_path` SHALL ignore the directory and relative/empty segments and locate `/usr/bin/xray`
 
 #### Scenario: Version probe failure remains visible
 - **WHEN** a backend binary exists but `version` probing fails
@@ -69,7 +73,7 @@ The system SHALL expose Real Delay availability per selected backend according t
 - **AND** the new backend SHALL return to its default capability state
 
 ### Requirement: Version probes drain pipes concurrently and skip redundant onboarding scans
-Backend version and capability probes SHALL drain stdout and stderr concurrently under byte caps while observing process exit. The five-second version-probe deadline SHALL include process completion and pipe draining. A descendant holding a pipe open SHALL NOT extend the deadline. Completed onboarding SHALL skip the wizard's initial `detect_all()` scan.
+Backend version and capability probes SHALL bind stdin to null and drain stdout and stderr concurrently under byte caps while observing process exit. The five-second version-probe deadline SHALL include process completion and pipe draining. A descendant holding a pipe open SHALL NOT extend the deadline. Completed onboarding SHALL skip the wizard's initial `detect_all()` scan.
 
 #### Scenario: Verbose backend output completes within probe timeout
 - **WHEN** a backend writes more than 64 KiB across both streams before exiting

@@ -20,11 +20,11 @@ The system SHALL allow users to create routing rules specifying a match conditio
 - **THEN** the system SHALL store the rule matching the local network range
 
 ### Requirement: Edit and delete routing rules
-The system SHALL allow users to modify existing rules' match conditions and actions while preserving the rule's `enabled` state and optional `group` metadata, and to delete rules.
+The system SHALL allow users to modify existing rules' match conditions and actions while preserving the rule's `enabled` state and optional `group` metadata, and to delete rules. Changing a rule's action away from `Proxy` SHALL clear `via_node`.
 
 #### Scenario: Change rule action
-- **WHEN** the user changes a rule's action from "proxy" to "direct"
-- **THEN** the system SHALL update the rule and trigger config regeneration
+- **WHEN** the user changes a rule's action from "proxy" to "direct" or "block"
+- **THEN** the system SHALL update the rule, clear `via_node`, and trigger config regeneration
 
 #### Scenario: Editing a disabled or grouped rule preserves metadata
 - **WHEN** an existing routing rule has `enabled = false` or `group = Some("work")` and the user edits its match condition or action in the rule dialog
@@ -46,7 +46,7 @@ The system SHALL maintain an ordered list of routing rules, where rules are eval
 - **THEN** the first matching rule (highest priority) SHALL determine the action
 
 ### Requirement: Rule validation
-Routing validation SHALL report invalid values and reject duplicate IDs on insert and load. Presets SHALL pass rule validation and resulting ID uniqueness checks before any mutation. Port ranges SHALL start above zero. Rule values SHALL exclude controls. Domains SHALL use nonempty hostname labels with valid letter, digit, and hyphen placement. Suffix wildcards SHALL be one leading `*.` before valid labels. DNS match validation SHALL apply the same label and control checks.
+Routing validation SHALL report invalid values and reject duplicate IDs on insert and load. Presets SHALL pass rule validation and resulting ID uniqueness checks before any mutation. Port ranges SHALL start above zero. Rule values SHALL exclude controls. Domains SHALL use nonempty hostname labels with valid letter, digit, and hyphen placement. Suffix wildcards SHALL be one leading `*.` before valid labels. DNS match validation SHALL apply the same label and control checks. Runtime validation (`validate_runtime_inputs`) SHALL evaluate only enabled rules, matching `resolve_effective_config` so legacy disabled invalid rules do not block connection.
 
 #### Scenario: Invalid country code
 - **WHEN** a user enters lowercase `ru` as a GeoIP country code
@@ -67,6 +67,10 @@ Routing validation SHALL report invalid values and reject duplicate IDs on inser
 #### Scenario: Invalid range or domain
 - **WHEN** a rule starts a port range at zero, contains a control character, or uses `*.` or `*.example..com`
 - **THEN** validation SHALL reject it without saving the rule
+
+#### Scenario: Legacy disabled invalid rule does not block connect
+- **WHEN** a stored routing rule set contains a disabled rule with a legacy wildcard keyword
+- **THEN** `validate_runtime_inputs` SHALL ignore the disabled rule instead of blocking connection
 
 ### Requirement: Predefined rule templates
 The system SHALL support both built-in presets and user-defined custom presets.
