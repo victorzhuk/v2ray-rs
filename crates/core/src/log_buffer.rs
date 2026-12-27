@@ -74,6 +74,9 @@ impl LogBuffer {
     }
 
     pub fn push(&mut self, mut line: LogLine) {
+        if self.capacity == 0 {
+            return;
+        }
         let sanitized = sanitize_record(&line.content);
         match sanitized {
             Cow::Borrowed(slice) if slice.len() < line.content.len() => {
@@ -306,5 +309,13 @@ mod tests {
     fn custom_capacity_respected() {
         let buffer = LogBuffer::with_capacity(100);
         assert_eq!(buffer.capacity, 100);
+    }
+
+    #[test]
+    fn zero_capacity_retains_nothing() {
+        let mut buffer = LogBuffer::with_capacity(0);
+        buffer.push(LogLine::stdout("ignored"));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
     }
 }

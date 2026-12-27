@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::fs::atomic_write;
-use crate::geodata_index::{GeodataIndex, GeodataIndexManager};
+#[cfg(feature = "geodata-fetch")]
+use crate::geodata_index::GeodataIndex;
+use crate::geodata_index::GeodataIndexManager;
 use crate::models::BackendType;
 use crate::persistence::AppPaths;
 
@@ -33,6 +35,7 @@ pub enum GeodataError {
     Json(#[from] serde_json::Error),
 }
 
+#[cfg(feature = "geodata-fetch")]
 fn invalid_download(reason: &str) -> GeodataError {
     GeodataError::Download {
         url: String::new(),
@@ -40,6 +43,7 @@ fn invalid_download(reason: &str) -> GeodataError {
     }
 }
 
+#[cfg(feature = "geodata-fetch")]
 pub(crate) fn validate_geoip_dat(path: &Path) -> Result<Vec<String>, GeodataError> {
     let tags = crate::geodata_index::parse_v2ray_geoip_dat(path)
         .map_err(|_| invalid_download("response is not a valid geoip.dat"))?;
@@ -49,6 +53,7 @@ pub(crate) fn validate_geoip_dat(path: &Path) -> Result<Vec<String>, GeodataErro
     Ok(tags)
 }
 
+#[cfg(feature = "geodata-fetch")]
 pub(crate) fn validate_geosite_dat(path: &Path) -> Result<Vec<String>, GeodataError> {
     let tags = crate::geodata_index::parse_v2ray_geosite_dat(path)
         .map_err(|_| invalid_download("response is not a valid geosite.dat"))?;
@@ -58,6 +63,7 @@ pub(crate) fn validate_geosite_dat(path: &Path) -> Result<Vec<String>, GeodataEr
     Ok(tags)
 }
 
+#[cfg(feature = "geodata-fetch")]
 pub(crate) fn validate_rule_set(head: &[u8]) -> Result<(), GeodataError> {
     if head.len() >= 4 && &head[..3] == b"SRS" {
         Ok(())
@@ -180,7 +186,8 @@ impl GeodataManager {
                 let elapsed = Utc::now()
                     .signed_duration_since(metadata.last_check)
                     .num_seconds();
-                elapsed >= interval.as_secs() as i64
+                let interval_secs = i64::try_from(interval.as_secs()).unwrap_or(i64::MAX);
+                elapsed >= interval_secs
             }
             Ok(None) => true,
             Err(e) => {
@@ -234,14 +241,24 @@ impl GeodataManager {
 }
 
 fn ensure_dir_0700(path: &Path) -> Result<(), GeodataError> {
-    if !path.exists() {
-        std::fs::create_dir_all(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() {
+            return Err(GeodataError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "geodata directory must not be a symlink",
+            )));
         }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)?;
     Ok(())
 }
 
@@ -400,9 +417,11 @@ fn publish_geodata(
 #[cfg(feature = "geodata-fetch")]
 fn publish_rule_sets(
     manager: &GeodataManager,
-    staged: &[(String, tempfile::NamedTempFile)],
+    staged: Vec<(String, tempfile::NamedTempFile)>,
 ) -> Result<(), GeodataError> {
-    for (_tag, tmp) in staged {
+    let mut validated: Vec<(PathBuf, tempfile::NamedTempFile)> = Vec::with_capacity(staged.len());
+    for (tag, tmp) in staged {
+        let target = manager.rule_set_path(&tag)?;
         let mut file = tmp.reopen().map_err(GeodataError::Io)?;
         let mut head = [0u8; 4];
         let mut read = 0;
@@ -414,10 +433,11 @@ fn publish_rule_sets(
             read += n;
         }
         validate_rule_set(&head[..read])?;
+        validated.push((target, tmp));
     }
-    for (tag, tmp) in staged {
-        let target = manager.rule_set_path(tag)?;
-        std::fs::rename(tmp.path(), &target).map_err(GeodataError::Io)?;
+    for (target, tmp) in validated {
+        tmp.persist(&target)
+            .map_err(|e| GeodataError::Io(e.error))?;
     }
     manager.reindex(BackendType::SingBox)?;
     Ok(())
@@ -532,7 +552,7 @@ pub fn download_singbox_rule_sets(
         staged.push((tag, tmp));
     }
 
-    publish_rule_sets(manager, &staged)?;
+    publish_rule_sets(manager, staged)?;
 
     let metadata = GeodataMetadata {
         last_check: chrono::Utc::now(),
@@ -547,10 +567,20 @@ pub fn download_singbox_rule_sets(
 /// startup, all of them when the caller forces a refresh.
 #[must_use]
 pub fn rule_sets_to_fetch(manager: &GeodataManager, tags: &[String], force: bool) -> Vec<String> {
-    tags.iter()
-        .filter(|tag| force || !manager.has_rule_set(tag))
-        .cloned()
-        .collect()
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tag in tags {
+        let Some(canonical) = canonical_rule_set_tag(tag) else {
+            continue;
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        if force || !manager.has_rule_set(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -739,6 +769,7 @@ mod tests {
         assert_eq!(rule_sets_to_fetch(&manager, &tags, true), tags);
     }
 
+    #[cfg(feature = "geodata-fetch")]
     #[test]
     fn test_rule_set_url_geoip() {
         let url = rule_set_url("geoip-ru").unwrap();
@@ -746,6 +777,7 @@ mod tests {
         assert!(url.ends_with("geoip-ru.srs"));
     }
 
+    #[cfg(feature = "geodata-fetch")]
     #[test]
     fn test_rule_set_url_geosite() {
         let url = rule_set_url("geosite-google").unwrap();
@@ -753,11 +785,40 @@ mod tests {
         assert!(url.ends_with("geosite-google.srs"));
     }
 
+    #[cfg(feature = "geodata-fetch")]
     #[test]
     fn test_rule_set_url_unrecognized_tag() {
         assert!(rule_set_url("bogus-tag").is_none());
         assert!(rule_set_url("geoip-../evil").is_none());
         assert!(rule_set_url("geosite-bad/tag").is_none());
+    }
+
+    #[test]
+    fn test_rule_sets_to_fetch_deduplicates_canonical_tags() {
+        let (_tmp, manager) = test_manager();
+        manager.ensure_dir().unwrap();
+        let tags = vec![
+            "geosite-Google".to_string(),
+            "geosite-google".to_string(),
+            "GEOIP-RU".to_string(),
+            "bad/tag".to_string(),
+        ];
+        assert_eq!(
+            rule_sets_to_fetch(&manager, &tags, true),
+            vec!["geosite-google".to_string(), "geoip-ru".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_needs_update_saturates_large_interval() {
+        let (_tmp, manager) = test_manager();
+        let metadata = GeodataMetadata {
+            last_check: Utc::now(),
+            geoip_version: None,
+            geosite_version: None,
+        };
+        manager.save_metadata(&metadata).unwrap();
+        assert!(!manager.needs_update(Duration::MAX));
     }
 
     #[test]
@@ -849,7 +910,7 @@ mod tests {
             ("geosite-t1".to_string(), geosite),
         ];
 
-        publish_rule_sets(&manager, &staged).unwrap();
+        publish_rule_sets(&manager, staged).unwrap();
 
         assert!(manager.rule_set_path("geoip-t1").unwrap().exists());
         assert!(manager.rule_set_path("geosite-t1").unwrap().exists());
@@ -859,6 +920,28 @@ mod tests {
             .unwrap();
         assert_eq!(index.geoip_tags, vec!["t1"]);
         assert_eq!(index.geosite_tags, vec!["t1"]);
+    }
+
+    #[cfg(feature = "geodata-fetch")]
+    #[test]
+    fn publish_rule_sets_prevalidates_all_targets_before_persisting() {
+        let (_tmp, manager) = test_manager();
+        manager.ensure_dir().unwrap();
+
+        let valid = tempfile::NamedTempFile::new_in(manager.rule_sets_dir()).unwrap();
+        std::fs::write(valid.path(), b"SRS\x01").unwrap();
+        let invalid = tempfile::NamedTempFile::new_in(manager.rule_sets_dir()).unwrap();
+        std::fs::write(invalid.path(), b"SRS\x01").unwrap();
+        let staged = vec![
+            ("geoip-ok".to_string(), valid),
+            ("geoip-../bad".to_string(), invalid),
+        ];
+
+        assert!(matches!(
+            publish_rule_sets(&manager, staged),
+            Err(GeodataError::InvalidRuleSetTag(_))
+        ));
+        assert!(!manager.rule_set_path("geoip-ok").unwrap().exists());
     }
 
     #[cfg(feature = "geodata-fetch")]

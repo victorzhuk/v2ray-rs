@@ -155,7 +155,7 @@ impl SingboxProbeGenerator {
         let built: Vec<(usize, Value)> = nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.node.validate().is_ok())
+            .filter(|(_, node)| !node.node.tls_verify_disabled() && node.node.validate().is_ok())
             .filter_map(|(i, node)| {
                 crate::config::singbox::build_singbox_outbound(&node.node, &probe_tag(i))
                     .ok()
@@ -181,12 +181,14 @@ impl SingboxProbeGenerator {
             }));
         }
 
-        let mut clash_api = json!({
+        let secret = api_secret
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(generate_clash_api_secret);
+        let clash_api = json!({
             "external_controller": format!("127.0.0.1:{api_port}"),
+            "secret": secret,
         });
-        if let Some(secret) = api_secret.filter(|s| !s.is_empty()) {
-            clash_api["secret"] = json!(secret);
-        }
 
         json!({
             "log": { "level": "warn" },
@@ -345,12 +347,17 @@ impl ProbeConfigGenerator for V2rayProbeGenerator {
         timeout_ms: u32,
         egress_ports: &[u16],
     ) -> Value {
+        let emittable = |i: usize| {
+            nodes.get(i).is_some_and(|n| {
+                !n.node.tls_verify_disabled()
+                    && n.node.validate().is_ok()
+                    && crate::config::v2ray::v2ray_supports(&n.node)
+            })
+        };
         let outbounds: Vec<Value> = nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| {
-                node.node.validate().is_ok() && crate::config::v2ray::v2ray_supports(&node.node)
-            })
+            .filter(|(i, _)| emittable(*i))
             .map(|(i, node)| {
                 crate::config::v2ray::build_family_outbound(
                     &node.node,
@@ -360,11 +367,8 @@ impl ProbeConfigGenerator for V2rayProbeGenerator {
             })
             .collect();
 
-        let (egress_inbounds, egress_rules) = egress_inbounds_and_rules(nodes, egress_ports, |i| {
-            nodes.get(i).is_some_and(|n| {
-                n.node.validate().is_ok() && crate::config::v2ray::v2ray_supports(&n.node)
-            })
-        });
+        let (egress_inbounds, egress_rules) =
+            egress_inbounds_and_rules(nodes, egress_ports, emittable);
 
         let mut inbounds = vec![json!({
             "tag": "api-in",
@@ -957,5 +961,85 @@ mod tests {
         let inbounds = config["inbounds"].as_array().unwrap();
         assert_eq!(inbounds.len(), 1 + 1);
         assert_eq!(inbounds[1]["tag"], egress_tag(0));
+    }
+
+    #[test]
+    fn singbox_probe_always_generates_secret_when_missing_or_empty() {
+        let nodes = mixed_nodes();
+        let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
+        for provided in [None, Some("")] {
+            let config = SingboxProbeGenerator.generate_with_secret(
+                &refs,
+                19_098,
+                "https://x/204",
+                4000,
+                &[40_041, 40_042, 40_043, 40_044],
+                provided,
+            );
+            let secret = config["experimental"]["clash_api"]["secret"]
+                .as_str()
+                .expect("secret must be present");
+            assert!(!secret.is_empty());
+        }
+    }
+
+    #[test]
+    fn v2ray_and_singbox_probes_omit_unverified_tls_and_keep_reality() {
+        let mut nodes = mixed_nodes();
+        if let ProxyNode::Vless(cfg) = &mut nodes[0].node {
+            cfg.tls.as_mut().unwrap().verify = false;
+        }
+        let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
+
+        let v2 = V2rayProbeGenerator.generate(
+            &refs,
+            19_099,
+            "https://x/204",
+            4000,
+            &[40_051, 40_052, 40_053, 40_054],
+        );
+        let v2_tags: Vec<&str> = v2["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ob| ob["tag"].as_str())
+            .collect();
+        assert!(!v2_tags.contains(&"probe-0"));
+
+        let sb = SingboxProbeGenerator.generate(
+            &refs,
+            19_100,
+            "https://x/204",
+            4000,
+            &[40_061, 40_062, 40_063, 40_064],
+        );
+        let sb_tags: Vec<&str> = sb["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ob| ob["tag"].as_str())
+            .collect();
+        assert!(!sb_tags.contains(&"probe-0"));
+
+        let reality = SubscriptionNode::new(ProxyNode::Vless(VlessConfig {
+            address: "reality.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some("none".into()),
+            flow: Some("xtls-rprx-vision".into()),
+            transport: TransportSettings::Tcp,
+            tls: Some(TlsSettings {
+                server_name: Some("www.microsoft.com".into()),
+                verify: false,
+                reality: true,
+                public_key: Some("y4cM6qskQWOzeSG4ri9BPfEJm7ZJEXH8cUrRhse5nyI".into()),
+                short_id: Some("6ba85179e30d4fc2".into()),
+                ..Default::default()
+            }),
+            remark: Some("REALITY".into()),
+        }));
+        assert!(!reality.node.tls_verify_disabled());
+        let xr = XrayProbeGenerator.generate(&[&reality], 19_101, "https://x/204", 4000, &[40_071]);
+        assert_eq!(xr["outbounds"].as_array().unwrap().len(), 1);
     }
 }

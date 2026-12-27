@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     AutoResolveStrategy, ConnectionNodeRef, EgressSample, LastSuccessMetadata, LatencySample,
-    ManualNode, ProxyNode, RoutingRule, Subscription, VerdictRecord,
+    ManualNode, ProxyNode, RoutingRule, RuleAction, Subscription, VerdictRecord,
 };
 
 /// Resolves the nodes named by rules' `via_node`, in first-appearance order
@@ -25,7 +25,10 @@ pub fn resolve_via_nodes(
     let mut resolved = HashSet::new();
     let mut nodes = Vec::new();
 
-    if rules.iter().any(|r| r.enabled && r.via_node.is_some()) {
+    if rules
+        .iter()
+        .any(|r| r.enabled && r.action == RuleAction::Proxy && r.via_node.is_some())
+    {
         let mut nodes_by_ref: HashMap<ConnectionNodeRef, Option<&ProxyNode>> = HashMap::new();
         let mut seen_subscriptions = HashSet::new();
         for sub in subscriptions {
@@ -49,7 +52,10 @@ pub fn resolve_via_nodes(
                 .or_insert(candidate);
         }
 
-        for rule in rules.iter().filter(|r| r.enabled) {
+        for rule in rules
+            .iter()
+            .filter(|r| r.enabled && r.action == RuleAction::Proxy)
+        {
             let Some(node_ref) = rule.via_node else {
                 continue;
             };
@@ -65,7 +71,7 @@ pub fn resolve_via_nodes(
 
     for rule in rules.iter_mut() {
         if let Some(node_ref) = rule.via_node
-            && !resolved.contains(&node_ref)
+            && (!rule.enabled || rule.action != RuleAction::Proxy || !resolved.contains(&node_ref))
         {
             rule.via_node = None;
         }
@@ -1230,5 +1236,39 @@ mod tests {
 
         assert_eq!(candidate.latency_ms, Some(123));
         assert_eq!(candidate.real_delay_ms, Some(456));
+    }
+
+    #[test]
+    fn resolve_via_nodes_clears_non_proxy_rules_even_when_ref_is_shared() {
+        use crate::models::RuleMatch;
+        let manual = ManualNode::new(vless_node("via.example", "Via"));
+        let shared = ConnectionNodeRef::Manual { node_id: manual.id };
+        let mut rules = vec![
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Domain {
+                    pattern: "proxy.example".into(),
+                },
+                action: RuleAction::Proxy,
+                enabled: true,
+                group: None,
+                via_node: Some(shared),
+            },
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Domain {
+                    pattern: "direct.example".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: Some(shared),
+            },
+        ];
+
+        let via = resolve_via_nodes(&mut rules, &[], &[manual]);
+        assert_eq!(via.len(), 1);
+        assert_eq!(rules[0].via_node, Some(shared));
+        assert_eq!(rules[1].via_node, None);
     }
 }

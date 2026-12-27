@@ -1,4 +1,4 @@
-use super::tun::MAX_EXCLUDE_ROUTES;
+use super::tun::{MAX_EXCLUDE_DOMAINS, MAX_EXCLUDE_PROCESSES, MAX_EXCLUDE_ROUTES};
 use super::{DnsRuleMatch, RuleMatch};
 use ipnet::IpNet;
 use thiserror::Error;
@@ -52,6 +52,10 @@ pub enum ValidationError {
     InvalidTunMtu(u16),
     #[error("too many excluded routes: {0} (at most {max})", max = MAX_EXCLUDE_ROUTES)]
     TooManyExcludedRoutes(usize),
+    #[error("too many excluded processes: {0} (at most {max})", max = MAX_EXCLUDE_PROCESSES)]
+    TooManyExcludedProcesses(usize),
+    #[error("too many excluded domains: {0} (at most {max})", max = MAX_EXCLUDE_DOMAINS)]
+    TooManyExcludedDomains(usize),
     #[error("excluded route covers every address: {0}")]
     ExcludeRouteCoversAll(String),
     #[error("invalid tun address family: {field} must be an {expected} CIDR: {value}")]
@@ -101,6 +105,12 @@ impl std::fmt::Debug for ValidationError {
             Self::InvalidTunMtu(v) => f.debug_tuple("InvalidTunMtu").field(v).finish(),
             Self::TooManyExcludedRoutes(v) => {
                 f.debug_tuple("TooManyExcludedRoutes").field(v).finish()
+            }
+            Self::TooManyExcludedProcesses(v) => {
+                f.debug_tuple("TooManyExcludedProcesses").field(v).finish()
+            }
+            Self::TooManyExcludedDomains(v) => {
+                f.debug_tuple("TooManyExcludedDomains").field(v).finish()
             }
             Self::ExcludeRouteCoversAll(v) => {
                 f.debug_tuple("ExcludeRouteCoversAll").field(v).finish()

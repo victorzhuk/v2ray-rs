@@ -192,22 +192,37 @@ fn v2ray_family_dns(
     let user = if settings.dns.enabled {
         user_dns_entries(backend, settings, &plan, rules, tun_xray)
     } else {
-        vec![
-            entry(
+        let mut fallback = Vec::new();
+        if tun_xray && !settings.tun.exclude_domains.is_empty() {
+            let exclude_domains = settings
+                .tun
+                .exclude_domains
+                .iter()
+                .map(|d| format!("domain:{}", strip_suffix_wildcard(d)))
+                .collect();
+            fallback.push(entry(
                 FALLBACK_DNS,
                 Some(DnsProtocol::Doh),
-                DnsPath::Proxy,
+                DnsPath::Direct,
                 DnsSource::Fallback,
-                DnsScope::All,
-            ),
-            entry(
-                FALLBACK_DNS_SECONDARY,
-                Some(DnsProtocol::Doh),
-                DnsPath::Proxy,
-                DnsSource::Fallback,
-                DnsScope::All,
-            ),
-        ]
+                DnsScope::Domains(exclude_domains),
+            ));
+        }
+        fallback.push(entry(
+            FALLBACK_DNS,
+            Some(DnsProtocol::Doh),
+            DnsPath::Proxy,
+            DnsSource::Fallback,
+            DnsScope::All,
+        ));
+        fallback.push(entry(
+            FALLBACK_DNS_SECONDARY,
+            Some(DnsProtocol::Doh),
+            DnsPath::Proxy,
+            DnsSource::Fallback,
+            DnsScope::All,
+        ));
+        fallback
     };
     entries.extend(user);
 
@@ -448,7 +463,15 @@ fn singbox_dns(settings: &AppSettings, rules: &[RoutingRule]) -> EffectiveDns {
     let mut entries = Vec::new();
 
     if !settings.dns.enabled {
-        // Derived TUN plane: a single DoH resolver detoured through the proxy.
+        // Derived TUN plane: direct DoH bootstrap plus a DoH resolver detoured
+        // through the proxy.
+        entries.push(entry(
+            FALLBACK_DNS,
+            Some(DnsProtocol::Doh),
+            DnsPath::Direct,
+            DnsSource::Bootstrap,
+            DnsScope::All,
+        ));
         entries.push(entry(
             FALLBACK_DNS,
             Some(DnsProtocol::Doh),
@@ -458,7 +481,7 @@ fn singbox_dns(settings: &AppSettings, rules: &[RoutingRule]) -> EffectiveDns {
         ));
     } else {
         let final_tag = plan.first_tag();
-        let split_horizon_tag = plan.split_horizon_server().map(|s| s.tag.as_str());
+        let split_horizon_tag = plan.singbox_direct_server().map(|s| s.tag.as_str());
         for server in &plan.servers {
             let path = if server.detour.as_deref().is_none_or(|d| d == "direct") {
                 DnsPath::Direct
@@ -888,12 +911,17 @@ mod tests {
 
         let summary = effective_dns(BackendType::SingBox, &settings, &[], &["203.0.113.10"]);
 
-        assert_eq!(summary.entries().len(), 1);
+        assert_eq!(summary.entries().len(), 2);
         assert_eq!(summary.entries()[0].address, FALLBACK_DNS);
         assert_eq!(summary.entries()[0].transport, Some(DnsProtocol::Doh));
-        assert_eq!(summary.entries()[0].path, DnsPath::Proxy);
-        assert_eq!(summary.entries()[0].source, DnsSource::Fallback);
+        assert_eq!(summary.entries()[0].path, DnsPath::Direct);
+        assert_eq!(summary.entries()[0].source, DnsSource::Bootstrap);
         assert_eq!(summary.entries()[0].scope, DnsScope::All);
+        assert_eq!(summary.entries()[1].address, FALLBACK_DNS);
+        assert_eq!(summary.entries()[1].transport, Some(DnsProtocol::Doh));
+        assert_eq!(summary.entries()[1].path, DnsPath::Proxy);
+        assert_eq!(summary.entries()[1].source, DnsSource::Fallback);
+        assert_eq!(summary.entries()[1].scope, DnsScope::All);
         assert!(summary.uses_fallback());
     }
 

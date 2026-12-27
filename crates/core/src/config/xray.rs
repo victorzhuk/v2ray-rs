@@ -34,8 +34,11 @@ impl ConfigGenerator for XrayGenerator {
         rules: &[RoutingRule],
         settings: &AppSettings,
     ) -> Result<Value, ConfigError> {
+        if settings.dns.enabled {
+            settings.dns.validate_server_detours()?;
+        }
         let nodes = nodes.to_vec();
-        if let Some(node) = nodes.iter().find(|n| disables_tls_verification(n)) {
+        if let Some(node) = nodes.iter().find(|n| n.tls_verify_disabled()) {
             return Err(ConfigError::UnsupportedTlsVerification {
                 backend: BackendType::Xray,
                 node: node.remark().unwrap_or(node.address()).to_string(),
@@ -71,20 +74,6 @@ pub(crate) fn uses_legacy_h2(node: &ProxyNode) -> bool {
         ProxyNode::Shadowsocks(_) => return false,
     };
     matches!(transport, TransportSettings::H2(_))
-}
-
-/// xray 26.6.22+ removed `allowInsecure` with no drop-in replacement, so a node
-/// that opts out of verification cannot be expressed. Failing beats emitting a
-/// config that silently verifies what the user asked not to. REALITY has no
-/// such knob and is unaffected.
-fn disables_tls_verification(node: &ProxyNode) -> bool {
-    let tls = match node {
-        ProxyNode::Vless(c) => c.tls.as_ref(),
-        ProxyNode::Vmess(c) => c.tls.as_ref(),
-        ProxyNode::Trojan(c) => c.tls.as_ref(),
-        ProxyNode::Shadowsocks(_) => None,
-    };
-    tls.is_some_and(|t| !t.reality && !t.verify)
 }
 
 /// Stamps every dialing outbound with the TUN fwmark via `streamSettings.sockopt.mark`

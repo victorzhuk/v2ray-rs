@@ -263,6 +263,9 @@ impl RoutingRuleSet {
             }
             if let Some(new_action) = action {
                 rule.action = new_action;
+                if new_action != RuleAction::Proxy {
+                    rule.via_node = None;
+                }
             }
             Ok(true)
         } else {
@@ -931,5 +934,19 @@ mod tests {
             Err(ValidationError::InvalidCountryCode("!!".into()))
         );
         assert!(set.rules().is_empty());
+    }
+
+    #[test]
+    fn edit_rule_clears_via_node_when_action_leaves_proxy() {
+        let mut set = RoutingRuleSet::new();
+        let mut rule = make_rule("RU", RuleAction::Proxy);
+        rule.via_node = Some(super::super::resolve::ConnectionNodeRef::Manual {
+            node_id: Uuid::new_v4(),
+        });
+        let id = rule.id;
+        set.add_validated(rule).unwrap();
+
+        set.edit_rule(&id, None, Some(RuleAction::Direct)).unwrap();
+        assert_eq!(set.rules()[0].via_node, None);
     }
 }

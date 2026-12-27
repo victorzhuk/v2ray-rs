@@ -29,6 +29,10 @@ fn validate_for_save(settings: &AppSettings) -> Result<(), PersistenceError> {
                 Ok(())
             }
         })
+        .map_err(|e| PersistenceError::InvalidSettings(e.to_string()))?;
+    settings
+        .dns
+        .validate_server_detours()
         .map_err(|e| PersistenceError::InvalidSettings(e.to_string()))
 }
 
@@ -607,5 +611,23 @@ address = "1.1.1.1"
 
         assert_eq!(load_settings_language(&paths).unwrap(), Language::English);
         assert!(!paths.settings_path().exists());
+    }
+
+    #[test]
+    fn save_settings_refuses_invalid_dns_detour_while_load_preserves_it() {
+        let (_tmp, paths) = super::super::test_paths();
+        let valid = AppSettings::default();
+        save_settings(&paths, &valid).unwrap();
+        let original = fs::read_to_string(paths.settings_path()).unwrap();
+
+        let mut invalid = valid;
+        invalid.dns.servers[0].detour = Some("bogus".to_string());
+        assert!(save_settings(&paths, &invalid).is_err());
+        assert_eq!(fs::read_to_string(paths.settings_path()).unwrap(), original);
+
+        let raw = toml::to_string_pretty(&invalid).unwrap();
+        fs::write(paths.settings_path(), &raw).unwrap();
+        let loaded = load_settings(&paths).unwrap();
+        assert_eq!(loaded.dns.servers[0].detour.as_deref(), Some("bogus"));
     }
 }

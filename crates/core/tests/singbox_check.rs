@@ -308,13 +308,6 @@ fn generated_singbox_configs_pass_sing_box_check() {
     }];
     cases.push(("tun-hosts-hijack", tun_hosts_hijack));
 
-    let mut detour_legacy = AppSettings::default();
-    detour_legacy.dns.enabled = true;
-    let mut servers = dns_servers();
-    servers[0].detour = Some("proxy-0".to_string());
-    detour_legacy.dns.servers = servers;
-    cases.push(("detour-legacy-sentinel", detour_legacy));
-
     let mut detour_proxy = AppSettings::default();
     detour_proxy.dns.enabled = true;
     let mut servers = dns_servers();
@@ -428,7 +421,24 @@ fn new_rule_kinds_pass_sing_box_check() {
         },
     ];
 
-    check_with_rules("new-rule-kinds", &AppSettings::default(), &rules, |_| {});
+    check_with_rules(
+        "new-rule-kinds",
+        &AppSettings::default(),
+        &rules,
+        |config| {
+            let port_rule = config["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r.get("port_range").is_some())
+                .expect("port_range rule missing");
+            assert!(port_rule.get("port").is_none());
+            assert_eq!(
+                port_rule["port_range"],
+                serde_json::json!(["80:80", "443:443", "1000:2000"])
+            );
+        },
+    );
 }
 
 /// Public providers commonly address DoH servers by hostname
@@ -1153,4 +1163,103 @@ fn loopback_proxy_roundtrip_succeeds_with_default_dns() {
     drop(responder);
     std::net::UdpSocket::bind(("127.0.0.1", dns_port))
         .expect("rebind responder port after responder teardown");
+}
+
+fn check_with_nodes(
+    name: &str,
+    settings: &AppSettings,
+    rules: &[RoutingRule],
+    nodes: &[ProxyNode],
+) {
+    let config = SingboxGenerator
+        .generate(nodes, rules, settings)
+        .unwrap_or_else(|err| panic!("{name}: generate failed: {err}"));
+    let json = serde_json::to_string_pretty(&config).unwrap();
+
+    let mut file = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+    file.write_all(json.as_bytes()).unwrap();
+    file.flush().unwrap();
+
+    let output = Command::new("sing-box")
+        .arg("check")
+        .arg("-c")
+        .arg(file.path())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{name}: sing-box check failed\nstderr: {}\nconfig: {json}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn client_subnet_and_vless_reality_pass_sing_box_check() {
+    if !sing_box_available() {
+        eprintln!("sing-box not found in PATH, skipping");
+        return;
+    }
+
+    let mut dns_subnet = AppSettings::default();
+    dns_subnet.dns.enabled = true;
+    dns_subnet.dns.servers = dns_servers();
+    dns_subnet.dns.client_subnet = Some("203.0.113.1".to_string());
+    check_with_rules("dns-client-subnet", &dns_subnet, &[], |config| {
+        assert_eq!(config["dns"]["client_subnet"], "203.0.113.1");
+        for server in config["dns"]["servers"].as_array().unwrap() {
+            assert!(server.get("client_subnet").is_none());
+        }
+    });
+
+    let mut tun_subnet = AppSettings::default();
+    tun_subnet.tun.enabled = true;
+    tun_subnet.dns.enabled = false;
+    tun_subnet.dns.client_subnet = Some("203.0.113.1".to_string());
+    check_with_rules("tun-derived-client-subnet", &tun_subnet, &[], |config| {
+        assert_eq!(config["dns"]["client_subnet"], "203.0.113.1");
+        for server in config["dns"]["servers"].as_array().unwrap() {
+            assert!(server.get("client_subnet").is_none());
+        }
+    });
+
+    let nodes = vec![
+        ProxyNode::Vless(v2ray_rs_core::models::VlessConfig {
+            address: "reality.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some("none".into()),
+            flow: Some("xtls-rprx-vision-udp443".into()),
+            transport: v2ray_rs_core::models::TransportSettings::Tcp,
+            tls: Some(v2ray_rs_core::models::TlsSettings {
+                server_name: Some("www.microsoft.com".into()),
+                fingerprint: None,
+                reality: true,
+                public_key: Some("y4cM6qskQWOzeSG4ri9BPfEJm7ZJEXH8cUrRhse5nyI".into()),
+                short_id: Some("6ba85179e30d4fc2".into()),
+                ..Default::default()
+            }),
+            remark: Some("REALITY no fp".into()),
+        }),
+        ProxyNode::Vless(v2ray_rs_core::models::VlessConfig {
+            address: "vision.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440001".into(),
+            encryption: Some("none".into()),
+            flow: Some("xtls-rprx-vision".into()),
+            transport: v2ray_rs_core::models::TransportSettings::Tcp,
+            tls: Some(v2ray_rs_core::models::TlsSettings {
+                server_name: Some("vision.example.com".into()),
+                fingerprint: Some("CHROME".into()),
+                ..Default::default()
+            }),
+            remark: Some("Vision upper fp".into()),
+        }),
+    ];
+    check_with_nodes(
+        "vless-flow-reality-uppercase-fp",
+        &AppSettings::default(),
+        &[],
+        &nodes,
+    );
 }

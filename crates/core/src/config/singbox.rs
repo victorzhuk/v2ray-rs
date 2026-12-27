@@ -39,6 +39,9 @@ impl ConfigGenerator for SingboxGenerator {
         rules: &[RoutingRule],
         settings: &AppSettings,
     ) -> Result<Value, ConfigError> {
+        if settings.dns.enabled {
+            settings.dns.validate_server_detours()?;
+        }
         assemble(&nodes.to_vec(), rules, settings)
     }
 }
@@ -97,10 +100,22 @@ fn derived_tun_dns(settings: &AppSettings, first_proxy_tag: &str) -> Value {
     }
 
     // TUN routes the OS resolver through the tunnel, so an unpinned proxy
-    // hostname must dial its resolver directly.
+    // hostname and excluded domains/processes must dial a direct resolver.
     servers.push(bootstrap_server());
+    if !settings.tun.exclude_processes.is_empty() {
+        rules.push(json!({
+            "process_name": &settings.tun.exclude_processes,
+            "server": BOOTSTRAP_RESOLVER_TAG,
+        }));
+    }
+    if !settings.tun.exclude_domains.is_empty() {
+        rules.push(json!({
+            "domain_suffix": stripped_domains(&settings.tun.exclude_domains),
+            "server": BOOTSTRAP_RESOLVER_TAG,
+        }));
+    }
 
-    let mut doh = json!({
+    let doh = json!({
         "tag": DERIVED_DNS_TAG,
         "type": "https",
         "server": "1.1.1.1",
@@ -108,9 +123,6 @@ fn derived_tun_dns(settings: &AppSettings, first_proxy_tag: &str) -> Value {
         "path": "/dns-query",
         "detour": first_proxy_tag,
     });
-    if let Some(subnet) = &settings.dns.client_subnet {
-        doh["client_subnet"] = json!(subnet);
-    }
     servers.push(doh);
 
     let mut dns_config = json!({
@@ -119,6 +131,10 @@ fn derived_tun_dns(settings: &AppSettings, first_proxy_tag: &str) -> Value {
         "rules": rules,
         "final": DERIVED_DNS_TAG,
     });
+
+    if let Some(subnet) = &settings.dns.client_subnet {
+        dns_config["client_subnet"] = json!(subnet);
+    }
 
     if settings.dns.disable_cache {
         dns_config["disable_cache"] = json!(true);
@@ -352,7 +368,9 @@ fn build_vless(c: &VlessConfig, tag: &str) -> Result<Value, ConfigError> {
         "uuid": c.uuid,
     });
 
-    if let Some(flow) = &c.flow {
+    if let Some(flow) = &c.flow
+        && flow == "xtls-rprx-vision"
+    {
         out["flow"] = json!(flow);
     }
 
@@ -490,7 +508,9 @@ fn apply_tls(out: &mut Value, tls: Option<&crate::models::TlsSettings>) {
     }
 
     if let Some(fp) = &tls_cfg.fingerprint {
-        tls_obj["utls"] = json!({ "enabled": true, "fingerprint": fp });
+        tls_obj["utls"] = json!({ "enabled": true, "fingerprint": fp.to_ascii_lowercase() });
+    } else if tls_cfg.reality {
+        tls_obj["utls"] = json!({ "enabled": true, "fingerprint": "chrome" });
     }
 
     out["tls"] = tls_obj;
@@ -578,10 +598,6 @@ fn build_dns(
             server["domain_resolver"] = json!(resolver);
         }
 
-        if let Some(ref client_subnet) = settings.dns.client_subnet {
-            server["client_subnet"] = json!(client_subnet);
-        }
-
         servers.push(server);
     }
 
@@ -594,14 +610,22 @@ fn build_dns(
         }));
     }
 
-    // Emitted exactly when `bootstrap_resolver_selected` holds: every
-    // configured server is then either hostname-addressed (it cannot resolve
-    // itself, e.g. dns.google) or proxy-detoured (resolving through it would
-    // dial the proxy being dialed), so sing-box needs this non-circular
-    // resolver. Under TUN the OS resolver itself routes through the tunnel,
-    // so the bootstrap must be a direct-dialed anycast DoH endpoint; a
-    // `local` server would resolve through the very tunnel it must escape.
-    if bootstrap_resolver_selected(settings) {
+    let has_tun_exclusions = settings.tun.enabled
+        && (!settings.tun.exclude_processes.is_empty() || !settings.tun.exclude_domains.is_empty());
+    let exclusion_server_tag = has_tun_exclusions.then(|| {
+        plan.singbox_direct_server()
+            .map(|server| server.tag.clone())
+            .unwrap_or_else(|| BOOTSTRAP_RESOLVER_TAG.to_string())
+    });
+    let need_bootstrap_server = bootstrap_resolver_selected(settings)
+        || exclusion_server_tag.as_deref() == Some(BOOTSTRAP_RESOLVER_TAG);
+
+    // Emitted when `bootstrap_resolver_selected` holds or when TUN exclusions
+    // have no direct user server to target. Under TUN the OS resolver itself
+    // routes through the tunnel, so the bootstrap must be a direct-dialed
+    // anycast DoH endpoint; a `local` server would resolve through the very
+    // tunnel it must escape.
+    if need_bootstrap_server {
         if settings.tun.enabled {
             servers.push(bootstrap_server());
         } else {
@@ -618,9 +642,7 @@ fn build_dns(
     dns_config["servers"] = json!(servers);
 
     let mut tun_exclusion_rules: Vec<Value> = Vec::new();
-    if settings.tun.enabled
-        && let Some(direct_tag) = plan.split_horizon_server().map(|server| server.tag.clone())
-    {
+    if let Some(direct_tag) = exclusion_server_tag {
         if !settings.tun.exclude_processes.is_empty() {
             tun_exclusion_rules.push(json!({
                 "process_name": &settings.tun.exclude_processes,
@@ -788,6 +810,10 @@ fn build_dns(
     }
 
     dns_config["rules"] = json!(dns_rules);
+
+    if let Some(ref client_subnet) = settings.dns.client_subnet {
+        dns_config["client_subnet"] = json!(client_subnet);
+    }
 
     if settings.dns.disable_cache {
         dns_config["disable_cache"] = json!(true);
@@ -1125,12 +1151,16 @@ fn build_route_rule(
         }),
         RuleMatch::Port { spec } => {
             let mut obj = json!({ "outbound": outbound });
-            let (ports, ranges) = split_port_spec(spec);
-            if !ports.is_empty() {
-                obj["port"] = json!(ports);
-            }
+            let (ports, mut ranges) = split_port_spec(spec);
+            // sing-box ANDs fields within a single rule, so mixing `port` and
+            // `port_range` would match nothing; encode single ports as `p:p`.
             if !ranges.is_empty() {
-                obj["port_range"] = json!(ranges);
+                let mut all_ranges: Vec<String> =
+                    ports.into_iter().map(|p| format!("{p}:{p}")).collect();
+                all_ranges.append(&mut ranges);
+                obj["port_range"] = json!(all_ranges);
+            } else if !ports.is_empty() {
+                obj["port"] = json!(ports);
             }
             obj
         }
@@ -2051,28 +2081,59 @@ mod tests {
     #[test]
     fn test_singbox_port_route() {
         let generator = SingboxGenerator;
-        let rules = vec![RoutingRule {
-            id: uuid::Uuid::new_v4(),
-            match_condition: RuleMatch::Port {
-                spec: "80,443,1000-2000".into(),
+        let rules = vec![
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Port {
+                    spec: "80,443,1000-2000".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
             },
-            action: RuleAction::Direct,
-            enabled: true,
-            group: None,
-            via_node: None,
-        }];
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Port {
+                    spec: "53,853".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            },
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Port {
+                    spec: "3000-3010".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            },
+        ];
 
         let config = generator
             .generate(&[ss_node()], &rules, &default_settings())
             .unwrap();
 
-        let route_rules = config["route"]["rules"].as_array().unwrap();
-        let port_rule = route_rules
+        let port_rules: Vec<&Value> = config["route"]["rules"]
+            .as_array()
+            .unwrap()
             .iter()
-            .find(|r| r.get("port").is_some() || r.get("port_range").is_some())
-            .unwrap();
-        assert_eq!(port_rule["port"], json!([80, 443]));
-        assert_eq!(port_rule["port_range"], json!(["1000:2000"]));
+            .filter(|r| r.get("port").is_some() || r.get("port_range").is_some())
+            .collect();
+        assert_eq!(port_rules.len(), 3);
+        assert!(port_rules[0].get("port").is_none());
+        assert_eq!(
+            port_rules[0]["port_range"],
+            json!(["80:80", "443:443", "1000:2000"])
+        );
+        assert_eq!(port_rules[1]["port"], json!([53, 853]));
+        assert!(port_rules[1].get("port_range").is_none());
+        assert!(port_rules[2].get("port").is_none());
+        assert_eq!(port_rules[2]["port_range"], json!(["3000:3010"]));
     }
 
     #[test]
@@ -2736,11 +2797,10 @@ mod tests {
         let generator = SingboxGenerator;
         let config = generator.generate(&[ss_node()], &[], &settings).unwrap();
 
+        assert_eq!(config["dns"]["client_subnet"], "203.0.113.1");
         let servers = config["dns"]["servers"].as_array().unwrap();
         for server in servers {
-            if server["type"] != "hosts" && server["type"] != "fakeip" {
-                assert_eq!(server["client_subnet"], "203.0.113.1");
-            }
+            assert!(server.get("client_subnet").is_none());
         }
     }
 
@@ -2803,14 +2863,11 @@ mod tests {
         let generator = SingboxGenerator;
         let config = generator.generate(&[ss_node()], &[], &settings).unwrap();
 
+        assert_eq!(config["dns"]["client_subnet"], "203.0.113.1");
         let servers = config["dns"]["servers"].as_array().unwrap();
         assert_eq!(servers.len(), 3);
         for server in servers {
-            if server["tag"] == HOSTS_SERVER_TAG || server["tag"] == BOOTSTRAP_RESOLVER_TAG {
-                assert!(server.get("client_subnet").is_none());
-            } else {
-                assert_eq!(server["client_subnet"], "203.0.113.1");
-            }
+            assert!(server.get("client_subnet").is_none());
         }
     }
 
@@ -2824,6 +2881,7 @@ mod tests {
         let config = generator.generate(&[ss_node()], &[], &settings).unwrap();
 
         assert!(config["dns"].get("disable_cache").is_none());
+        assert!(config["dns"].get("client_subnet").is_none());
         let servers = config["dns"]["servers"].as_array().unwrap();
         for server in servers {
             assert!(server.get("client_subnet").is_none());
@@ -2831,7 +2889,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dns_server_detour_resolves_legacy_sentinel_to_real_outbound_tag() {
+    fn test_dns_server_detour_rejects_legacy_sentinel() {
         let mut settings = default_settings();
         settings.dns.enabled = true;
         settings.dns.servers = vec![DnsServerConfig {
@@ -2842,12 +2900,13 @@ mod tests {
             detour: Some("proxy-0".to_string()),
         }];
 
-        let generator = SingboxGenerator;
-        let config = generator.generate(&[ss_node()], &[], &settings).unwrap();
-
-        let servers = config["dns"]["servers"].as_array().unwrap();
-        let proxy_dns = servers.iter().find(|s| s["tag"] == "proxy-dns").unwrap();
-        assert_eq!(proxy_dns["detour"], "proxy-0-Test SS");
+        let err = SingboxGenerator
+            .generate(&[ss_node()], &[], &settings)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidDns(DnsValidationError::InvalidServerDetour { .. })
+        ));
     }
 
     /// `detour: "direct"` names the empty direct outbound, which sing-box
@@ -3017,7 +3076,7 @@ mod tests {
                 protocol: DnsProtocol::Doh,
                 address: "1.1.1.1".to_string(),
                 port: None,
-                detour: Some("proxy-0".to_string()),
+                detour: Some("proxy".to_string()),
             },
             DnsServerConfig {
                 tag: "google".to_string(),
@@ -3093,18 +3152,20 @@ mod tests {
         assert!(dns.get("fakeip").is_none());
         assert_eq!(dns["final"], "cloudflare");
 
+        assert_eq!(dns["client_subnet"], "203.0.113.1");
+
         let cloudflare = servers
             .iter()
             .find(|s| s["tag"] == "cloudflare")
             .expect("cloudflare server not found");
-        assert_eq!(cloudflare["client_subnet"], "203.0.113.1");
+        assert!(cloudflare.get("client_subnet").is_none());
         assert_eq!(cloudflare["detour"], "proxy-0-Test SS");
 
         let google = servers
             .iter()
             .find(|s| s["tag"] == "google")
             .expect("google server not found");
-        assert_eq!(google["client_subnet"], "203.0.113.1");
+        assert!(google.get("client_subnet").is_none());
 
         let dns_rules = dns["rules"].as_array().unwrap();
         assert_eq!(dns_rules.len(), 4);
@@ -3742,5 +3803,104 @@ mod tests {
             );
             assert!(config["outbounds"][0].get("domain_resolver").is_none());
         }
+    }
+
+    #[test]
+    fn vless_flow_utls_and_reality_defaults() {
+        let unsupported = ProxyNode::Vless(VlessConfig {
+            address: "a.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some("none".into()),
+            flow: Some("xtls-rprx-vision-udp443".into()),
+            transport: TransportSettings::Tcp,
+            tls: Some(crate::models::TlsSettings {
+                server_name: Some("www.microsoft.com".into()),
+                fingerprint: None,
+                reality: true,
+                public_key: Some("y4cM6qskQWOzeSG4ri9BPfEJm7ZJEXH8cUrRhse5nyI".into()),
+                short_id: Some("6ba85179e30d4fc2".into()),
+                ..Default::default()
+            }),
+            remark: Some("R".into()),
+        });
+        let ob = build_singbox_outbound(&unsupported, "p").unwrap();
+        assert!(ob.get("flow").is_none());
+        assert_eq!(
+            ob["tls"]["utls"],
+            json!({ "enabled": true, "fingerprint": "chrome" })
+        );
+
+        let vision = ProxyNode::Vless(VlessConfig {
+            address: "b.example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440001".into(),
+            encryption: Some("none".into()),
+            flow: Some("xtls-rprx-vision".into()),
+            transport: TransportSettings::Tcp,
+            tls: Some(crate::models::TlsSettings {
+                fingerprint: Some("CHROME".into()),
+                ..Default::default()
+            }),
+            remark: Some("V".into()),
+        });
+        let ob = build_singbox_outbound(&vision, "p").unwrap();
+        assert_eq!(ob["flow"], "xtls-rprx-vision");
+        assert_eq!(
+            ob["tls"]["utls"],
+            json!({ "enabled": true, "fingerprint": "chrome" })
+        );
+    }
+
+    #[test]
+    fn tun_exclusions_use_bootstrap_when_dns_off_or_proxy_only() {
+        let mut derived = default_settings();
+        derived.tun.enabled = true;
+        derived.dns.enabled = false;
+        derived.tun.exclude_domains = vec!["corp.example.com".into()];
+        derived.tun.exclude_processes = vec!["cloudflared".into()];
+
+        let config = SingboxGenerator
+            .generate(&[ss_node()], &[], &derived)
+            .unwrap();
+        let rules = config["dns"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["server"] == BOOTSTRAP_RESOLVER_TAG && r.get("process_name").is_some())
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["server"] == BOOTSTRAP_RESOLVER_TAG && r.get("domain_suffix").is_some())
+        );
+
+        let mut proxy_only = default_settings();
+        proxy_only.tun.enabled = true;
+        proxy_only.dns.enabled = true;
+        proxy_only.dns.servers = vec![DnsServerConfig {
+            tag: "remote".into(),
+            protocol: DnsProtocol::Doh,
+            address: "1.1.1.1".into(),
+            port: None,
+            detour: Some("proxy".into()),
+        }];
+        proxy_only.tun.exclude_domains = vec!["corp.example.com".into()];
+        proxy_only.tun.exclude_processes = vec!["cloudflared".into()];
+
+        let config = SingboxGenerator
+            .generate(&[ss_node()], &[], &proxy_only)
+            .unwrap();
+        let rules = config["dns"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["server"] == BOOTSTRAP_RESOLVER_TAG && r.get("process_name").is_some())
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["server"] == BOOTSTRAP_RESOLVER_TAG && r.get("domain_suffix").is_some())
+        );
     }
 }

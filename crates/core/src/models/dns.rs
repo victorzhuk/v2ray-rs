@@ -113,9 +113,8 @@ impl DnsServerConfig {
     /// A loopback/private/link-local/unique-local IP literal routed through the
     /// proxy chain would resolve against the remote network, where it is
     /// unreachable or points at the wrong host. Hostname-addressed servers and
-    /// the v2ray backend are never flagged; xray without TUN has no direct
-    /// route, so every private literal is flagged regardless of detour.
-    pub fn resolves_via_proxy_private(&self, backend: BackendType, tun_enabled: bool) -> bool {
+    /// the v2ray backend are never flagged.
+    pub fn resolves_via_proxy_private(&self, backend: BackendType, _tun_enabled: bool) -> bool {
         let private = self.private_dns_ip();
         if !private {
             return false;
@@ -123,7 +122,7 @@ impl DnsServerConfig {
         match backend {
             BackendType::V2ray => false,
             BackendType::SingBox => self.detour.as_deref().is_some_and(|d| d != "direct"),
-            BackendType::Xray => !(tun_enabled && self.detours_direct()),
+            BackendType::Xray => !self.detours_direct(),
         }
     }
 
@@ -484,6 +483,7 @@ impl DnsConfig {
             }
         }
 
+        self.validate_server_detours()?;
         self.validate_client_subnet_and_hosts()?;
 
         for rule in &self.rules {
@@ -537,6 +537,21 @@ impl DnsConfig {
         Ok(())
     }
 
+    /// Rejects any explicit server detour outside `"direct"` and `"proxy"`.
+    pub fn validate_server_detours(&self) -> Result<(), DnsValidationError> {
+        for server in &self.servers {
+            if let Some(detour) = server.detour.as_deref()
+                && !matches!(detour, "direct" | "proxy")
+            {
+                return Err(DnsValidationError::InvalidServerDetour {
+                    tag: server.tag.clone(),
+                    detour: detour.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn validate_client_subnet_and_hosts(&self) -> Result<(), DnsValidationError> {
         if let Some(ref subnet) = self.client_subnet
             && subnet.parse::<std::net::IpAddr>().is_err()
@@ -581,6 +596,8 @@ pub enum DnsValidationError {
     InvalidServerAddress(String),
     #[error("invalid DNS server port 0")]
     InvalidServerPort(String),
+    #[error("invalid DNS server detour (allowed: direct, proxy)")]
+    InvalidServerDetour { tag: String, detour: String },
     #[error("invalid DNS rule matcher")]
     InvalidRuleMatch(String),
     #[error("invalid DNS host override")]
@@ -603,6 +620,7 @@ impl std::fmt::Debug for DnsValidationError {
             Self::ReservedServerTag(_) => f.write_str("ReservedServerTag(<redacted>)"),
             Self::InvalidServerAddress(_) => f.write_str("InvalidServerAddress(<redacted>)"),
             Self::InvalidServerPort(_) => f.write_str("InvalidServerPort(<redacted>)"),
+            Self::InvalidServerDetour { .. } => f.write_str("InvalidServerDetour(<redacted>)"),
             Self::InvalidRuleMatch(_) => f.write_str("InvalidRuleMatch(<redacted>)"),
             Self::InvalidHostOverride(_) => f.write_str("InvalidHostOverride(<redacted>)"),
             Self::InvalidClientSubnet(_) => f.write_str("InvalidClientSubnet(<redacted>)"),
@@ -690,15 +708,15 @@ mod tests {
                     detour.is_some_and(|d| d != "direct"),
                     "{address} {detour:?}"
                 );
-                // xray with TUN: direct is routed directly, everything else flagged.
+                // xray (with or without TUN): direct is routed directly, everything else flagged.
                 assert_eq!(
                     s.resolves_via_proxy_private(BackendType::Xray, true),
                     detour != Some("direct"),
                     "{address} {detour:?}"
                 );
-                // xray without TUN: no directly routed option exists.
-                assert!(
+                assert_eq!(
                     s.resolves_via_proxy_private(BackendType::Xray, false),
+                    detour != Some("direct"),
                     "{address} {detour:?} xray tun off"
                 );
                 // v2ray is never flagged.
@@ -2087,5 +2105,29 @@ server_tag = "google"
         };
 
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_unknown_server_detour_and_redacts_it() {
+        let cfg = DnsConfig {
+            enabled: true,
+            servers: vec![DnsServerConfig {
+                tag: "secret-tag".to_string(),
+                protocol: DnsProtocol::Doh,
+                address: "1.1.1.1".to_string(),
+                port: None,
+                detour: Some("proxy-0".to_string()),
+            }],
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(
+            err,
+            DnsValidationError::InvalidServerDetour { .. }
+        ));
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("secret-tag"), "{text}");
+            assert!(!text.contains("proxy-0"), "{text}");
+        }
     }
 }

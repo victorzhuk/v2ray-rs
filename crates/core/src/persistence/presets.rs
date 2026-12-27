@@ -14,8 +14,12 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Reserve room for `-{16-hex-hash}-{MAX_DESTINATION_PROBES}.json` (25 bytes)
+/// so filenames stay within Linux's 255-byte `NAME_MAX`.
+const MAX_SLUG_BYTES: usize = 200;
+
 fn slugify(name: &str) -> String {
-    let slug = name
+    let mut slug = name
         .to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -24,6 +28,12 @@ fn slugify(name: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
+    if slug.len() > MAX_SLUG_BYTES {
+        slug.truncate(MAX_SLUG_BYTES);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
     if !slug.is_empty() {
         return slug;
     }
@@ -153,10 +163,23 @@ pub fn load_custom_presets(paths: &AppPaths) -> Result<Vec<Preset>, PersistenceE
     }
     let mut presets = Vec::new();
     for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                log::warn!("skip unreadable preset entry in {dir:?}: {err}");
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let contents = read_file(&path)?;
+        let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+        if is_file && path.extension().is_some_and(|ext| ext == "json") {
+            let contents = match read_file(&path) {
+                Ok(contents) => contents,
+                Err(err) => {
+                    log::warn!("skip unreadable preset {path:?}: {err}");
+                    continue;
+                }
+            };
             match serde_json::from_str::<Preset>(&contents) {
                 Ok(preset) => presets.push(preset),
                 Err(err) => log::warn!("skip corrupt preset {path:?}: {err}"),
@@ -417,5 +440,25 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "My Preset");
         assert_eq!(loaded[0].description, "resaved");
+    }
+
+    #[test]
+    fn long_slug_fits_name_max_and_load_skips_bad_entries() {
+        let long_name = "a".repeat(400);
+        let slug = slugify(&long_name);
+        assert!(slug.len() + 25 <= 255);
+
+        let (_tmp, paths) = super::super::test_paths();
+        let dir = paths.presets_dir();
+        create_dir_with_permissions(&dir).unwrap();
+        let mut preset = crate::models::builtin_presets().remove(0);
+        preset.name = long_name;
+        save_preset(&paths, &preset).unwrap();
+
+        std::fs::create_dir(dir.join("dir.json")).unwrap();
+        std::fs::write(dir.join("bad-utf8.json"), [0xff, 0xfe]).unwrap();
+        let loaded = load_custom_presets(&paths).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, preset.name);
     }
 }

@@ -84,16 +84,23 @@ fn well_known_paths(bt: BackendType) -> [PathBuf; 2] {
 
 fn is_executable(path: &Path) -> bool {
     path.metadata()
-        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+fn find_in_path_in(name: &str, path_var: &str) -> Option<PathBuf> {
+    path_var.split(':').find_map(|dir| {
+        if dir.is_empty() || !Path::new(dir).is_absolute() {
+            return None;
+        }
+        let candidate = Path::new(dir).join(name);
+        is_executable(&candidate).then_some(candidate)
+    })
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var("PATH").ok()?;
-    path_var.split(':').find_map(|dir| {
-        let candidate = PathBuf::from(dir).join(name);
-        is_executable(&candidate).then_some(candidate)
-    })
+    find_in_path_in(name, &path_var)
 }
 
 /// Upper bound on a single `version` probe. A hung binary must not stall
@@ -148,6 +155,7 @@ fn run_with_probe_timeout(command: &mut Command) -> std::io::Result<std::process
     command.process_group(0);
     let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
     let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -698,5 +706,33 @@ mod tests {
             result,
             Err(BackendError::VersionDetectionFailed { .. })
         ));
+    }
+
+    #[test]
+    fn find_in_path_skips_directories_and_relative_segments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bad_dir = dir.path().join("bad");
+        let good_dir = dir.path().join("good");
+        fs::create_dir(&bad_dir).unwrap();
+        fs::create_dir(&good_dir).unwrap();
+        let fake_dir = bad_dir.join("xray");
+        fs::create_dir(&fake_dir).unwrap();
+        fs::set_permissions(&fake_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let real_bin = good_dir.join("xray");
+        fs::write(&real_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_var = format!(":.:rel/bin:{}:{}", bad_dir.display(), good_dir.display());
+        assert_eq!(find_in_path_in("xray", &path_var), Some(real_bin));
+        assert_eq!(find_in_path_in("xray", ":.:rel/bin"), None);
+    }
+
+    #[test]
+    fn probe_binds_stdin_to_null() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat"]);
+        let output = run_with_probe_timeout(&mut cmd).unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
     }
 }

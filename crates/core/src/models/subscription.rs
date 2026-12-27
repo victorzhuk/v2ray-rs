@@ -78,7 +78,8 @@ impl Subscription {
 
     #[must_use]
     pub fn runtime_state_eq(&self, other: &Self) -> bool {
-        self.enabled == other.enabled
+        self.id == other.id
+            && self.enabled == other.enabled
             && self.imported_profile == other.imported_profile
             && self.use_imported_profile == other.use_imported_profile
             && self.nodes.len() == other.nodes.len()
@@ -204,5 +205,9 @@ mod tests {
 
         assert!(!base.runtime_state_eq(&toggled));
         assert!(base.runtime_state_eq(&base.clone()));
+
+        let mut other_id = base.clone();
+        other_id.id = Uuid::new_v4();
+        assert!(!base.runtime_state_eq(&other_id));
     }
 }

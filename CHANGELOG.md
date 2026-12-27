@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Emit sing-box `dns.client_subnet` at the top level of `dns`, encode mixed port rules exclusively via `port_range`, restrict sing-box VLESS `flow` to `xtls-rprx-vision`, lowercase `tls.utls.fingerprint`, supply `"chrome"` uTLS when REALITY omits a fingerprint, and emit `experimental.cache_file` whenever FakeIP is enabled.
+- Route TUN `exclude_domains` and `exclude_processes` through a direct resolver scope (`dns-direct` on Xray, `sys-dns-bootstrap` on sing-box) when user DNS is disabled or all sing-box DNS servers detour through the proxy, and report `sys-dns-bootstrap` in Effective DNS for derived sing-box TUN DNS.
+- Exclude REALITY from `ProxyNode::tls_verify_disabled()`, omit unverified non-REALITY TLS nodes across V2Fly, Xray, and sing-box Real Delay probes, and always emit a random `clash_api.secret` in `SingboxProbeGenerator`.
+- Clear `via_node` when changing a routing rule action away from `Proxy`, ignore `via_node` on disabled or non-`Proxy` rules, and skip disabled rules in runtime config validation.
+- Enforce explicit `dns.servers[].detour` validation (`"direct"` or `"proxy"`), align private-DNS flagging with non-TUN Xray direct detours, reject empty `VlessConfig.encryption`, reject `host:port` node addresses, bound and sanitize TUN exclusions and anti-DPI strings, include `id` in `Subscription::runtime_state_eq`, reserve `"dev"` and require a leading lowercase ASCII letter for custom profiles, and fix `LogBuffer::with_capacity(0)`.
+- Harden core filesystem, PATH, and geodata handling: open active and rotated logs with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and owner checks, require regular files and absolute `PATH` segments with `/dev/null` stdin during backend probes, ignore empty/relative `XDG_RUNTIME_DIR`/`XDG_STATE_HOME`, avoid symlinks and preserve subdirectories during legacy relocation, validate legacy TUN recovery interface names, cap preset slugs and skip unreadable preset entries, classify only `EWOULDBLOCK` as lock contention, create config/geodata/index directories with mode `0700`, fix `needs_update` overflow, deduplicate canonical rule-set tags, pre-validate and persist rule-sets, and clear `--no-default-features` warnings in `v2ray-rs-core`.
+
 ## [0.23.1] - 2026-12-25
 
 ### Changed

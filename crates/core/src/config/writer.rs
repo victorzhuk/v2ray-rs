@@ -97,11 +97,26 @@ impl ConfigWriter {
         }
         let json = serde_json::to_string(&config)?;
 
-        std::fs::create_dir_all(&self.output_dir)?;
         #[cfg(unix)]
-        if !self.user_output_dir {
-            std::fs::set_permissions(&self.output_dir, std::fs::Permissions::from_mode(0o700))?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&self.output_dir)?;
+            if !self.user_output_dir {
+                let meta = std::fs::symlink_metadata(&self.output_dir)?;
+                if !meta.file_type().is_dir() {
+                    return Err(ConfigError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "config output directory must not be a symlink",
+                    )));
+                }
+                std::fs::set_permissions(&self.output_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&self.output_dir)?;
 
         let path = self.output_path(backend);
         atomic_write(&path, json.as_bytes()).map_err(ConfigError::Io)?;
@@ -123,7 +138,7 @@ fn apply_singbox_cache_file(
     let has_remote_ruleset = config["route"]["rule_set"]
         .as_array()
         .is_some_and(|sets| sets.iter().any(|s| s["type"] == "remote"));
-    if !has_remote_ruleset {
+    if !has_remote_ruleset && !settings.dns.fakeip.enabled {
         return;
     }
     let mut cache_file = serde_json::json!({
@@ -145,7 +160,7 @@ pub fn validate_runtime_inputs(
         node.validate()?;
     }
 
-    for rule in rules {
+    for rule in rules.iter().filter(|r| r.enabled) {
         crate::models::validate_rule_match(&rule.match_condition)
             .map_err(ConfigError::InvalidRule)?;
     }
@@ -776,5 +791,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn singbox_fakeip_emits_cache_file_without_remote_rulesets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let writer = ConfigWriter::with_dir(dir.path().to_path_buf());
+        let mut settings = AppSettings::default();
+        settings.backend.backend_type = BackendType::SingBox;
+        settings.dns.enabled = true;
+        settings.dns.servers = vec![DnsServerConfig {
+            tag: "remote".into(),
+            protocol: DnsProtocol::Doh,
+            address: "1.1.1.1".into(),
+            port: None,
+            detour: None,
+        }];
+        settings.dns.fakeip.enabled = true;
+
+        let path = writer
+            .write_config(&resolved(&sample_nodes()), &[], &settings, &[])
+            .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["experimental"]["cache_file"]["enabled"], true);
+        assert_eq!(parsed["experimental"]["cache_file"]["store_fakeip"], true);
+    }
+
+    #[test]
+    fn validate_runtime_inputs_ignores_disabled_invalid_rules() {
+        let settings = AppSettings::default();
+        let rules = vec![RoutingRule {
+            id: uuid::Uuid::new_v4(),
+            match_condition: RuleMatch::DomainKeyword {
+                keyword: "*.legacy".into(),
+            },
+            action: RuleAction::Direct,
+            enabled: false,
+            group: None,
+            via_node: None,
+        }];
+        assert!(validate_runtime_inputs(&resolved(&sample_nodes()), &rules, &settings).is_ok());
     }
 }

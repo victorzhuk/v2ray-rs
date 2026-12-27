@@ -52,11 +52,10 @@ impl ProxyNode {
     }
 
     /// True when the node carries TLS settings that disable certificate
-    /// verification. Probes that would silently accept a mismatched
-    /// certificate must skip such nodes.
+    /// verification. REALITY ignores `verify`, so it is excluded.
     #[must_use]
     pub fn tls_verify_disabled(&self) -> bool {
-        self.tls().is_some_and(|tls| !tls.verify)
+        self.tls().is_some_and(|tls| !tls.reality && !tls.verify)
     }
 
     pub fn validate(&self) -> Result<(), ProxyNodeValidationError> {
@@ -66,6 +65,9 @@ impl ProxyNode {
         match self {
             Self::Vless(c) => {
                 require_non_empty(protocol, "uuid", &c.uuid)?;
+                if let Some(encryption) = c.encryption.as_deref() {
+                    require_non_empty(protocol, "encryption", encryption)?;
+                }
             }
             Self::Vmess(c) => {
                 require_non_empty(protocol, "uuid", &c.uuid)?;
@@ -214,7 +216,8 @@ fn validate_address(protocol: &'static str, address: &str) -> Result<(), ProxyNo
     let forbidden = address
         .chars()
         .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '=' | '@' | ',' | '\\'));
-    if address.len() > 253 || forbidden {
+    let invalid_colon = address.contains(':') && address.parse::<std::net::Ipv6Addr>().is_err();
+    if address.len() > 253 || forbidden || invalid_colon {
         return Err(ProxyNodeValidationError::InvalidValue {
             protocol,
             field: "address",
@@ -1111,5 +1114,57 @@ mod tests {
                 field: "tls.public_key",
             })
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_vless_encryption_and_host_port() {
+        let empty_enc = ProxyNode::Vless(VlessConfig {
+            address: "example.com".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some(String::new()),
+            flow: None,
+            transport: TransportSettings::Tcp,
+            tls: None,
+            remark: None,
+        });
+        assert_eq!(
+            empty_enc.validate(),
+            Err(ProxyNodeValidationError::MissingField {
+                protocol: "vless",
+                field: "encryption",
+            })
+        );
+
+        let host_port = ProxyNode::Vless(VlessConfig {
+            address: "example.com:443".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some("none".into()),
+            flow: None,
+            transport: TransportSettings::Tcp,
+            tls: None,
+            remark: None,
+        });
+        assert_eq!(
+            host_port.validate(),
+            Err(ProxyNodeValidationError::InvalidValue {
+                protocol: "vless",
+                field: "address",
+                reason: "invalid address",
+            })
+        );
+
+        let ipv6 = ProxyNode::Vless(VlessConfig {
+            address: "2001:db8::1".into(),
+            port: 443,
+            uuid: "550e8400-e29b-41d4-a716-446655440000".into(),
+            encryption: Some("none".into()),
+            flow: None,
+            transport: TransportSettings::Tcp,
+            tls: None,
+            remark: None,
+        });
+        assert_eq!(ipv6.validate(), Ok(()));
     }
 }

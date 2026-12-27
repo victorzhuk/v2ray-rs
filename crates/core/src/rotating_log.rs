@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -202,7 +202,12 @@ impl RotatingFileWriter {
         }
         let file = match fs::OpenOptions::new()
             .write(true)
-            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+            .custom_flags(
+                (nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC)
+                    .bits(),
+            )
             .open(path)
         {
             Ok(file) => file,
@@ -213,7 +218,8 @@ impl RotatingFileWriter {
                 };
             }
         };
-        if !file.metadata()?.file_type().is_file() {
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() || meta.uid() != nix::unistd::geteuid().as_raw() {
             return Ok(());
         }
         file.set_permissions(fs::Permissions::from_mode(0o600))
@@ -224,7 +230,20 @@ impl RotatingFileWriter {
             .append(true)
             .create(true)
             .mode(0o600)
+            .custom_flags(
+                (nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC)
+                    .bits(),
+            )
             .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() || meta.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "active log path must be an owner-owned regular file",
+            ));
+        }
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
@@ -645,5 +664,23 @@ mod tests {
             1,
             "fresh active file must hold only the post-recovery record",
         );
+    }
+
+    #[test]
+    fn active_log_refuses_symlink_and_fifo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target.log");
+        fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("active.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(RotatingFileWriter::open(&link, 1024).is_err());
+
+        let fifo = dir.path().join("fifo.log");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        assert!(RotatingFileWriter::open(&fifo, 1024).is_err());
     }
 }

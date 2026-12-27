@@ -673,3 +673,25 @@ fn flat_probe_outbounds_pass_xray_test() {
 
     check_config("flat-probe-outbounds", &config);
 }
+
+#[test]
+fn tun_without_dns_excludes_domains_directly() {
+    if !xray_available() {
+        eprintln!("xray not found in PATH, skipping");
+        return;
+    }
+
+    let mut settings = AppSettings::default();
+    settings.tun.enabled = true;
+    settings.dns.enabled = false;
+    settings.tun.exclude_domains = vec!["corp.example.com".to_string()];
+
+    let config = check_with_nodes("tun-no-dns-exclude-domains", &settings, &[], &[ss_node()]);
+    let servers = config["dns"]["servers"].as_array().unwrap();
+    assert!(
+        servers
+            .iter()
+            .any(|s| s["tag"] == "dns-direct" && s["domains"] == json!(["domain:corp.example.com"])),
+        "expected dns-direct server for excluded domain: {servers:?}"
+    );
+}

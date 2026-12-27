@@ -148,6 +148,12 @@ fn redacted_validation_error(error: &ValidationError) -> String {
         ValidationError::TooManyExcludedRoutes(count) => {
             format!("too many excluded routes: {count} (at most 256)")
         }
+        ValidationError::TooManyExcludedProcesses(count) => {
+            format!("too many excluded processes: {count} (at most 256)")
+        }
+        ValidationError::TooManyExcludedDomains(count) => {
+            format!("too many excluded domains: {count} (at most 256)")
+        }
         ValidationError::ExcludeRouteCoversAll(_) => "excluded route covers every address".to_string(),
         ValidationError::InvalidTunAddressFamily {
             field, expected, ..
@@ -171,6 +177,9 @@ fn redacted_dns_error(error: &DnsValidationError) -> String {
         DnsValidationError::InvalidServerAddress(_) => "invalid DNS server address".to_string(),
         DnsValidationError::InvalidServerPort(_) => {
             "invalid DNS server port; port must be non-zero".to_string()
+        }
+        DnsValidationError::InvalidServerDetour { .. } => {
+            "invalid DNS server detour (allowed: direct, proxy)".to_string()
         }
         DnsValidationError::InvalidRuleMatch(_) => "invalid DNS rule matcher".to_string(),
         DnsValidationError::InvalidHostOverride(_) => "invalid DNS host override".to_string(),

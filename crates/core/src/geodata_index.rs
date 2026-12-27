@@ -97,14 +97,24 @@ impl GeodataIndexManager {
             ))
         })?;
 
-        if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)?;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if !meta.file_type().is_dir() {
+                return Err(GeodataIndexError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "geodata index directory must not be a symlink",
+                )));
             }
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(dir)?;
 
         atomic_write(&path, json.as_bytes()).map_err(GeodataIndexError::Io)?;
         Ok(())

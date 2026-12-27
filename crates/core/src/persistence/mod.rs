@@ -106,11 +106,13 @@ impl AppPaths {
 
         let runtime_dir = env
             .get("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
             .map(|v| PathBuf::from(v).join(qualifier.as_str()))
             .unwrap_or_else(|| data_dir.join("runtime"));
 
         let state_dir = env
             .get("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
             .map(|v| PathBuf::from(v).join(qualifier.as_str()))
             .unwrap_or_else(|| data_dir.join("state"));
 
@@ -462,12 +464,6 @@ pub(crate) fn create_dir_with_permissions(path: &Path) -> Result<(), Persistence
     Ok(())
 }
 
-fn is_dir_empty(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .map(|mut entries| entries.next().is_none())
-        .unwrap_or(true)
-}
-
 /// Migrates files out of a pre-XDG-split legacy directory. The destination is
 /// created first (a cross-device rename into a missing directory otherwise
 /// fails every start and the legacy copies — generated configs carry node
@@ -475,8 +471,16 @@ fn is_dir_empty(dir: &Path) -> bool {
 /// data means the migration happened; the legacy leftovers are then deleted,
 /// not kept.
 fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
-    if !legacy_dir.exists() {
-        return;
+    match fs::symlink_metadata(legacy_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            log::warn!(
+                "skipping {what} relocation: {:?} is not a real directory",
+                legacy_dir
+            );
+            return;
+        }
+        Err(_) => return,
     }
 
     match relocation_paths_overlap(legacy_dir, new_dir) {
@@ -499,14 +503,6 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
         }
     }
 
-    if !is_dir_empty(new_dir) {
-        match fs::remove_dir_all(legacy_dir) {
-            Ok(()) => log::info!("removed legacy {what} dir {:?}", legacy_dir),
-            Err(e) => log::warn!("failed to remove legacy {what} dir {:?}: {}", legacy_dir, e),
-        }
-        return;
-    }
-
     if let Err(e) = create_dir_with_permissions(new_dir) {
         log::warn!(
             "failed to create {:?} for {what} relocation: {}",
@@ -519,9 +515,31 @@ fn relocate_legacy_dir(legacy_dir: &Path, new_dir: &Path, what: &str) {
     match fs::read_dir(legacy_dir) {
         Ok(entries) => {
             for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    log::warn!(
+                        "skipping symlink during {what} relocation: {:?}",
+                        entry.path()
+                    );
+                    continue;
+                }
                 let src = entry.path();
-                if src.is_file() {
-                    let dst = new_dir.join(entry.file_name());
+                let dst = new_dir.join(entry.file_name());
+                if file_type.is_dir() {
+                    relocate_legacy_dir(&src, &dst, what);
+                } else if file_type.is_file() {
+                    if fs::symlink_metadata(&dst).is_ok() {
+                        if let Err(e) = fs::remove_file(&src) {
+                            log::warn!(
+                                "failed to remove superseded legacy {what} {:?}: {}",
+                                src,
+                                e
+                            );
+                        }
+                        continue;
+                    }
                     match move_file_best_effort(&src, &dst) {
                         Ok(()) => log::info!("relocated {what}: {:?} -> {:?}", src, dst),
                         Err(e) => log::warn!("failed to relocate {:?} to {:?}: {}", src, dst, e),
@@ -618,8 +636,19 @@ fn move_file_best_effort(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(
+                (nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC)
+                    .bits(),
+            )
+            .open(dst)?;
+        if file.metadata()?.file_type().is_file() {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
     }
     Ok(())
 }
@@ -1690,5 +1719,47 @@ mod tests {
         println!();
 
         println!("=== All Profile Paths Are Disjoint ===\n");
+    }
+
+    #[test]
+    fn xdg_fallback_ignores_empty_and_relative_paths() {
+        struct MapEnv<'a>(&'a [(&'static str, &'static str)]);
+        impl Env for MapEnv<'_> {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        }
+        let env = MapEnv(&[("XDG_RUNTIME_DIR", "rel/runtime"), ("XDG_STATE_HOME", "")]);
+        let paths = AppPaths::for_profile_with_env(AppProfile::Test, &env).unwrap();
+        assert_eq!(paths.runtime_dir(), paths.data_dir().join("runtime"));
+        assert_eq!(paths.state_dir(), paths.data_dir().join("state"));
+    }
+
+    #[test]
+    fn relocate_legacy_dir_skips_symlinks_and_preserves_subdirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let legacy = tmp.path().join("legacy");
+        let dst = tmp.path().join("new");
+        let sub = legacy.join("rule-sets");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("existing.srs"), b"current").unwrap();
+        fs::write(sub.join("geoip-ru.srs"), b"legacy-sub").unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, legacy.join("escape.txt")).unwrap();
+
+        relocate_legacy_dir(&legacy, &dst, "geodata");
+
+        assert_eq!(fs::read(dst.join("existing.srs")).unwrap(), b"current");
+        assert_eq!(
+            fs::read(dst.join("rule-sets/geoip-ru.srs")).unwrap(),
+            b"legacy-sub"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"secret");
+        assert!(legacy.join("escape.txt").symlink_metadata().is_ok());
     }
 }

@@ -86,13 +86,23 @@ impl AntiDpiConfig {
                     "strategy chain longer than {MAX_ANTIDPI_STRATEGY_LEN} characters"
                 )));
             }
+            if strategy.chars().any(char::is_control) {
+                return Err(ValidationError::InvalidAntiDpiConfig(
+                    "strategy chains must not contain control characters".to_string(),
+                ));
+            }
         }
-        if let Some(path) = &self.hostlist_path
-            && path.trim().is_empty()
-        {
-            return Err(ValidationError::InvalidAntiDpiConfig(
-                "hostlist path must not be blank when set".to_string(),
-            ));
+        if let Some(path) = &self.hostlist_path {
+            if path.trim().is_empty() {
+                return Err(ValidationError::InvalidAntiDpiConfig(
+                    "hostlist path must not be blank when set".to_string(),
+                ));
+            }
+            if path.chars().any(char::is_control) {
+                return Err(ValidationError::InvalidAntiDpiConfig(
+                    "hostlist path must not contain control characters".to_string(),
+                ));
+            }
         }
         normalize_inline_domains(&self.domains).map_err(ValidationError::InvalidAntiDpiConfig)
     }
@@ -311,5 +321,17 @@ mod tests {
             ..AntiDpiConfig::default()
         };
         assert_eq!(set.validate(), Ok(()));
+
+        let ctrl_strategy = AntiDpiConfig {
+            strategies: vec!["--dpi-desync=fake\0".to_string()],
+            ..AntiDpiConfig::default()
+        };
+        assert!(ctrl_strategy.validate().is_err());
+
+        let ctrl_hostlist = AntiDpiConfig {
+            hostlist_path: Some("/tmp/hosts\n.txt".to_string()),
+            ..AntiDpiConfig::default()
+        };
+        assert!(ctrl_hostlist.validate().is_err());
     }
 }

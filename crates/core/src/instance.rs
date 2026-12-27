@@ -12,16 +12,24 @@ struct LockGuard {
     _flock: Flock<std_fs::File>,
 }
 
+fn map_flock_error(errno: nix::errno::Errno) -> InstanceError {
+    if errno == nix::errno::Errno::EWOULDBLOCK || errno == nix::errno::Errno::EAGAIN {
+        InstanceError::LockHeld {
+            pid: None,
+            profile: "unknown".to_string(),
+        }
+    } else {
+        InstanceError::Io(errno.into())
+    }
+}
+
 impl LockGuard {
     fn acquire(file: std_fs::File) -> Result<Self, InstanceError> {
         let lock_arg = FlockArg::LockExclusiveNonblock;
 
         match Flock::lock(file, lock_arg) {
             Ok(flock) => Ok(Self { _flock: flock }),
-            Err(_) => Err(InstanceError::LockHeld {
-                pid: None,
-                profile: "unknown".to_string(),
-            }),
+            Err((_, errno)) => Err(map_flock_error(errno)),
         }
     }
 }
@@ -943,5 +951,21 @@ mod tests {
 
         assert!(record_lock_holder(&paths).is_err());
         assert!(!holder_pid_path(&paths.instance_lock_path()).exists());
+    }
+
+    #[test]
+    fn map_flock_error_distinguishes_contention_from_io() {
+        assert!(matches!(
+            map_flock_error(nix::errno::Errno::EWOULDBLOCK),
+            InstanceError::LockHeld { .. }
+        ));
+        assert!(matches!(
+            map_flock_error(nix::errno::Errno::EBADF),
+            InstanceError::Io(_)
+        ));
+        assert!(matches!(
+            map_flock_error(nix::errno::Errno::EINTR),
+            InstanceError::Io(_)
+        ));
     }
 }

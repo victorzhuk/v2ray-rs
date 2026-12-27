@@ -46,6 +46,9 @@ impl ConfigGenerator for V2rayGenerator {
         rules: &[RoutingRule],
         settings: &AppSettings,
     ) -> Result<Value, ConfigError> {
+        if settings.dns.enabled {
+            settings.dns.validate_server_detours()?;
+        }
         let nodes = nodes.to_vec();
         if let Some(err) = nodes.iter().find_map(v2ray_refusal) {
             return Err(err);
@@ -611,7 +614,10 @@ pub(crate) fn via_outbound_tags(
     rules: &[RoutingRule],
 ) -> Vec<(ConnectionNodeRef, String)> {
     let mut order: Vec<ConnectionNodeRef> = Vec::new();
-    for rule in rules.iter().filter(|r| r.enabled) {
+    for rule in rules
+        .iter()
+        .filter(|r| r.enabled && r.action == RuleAction::Proxy)
+    {
         if let Some(node_ref) = rule.via_node
             && !order.contains(&node_ref)
         {
@@ -852,7 +858,26 @@ fn build_dns_for_backend(
         // TUN must never lean on the OS resolver: sniffing destOverride wipes
         // the original IP and IPIfNonMatch feeds geoip rules, so poisoned ISP
         // answers would steer blocked domains into `direct` and get RST by DPI.
-        vec![json!(FALLBACK_DNS), json!(FALLBACK_DNS_SECONDARY)]
+        let mut fallback = vec![json!(FALLBACK_DNS), json!(FALLBACK_DNS_SECONDARY)];
+        if tun_xray && !settings.tun.exclude_domains.is_empty() {
+            let exclude_domains: Vec<String> = settings
+                .tun
+                .exclude_domains
+                .iter()
+                .map(|d| format!("domain:{}", super::common::strip_suffix_wildcard(d)))
+                .collect();
+            fallback.insert(
+                0,
+                json!({
+                    "tag": DNS_DIRECT_TAG,
+                    "address": FALLBACK_DNS,
+                    "domains": exclude_domains,
+                    "skipFallback": true,
+                    "finalQuery": true,
+                }),
+            );
+        }
+        fallback
     };
 
     let bootstrap = bootstrap_dns_servers(&plan, tun_xray);
@@ -1127,7 +1152,8 @@ fn attach_exclude_domains(
             dedicated
         }
         None => json!({
-            "address": "localhost",
+            "tag": DNS_DIRECT_TAG,
+            "address": FALLBACK_DNS,
             "domains": &exclude_domains,
             "skipFallback": true,
             "finalQuery": true,
@@ -3900,5 +3926,75 @@ mod tests {
             domains_of(AUTO_SPLIT_DOMESTIC_TAG),
             Some(json!(["domain:ru.example"]))
         );
+    }
+
+    #[test]
+    fn via_outbound_tags_ignores_non_proxy_rules() {
+        let node_ref = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::new_v4(),
+        };
+        let rules = vec![
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Domain {
+                    pattern: "direct.example".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: Some(node_ref),
+            },
+            RoutingRule {
+                id: uuid::Uuid::new_v4(),
+                match_condition: RuleMatch::Domain {
+                    pattern: "block.example".into(),
+                },
+                action: RuleAction::Block,
+                enabled: true,
+                group: None,
+                via_node: Some(node_ref),
+            },
+        ];
+        assert!(via_outbound_tags(&[ss_node(), ss_node()], &rules).is_empty());
+    }
+
+    #[test]
+    fn xray_tun_without_dns_routes_excluded_domains_to_direct_tag() {
+        let mut settings = default_settings();
+        settings.tun.enabled = true;
+        settings.dns.enabled = false;
+        settings.dns.servers = vec![
+            DnsServerConfig {
+                tag: "unused-1".into(),
+                protocol: DnsProtocol::Udp,
+                address: "1.1.1.1".into(),
+                port: None,
+                detour: None,
+            },
+            DnsServerConfig {
+                tag: "unused-2".into(),
+                protocol: DnsProtocol::Udp,
+                address: "8.8.8.8".into(),
+                port: None,
+                detour: None,
+            },
+            DnsServerConfig {
+                tag: "unused-3".into(),
+                protocol: DnsProtocol::Udp,
+                address: "9.9.9.9".into(),
+                port: None,
+                detour: Some("direct".into()),
+            },
+        ];
+        settings.tun.exclude_domains = vec!["corp.example.com".into()];
+
+        let config =
+            generate_v2ray_family_config(&[ss_node()], &[], &settings, V2rayFamilyBackend::Xray);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        assert!(servers.iter().any(|s| {
+            s["tag"] == DNS_DIRECT_TAG
+                && s["address"] == FALLBACK_DNS
+                && s["domains"] == json!(["domain:corp.example.com"])
+        }));
     }
 }

@@ -103,6 +103,7 @@ fn legacy_recovery_pending_error(paths: &AppPaths, requested_iface: &str) -> std
     };
     let iface = recorded
         .map(|session| session.iface)
+        .filter(|iface| crate::models::validate_tun_interface_name(iface).is_ok())
         .unwrap_or_else(|| requested_iface.to_owned());
     std::io::Error::other(format!(
         "legacy TUN recovery journal {} is pending; verify kernel cleanup with \
@@ -420,5 +421,20 @@ mod tests {
             &paths.tun_session_path().with_extension("missing"),
             &first_id
         ));
+    }
+
+    #[test]
+    fn legacy_recovery_pending_error_sanitizes_iface() {
+        let (_tmp, paths) = super::super::test_paths();
+        paths.ensure_dirs().unwrap();
+        let session = TunSession {
+            backend: BackendType::Xray,
+            iface: "tun0; rm -rf /".into(),
+            ownership: None,
+        };
+        v2ray_rs_tun_session::write(&paths.legacy_tun_session_path(), &session).unwrap();
+        let msg = legacy_recovery_pending_error(&paths, "tun9").to_string();
+        assert!(msg.contains("--iface tun9"), "{msg}");
+        assert!(!msg.contains("rm -rf"), "{msg}");
     }
 }

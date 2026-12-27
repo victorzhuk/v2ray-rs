@@ -25,6 +25,10 @@ impl ResolvedDnsServer {
         self.detour.as_deref() == Some("direct")
     }
 
+    pub fn singbox_dials_direct(&self) -> bool {
+        self.detour.as_deref().is_none_or(|d| d == "direct")
+    }
+
     /// A downgraded protocol cannot honour the configured port because the URL
     /// shape changes with it, so the fallback protocol's default port applies.
     pub fn transport_address(&self) -> String {
@@ -120,6 +124,20 @@ impl ResolvedDnsPlan {
             .iter()
             .find(|server| server.detours_direct())
             .or_else(|| self.servers.first())
+    }
+
+    /// Direct resolver for sing-box split-horizon rules: prefers an explicit
+    /// `"direct"` detour, then any server without a detour, and returns `None`
+    /// when every server detours through the proxy.
+    pub fn singbox_direct_server(&self) -> Option<&ResolvedDnsServer> {
+        self.servers
+            .iter()
+            .find(|server| server.detours_direct())
+            .or_else(|| {
+                self.servers
+                    .iter()
+                    .find(|server| server.singbox_dials_direct())
+            })
     }
 
     pub fn split_horizon_index(&self) -> Option<usize> {

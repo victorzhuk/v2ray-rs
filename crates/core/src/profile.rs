@@ -43,6 +43,9 @@ impl AppProfile {
             "production" => Ok(AppProfile::Production),
             "development" => Ok(AppProfile::Development),
             "test" => Ok(AppProfile::Test),
+            "dev" => Err(ProfileError::InvalidCustomName {
+                name: input.to_string(),
+            }),
             _ => {
                 validate_custom_name(input)?;
                 Ok(AppProfile::Custom(input.to_string()))
@@ -79,7 +82,7 @@ impl AppProfile {
 }
 
 fn validate_custom_name(name: &str) -> Result<(), ProfileError> {
-    if name.is_empty() {
+    if name.is_empty() || matches!(name, "production" | "development" | "dev" | "test") {
         return Err(ProfileError::InvalidCustomName {
             name: name.to_string(),
         });
@@ -88,7 +91,7 @@ fn validate_custom_name(name: &str) -> Result<(), ProfileError> {
     let mut chars = name.chars();
 
     let first = chars.next().unwrap();
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+    if !first.is_ascii_lowercase() {
         return Err(ProfileError::InvalidCustomName {
             name: name.to_string(),
         });
@@ -211,10 +214,6 @@ mod tests {
             AppProfile::parse("a").unwrap(),
             AppProfile::Custom("a".to_string())
         );
-        assert_eq!(
-            AppProfile::parse("9").unwrap(),
-            AppProfile::Custom("9".to_string())
-        );
     }
 
     #[test]
@@ -227,6 +226,10 @@ mod tests {
             "UPPERCASE",
             "-starts-with-dash",
             "_starts-with-underscore",
+            "9",
+            "9app",
+            "dev",
+            "DEV",
             "has spaces",
             "has.dot",
             "has@special",
@@ -312,11 +315,16 @@ mod tests {
     #[test]
     fn test_validate_custom_name_edge_cases() {
         assert!(validate_custom_name("a").is_ok());
-        assert!(validate_custom_name("9").is_ok());
         assert!(validate_custom_name("a".repeat(31).as_str()).is_ok());
         assert!(validate_custom_name("test-123_profile").is_ok());
 
         assert!(validate_custom_name("").is_err());
+        assert!(validate_custom_name("9").is_err());
+        assert!(validate_custom_name("9app").is_err());
+        assert!(validate_custom_name("dev").is_err());
+        assert!(validate_custom_name("production").is_err());
+        assert!(validate_custom_name("development").is_err());
+        assert!(validate_custom_name("test").is_err());
         assert!(validate_custom_name("A").is_err());
         assert!(validate_custom_name("-a").is_err());
         assert!(validate_custom_name("_a").is_err());

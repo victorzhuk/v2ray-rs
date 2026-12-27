@@ -8,6 +8,8 @@ use super::validation::{
 /// Upper bound on `exclude_routes`. The route helper enforces the same cap
 /// (`MAX_EXCLUSIONS` in `crates/netctl/src/validate.rs`).
 pub const MAX_EXCLUDE_ROUTES: usize = 256;
+pub const MAX_EXCLUDE_PROCESSES: usize = 256;
+pub const MAX_EXCLUDE_DOMAINS: usize = 256;
 
 /// Network stack used by the TUN inbound. Serializes to the backend literals
 /// (`system`, `gvisor`, `mixed`).
@@ -115,11 +117,25 @@ impl TunConfig {
         for route in &self.exclude_routes {
             validate_exclude_route(route)?;
         }
+        if self.exclude_processes.len() > MAX_EXCLUDE_PROCESSES {
+            return Err(ValidationError::TooManyExcludedProcesses(
+                self.exclude_processes.len(),
+            ));
+        }
+        if self.exclude_domains.len() > MAX_EXCLUDE_DOMAINS {
+            return Err(ValidationError::TooManyExcludedDomains(
+                self.exclude_domains.len(),
+            ));
+        }
         for domain in &self.exclude_domains {
             validate_domain_pattern(domain)?;
         }
         for proc in &self.exclude_processes {
-            if proc.is_empty() || proc.contains('/') || proc.contains('\\') {
+            if proc.trim().is_empty()
+                || proc.contains('/')
+                || proc.contains('\\')
+                || proc.chars().any(char::is_control)
+            {
                 return Err(ValidationError::InvalidProcessName(proc.clone()));
             }
         }
@@ -446,6 +462,42 @@ mod tests {
         assert!(matches!(
             bad.validate(),
             Err(ValidationError::InvalidProcessName(_))
+        ));
+
+        let blank_proc = TunConfig {
+            exclude_processes: vec!["   ".to_string()],
+            ..TunConfig::default()
+        };
+        assert!(matches!(
+            blank_proc.validate(),
+            Err(ValidationError::InvalidProcessName(_))
+        ));
+
+        let ctrl_proc = TunConfig {
+            exclude_processes: vec!["foo\nbar".to_string()],
+            ..TunConfig::default()
+        };
+        assert!(matches!(
+            ctrl_proc.validate(),
+            Err(ValidationError::InvalidProcessName(_))
+        ));
+
+        let too_many_procs = TunConfig {
+            exclude_processes: vec!["app".to_string(); MAX_EXCLUDE_PROCESSES + 1],
+            ..TunConfig::default()
+        };
+        assert!(matches!(
+            too_many_procs.validate(),
+            Err(ValidationError::TooManyExcludedProcesses(_))
+        ));
+
+        let too_many_domains = TunConfig {
+            exclude_domains: vec!["example.com".to_string(); MAX_EXCLUDE_DOMAINS + 1],
+            ..TunConfig::default()
+        };
+        assert!(matches!(
+            too_many_domains.validate(),
+            Err(ValidationError::TooManyExcludedDomains(_))
         ));
 
         let empty = TunConfig {
