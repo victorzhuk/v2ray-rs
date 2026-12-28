@@ -79,6 +79,12 @@ pub(crate) struct PinnedProcess {
     fd: OwnedFd,
 }
 
+fn poll_timeout_ms(remaining: Duration) -> nix::libc::c_int {
+    remaining
+        .as_millis()
+        .clamp(1, nix::libc::c_int::MAX as u128) as nix::libc::c_int
+}
+
 impl PinnedProcess {
     /// Safety: `SYS_pidfd_open(pid, 0)` returns a pidfd owned by the caller
     /// on success and -1 with errno on failure; the descriptor is handed to
@@ -148,13 +154,7 @@ impl PinnedProcess {
             };
             // Safety: `fds` points at one valid `pollfd` for the duration of
             // the call.
-            let rc = unsafe {
-                nix::libc::poll(
-                    &mut fds,
-                    1,
-                    (deadline - now).as_millis() as nix::libc::c_int,
-                )
-            };
+            let rc = unsafe { nix::libc::poll(&mut fds, 1, poll_timeout_ms(deadline - now)) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -342,6 +342,10 @@ enum PidFileEntry {
     Corrupt,
 }
 
+fn pid_file_metadata_ok(is_file: bool, uid: u32, mode: u32, caller_uid: u32) -> bool {
+    is_file && uid == caller_uid && (mode & 0o077) == 0
+}
+
 fn pid_file_not_regular() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -511,7 +515,14 @@ impl PidFile {
             }
             Err(err) => return Err(err),
         };
-        if !file.metadata()?.is_file() {
+        let meta = file.metadata()?;
+        use std::os::unix::fs::MetadataExt;
+        if !pid_file_metadata_ok(
+            meta.is_file(),
+            meta.uid(),
+            meta.mode(),
+            nix::unistd::getuid().as_raw(),
+        ) {
             return Err(pid_file_not_regular());
         }
 
@@ -588,10 +599,26 @@ fn matches_record_parts(
     }
 
     match exe {
-        ExeLookup::Path(path) => canonicalize_best(&path) == record.binary_path,
+        ExeLookup::Path(path) => exe_matches_record(&path, &record.binary_path),
         ExeLookup::PermissionDenied => actual_comm.is_some_and(|comm| comm_matches(comm, record)),
         ExeLookup::Missing => false,
     }
+}
+
+fn exe_matches_record(exe: &Path, recorded: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if canonicalize_best(exe) == recorded {
+        return true;
+    }
+    let bytes = exe.as_os_str().as_bytes();
+    let Some(stripped) = bytes.strip_suffix(b" (deleted)") else {
+        return false;
+    };
+    if stripped.is_empty() {
+        return false;
+    }
+    let cleaned = Path::new(std::ffi::OsStr::from_bytes(stripped));
+    cleaned == recorded || canonicalize_best(cleaned) == recorded
 }
 
 fn comm_matches(comm: &str, record: &PidOwnershipRecord) -> bool {
@@ -856,6 +883,11 @@ mod tests {
         assert!(!found_orphan);
     }
 
+    fn write_mode_0600(path: &Path, data: impl AsRef<[u8]>) {
+        fs::write(path, data).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     #[test]
     fn check_and_kill_orphaned_with_dead_process() {
         let dir = TempDir::new().unwrap();
@@ -867,7 +899,7 @@ mod tests {
             config_path: fake_config_path().into(),
             start_time_ticks: 0,
         };
-        fs::write(&pid_file.path, serde_json::to_vec(&record).unwrap()).unwrap();
+        write_mode_0600(&pid_file.path, serde_json::to_vec(&record).unwrap());
 
         let found_orphan = pid_file.check_and_kill_orphaned().unwrap();
         assert!(!found_orphan);
@@ -879,7 +911,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let pid_file = PidFile::new(test_pid_path(&dir));
 
-        fs::write(&pid_file.path, "12345").unwrap();
+        write_mode_0600(&pid_file.path, "12345");
         let found_orphan = pid_file.check_and_kill_orphaned().unwrap();
 
         assert!(!found_orphan);
@@ -899,7 +931,7 @@ mod tests {
             config_path: canonicalize_best(Path::new("/tmp/wrong-config.json")),
             start_time_ticks: process_start_time(pid).unwrap(),
         };
-        fs::write(&pid_file.path, serde_json::to_vec(&record).unwrap()).unwrap();
+        write_mode_0600(&pid_file.path, serde_json::to_vec(&record).unwrap());
 
         let found_orphan = pid_file.check_and_kill_orphaned().unwrap();
         let still_alive = child.try_wait().unwrap().is_none();
@@ -1017,7 +1049,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let pid_file = PidFile::new(test_pid_path(&dir));
 
-        fs::write(&pid_file.path, "not_a_record").unwrap();
+        write_mode_0600(&pid_file.path, "not_a_record");
 
         let result = pid_file.read();
         assert!(result.is_err());
@@ -1050,7 +1082,7 @@ mod tests {
         };
         let mut payload = serde_json::to_vec(&record).unwrap();
         payload.resize(64 * 1024 + 1, b' ');
-        fs::write(&pid_file.path, payload).unwrap();
+        write_mode_0600(&pid_file.path, payload);
 
         let result = pid_file.read();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -1112,5 +1144,45 @@ mod tests {
         assert!(controller_alive(pid, start_ticks));
         assert!(!controller_alive(pid, start_ticks + 1));
         assert!(!controller_alive(u32::MAX, 0));
+    }
+
+    #[test]
+    fn deleted_exe_matches_recorded_binary_path() {
+        let record = capability_record();
+        assert!(matches_record_parts(
+            &record,
+            ExeLookup::Path(PathBuf::from("/usr/bin/xray (deleted)")),
+            record.start_time_ticks,
+            Some(&record.config_path),
+            Some("xray"),
+        ));
+        assert!(!exe_matches_record(
+            Path::new(" (deleted)"),
+            &record.binary_path
+        ));
+    }
+
+    #[test]
+    fn poll_timeout_ms_clamps_bounds() {
+        assert_eq!(poll_timeout_ms(Duration::from_micros(100)), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_secs(u64::MAX)), i32::MAX);
+        assert_eq!(poll_timeout_ms(Duration::from_millis(250)), 250);
+    }
+
+    #[test]
+    fn read_refuses_loose_mode_and_foreign_uid() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = PidFile::new(test_pid_path(&dir));
+        pid_file
+            .write(std::process::id(), fake_binary_path(), fake_config_path())
+            .unwrap();
+        for mode in [0o644, 0o640, 0o604] {
+            fs::set_permissions(&pid_file.path, fs::Permissions::from_mode(mode)).unwrap();
+            let err = pid_file.read().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "mode={mode:o}");
+        }
+        assert!(pid_file_metadata_ok(true, 1000, 0o600, 1000));
+        assert!(!pid_file_metadata_ok(true, 1001, 0o600, 1000));
+        assert!(!pid_file_metadata_ok(false, 1000, 0o600, 1000));
     }
 }

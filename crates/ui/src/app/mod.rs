@@ -1341,6 +1341,7 @@ impl App {
                 generation,
                 host_has_ipv6,
                 health_timing: HealthTiming::default(),
+                health_prober: Some(Arc::new(v2ray_rs_subscription::HttpHealthProber::new())),
                 last_good_pins: self.desktop.last_good_pins.clone(),
             },
             sender.input_sender().clone(),

@@ -140,18 +140,33 @@ async fn wait_for_lookup(
     }
 }
 
+fn try_take_stop(cmd_rx: &mut mpsc::UnboundedReceiver<SessionCmd>) -> Option<StopReason> {
+    match cmd_rx.try_recv() {
+        Ok(SessionCmd::Stop(reason)) => Some(reason),
+        Err(mpsc::error::TryRecvError::Disconnected) => Some(StopReason::UserStop),
+        Err(mpsc::error::TryRecvError::Empty) => None,
+    }
+}
+
+fn stop_reason_from_cmd(cmd: Option<SessionCmd>) -> StopReason {
+    match cmd {
+        Some(SessionCmd::Stop(reason)) => reason,
+        None => StopReason::UserStop,
+    }
+}
+
 pub(super) async fn resolve_host_tools(
     slot: &Arc<HostLookupSlot>,
     lookup: impl FnOnce() -> HostTools + Send + 'static,
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionCmd>,
 ) -> HostLookup {
-    if matches!(cmd_rx.try_recv(), Ok(SessionCmd::Stop(_))) {
+    if try_take_stop(cmd_rx).is_some() {
         return HostLookup::Stopped;
     }
     let mut rx = slot.begin(lookup);
     tokio::select! {
         biased;
-        Some(SessionCmd::Stop(_)) = cmd_rx.recv() => HostLookup::Stopped,
+        _ = cmd_rx.recv() => HostLookup::Stopped,
         outcome = tokio::time::timeout(HOST_LOOKUP_TIMEOUT, wait_for_lookup(&mut rx)) => match outcome {
             Ok(Ok(host)) => HostLookup::Ready(host),
             Ok(Err(text)) => HostLookup::Failed(text),
@@ -203,6 +218,7 @@ pub(super) fn spawn_with(
         generation,
         host_has_ipv6,
         health_timing,
+        health_prober,
         last_good_pins,
     } = request;
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCmd>();
@@ -221,9 +237,9 @@ pub(super) fn spawn_with(
         // succeeds instead of being dropped with rules installed.
         let mut orphaned: Vec<ProcessManager> = Vec::new();
 
-        // A Stop that arrived while we were queued behind the previous
-        // connection's teardown must not be answered by starting anyway.
-        if matches!(cmd_rx.try_recv(), Ok(SessionCmd::Stop(_))) {
+        // A Stop or handle drop while queued behind the previous connection's
+        // teardown must not start a new backend.
+        if try_take_stop(&mut cmd_rx).is_some() {
             report(ProcessState::Stopped, None);
             return;
         }
@@ -273,7 +289,7 @@ pub(super) fn spawn_with(
                 tokio::pin!(collected);
                 tokio::select! {
                     biased;
-                    Some(SessionCmd::Stop(_)) = cmd_rx.recv() => {
+                    _ = cmd_rx.recv() => {
                         report(ProcessState::Stopped, None);
                         return;
                     }
@@ -369,7 +385,7 @@ pub(super) fn spawn_with(
             tokio::pin!(lookups);
             resolved = tokio::select! {
                 biased;
-                Some(SessionCmd::Stop(_)) = cmd_rx.recv() => {
+                _ = cmd_rx.recv() => {
                     report(ProcessState::Stopped, None);
                     return;
                 }
@@ -393,7 +409,7 @@ pub(super) fn spawn_with(
         let total = candidates.len();
         'candidates: for (index, candidate) in candidates.into_iter().enumerate() {
             let position = index + 1;
-            if let Ok(SessionCmd::Stop(reason)) = cmd_rx.try_recv() {
+            if let Some(reason) = try_take_stop(&mut cmd_rx) {
                 let mut pending = Vec::new();
                 if let Some(failed) = parked.take() {
                     stop_or_park(failed, reason, &mut pending).await;
@@ -455,7 +471,8 @@ pub(super) fn spawn_with(
                         tokio::pin!(lookups);
                         let found = tokio::select! {
                             biased;
-                            Some(SessionCmd::Stop(reason)) = cmd_rx.recv() => {
+                            cmd = cmd_rx.recv() => {
+                                let reason = stop_reason_from_cmd(cmd);
                                 let mut pending = Vec::new();
                                 if let Some(failed) = parked.take() {
                                     stop_or_park(failed, reason, &mut pending).await;
@@ -484,7 +501,8 @@ pub(super) fn spawn_with(
                     tokio::pin!(probes);
                     tokio::select! {
                         biased;
-                        Some(SessionCmd::Stop(reason)) = cmd_rx.recv() => {
+                        cmd = cmd_rx.recv() => {
+                            let reason = stop_reason_from_cmd(cmd);
                             let mut pending = Vec::new();
                             if let Some(failed) = parked.take() {
                                 stop_or_park(failed, reason, &mut pending).await;
@@ -700,7 +718,8 @@ pub(super) fn spawn_with(
 
             let started = tokio::select! {
                 biased;
-                Some(SessionCmd::Stop(reason)) = cmd_rx.recv() => {
+                cmd = cmd_rx.recv() => {
+                    let reason = stop_reason_from_cmd(cmd);
                     let mut pending = Vec::new();
                     stop_or_park(mgr, reason, &mut pending).await;
                     if let Some(failed) = parked.take() {
@@ -715,10 +734,9 @@ pub(super) fn spawn_with(
             match started {
                 Ok(()) => {
                     supersede_parked(&mut parked, &mgr, &mut orphaned).await;
-                    // A Disconnect clicked while the start was in flight sits
-                    // queued until here; honor it instead of flashing the UI
-                    // back to Connected with a dead handle.
-                    if let Ok(SessionCmd::Stop(reason)) = cmd_rx.try_recv() {
+                    // A Disconnect or handle drop while start was in flight
+                    // must stop immediately instead of flashing Connected.
+                    if let Some(reason) = try_take_stop(&mut cmd_rx) {
                         let mut pending = Vec::new();
                         stop_or_park(mgr, reason, &mut pending).await;
                         finish_or_retry_cleanup(
@@ -886,7 +904,9 @@ pub(super) fn spawn_with(
                                 }
                             }
                             Ok(_) => continue,
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                batcher.record_dropped(usize::try_from(skipped).unwrap_or(usize::MAX));
+                            }
                             Err(broadcast::error::RecvError::Closed) => break,
                         },
                         advisory = advisory_rx.recv() => match advisory {
@@ -933,6 +953,7 @@ pub(super) fn spawn_with(
                         timeout: Duration::from_millis(u64::from(
                             effective_settings.real_delay.timeout_ms,
                         )),
+                        prober: health_prober.clone(),
                     },
                     health_timing,
                     mgr.subscribe(),
@@ -944,7 +965,8 @@ pub(super) fn spawn_with(
             loop {
                 tokio::select! {
                     biased;
-                    Some(SessionCmd::Stop(reason)) = cmd_rx.recv() => {
+                    cmd = cmd_rx.recv() => {
+                        let reason = stop_reason_from_cmd(cmd);
                         let mut pending = Vec::new();
                         stop_or_park(mgr, reason, &mut pending).await;
                         halt(forwarders).await;
@@ -1098,6 +1120,7 @@ struct HealthProbe {
     proxy: SocketAddr,
     url: String,
     timeout: Duration,
+    prober: Option<Arc<dyn HealthProber>>,
 }
 
 /// Probes through the local HTTP proxy and reports health transitions. Its own
@@ -1133,12 +1156,17 @@ fn spawn_health_monitor(
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = tick.tick(), if !paused => {
-                    let outcome = probe::probe_via_http_proxy(
-                        probe.proxy,
-                        &probe.url,
-                        probe.timeout,
-                    )
-                    .await;
+                    let outcome = match &probe.prober {
+                        Some(prober) => {
+                            prober
+                                .probe(probe.proxy, probe.url.clone(), probe.timeout)
+                                .await
+                        }
+                        None => {
+                            probe::probe_via_http_proxy(probe.proxy, &probe.url, probe.timeout)
+                                .await
+                        }
+                    };
                     if let Some(health) = tracker.record(outcome) {
                         sender.emit(SessionEvent::Health(generation, health));
                     }
@@ -1173,9 +1201,13 @@ impl LogBatcher {
     pub(super) fn push(&mut self, line: String) {
         if self.lines.len() >= LOG_BATCH_CAP {
             self.lines.remove(0);
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
         }
         self.lines.push(line);
+    }
+
+    pub(super) fn record_dropped(&mut self, count: usize) {
+        self.dropped = self.dropped.saturating_add(count);
     }
 
     /// Whether the batch reached its cap and should flush immediately.
@@ -1183,9 +1215,9 @@ impl LogBatcher {
         self.lines.len() >= LOG_BATCH_CAP
     }
 
-    /// Takes the pending batch, or `None` when nothing is buffered.
+    /// Takes the pending batch, or `None` when nothing is buffered or dropped.
     pub(super) fn take(&mut self) -> Option<LogBatch> {
-        if self.lines.is_empty() {
+        if self.lines.is_empty() && self.dropped == 0 {
             return None;
         }
         Some(LogBatch {

@@ -2,13 +2,20 @@ use super::*;
 
 /// A cancelled drain must not detach readers, so every handle still owned by
 /// the drain is aborted on drop, including the one currently awaited.
-struct ReaderDrain {
+pub(super) struct ReaderDrain {
     pending: std::vec::IntoIter<tokio::task::JoinHandle<()>>,
     current: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ReaderDrain {
-    fn next(&mut self) -> Option<&mut tokio::task::JoinHandle<()>> {
+    pub(super) fn new(handles: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self {
+            pending: handles.into_iter(),
+            current: None,
+        }
+    }
+
+    pub(super) fn next(&mut self) -> Option<&mut tokio::task::JoinHandle<()>> {
         self.current = self.pending.next();
         self.current.as_mut()
     }
@@ -593,14 +600,13 @@ impl ProcessManager {
             && rt.needs_helper()
             && let Some(journal) = &rt.journal
         {
-            let args = vec![
+            let args: Vec<std::ffi::OsString> = vec![
                 "reserve".into(),
                 "--iface".into(),
-                rt.iface.clone(),
-                "--journal".into(),
-                journal.path.to_string_lossy().into_owned(),
+                rt.iface.clone().into(),
+                crate::tun::flag_os("--journal", &journal.path),
                 "--session-id".into(),
-                journal.session_id.clone(),
+                journal.session_id.clone().into(),
             ];
             let run =
                 crate::tun::run_helper(&rt.helper_path, &args, crate::tun::HELPER_TIMEOUT).await;
@@ -696,11 +702,12 @@ impl ProcessManager {
         if let Some(mut rt) = self.tun.clone()
             && rt.needs_helper()
         {
-            let Some(ifindex) =
-                crate::tun::wait_for_device(&rt.iface, crate::tun::DEVICE_TIMEOUT).await
-            else {
-                let error = ProcessError::TunDeviceTimeout(rt.iface.clone());
-                return Err(self.stop_after_failed_start(error).await);
+            let ifindex = match self
+                .wait_for_tun_device(&rt.iface, crate::tun::DEVICE_TIMEOUT)
+                .await
+            {
+                Ok(ifindex) => ifindex,
+                Err(error) => return Err(self.stop_after_failed_start(error).await),
             };
             rt.device_ifindex = Some(ifindex);
             // Pin teardown to the exact device the backend created, so a name
@@ -1114,29 +1121,42 @@ impl ProcessManager {
         self.crash_times.retain(|t| t.elapsed() < self.crash_window);
     }
 
-    /// Kills the engine child and removes this manager's firewall rules,
-    /// owner- and session-qualified. Engine-stop failures surface only as
-    /// helper-stream log lines; a failed rule removal keeps the obligation
-    /// and the helper's journal, and is returned so callers can end a stop
-    /// or a failover with the host error instead of pretending the host is
-    /// clean. Public because the session parks a failed candidate without
-    /// stopping it: the parked manager's engine and rules protect a dead
-    /// backend and would race the next candidate's queue binding.
-    ///
-    /// Signaling goes through the engine monitor, which owns the child
-    /// handle; this task holds no numeric pid to signal. An unconfirmed exit
-    /// (deadline, closed monitor, wait failure) returns an error and keeps
-    /// the observation handle so a retry can request the stop again — the
+    async fn wait_for_tun_device(
+        &mut self,
+        iface: &str,
+        timeout: Duration,
+    ) -> Result<u32, ProcessError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let exited = match self.child.as_mut().map(Child::try_wait) {
+                Some(Ok(status)) => status,
+                Some(Err(err)) => return Err(ProcessError::Wait(err)),
+                None => None,
+            };
+            if let Some(status) = exited {
+                self.cleanup_after_exit().await;
+                let reason = self.exit_reason(&status);
+                self.write_exit_record(false, StopReason::StartFailed.as_str(), Some(&status));
+                return Err(ProcessError::ExitedBeforeReady(reason));
+            }
+            if let Some(ifindex) = crate::tun::read_device_ifindex(iface) {
+                return Ok(ifindex);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ProcessError::TunDeviceTimeout(iface.to_string()));
+            }
+            sleep(Duration::from_millis(100).min(remaining)).await;
+        }
+    }
+
     pub(super) async fn cleanup_after_exit(&mut self) {
         self.child = None;
         self.settle_pid_record().await;
         self.remove_pid_record();
         // Child exit closed the pipes: let the readers drain what's left so the
         // crash reason reaches the buffer before it is read back.
-        let mut readers = ReaderDrain {
-            pending: std::mem::take(&mut self.log_handles).into_iter(),
-            current: None,
-        };
+        let mut readers = ReaderDrain::new(std::mem::take(&mut self.log_handles));
         while let Some(handle) = readers.next() {
             if tokio::time::timeout(LOG_DRAIN_TIMEOUT, &mut *handle)
                 .await

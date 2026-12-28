@@ -305,6 +305,7 @@ fn request(
         generation: GENERATION,
         host_has_ipv6: true,
         health_timing: HealthTiming::default(),
+        health_prober: None,
         last_good_pins: Vec::new(),
     }
 }
@@ -936,8 +937,7 @@ exit 1"#
     let (_listener, settings) = ready_singbox_settings();
     let mut settings = settings;
     settings.backend.backend_type = BackendType::Xray;
-    let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
-    drop(handle);
+    let (_handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
     let (terminal, offers, update_started) = drain_with_offers(&mut rx.control).await;
     let Some(ProcessState::Error(msg)) = terminal else {
@@ -1010,8 +1010,7 @@ exit 1"#,
     let (_listener, settings) = ready_singbox_settings();
     let mut settings = settings;
     settings.backend.backend_type = BackendType::Xray;
-    let (handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
-    drop(handle);
+    let (_handle, mut rx) = connect(&stub, settings, vec![candidate("203.0.113.1")]);
 
     let (terminal, offers, _) = drain_with_offers(&mut rx.control).await;
     let Some(ProcessState::Error(msg)) = terminal else {
@@ -2800,7 +2799,7 @@ async fn stop_during_preflight_retires_the_prepared_tun_journal() {
     assert_eq!(downs.len(), 1, "{text}");
     assert!(
         downs[0].contains(&format!(
-            "--journal {}",
+            "--journal={}",
             stub.paths.tun_session_path().display()
         )),
         "{text}"
@@ -4289,6 +4288,82 @@ async fn health_monitor_stops_with_the_connection() {
     assert_eq!(proxy.accepts(), after_stop, "probe sent after stop");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn health_monitor_uses_injected_prober_for_https_url() {
+    struct SequenceProber(Arc<std::sync::atomic::AtomicUsize>);
+    impl HealthProber for SequenceProber {
+        fn probe(
+            &self,
+            _proxy: SocketAddr,
+            url: String,
+            _timeout: Duration,
+        ) -> BoxHealthProbeFuture {
+            let step = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert!(url.starts_with("https://"), "{url}");
+                if step < 3 {
+                    Err("tls handshake failed".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let stub = sleeping_stub();
+    let (_listener, mut settings) = ready_singbox_settings();
+    settings.real_delay.test_url = "https://probe.test/generate_204".into();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, mut rx) = EventSender::channel();
+    let req = SessionRequest {
+        health_timing: FAST_HEALTH,
+        health_prober: Some(Arc::new(SequenceProber(Arc::clone(&calls)))),
+        ..request(&stub, settings, vec![candidate("203.0.113.1")])
+    };
+    let handle = spawn_with(req, tx, |mgr| mgr, no_subnets);
+    wait_running(&mut rx.control).await;
+
+    let health = next_health(&mut rx.control).await;
+    assert!(
+        matches!(health, Health::Unhealthy(ref r) if r.contains("tls handshake failed")),
+        "{health:?}"
+    );
+    assert_eq!(next_health(&mut rx.control).await, Health::Healthy);
+    stop_and_wait(&handle, &mut rx.control).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_monitor_fails_https_without_prober_on_bare_connect_200() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let stub = sleeping_stub();
+    let (_listener, mut settings) = ready_singbox_settings();
+    settings.http_port = port;
+    settings.real_delay.test_url = "https://probe.test/generate_204".into();
+    let (handle, mut rx) =
+        connect_with_health(&stub, settings, vec![candidate("203.0.113.1")], FAST_HEALTH);
+    wait_running(&mut rx.control).await;
+
+    let health = next_health(&mut rx.control).await;
+    assert!(
+        matches!(health, Health::Unhealthy(ref r) if r.contains("HealthProber")),
+        "{health:?}"
+    );
+    stop_and_wait(&handle, &mut rx.control).await;
+}
+
 const DNS_BURST: &str = r#"sleep 2; i=0; while [ $i -lt 25 ]; do echo "2026/09/16 12:00:00 [Info] app/dns: failed to retrieve response for example.com"; i=$((i+1)); done; echo dns-burst-done; exec sleep 30"#;
 
 fn dns_burst_stub(version: &str) -> Stub {
@@ -4884,8 +4959,8 @@ async fn host_lookup_shares_a_stalled_lookup_between_callers() {
     let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
     let first_calls = Arc::new(AtomicUsize::new(0));
     let second_calls = Arc::new(AtomicUsize::new(0));
-    let (_, mut first_cmd_rx) = mpsc::unbounded_channel();
-    let (_, mut second_cmd_rx) = mpsc::unbounded_channel();
+    let (_first_cmd_tx, mut first_cmd_rx) = mpsc::unbounded_channel();
+    let (_second_cmd_tx, mut second_cmd_rx) = mpsc::unbounded_channel();
 
     let first_lookup_calls = Arc::clone(&first_calls);
     let first = resolve_host_tools(
@@ -4948,8 +5023,8 @@ async fn host_lookup_starts_a_fresh_lookup_after_completion() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let slot = Arc::new(HostLookupSlot::new());
-    let (_, mut first_cmd_rx) = mpsc::unbounded_channel();
-    let (_, mut second_cmd_rx) = mpsc::unbounded_channel();
+    let (_first_cmd_tx, mut first_cmd_rx) = mpsc::unbounded_channel();
+    let (_second_cmd_tx, mut second_cmd_rx) = mpsc::unbounded_channel();
     let first = resolve_host_tools(&slot, no_host_tools, &mut first_cmd_rx).await;
     assert!(matches!(first, HostLookup::Ready(_)));
     assert!(slot.is_idle());
@@ -5029,4 +5104,86 @@ fn host_lookup_stalled_thread_does_not_block_runtime_shutdown() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the stalled lookup finishes after release");
     let _ = drop_thread.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_session_handle_stops_supervisor_and_releases_lifecycle() {
+    let stub = sleeping_stub();
+    let (_listener, settings) = ready_singbox_settings();
+    let lifecycle = TunLifecycle::default();
+    let (tx, mut rx) = EventSender::channel();
+    let req = SessionRequest {
+        lifecycle: Arc::clone(&lifecycle),
+        ..request(&stub, settings, vec![candidate("203.0.113.1")])
+    };
+    let handle = spawn_with(req, tx, |mgr| mgr, no_subnets);
+    wait_running(&mut rx.control).await;
+
+    drop(handle);
+    loop {
+        let (state, _) = next_state(&mut rx.control).await;
+        if matches!(state, ProcessState::Stopped) {
+            break;
+        }
+        assert!(relays(&state), "unexpected state {state:?}");
+    }
+    assert_nothing_after_terminal(&mut rx.control).await;
+    assert!(
+        lifecycle.try_lock().is_ok(),
+        "lifecycle lock must be released"
+    );
+}
+
+#[test]
+fn log_batcher_flushes_lag_only_drops() {
+    let mut batcher = LogBatcher::default();
+    batcher.record_dropped(7);
+    let batch = batcher.take().expect("lag drops must flush");
+    assert!(batch.lines.is_empty());
+    assert_eq!(batch.dropped, 7);
+    assert!(batcher.take().is_none());
+}
+
+#[tokio::test]
+async fn pin_normalization_handles_mixed_case_and_trailing_dots() {
+    let mut settings = AppSettings::default();
+    settings.tun.enabled = true;
+    settings.backend.backend_type = BackendType::Xray;
+    settings.dns.hosts.push(HostOverride {
+        domain: "node.example.com".into(),
+        ip: "203.0.113.10".into(),
+    });
+    let nodes = vec![node("Node.Example.COM.")];
+    assert!(pin_hosts_for(&nodes, &settings).is_empty());
+    assert_eq!(unpinned_host(&settings, &nodes), None);
+
+    let last_good = vec![HostOverride {
+        domain: "node.example.com".into(),
+        ip: "203.0.113.20".into(),
+    }];
+    let resolved = resolve_pins(
+        vec![("Node.Example.COM.".into(), 443)],
+        &last_good,
+        Duration::from_secs(1),
+        |_, _| async { Err(std::io::Error::other("lookup failed")) },
+    )
+    .await;
+    assert_eq!(
+        resolved.get("node.example.com"),
+        Some(&vec!["203.0.113.20".parse().unwrap()])
+    );
+
+    let mut fresh = AppSettings::default();
+    fresh.tun.enabled = true;
+    fresh.backend.backend_type = BackendType::Xray;
+    let applied = apply_pins(&mut fresh, &nodes, &resolved);
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].domain, "node.example.com");
+    assert_eq!(unpinned_host(&fresh, &nodes), None);
+}
+
+#[tokio::test]
+async fn os_lookup_resolves_localhost_off_tokio_pool() {
+    let addrs = os_lookup("localhost".into(), 0).await.unwrap();
+    assert!(!addrs.is_empty());
 }

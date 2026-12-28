@@ -10,24 +10,39 @@ pub(super) const HELPER_REQUIRED_CAPS: [&str; 1] = ["cap_net_admin"];
 pub(super) const STARTUP_MINIMUM_CAPS: [&str; 1] = ["cap_net_admin"];
 
 /// Where libcap2-bin installs `getcap` on Debian. A minimal desktop session
-/// can keep the sbin directory off a normal user's PATH, and global PATH
-/// changes are off the table.
-pub(super) const GETCAP_FALLBACK: &str = "/usr/bin/getcap";
+/// can keep sbin off a normal user's PATH, and global PATH changes are off
+/// the table.
+pub(super) const GETCAP_FALLBACK: [&str; 3] =
+    ["/usr/sbin/getcap", "/sbin/getcap", "/usr/bin/getcap"];
 
 /// Resolves the probe's `getcap` without touching PATH: an absolute program
-/// is used as given, a bare name is looked up on PATH and then at the
-/// Debian-standard absolute location. `None` means no candidate exists at
-/// all; a found-but-unrunnable binary surfaces later as a spawn failure, so
-/// "absent" and "unreadable" stay distinguishable.
+/// is used as given, a bare name is looked up on absolute PATH entries and
+/// (only when `name == "getcap"`) at the standard fallback paths.
 pub(super) fn resolve_getcap_program(program: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    resolve_getcap_program_with(program, path_env.as_deref(), &GETCAP_FALLBACK)
+}
+
+pub(super) fn resolve_getcap_program_with(
+    program: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    fallbacks: &[&str],
+) -> Option<PathBuf> {
     if program.is_absolute() {
         return Some(program.to_path_buf());
     }
     let name = program.to_str()?;
-    crate::tun::find_on_path(name).or_else(|| {
-        let fallback = Path::new(GETCAP_FALLBACK);
-        fallback.is_file().then(|| fallback.to_path_buf())
-    })
+    if let Some(found) = path_env.and_then(|dirs| crate::tun::find_in_absolute_path(name, dirs)) {
+        return Some(found);
+    }
+    if name != "getcap" {
+        return None;
+    }
+    fallbacks
+        .iter()
+        .map(Path::new)
+        .find(|candidate| crate::tun::is_executable_file(candidate))
+        .map(Path::to_path_buf)
 }
 
 /// Reports whether the binary at `path` already holds the startup minimum
@@ -379,12 +394,27 @@ pub(crate) fn file_caps_supported(path: &Path) -> bool {
     !mount_for_path(&mounts, path).is_some_and(|opts| opts.split(',').any(|o| o == "nosuid"))
 }
 
+/// Canonicalizes `path`, or its deepest existing ancestor when `path` does
+/// not exist yet (such as a relocation `dest_dir`).
+pub(crate) fn canonical_mount_path(path: &Path) -> PathBuf {
+    let mut probe = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(probe) {
+            return canonical;
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != probe => probe = parent,
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// `file_caps_supported` for the mount holding `path`'s target. `path` is
 /// canonicalized first: the kernel reads a file's capabilities from the
 /// target inode, so a symlink's own directory is not the mount that
-/// matters. An unresolvable path is checked as given.
+/// matters.
 pub(crate) fn target_caps_supported(path: &Path) -> bool {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = canonical_mount_path(path);
     file_caps_supported(target.parent().unwrap_or(Path::new("/")))
 }
 
@@ -425,23 +455,23 @@ pub(super) fn unescape_mount(field: &str) -> String {
         return field.to_string();
     }
     let bytes = field.as_bytes();
-    let mut out = String::with_capacity(field.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let octal = (bytes[i] == b'\\' && i + 3 < bytes.len())
-            .then(|| std::str::from_utf8(&bytes[i + 1..i + 4]).ok())
-            .flatten()
-            .and_then(|d| u8::from_str_radix(d, 8).ok());
-        match octal {
-            Some(byte) => {
-                out.push(byte as char);
-                i += 4;
-            }
-            None => {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && matches!(bytes[i + 1], b'0'..=b'3')
+            && matches!(bytes[i + 2], b'0'..=b'7')
+            && matches!(bytes[i + 3], b'0'..=b'7')
+        {
+            let byte =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(byte);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }

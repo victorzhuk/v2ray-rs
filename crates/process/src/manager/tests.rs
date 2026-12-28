@@ -1439,7 +1439,7 @@ async fn antidpi_install_precedes_spawn_and_engine_follows_route_setup() {
     // The engine arguments carry the queue and the user strategies.
     assert!(lines[run].contains("--queue 200"), "{:?}", lines[run]);
     assert!(
-        lines[run].contains("--strategy multisplit:pos=midsld"),
+        lines[run].contains("--strategy=multisplit:pos=midsld"),
         "{:?}",
         lines[run]
     );
@@ -1802,16 +1802,22 @@ async fn unverified_engine_exit_parks_manager_in_operator_recovery() {
 
     let result = mgr.teardown_antidpi().await;
     // A closed monitor without a pidfd cannot verify the exit: the engine
-    // handle is dropped and the manager stays parked, but no rules are owed
-    // so there is nothing to remove and the call completes.
-    assert!(result.is_ok(), "{result:?}");
+    // handle is dropped, the manager stays parked in operator recovery, and
+    // teardown surfaces AntiDpiExitUnverified even with no rules owed.
+    assert!(
+        matches!(result, Err(ProcessError::AntiDpiExitUnverified(_))),
+        "{result:?}"
+    );
     assert!(
         mgr.antidpi_engine.is_none(),
         "neither a monitor nor a pidfd survives to retry"
     );
     assert!(mgr.requires_operator_recovery());
     let retry = mgr.teardown_antidpi().await;
-    assert!(retry.is_ok(), "{retry:?}");
+    assert!(
+        matches!(retry, Err(ProcessError::AntiDpiExitUnverified(_))),
+        "{retry:?}"
+    );
 }
 
 #[tokio::test]
@@ -3206,6 +3212,17 @@ fn parse_semver_triple_from_xray_version_output() {
         parse_semver_triple("sing-box version 1.13.0\n\nEnvironment: go1.24.1 linux/amd64"),
         Some((1, 13, 0))
     );
+    assert_eq!(
+        parse_semver_triple("sing-box version 1.13.0-beta.1\n\nEnvironment: go1.24.1"),
+        Some((1, 13, 0))
+    );
+    assert_eq!(parse_semver_triple("Xray v26.1.13-rc.1"), Some((26, 1, 13)));
+    assert_eq!(
+        parse_semver_triple("Xray 26.1.13+build.4"),
+        Some((26, 1, 13))
+    );
+    assert_eq!(parse_semver_triple("header\nXray 26.3.27"), None);
+    assert_eq!(parse_semver_triple("Xray 1.2.3-"), None);
 }
 
 #[test]
@@ -4238,4 +4255,103 @@ async fn wait_and_handle_exit_errors_when_restart_retains_child() {
         ProcessState::Error(msg) => assert!(msg.contains("restart failed"), "{msg}"),
         other => panic!("expected Error state, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn wait_engine_ready_exits_at_deadline_when_pipes_stay_open() {
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "exit 1"])
+        .spawn()
+        .unwrap();
+    let (_ready_tx, ready_rx) = mpsc::unbounded_channel();
+    let (_stderr_tx, mut stderr_rx) = mpsc::unbounded_channel();
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        ProcessManager::wait_engine_ready_within(
+            200,
+            &mut child,
+            ready_rx,
+            &mut stderr_rx,
+            Duration::from_millis(150),
+        ),
+    )
+    .await
+    .expect("wait_engine_ready must not hang on open pipe senders")
+    .unwrap_err();
+    assert!(
+        matches!(err, ProcessError::AntiDpiStartupExited { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn teardown_drains_antidpi_log_handles_without_engine() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut mgr = manager_for(&dir, "exec sleep 30\n")
+        .with_antidpi(Some(antidpi_rt(PathBuf::from("/nonexistent"))));
+    mgr.antidpi_log_handles.push(tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }));
+    mgr.teardown_antidpi().await.unwrap();
+    assert!(mgr.antidpi_log_handles.is_empty());
+}
+
+#[tokio::test]
+async fn start_antidpi_engine_failure_drains_log_handles() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let calls = dir.path().join("calls");
+    let antidpi = stub_antidpi(&calls, "exit 1\n");
+    let rt = antidpi_rt(antidpi);
+    let mut mgr = manager_for(&dir, "exec sleep 30\n").with_antidpi(Some(rt.clone()));
+    let err = mgr
+        .start_antidpi_engine(&rt, "sess-fail")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ProcessError::AntiDpiStartupExited { .. }),
+        "{err:?}"
+    );
+    assert!(mgr.antidpi_log_handles.is_empty());
+}
+
+#[tokio::test]
+async fn xray_tun_exiting_early_during_device_wait_fails_immediately() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (helper, _) = stub_helper(dir.path(), "exit 0\n");
+    let mut rt = xray_on_lo(helper.clone());
+    rt.iface = "no-such-v2ray-tun0".into();
+    let mut mgr = manager_for(
+        &dir,
+        &format!("{VERSION_STUB}[ \"$2\" = -test ] && exit 0\nexit 1\n"),
+    )
+    .with_backend(BackendType::Xray)
+    .with_tun(Some(rt))
+    .with_host_probe(HostProbe {
+        getcap: stub_getcap(dir.path()),
+        helper,
+        helper_access: Some(crate::tun::HelperAccess::Ready),
+    });
+    let started = Instant::now();
+    let err = mgr.start().await.unwrap_err();
+    assert!(
+        matches!(err, ProcessError::ExitedBeforeReady(_)),
+        "expected ExitedBeforeReady, got {err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn dropping_manager_with_live_child_keeps_pid_file_until_reap() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let pid_path = dir.path().join("backend.pid");
+    let mut mgr = manager_for(&dir, "exec sleep 30\n");
+    mgr.start().await.unwrap();
+    assert!(pid_path.exists());
+    drop(mgr);
+    assert!(
+        pid_path.exists(),
+        "PID file must not be removed before confirmed exit"
+    );
+    let _ = crate::pid::PidFile::new(pid_path.clone()).check_and_kill_orphaned();
+    assert!(!pid_path.exists());
 }

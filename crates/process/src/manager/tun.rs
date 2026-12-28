@@ -70,7 +70,15 @@ impl ProcessManager {
         if let Some(stderr) = child.stderr.take() {
             self.push_helper_reader(stderr, Some(stderr_tx));
         }
-        match Self::wait_engine_ready(rt.queue, &mut child, ready_rx, &mut stderr_rx).await {
+        match Self::wait_engine_ready_within(
+            rt.queue,
+            &mut child,
+            ready_rx,
+            &mut stderr_rx,
+            ANTIDPI_READY_TIMEOUT,
+        )
+        .await
+        {
             Ok(()) => {
                 let (stop_tx, exit_rx) = self.monitor_engine(child);
                 self.antidpi_engine = Some(AntidpiEngine {
@@ -109,27 +117,38 @@ impl ProcessManager {
                 if !confirmed {
                     self.antidpi_exit_unverified = true;
                 }
+                self.drain_antidpi_log_handles().await;
                 Err(error)
             }
         }
     }
 
-    /// Waits for the engine's exact stdout sentinel, bounded by
-    /// `ANTIDPI_READY_TIMEOUT`. The exit status is read through `try_wait`, so
-    /// the child is never owned by two waiters at once. A death is classified
-    /// by the already-written output, never by a fixed sleep: the pipes are
-    /// drained under the deadline, a complete exact sentinel followed by the
-    /// exit is post-readiness death — readiness was proven, the start
-    /// proceeds, and the monitor records the exit like any later engine
-    /// death — and without the sentinel the startup error is returned.
-    pub(super) async fn wait_engine_ready(
+    async fn drain_antidpi_log_handles(&mut self) {
+        let mut readers =
+            super::lifecycle::ReaderDrain::new(std::mem::take(&mut self.antidpi_log_handles));
+        while let Some(handle) = readers.next() {
+            if tokio::time::timeout(LOG_DRAIN_TIMEOUT, &mut *handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Waits for the engine's exact stdout sentinel, bounded by `timeout`. The
+    /// exit status is read through `try_wait`, so the child is never owned by
+    /// two waiters at once. Post-exit pipe draining is bounded by the same
+    /// deadline so a descendant holding stdout or stderr open cannot hang.
+    pub(super) async fn wait_engine_ready_within(
         queue: u16,
         child: &mut Child,
         mut ready_rx: mpsc::UnboundedReceiver<String>,
         stderr_rx: &mut mpsc::UnboundedReceiver<String>,
+        timeout: Duration,
     ) -> Result<(), ProcessError> {
         let sentinel = crate::antidpi::ready_sentinel(queue);
-        let deadline = tokio::time::Instant::now() + ANTIDPI_READY_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut stdout_closed = false;
         let mut stderr_closed = false;
         let mut last_stderr: Option<String> = None;
@@ -145,9 +164,6 @@ impl ProcessManager {
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    // The pipes close with the child; drain what the forwarder
-                    // tasks already wrote, bounded by the same deadline, and
-                    // classify the death by the sentinel.
                     while !(stdout_closed && stderr_closed)
                         && tokio::time::Instant::now() < deadline
                     {
@@ -160,6 +176,7 @@ impl ProcessManager {
                                 Some(line) => last_stderr = Some(line),
                                 None => stderr_closed = true,
                             },
+                            _ = tokio::time::sleep_until(deadline) => break,
                             else => break,
                         }
                     }
@@ -182,11 +199,9 @@ impl ProcessManager {
             if sentinel_seen {
                 return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ProcessError::AntiDpiStartupTimeout {
-                    queue,
-                    timeout: ANTIDPI_READY_TIMEOUT,
-                });
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ProcessError::AntiDpiStartupTimeout { queue, timeout });
             }
             tokio::select! {
                 line = ready_rx.recv(), if !stdout_closed => match line {
@@ -198,7 +213,7 @@ impl ProcessManager {
                     Some(line) => last_stderr = Some(line),
                     None => stderr_closed = true,
                 },
-                _ = sleep(ANTIDPI_ENGINE_POLL) => {}
+                _ = sleep(ANTIDPI_ENGINE_POLL.min(remaining)) => {}
             }
         }
     }
@@ -344,6 +359,11 @@ impl ProcessManager {
         })
         .await
     }
+    /// Stops the engine child and removes this manager's firewall rules,
+    /// owner- and session-qualified. An unconfirmed engine exit marks
+    /// `antidpi_exit_unverified`, still attempts same-owner rule removal when
+    /// rules were installed (clearing the flag only if removal succeeds), and
+    /// surfaces `AntiDpiExitUnverified` when no rules were installed.
     pub async fn teardown_antidpi(&mut self) -> Result<(), ProcessError> {
         let Some(rt) = self.antidpi.clone() else {
             return Ok(());
@@ -379,30 +399,25 @@ impl ProcessManager {
                 };
             }
             if !confirmed {
-                // Dropping the handle already sent SIGKILL. Remove the
-                // session's rules below so no queue outlives its listener.
+                // The monitor stopped without confirming exit and no pidfd
+                // confirmed it; mark recovery required and still attempt
+                // same-owner removal below so no queue outlives its listener.
                 log::warn!("anti-DPI engine exit could not be verified; removing its rules");
                 self.antidpi_exit_unverified = true;
                 self.push_notice("anti-DPI engine exit unverified; removing its rules".into());
             }
-            // The engine's exit status belongs in the session record: it is
-            // what a user compares against the helper's remove-rules output.
-            let status_field = record
-                .as_ref()
-                .and_then(|exit| exit.status.as_ref())
-                .map(|status| exit_status_field(Some(status)))
-                .unwrap_or_else(|| "exit confirmed, status unavailable".to_string());
+            let status_field = if !confirmed {
+                "exit unverified".to_string()
+            } else {
+                record
+                    .as_ref()
+                    .and_then(|exit| exit.status.as_ref())
+                    .map(|status| exit_status_field(Some(status)))
+                    .unwrap_or_else(|| "exit confirmed, status unavailable".to_string())
+            };
             self.push_notice(format!("antidpi engine stopped ({status_field})"));
-            for handle in self.antidpi_log_handles.drain(..) {
-                let abort = handle.abort_handle();
-                if tokio::time::timeout(LOG_DRAIN_TIMEOUT, handle)
-                    .await
-                    .is_err()
-                {
-                    abort.abort();
-                }
-            }
         }
+        self.drain_antidpi_log_handles().await;
         if self.antidpi_rules_installed {
             let session = self
                 .antidpi_session_id
@@ -432,6 +447,10 @@ impl ProcessManager {
                     Err(ProcessError::AntiDpiHelper(e))
                 }
             }
+        } else if self.antidpi_exit_unverified {
+            Err(ProcessError::AntiDpiExitUnverified(
+                "anti-DPI engine exit could not be verified".into(),
+            ))
         } else {
             Ok(())
         }

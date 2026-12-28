@@ -15,10 +15,13 @@ pub use v2ray_rs_process::session::{
 pub fn spawn(
     runtime: &Handle,
     runner: &ServiceRunner,
-    request: ConnectionRequest,
+    mut request: ConnectionRequest,
     sender: relm4::Sender<AppMsg>,
     paint: relm4::Sender<LogsMsg>,
 ) -> Arc<ConnectionHandle> {
+    request
+        .health_prober
+        .get_or_insert_with(|| Arc::new(v2ray_rs_subscription::HttpHealthProber::new()));
     let generation = request.generation;
     let events = runner.session_events(
         runtime,

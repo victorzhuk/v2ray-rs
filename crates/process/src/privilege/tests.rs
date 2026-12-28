@@ -748,8 +748,10 @@ fn relocating_script_reports_the_installed_identity_last() {
     let helper_receipt = script.find("printf 'helper-identity=").unwrap();
     let last_record_printf = script[..helper_receipt].rfind("printf '").unwrap();
     assert!(
-        script[last_record_printf..helper_receipt].contains("> \"$STATE\""),
-        "a printf before the receipts does not target the state file"
+        script[last_record_printf..helper_receipt].contains("> \"$txdir/state\"")
+            && script[last_record_printf..helper_receipt]
+                .contains("mv -f \"$txdir/state\" \"$STATE\""),
+        "a printf before the receipts does not target the atomic state file"
     );
     let tail = &script[script.find("printf 'helper-identity=").unwrap()..];
     assert!(tail.trim_end().ends_with("fi"), "{tail}");
@@ -779,8 +781,12 @@ fn relocating_script_verifies_both_destinations_against_recorded_identities() {
     // The route helper destination and the anti-DPI destination are both
     // compared to their pre-elevation `device:inode` records, each with
     // its own protected-parent walk.
-    assert!(script.contains("check_prior \"$5\" \"${10}\""));
-    assert!(script.contains("check_prior \"${11}\" \"${15}\""));
+    assert!(script.contains("dst_h=$5"));
+    assert!(script.contains("prior_h=${10}"));
+    assert!(script.contains("dst_a=${11}"));
+    assert!(script.contains("prior_a=${15}"));
+    assert!(script.contains("check_prior \"$dst_h\" \"$prior_h\""));
+    assert!(script.contains("check_prior \"$dst_a\" \"$prior_a\""));
     // Any divergence from the recorded identity refuses, an existing
     // target refuses a recorded `absent`, and a missing target refuses a
     // recorded identity.
@@ -2328,6 +2334,210 @@ fn stream_kills_and_reaps_the_child_on_a_closed_pipe() {
     // short-source test), and this wait reaps whatever remains. Nothing
     // survives holding the payload pipe.
     let _ = child.wait();
+}
+
+#[test]
+fn stream_broken_pipe_preserves_nonzero_exit_and_stderr() {
+    let plan = {
+        let mut plan = relocate_with_antidpi();
+        if let GrantPlan::Relocate { src, .. } = &mut plan {
+            *src = pinned(300_000);
+        }
+        plan
+    };
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("echo 'polkit cancelled' >&2; exit 126")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = stream_payloads(&mut child, &plan)
+        .expect("nonzero exit closing stdin must return captured output");
+    assert_eq!(output.status.code(), Some(126));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("polkit cancelled"),
+        "{:?}",
+        output.stderr
+    );
+}
+
+#[test]
+fn relocating_script_writes_state_atomically_and_gates_cleanup_on_rollback() {
+    let script = grant_script(&relocate_with_antidpi());
+    assert!(script.contains("> \"$txdir/state\" )"));
+    assert!(script.contains("mv -f \"$txdir/state\" \"$STATE\""));
+    let publish_failed = script.find("publish_failed() {").unwrap();
+    let window = &script[publish_failed..script.find("cleanup() {").unwrap()];
+    assert!(window.contains("rollback_failed=0"));
+    assert!(window.contains("if [ \"$rollback_failed\" = 0 ]; then"));
+
+    // Run publish_failed in isolation with a foreign occupant on a prior-absent target.
+    let dir = tempfile::TempDir::new().unwrap();
+    let txdir = dir.path().join(".v2ray-rs-tx.abc");
+    std::fs::create_dir(&txdir).unwrap();
+    let state = dir.path().join(".v2ray-rs-grant-state");
+    std::fs::write(&state, "tx=x\n").unwrap();
+    let dst_h = dir.path().join("v2ray-rs-netctl");
+    std::fs::write(&dst_h, b"foreign").unwrap();
+    let snippet = format!(
+        "refuse() {{ echo \"$1\" >&2; exit 1; }}\n{window}\ndst_h={}\ndst_a=\nprior_h=absent\nprior_a=\nnew_h=999:999\nnew_a=\nrb_h=\nrb_a=\nSTATE={}\ntxdir={}\npublish_failed boom\n",
+        shell_quote(&dst_h.display().to_string()),
+        shell_quote(&state.display().to_string()),
+        shell_quote(&txdir.display().to_string()),
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &snippet])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        state.exists(),
+        "STATE must be retained when rollback conflicts"
+    );
+    assert!(
+        txdir.exists(),
+        "txdir must be retained when rollback conflicts"
+    );
+}
+
+#[test]
+fn interrupted_relocating_grant_reconciles_prior_on_first_retry() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let script = grant_script(&relocate_with_antidpi());
+    let helpers =
+        &script[script.find("check_file() {").unwrap()..script.find("publish_failed() {").unwrap()];
+    let run_case = |had_prior: bool| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest_dir = dir.path();
+        let tx = dest_dir.join(".v2ray-rs-tx.123");
+        std::fs::create_dir(&tx).unwrap();
+        let dst_h = dest_dir.join("v2ray-rs-netctl");
+        let new_h = {
+            std::fs::write(&dst_h, b"new").unwrap();
+            std::fs::set_permissions(&dst_h, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let m = std::fs::metadata(&dst_h).unwrap();
+            format!("{}:{}", m.dev(), m.ino())
+        };
+        let prior_rec = if had_prior {
+            let backup = tx.join("helper-backup");
+            std::fs::write(&backup, b"old").unwrap();
+            std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let m = std::fs::metadata(&backup).unwrap();
+            format!("{}:{}", m.dev(), m.ino())
+        } else {
+            "absent".to_string()
+        };
+        let state = dest_dir.join(".v2ray-rs-grant-state");
+        std::fs::write(
+            &state,
+            format!(
+                "tx={}\nhelper-dst={}\nhelper-prior={prior_rec}\nhelper-new={new_h}\n",
+                tx.display(),
+                dst_h.display()
+            ),
+        )
+        .unwrap();
+        let body = format!(
+            "set -eu\nrefuse() {{ echo \"$1\" >&2; exit 1; }}\n{helpers}\ndest_dir={}\ndst_h={}\ndst_a=\nprior_h={}\nprior_a=\nSTATE={}\nrecover_interrupted\ncheck_prior \"$dst_h\" \"$prior_h\"\n",
+            shell_quote(&dest_dir.display().to_string()),
+            shell_quote(&dst_h.display().to_string()),
+            shell_quote(&new_h),
+            shell_quote(&state.display().to_string()),
+        );
+        // check_file requires uid 0; substitute only the root-uid check when running unprivileged.
+        let body = if running_as_root() {
+            body
+        } else {
+            body.replace("\"%u\" = 0", "\"%u\" = \"%u\"").replace(
+                "\"$(stat -c '%u' \"$1\")\" = 0",
+                "\"$(stat -c '%u' \"$1\")\" = \"$(id -u)\"",
+            )
+        };
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &body])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "had_prior={had_prior} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!state.exists());
+        assert_eq!(dst_h.exists(), had_prior);
+    };
+    run_case(true);
+    run_case(false);
+}
+
+#[test]
+fn resolve_getcap_fallback_checks_sbin_and_is_scoped_to_getcap() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let non_exec = dir.path().join("non-exec-getcap");
+    std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let sbin_getcap = dir.path().join("usr-sbin-getcap");
+    std::fs::write(&sbin_getcap, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&sbin_getcap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fallbacks = [non_exec.to_str().unwrap(), sbin_getcap.to_str().unwrap()];
+    assert_eq!(
+        resolve_getcap_program_with(
+            Path::new("getcap"),
+            Some(std::ffi::OsStr::new("")),
+            &fallbacks
+        ),
+        Some(sbin_getcap.clone())
+    );
+    assert_eq!(
+        resolve_getcap_program_with(
+            Path::new("other-tool"),
+            Some(std::ffi::OsStr::new("")),
+            &fallbacks
+        ),
+        None
+    );
+}
+
+#[test]
+fn unescape_mount_preserves_utf8_and_rejects_invalid_octal() {
+    assert_eq!(unescape_mount("/mnt/Диск\\0401"), "/mnt/Диск 1");
+    assert_eq!(unescape_mount("/mnt/\\+40/\\400"), "/mnt/\\+40/\\400");
+    let mounts = "/dev/sdb1 /mnt/Диск\\0401 ext4 ro,nosuid,relatime 0 0\n";
+    assert_eq!(
+        mount_for_path(mounts, Path::new("/mnt/Диск 1/xray")).as_deref(),
+        Some("ro,nosuid,relatime")
+    );
+}
+
+#[test]
+fn canonical_mount_path_resolves_symlinks_and_missing_leaf() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        canonical_mount_path(&link.join("missing/dest")),
+        std::fs::canonicalize(&real).unwrap()
+    );
+}
+
+#[test]
+fn account_enrolled_uses_getgrouplist_for_primary_group() {
+    let uid = nix::unistd::getuid();
+    let user = nix::unistd::User::from_uid(uid).unwrap().unwrap();
+    let group = nix::unistd::Group::from_gid(user.gid).unwrap().unwrap();
+    assert_eq!(account_enrolled_in(&user.name, &group.name), Ok(true));
+    assert_eq!(
+        account_enrolled_in(&user.name, "v2ray-rs-no-such-group-xyz"),
+        Ok(false)
+    );
+    assert_eq!(
+        account_enrolled_in("v2ray-rs-no-such-user-xyz", &group.name),
+        Ok(false)
+    );
 }
 
 #[test]

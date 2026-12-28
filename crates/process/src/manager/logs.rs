@@ -23,17 +23,23 @@ impl StreamRedactor {
         }
     }
 
+    fn push_chunk(&mut self, chunk: String, truncated: bool) -> String {
+        let mut combined = std::mem::take(&mut self.held);
+        combined.push_str(&chunk);
+        let redacted = self.sanitize(&combined);
+        let hold = if truncated { self.hold() } else { 0 };
+        if hold == 0 {
+            return redacted;
+        }
+        let split = redacted.floor_char_boundary(redacted.len().saturating_sub(hold));
+        self.held.push_str(&redacted[split..]);
+        redacted[..split].to_string()
+    }
+
+    #[cfg(test)]
     fn push(&mut self, chunk: String) -> String {
-        let hold = if chunk.len() >= MAX_LOG_LINE_BYTES {
-            self.hold()
-        } else {
-            0
-        };
-        let mut text = std::mem::take(&mut self.held);
-        let split = ceil_char_boundary(&chunk, chunk.len().saturating_sub(hold));
-        text.push_str(&chunk[..split]);
-        self.held.push_str(&chunk[split..]);
-        self.sanitize(&text)
+        let truncated = chunk.len() >= MAX_LOG_LINE_BYTES;
+        self.push_chunk(chunk, truncated)
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -54,13 +60,6 @@ impl StreamRedactor {
     fn sanitize(&self, text: &str) -> String {
         sanitize_backend_output(text, self.credentials.as_deref().map(Vec::as_slice))
     }
-}
-
-fn ceil_char_boundary(text: &str, mut at: usize) -> usize {
-    while !text.is_char_boundary(at) {
-        at += 1;
-    }
-    at
 }
 
 impl ProcessManager {
@@ -129,7 +128,11 @@ async fn capture_stream(
     let mut lines: Vec<String> = Vec::new();
     let mut flush = tokio::time::interval(FILE_BATCH_INTERVAL);
     let mut redactor = StreamRedactor::new(credentials);
-    let mut next = Box::pin(read_bounded_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES));
+    let mut next = Box::pin(crate::spawn::read_bounded_chunk(
+        &mut reader,
+        &mut buf,
+        MAX_LOG_LINE_BYTES,
+    ));
     loop {
         let result = tokio::select! {
             result = &mut next => result,
@@ -140,7 +143,18 @@ async fn capture_stream(
         };
         drop(next);
         let (line, ended) = match result {
-            Ok(Some(chunk)) => (Some(redactor.push(chunk)), false),
+            Ok(Some((chunk, truncated))) => {
+                let line = redactor.push_chunk(chunk, truncated);
+                if truncated && line.is_empty() {
+                    next = Box::pin(crate::spawn::read_bounded_chunk(
+                        &mut reader,
+                        &mut buf,
+                        MAX_LOG_LINE_BYTES,
+                    ));
+                    continue;
+                }
+                (Some(line), false)
+            }
             Ok(None) | Err(_) => (redactor.finish(), true),
         };
         let Some(line) = line else {
@@ -159,7 +173,11 @@ async fn capture_stream(
         if ended {
             break;
         }
-        next = Box::pin(read_bounded_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES));
+        next = Box::pin(crate::spawn::read_bounded_chunk(
+            &mut reader,
+            &mut buf,
+            MAX_LOG_LINE_BYTES,
+        ));
     }
     flush_batch(writer.as_ref(), name, &mut lines).await;
 }
@@ -189,4 +207,85 @@ async fn write_batch(writer: Arc<RotatingFileWriter>, name: &'static str, lines:
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redactor_masks_secret_straddling_hold_boundary() {
+        let secret = "SECRET-TOKEN-123456";
+        let mut redactor = StreamRedactor::new(Some(Arc::new(vec![secret.to_string()])));
+        let hold = redactor.hold();
+        let prefix_len = MAX_LOG_LINE_BYTES - hold - 4;
+        let mut chunk = "a".repeat(prefix_len);
+        chunk.push_str(secret);
+        let pad = MAX_LOG_LINE_BYTES - chunk.len();
+        chunk.push_str(&"b".repeat(pad));
+
+        let mut emitted = redactor.push(chunk);
+        if let Some(tail) = redactor.finish() {
+            emitted.push_str(&tail);
+        }
+
+        assert!(!emitted.contains("SECRET"), "{emitted}");
+        assert!(!emitted.contains("123456"), "{emitted}");
+        assert!(emitted.contains(REDACTED_CREDENTIAL));
+    }
+
+    #[test]
+    fn redactor_masks_secret_straddling_chunk_boundary() {
+        let secret = "SECRET-TOKEN-123456";
+        let mut redactor = StreamRedactor::new(Some(Arc::new(vec![secret.to_string()])));
+        let mut chunk1 = "a".repeat(MAX_LOG_LINE_BYTES - 7);
+        chunk1.push_str(&secret[..7]);
+        let chunk2 = format!("{} tail", &secret[7..]);
+
+        let first = redactor.push(chunk1);
+        let second = redactor.push(chunk2);
+        let tail = redactor.finish().unwrap_or_default();
+        let full = format!("{first}{second}{tail}");
+
+        assert!(!full.contains("SECRET-"));
+        assert!(!full.contains("123456"));
+        assert!(full.contains(REDACTED_CREDENTIAL));
+    }
+
+    #[tokio::test]
+    async fn capture_stream_preserves_utf8_and_masks_split_secrets() {
+        let needle = "example-masked-marker";
+        let mut payload = "x".repeat(MAX_LOG_LINE_BYTES - 2);
+        payload.push('🦀');
+        payload.push('y');
+        payload.push_str(&"z".repeat(MAX_LOG_LINE_BYTES - 12));
+        payload.push_str(needle);
+        payload.push_str(" end\n");
+
+        let (tx, _rx) = broadcast::channel(16);
+        let buffer = Arc::new(Mutex::new(LogBuffer::new()));
+        capture_stream(
+            std::io::Cursor::new(payload.into_bytes()),
+            "stderr",
+            LogLine::stderr,
+            tx,
+            Arc::clone(&buffer),
+            None,
+            Some(Arc::new(vec![needle.to_string()])),
+        )
+        .await;
+
+        let combined: String = buffer
+            .lock()
+            .unwrap()
+            .last_n(10)
+            .iter()
+            .map(|l| l.content.as_str())
+            .collect();
+        assert!(combined.contains('🦀'));
+        assert!(!combined.contains('\u{FFFD}'));
+        assert!(!combined.contains("example"));
+        assert!(!combined.contains("masked-marker"));
+        assert!(combined.contains(REDACTED_CREDENTIAL));
+    }
 }

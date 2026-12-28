@@ -3,6 +3,7 @@
 //! (`v2ray-rs-antidpi`); this module never links it. See
 //! `docs/antidpi-registry.md`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tokio::process::Child;
 
-use crate::tun::{HELPER_TIMEOUT, HelperRun, run_helper};
+use crate::tun::{HELPER_TIMEOUT, HelperRun, flag_os, run_helper};
 
 /// Helper binary resolved with the same bundled → relocated → `$PATH` ordering
 /// as the route helper, so AppImage installs land on the relocated copy and
@@ -72,17 +73,17 @@ pub(crate) fn antidpi_install_args(
     rt: &AntiDpiRuntime,
     owner: Option<&str>,
     session_id: &str,
-) -> Vec<String> {
-    let mut args = vec![
-        "install-rules".to_string(),
-        "--queue".to_string(),
-        rt.queue.to_string(),
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "install-rules".into(),
+        "--queue".into(),
+        rt.queue.to_string().into(),
     ];
     append_filter_args(&mut args, rt);
     if let Some(owner) = owner {
-        args.extend(["--owner".to_string(), owner.to_string()]);
+        args.extend(["--owner".into(), owner.into()]);
     }
-    args.extend(["--session-id".to_string(), session_id.to_string()]);
+    args.extend(["--session-id".into(), session_id.into()]);
     args
 }
 
@@ -91,12 +92,12 @@ pub(crate) fn antidpi_install_args(
 /// to this manager's journal, so a foreign session's rules are never deleted.
 /// Leftovers without a journal are offline recovery's job (`--sweep`), never
 /// an app call.
-pub(crate) fn antidpi_remove_args(owner: Option<&str>, session_id: &str) -> Vec<String> {
-    let mut args = vec!["remove-rules".to_string()];
+pub(crate) fn antidpi_remove_args(owner: Option<&str>, session_id: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["remove-rules".into()];
     if let Some(owner) = owner {
-        args.extend(["--owner".to_string(), owner.to_string()]);
+        args.extend(["--owner".into(), owner.into()]);
     }
-    args.extend(["--session-id".to_string(), session_id.to_string()]);
+    args.extend(["--session-id".into(), session_id.into()]);
     args
 }
 
@@ -111,28 +112,29 @@ pub(crate) fn ready_sentinel(queue: u16) -> String {
 /// firewall itself and stop stays deterministic.
 ///
 /// Each strategy chain, hostlist path, and inline domain reaches the helper
-/// as a single argument.
-pub(crate) fn antidpi_run_args(rt: &AntiDpiRuntime, session_id: &str) -> Vec<String> {
-    let mut args = vec![
-        "run".to_string(),
-        "--queue".to_string(),
-        rt.queue.to_string(),
-        "--no-fw".to_string(),
+/// as a single `=`-joined argument so hyphen-prefixed values cannot be parsed
+/// as flags.
+pub(crate) fn antidpi_run_args(rt: &AntiDpiRuntime, session_id: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "run".into(),
+        "--queue".into(),
+        rt.queue.to_string().into(),
+        "--no-fw".into(),
     ];
     append_filter_args(&mut args, rt);
-    args.extend(["--session-id".to_string(), session_id.to_string()]);
+    args.extend(["--session-id".into(), session_id.into()]);
     args
 }
 
-fn append_filter_args(args: &mut Vec<String>, rt: &AntiDpiRuntime) {
+fn append_filter_args(args: &mut Vec<OsString>, rt: &AntiDpiRuntime) {
     for strategy in &rt.strategies {
-        args.extend(["--strategy".to_string(), strategy.clone()]);
+        args.push(flag_os("--strategy", strategy));
     }
     if let Some(hosts) = &rt.hostlist {
-        args.extend(["--hosts".to_string(), hosts.display().to_string()]);
+        args.push(flag_os("--hosts", hosts));
     }
     for domain in &rt.domains {
-        args.extend(["--host".to_string(), domain.clone()]);
+        args.push(flag_os("--host", domain));
     }
 }
 
@@ -235,24 +237,17 @@ mod tests {
                 "install-rules",
                 "--queue",
                 "200",
-                "--strategy",
-                "fake:blob=quic:repeats=11",
-                "--strategy",
-                "multisplit:pos=2,midsld:seqovl=1",
-                "--hosts",
-                "/etc/v2ray-rs/hosts.txt",
-                "--host",
-                "example.com",
-                "--host",
-                "example.net",
+                "--strategy=fake:blob=quic:repeats=11",
+                "--strategy=multisplit:pos=2,midsld:seqovl=1",
+                "--hosts=/etc/v2ray-rs/hosts.txt",
+                "--host=example.com",
+                "--host=example.net",
                 "--owner",
                 "4242:12345",
                 "--session-id",
                 SESSION,
             ]
         );
-        // One argv element per value: the owner identity is never joined with
-        // its flag.
         let args = antidpi_install_args(&rt(), Some("1:2"), SESSION);
         assert!(args.windows(2).any(|w| w[0] == "--owner" && w[1] == "1:2"));
         assert!(
@@ -288,10 +283,8 @@ mod tests {
                 "--queue",
                 "7",
                 "--no-fw",
-                "--strategy",
-                "fake:blob=quic:repeats=11",
-                "--strategy",
-                "multisplit:pos=2,midsld:seqovl=1",
+                "--strategy=fake:blob=quic:repeats=11",
+                "--strategy=multisplit:pos=2,midsld:seqovl=1",
                 "--session-id",
                 SESSION,
             ]
@@ -300,11 +293,17 @@ mod tests {
 
     #[test]
     fn run_args_omit_strategies_and_hosts_when_unset() {
-        // An empty strategy list delegates to the helper's built-in default
-        // chains: no `--strategy` flags may reach the command line.
         let args = antidpi_run_args(&rt(), SESSION);
-        assert!(!args.contains(&"--strategy".to_string()));
-        assert!(!args.contains(&"--hosts".to_string()));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--strategy"))
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.to_string_lossy().starts_with("--hosts"))
+        );
         assert_eq!(
             args,
             ["run", "--queue", "200", "--no-fw", "--session-id", SESSION]
@@ -323,16 +322,29 @@ mod tests {
                 "--queue",
                 "200",
                 "--no-fw",
-                "--hosts",
-                "/etc/v2ray-rs/my hosts.txt",
-                "--host",
-                "example.com",
-                "--host",
-                "example.net",
+                "--hosts=/etc/v2ray-rs/my hosts.txt",
+                "--host=example.com",
+                "--host=example.net",
                 "--session-id",
                 SESSION,
             ]
         );
+    }
+
+    #[test]
+    fn filter_args_join_hyphen_prefixed_values_with_equals() {
+        let mut custom = rt();
+        custom.strategies = vec!["--help".into()];
+        custom.hostlist = Some(PathBuf::from("-hosts.txt"));
+        custom.domains = vec!["--help".into()];
+        let install = antidpi_install_args(&custom, None, SESSION);
+        assert!(install.contains(&OsString::from("--strategy=--help")));
+        assert!(install.contains(&OsString::from("--hosts=-hosts.txt")));
+        assert!(install.contains(&OsString::from("--host=--help")));
+        let run = antidpi_run_args(&custom, SESSION);
+        assert!(run.contains(&OsString::from("--strategy=--help")));
+        assert!(run.contains(&OsString::from("--hosts=-hosts.txt")));
+        assert!(run.contains(&OsString::from("--host=--help")));
     }
 
     #[tokio::test]

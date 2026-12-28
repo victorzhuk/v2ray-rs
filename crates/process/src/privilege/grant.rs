@@ -144,7 +144,7 @@ pub fn grant(
     // setcap and chmod u+s exit 0 on a nosuid mount, so flag the offending path
     // and its remedy before prompting for elevation rather than after.
     for (path, caps) in preflight_targets(backend, &selection) {
-        if !file_caps_supported(path) {
+        if !file_caps_supported(&canonical_mount_path(path)) {
             return Err(match &selection {
                 Selection::Relocate { dest_dir, .. } if path == dest_dir => {
                     PrivilegeError::UnsupportedDest {
@@ -489,8 +489,8 @@ pub(super) fn stream_payloads(
     // deadlock filling a pipe we are not reading yet.
     let stdout_reader = drain_to_end(child.stdout.take());
     let stderr_reader = drain_to_end(child.stderr.take());
-    let outcome = stream_pinned(&mut stdin, src).and_then(|()| match antidpi {
-        Some(antidpi) => stream_pinned(&mut stdin, &antidpi.src),
+    let outcome = stream_pinned_kind(&mut stdin, src).and_then(|()| match antidpi {
+        Some(antidpi) => stream_pinned_kind(&mut stdin, &antidpi.src),
         None => Ok(()),
     });
     drop(stdin);
@@ -518,7 +518,33 @@ pub(super) fn stream_payloads(
                 }
             }
         }
-        Err(e) => {
+        Err(StreamFailure::BrokenPipe(e)) => match child.wait() {
+            // Polkit cancellation or an early script refusal closes stdin
+            // before the full payload fits in the pipe; surface the real exit
+            // status and captured stderr instead of a bare EPIPE error.
+            Ok(status) if !status.success() => {
+                let stdout = stdout_reader.join().unwrap_or_default();
+                let stderr = stderr_reader.join().unwrap_or_default();
+                Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                })
+            }
+            Ok(_) => {
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                Err(e)
+            }
+        },
+        Err(StreamFailure::Other(e)) => {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stdout_reader.join();
@@ -528,25 +554,43 @@ pub(super) fn stream_payloads(
     }
 }
 
+enum StreamFailure {
+    BrokenPipe(PrivilegeError),
+    Other(PrivilegeError),
+}
+
+fn stream_pinned_kind<W: std::io::Write>(
+    sink: &mut W,
+    source: &PinnedSource,
+) -> Result<(), StreamFailure> {
+    let mut limited = (&source.file).take(source.len);
+    match std::io::copy(&mut limited, sink) {
+        Ok(written) if written == source.len => Ok(()),
+        Ok(written) => Err(StreamFailure::Other(PrivilegeError::Probe(
+            source.path.clone(),
+            format!("streamed {written} of {} bytes", source.len),
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(StreamFailure::BrokenPipe(
+            PrivilegeError::Probe(source.path.clone(), format!("cannot stream payload: {e}")),
+        )),
+        Err(e) => Err(StreamFailure::Other(PrivilegeError::Probe(
+            source.path.clone(),
+            format!("cannot stream payload: {e}"),
+        ))),
+    }
+}
+
 /// Streams one pinned source handle into `sink`, sending exactly the pinned
 /// length and refusing a short stream — the payload root consumes must be
 /// the file that was validated, byte for byte.
+#[cfg(test)]
 pub(super) fn stream_pinned<W: std::io::Write>(
     sink: &mut W,
     source: &PinnedSource,
 ) -> Result<(), PrivilegeError> {
-    let mut limited = (&source.file).take(source.len);
-    match std::io::copy(&mut limited, sink) {
-        Ok(written) if written == source.len => Ok(()),
-        Ok(written) => Err(PrivilegeError::Probe(
-            source.path.clone(),
-            format!("streamed {written} of {} bytes", source.len),
-        )),
-        Err(e) => Err(PrivilegeError::Probe(
-            source.path.clone(),
-            format!("cannot stream payload: {e}"),
-        )),
-    }
+    stream_pinned_kind(sink, source).map_err(|e| match e {
+        StreamFailure::BrokenPipe(err) | StreamFailure::Other(err) => err,
+    })
 }
 
 /// Reads a pipe to EOF on its own thread, returning the collected bytes. The
@@ -1450,17 +1494,26 @@ EOF\n\
                esac\n\
                rec_hb=$tx/helper-backup\n\
                [ -e \"$rec_hb\" ] || rec_hb=\n\
+               rec_h_before=$(stat -c '%d:%i' \"$rec_hd\" 2>/dev/null || echo absent)\n\
                recover_target \"$rec_hd\" \"$rec_hp\" \"$rec_hn\" \"${rec_hb:-}\"\n\
+               if [ \"$rec_hd\" = \"$dst_h\" ] && [ \"$prior_h\" = \"$rec_h_before\" ]; then\n\
+                 prior_h=$rec_hp\n\
+               fi\n\
                if [ -n \"$rec_ad\" ]; then\n\
                  rec_ab=$tx/antidpi-backup\n\
                  [ -e \"$rec_ab\" ] || rec_ab=\n\
+                 rec_a_before=$(stat -c '%d:%i' \"$rec_ad\" 2>/dev/null || echo absent)\n\
                  recover_target \"$rec_ad\" \"$rec_ap\" \"$rec_an\" \"${rec_ab:-}\"\n\
+                 if [ -n \"$dst_a\" ] && [ \"$rec_ad\" = \"$dst_a\" ] && [ \"$prior_a\" = \"$rec_a_before\" ]; then\n\
+                   prior_a=$rec_ap\n\
+                 fi\n\
                fi\n\
                rm -f \"$STATE\"\n\
                rm -rf \"$tx\"\n\
              }\n\
              publish_failed() {\n\
                detail=$1\n\
+               rollback_failed=0\n\
                if [ -n \"$rb_h\" ]; then\n\
                  cur=$(stat -c '%d:%i' \"$dst_h\" 2>/dev/null || echo absent)\n\
                  case \"$cur\" in\n\
@@ -1468,16 +1521,22 @@ EOF\n\
                      if mv -f \"$rb_h\" \"$dst_h\"; then\n\
                        rb_h=\n\
                      else\n\
+                       rollback_failed=1\n\
                        detail=\"$detail; original route helper preserved at $rb_h\"\n\
                      fi ;;\n\
                    *)\n\
+                     rollback_failed=1\n\
                      detail=\"$detail; route helper destination changed during the grant, left at $dst_h\" ;;\n\
                  esac\n\
-               elif [ \"$prior_h\" = absent ] && [ -e \"$dst_h\" ]; then\n\
+               elif [ \"$prior_h\" = absent ] && { [ -e \"$dst_h\" ] || [ -L \"$dst_h\" ]; }; then\n\
                  cur=$(stat -c '%d:%i' \"$dst_h\" 2>/dev/null || echo absent)\n\
                  if [ \"$cur\" = \"$new_h\" ]; then\n\
-                   rm -f \"$dst_h\" || detail=\"$detail; could not remove the partially published route helper\"\n\
+                   if ! rm -f \"$dst_h\"; then\n\
+                     rollback_failed=1\n\
+                     detail=\"$detail; could not remove the partially published route helper\"\n\
+                   fi\n\
                  else\n\
+                   rollback_failed=1\n\
                    detail=\"$detail; route helper destination changed during the grant, left at $dst_h\"\n\
                  fi\n\
                fi\n\
@@ -1488,20 +1547,26 @@ EOF\n\
                      if mv -f \"$rb_a\" \"$dst_a\"; then\n\
                        rb_a=\n\
                      else\n\
+                       rollback_failed=1\n\
                        detail=\"$detail; original anti-DPI helper preserved at $rb_a\"\n\
                      fi ;;\n\
                    *)\n\
+                     rollback_failed=1\n\
                      detail=\"$detail; anti-DPI destination changed during the grant, left at $dst_a\" ;;\n\
                  esac\n\
-               elif [ -n \"$dst_a\" ] && [ \"$prior_a\" = absent ] && [ -e \"$dst_a\" ]; then\n\
+               elif [ -n \"$dst_a\" ] && [ \"$prior_a\" = absent ] && { [ -e \"$dst_a\" ] || [ -L \"$dst_a\" ]; }; then\n\
                  cur=$(stat -c '%d:%i' \"$dst_a\" 2>/dev/null || echo absent)\n\
                  if [ \"$cur\" = \"$new_a\" ]; then\n\
-                   rm -f \"$dst_a\" || detail=\"$detail; could not remove the partially published anti-DPI helper\"\n\
+                   if ! rm -f \"$dst_a\"; then\n\
+                     rollback_failed=1\n\
+                     detail=\"$detail; could not remove the partially published anti-DPI helper\"\n\
+                   fi\n\
                  else\n\
+                   rollback_failed=1\n\
                    detail=\"$detail; anti-DPI destination changed during the grant, left at $dst_a\"\n\
                  fi\n\
                fi\n\
-               if [ -z \"$rb_h\" ] && [ -z \"$rb_a\" ]; then\n\
+               if [ \"$rollback_failed\" = 0 ]; then\n\
                  rm -f \"$STATE\" 2>/dev/null || :\n\
                  rm -rf \"$txdir\" 2>/dev/null || :\n\
                fi\n\
@@ -1553,9 +1618,9 @@ EOF\n\
                mkdir -p \"$3\" || refuse \"destination creation failed: $3\"\n\
              fi\n\
              recover_interrupted\n\
-             check_prior \"$5\" \"${10}\"; check_parents \"$5\"\n\
-             if [ -n \"${11}\" ]; then\n\
-               check_prior \"${11}\" \"${15}\"; check_parents \"${11}\"\n\
+             check_prior \"$dst_h\" \"$prior_h\"; check_parents \"$dst_h\"\n\
+             if [ -n \"$dst_a\" ]; then\n\
+               check_prior \"$dst_a\" \"$prior_a\"; check_parents \"$dst_a\"\n\
              fi\n\
              if getent group \"$4\" >/dev/null 2>&1; then :\n\
              else\n\
@@ -1589,7 +1654,7 @@ EOF\n\
              setcap \"$1\" \"$2\" || refuse \"capability grant failed: $2\"\n\
              new_h=$(stat -c '%d:%i' \"$tmp_h\")\n\
              if [ -n \"${11}\" ]; then new_a=$(stat -c '%d:%i' \"$tmp_a\"); fi\n\
-             {\n\
+             ( umask 077; {\n\
                printf 'tx=%s\\n' \"$txdir\"\n\
                printf 'helper-dst=%s\\n' \"$dst_h\"\n\
                printf 'helper-prior=%s\\n' \"$prior_h\"\n\
@@ -1603,7 +1668,8 @@ EOF\n\
                  printf 'antidpi-len=%s\\n' \"$(stat -c %s \"$tmp_a\")\"\n\
                  printf 'antidpi-mode=%s\\n' \"$(stat -c '%a' \"$tmp_a\")\"\n\
                fi\n\
-             } > \"$STATE\"\n\
+             } > \"$txdir/state\" ) || refuse \"transaction state write failed: $STATE\"\n\
+             mv -f \"$txdir/state\" \"$STATE\" || refuse \"transaction state publish failed: $STATE\"\n\
              backup_h=$txdir/helper-backup\n\
              backup_a=$txdir/antidpi-backup\n\
              if [ \"$prior_h\" != absent ]; then\n\

@@ -38,6 +38,7 @@ mod supervisor;
 #[cfg(test)]
 mod tests;
 
+pub use self::probe::{BoxHealthProbeFuture, HealthProber};
 pub use builders::v2ray_tun_warning;
 use cleanup::strip_leading_timestamp;
 pub use supervisor::spawn;
@@ -122,8 +123,8 @@ impl EventSender {
     }
 
     pub fn emit_log_batch(&self, generation: u64, mut lines: Vec<String>, dropped: usize) {
-        let carried = dropped + self.dropped_lines.swap(0, Ordering::Relaxed);
-        let lost = lines.len() + carried;
+        let carried = dropped.saturating_add(self.dropped_lines.swap(0, Ordering::Relaxed));
+        let lost = lines.len().saturating_add(carried);
         if carried > 0 {
             lines.insert(
                 0,
@@ -174,6 +175,7 @@ pub struct SessionRequest {
     pub generation: u64,
     pub host_has_ipv6: bool,
     pub health_timing: HealthTiming,
+    pub health_prober: Option<Arc<dyn HealthProber>>,
     /// Addresses a node hostname last connected through, used when its lookup
     /// fails at connect time.
     pub last_good_pins: Vec<HostOverride>,

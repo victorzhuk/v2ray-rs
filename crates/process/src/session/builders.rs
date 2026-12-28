@@ -41,9 +41,25 @@ pub(super) const PIN_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(150
 
 pub(super) const PIN_PROBE_TOTAL: Duration = Duration::from_secs(2);
 
+fn normalize_pin_domain(domain: &str) -> String {
+    domain.trim_end_matches('.').to_ascii_lowercase()
+}
+
 pub(super) async fn os_lookup(host: String, port: u16) -> std::io::Result<Vec<IpAddr>> {
-    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
-    Ok(addrs.map(|addr| addr.ip()).collect())
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Run blocking getaddrinfo off Tokio's blocking pool so a stalled NSS
+    // resolver cannot block runtime shutdown.
+    std::thread::Builder::new()
+        .name("dns-pin-lookup".into())
+        .spawn(move || {
+            let result = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|addr| addr.ip()).collect());
+            let _ = tx.send(result);
+        })?;
+    rx.await
+        .map_err(|_| std::io::Error::other("DNS lookup thread exited without a result"))?
 }
 
 /// Looks up every host concurrently within one overall `deadline`. A host
@@ -80,16 +96,17 @@ where
     let mut answers = HashMap::new();
     while let Ok(Some(joined)) = tokio::time::timeout_at(until, lookups.join_next()).await {
         if let Ok((host, result)) = joined {
-            answers.insert(host, result);
+            answers.insert(normalize_pin_domain(&host), result);
         }
     }
     // Aborts whatever is still looking up past the deadline.
     drop(lookups);
 
     for (host, _) in hosts {
-        let failure = match answers.remove(&host) {
+        let key = normalize_pin_domain(&host);
+        let failure = match answers.remove(&key) {
             Some(Ok(addrs)) if !addrs.is_empty() => {
-                resolved.insert(host, unique(addrs));
+                resolved.insert(key, unique(addrs));
                 continue;
             }
             Some(Ok(_)) => "no addresses".to_string(),
@@ -100,12 +117,12 @@ where
         let fallback = unique(
             last_good
                 .iter()
-                .filter(|h| h.domain == host)
+                .filter(|h| normalize_pin_domain(&h.domain) == key)
                 .filter_map(|h| h.ip.parse::<IpAddr>().ok()),
         );
         if !fallback.is_empty() {
             log::warn!("pin {host}: using last good addresses");
-            resolved.insert(host, fallback);
+            resolved.insert(key, fallback);
         }
     }
     resolved
@@ -136,14 +153,21 @@ pub(super) const TUN_PIN_LOOKAHEAD: usize = 8;
 pub(super) fn pin_hosts_for(nodes: &[ProxyNode], settings: &AppSettings) -> Vec<(String, u16)> {
     let mut hosts: Vec<(String, u16)> = Vec::new();
     for node in nodes {
-        let host = node.address();
-        if host.parse::<std::net::IpAddr>().is_ok()
-            || settings.dns.hosts.iter().any(|h| h.domain == host)
-            || hosts.iter().any(|(known, _)| known == host)
+        let raw_host = node.address();
+        if raw_host.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        let host = normalize_pin_domain(raw_host);
+        if settings
+            .dns
+            .hosts
+            .iter()
+            .any(|h| normalize_pin_domain(&h.domain) == host)
+            || hosts.iter().any(|(known, _)| known == &host)
         {
             continue;
         }
-        hosts.push((host.to_string(), node.port()));
+        hosts.push((host, node.port()));
     }
     hosts
 }
@@ -184,14 +208,15 @@ pub(super) fn last_good_resolution(
 ) -> HashMap<String, Vec<IpAddr>> {
     let mut resolved = HashMap::new();
     for (host, _) in hosts {
+        let key = normalize_pin_domain(host);
         let addrs = unique(
             last_good
                 .iter()
-                .filter(|h| &h.domain == host)
+                .filter(|h| normalize_pin_domain(&h.domain) == key)
                 .filter_map(|h| h.ip.parse::<IpAddr>().ok()),
         );
         if !addrs.is_empty() {
-            resolved.insert(host.clone(), addrs);
+            resolved.insert(key, addrs);
         }
     }
     resolved
@@ -210,27 +235,33 @@ pub(super) fn apply_pins(
         .dns
         .hosts
         .iter()
-        .map(|h| h.domain.clone())
+        .map(|h| normalize_pin_domain(&h.domain))
         .collect();
     let first_pin = settings.dns.hosts.len();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for node in nodes {
-        let host = node.address();
-        if host.parse::<IpAddr>().is_ok()
-            || overridden.iter().any(|d| d == host)
-            || seen.contains(&host)
-        {
+        let raw_host = node.address();
+        if raw_host.parse::<IpAddr>().is_ok() {
             continue;
         }
-        seen.push(host);
-        let Some(addrs) = resolved.get(host) else {
+        let host = normalize_pin_domain(raw_host);
+        if overridden.iter().any(|d| d == &host) || seen.contains(&host) {
+            continue;
+        }
+        let Some(addrs) = resolved.get(&host).or_else(|| {
+            resolved
+                .iter()
+                .find(|(k, _)| normalize_pin_domain(k) == host)
+                .map(|(_, v)| v)
+        }) else {
             continue;
         };
+        seen.push(host.clone());
         settings
             .dns
             .hosts
             .extend(addrs.iter().map(|ip| HostOverride {
-                domain: host.to_string(),
+                domain: host.clone(),
                 ip: ip.to_string(),
             }));
     }
@@ -251,18 +282,19 @@ pub(super) async fn probe_pins(
     let mut probes = JoinSet::new();
     let mut probed = HashMap::new();
     for node in nodes {
-        let host = node.address();
-        let Some(addrs) = resolved.get(host) else {
+        let raw_host = node.address();
+        let host = normalize_pin_domain(raw_host);
+        let Some(addrs) = resolved.get(&host).or_else(|| resolved.get(raw_host)) else {
             continue;
         };
-        if probed.contains_key(host) {
+        if probed.contains_key(&host) {
             continue;
         }
-        probed.insert(host.to_string(), addrs.clone());
+        probed.insert(host.clone(), addrs.clone());
         if addrs.len() < 2 {
             continue;
         }
-        let (host, addrs, port) = (host.to_string(), addrs.clone(), node.port());
+        let (addrs, port) = (addrs.clone(), node.port());
         probes.spawn(async move {
             let kept = filter_reachable(
                 &host,
@@ -332,13 +364,17 @@ pub(super) async fn filter_reachable(
 /// is trying to build. An override xray answers with an empty set — the wrong
 /// family for its query strategy — does not count.
 pub(super) fn unpinned_host<'a>(settings: &AppSettings, nodes: &'a [ProxyNode]) -> Option<&'a str> {
+    let strategy = settings.effective_dns_strategy();
     nodes.iter().map(ProxyNode::address).find(|host| {
-        host.parse::<std::net::IpAddr>().is_err()
-            && !settings
-                .dns
-                .hosts
-                .iter()
-                .any(|h| h.domain == *host && h.matches_strategy(settings.effective_dns_strategy()))
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
+        let key = normalize_pin_domain(host);
+        !settings
+            .dns
+            .hosts
+            .iter()
+            .any(|h| normalize_pin_domain(&h.domain) == key && h.matches_strategy(strategy))
     })
 }
 

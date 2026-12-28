@@ -1,4 +1,5 @@
 pub(crate) mod fetch;
+pub(crate) mod health_probe;
 pub(crate) mod json_import;
 pub(crate) mod manager;
 pub(crate) mod observatory;
@@ -11,6 +12,7 @@ pub use fetch::{
     FetchError, MAX_SUBSCRIPTION_LINES, MAX_SUBSCRIPTION_SIZE, decode_subscription_content,
     fetch_from_file, subscription_url_is_public,
 };
+pub use health_probe::HttpHealthProber;
 pub use json_import::{JsonImport, parse_json_subscription};
 pub use manager::{SubscriptionError, SubscriptionImportOutcome, SubscriptionService};
 pub use observatory::{

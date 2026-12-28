@@ -1,20 +1,32 @@
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use v2ray_rs_core::models::{ProbeScheme, ProbeTarget, parse_probe_target};
 
-/// Probes the local HTTP proxy without an HTTP client stack: a plain `GET` for
-/// `http://` targets and a `CONNECT` tunnel for `https://` ones. The tunnel
-/// reachability is what the health monitor needs; the TLS exchange belongs to
-/// the browser or tool that eventually uses the proxy.
+pub type BoxHealthProbeFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
+
+/// Seam for end-to-end health probes so `v2ray-rs-process` stays free of
+/// HTTP/TLS dependencies while callers verify HTTPS tunnels end to end.
+pub trait HealthProber: Send + Sync {
+    fn probe(&self, proxy: SocketAddr, url: String, timeout: Duration) -> BoxHealthProbeFuture;
+}
+
+/// Probes the local HTTP proxy with a plain `GET` for `http://` targets.
+/// `https://` targets require a TLS-capable [`HealthProber`]; bare
+/// `CONNECT 200 Connection established` does not prove upstream reachability.
 pub async fn probe_via_http_proxy(
     proxy: SocketAddr,
     url: &str,
     timeout: Duration,
 ) -> Result<(), String> {
     let target = parse_probe_target(url).map_err(|err| err.to_string())?;
+    if target.scheme == ProbeScheme::Https {
+        return Err("https:// health probes require a TLS-capable HealthProber".to_string());
+    }
     match tokio::time::timeout(timeout, exchange(proxy, &target)).await {
         Ok(result) => result,
         Err(_) => Err("timed out".to_string()),
@@ -147,30 +159,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_probe_uses_connect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let read = socket.read(&mut buf).await.unwrap();
-            tx.send(String::from_utf8_lossy(&buf[..read]).to_string())
-                .unwrap();
-            let _ = socket
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await;
-        });
-
-        let result = probe_via_http_proxy(
-            addr,
+    async fn https_probe_rejects_bare_connect_200_without_prober() {
+        let proxy = spawn_proxy(Some("HTTP/1.1 200 Connection Established\r\n\r\n")).await;
+        let err = probe_via_http_proxy(
+            proxy,
             "https://probe.test/generate_204",
             Duration::from_secs(5),
         )
-        .await;
-
-        assert_eq!(result, Ok(()));
-        assert!(rx.await.unwrap().starts_with("CONNECT probe.test:443"));
+        .await
+        .unwrap_err();
+        assert!(err.contains("HealthProber"), "{err}");
     }
 
     #[tokio::test]

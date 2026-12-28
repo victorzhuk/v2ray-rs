@@ -168,15 +168,16 @@ pub(crate) async fn recover_tun_session(
     if let Some(pid) = live_foreign_controller(&session) {
         return Ok(RecoveryOutcome::ForeignControllerAlive { pid });
     }
-    let args = [
-        "recover".to_string(),
-        recover_flag(session.backend).to_string(),
-        "--iface".to_string(),
-        session.iface.clone(),
-        "--journal".to_string(),
-        paths.tun_session_path().to_string_lossy().into_owned(),
-        "--session-id".to_string(),
-        ownership.session_id.to_string(),
+    let mut journal_arg = std::ffi::OsString::from("--journal=");
+    journal_arg.push(paths.tun_session_path().as_os_str());
+    let args: Vec<std::ffi::OsString> = vec![
+        "recover".into(),
+        recover_flag(session.backend).into(),
+        "--iface".into(),
+        session.iface.clone().into(),
+        journal_arg,
+        "--session-id".into(),
+        ownership.session_id.to_string().into(),
     ];
     let run = v2ray_rs_process::run_helper(helper, &args, v2ray_rs_process::HELPER_TIMEOUT).await;
     let outcome = match &run.result {

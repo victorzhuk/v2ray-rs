@@ -120,11 +120,25 @@ pub(super) fn required_caps(caps: &'static str) -> Vec<&'static str> {
 }
 
 pub(super) fn account_enrolled(user: &str) -> Result<bool, String> {
-    match nix::unistd::Group::from_name(HELPER_GROUP) {
-        Err(e) => Err(format!("group lookup failed: {e}")),
-        Ok(None) => Ok(false),
-        Ok(Some(group)) => Ok(group.mem.iter().any(|m| m == user)),
-    }
+    account_enrolled_in(user, HELPER_GROUP)
+}
+
+pub(super) fn account_enrolled_in(user: &str, group_name: &str) -> Result<bool, String> {
+    let group = match nix::unistd::Group::from_name(group_name) {
+        Err(e) => return Err(format!("group lookup failed: {e}")),
+        Ok(None) => return Ok(false),
+        Ok(Some(group)) => group,
+    };
+    let account = match nix::unistd::User::from_name(user) {
+        Err(e) => return Err(format!("account lookup failed: {e}")),
+        Ok(None) => return Ok(false),
+        Ok(Some(account)) => account,
+    };
+    let name = std::ffi::CString::new(account.name.as_str())
+        .map_err(|e| format!("invalid account name: {e}"))?;
+    nix::unistd::getgrouplist(&name, account.gid)
+        .map(|gids| gids.contains(&group.gid))
+        .map_err(|e| format!("group list lookup failed: {e}"))
 }
 
 pub(super) fn verify_enrollment(user: &str, path: &Path) -> Result<(), PrivilegeError> {

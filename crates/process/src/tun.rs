@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use ipnet::IpNet;
 use tokio::io::{AsyncRead, BufReader};
 use tokio::process::Command;
+#[cfg(test)]
 use tokio::time::sleep;
 
 use crate::spawn::{MAX_HELPER_OUTPUT_LINES, MAX_LOG_LINE_BYTES, read_bounded_line};
@@ -141,8 +144,16 @@ pub(crate) fn find_in_absolute_path(name: &str, path: &std::ffi::OsStr) -> Optio
         .find(|candidate| is_executable_file(candidate))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     path.is_file() && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
+}
+
+pub(crate) fn flag_os(flag: &str, value: impl AsRef<std::ffi::OsStr>) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::with_capacity(flag.len() + 1 + value.as_ref().len());
+    out.push(flag);
+    out.push("=");
+    out.push(value.as_ref());
+    out
 }
 
 /// Chooses which copy of `name` to run. Pure so the ordering can be tested
@@ -587,21 +598,29 @@ fn family_str(addr: std::net::IpAddr) -> &'static str {
     }
 }
 
-/// Polls `/sys/class/net/<iface>` until the device exists or the timeout
-/// elapses. On success returns the device's kernel ifindex, so the session can
-/// pin teardown to the exact device it saw — a name reuse after a backend
-/// crash must not let `xray-down` delete another tunnel's link.
+/// Polls `/sys/class/net/<iface>/ifindex` until a valid kernel ifindex is
+/// observed or the timeout elapses, retrying transient misses.
+#[cfg(test)]
 pub async fn wait_for_device(iface: &str, timeout: Duration) -> Option<u32> {
-    let path = device_path(iface);
+    wait_for_device_with(iface, timeout, read_device_ifindex).await
+}
+
+#[cfg(test)]
+pub(crate) async fn wait_for_device_with(
+    iface: &str,
+    timeout: Duration,
+    mut read_ifindex: impl FnMut(&str) -> Option<u32>,
+) -> Option<u32> {
     let deadline = Instant::now() + timeout;
     loop {
-        if Path::new(&path).exists() {
-            return read_device_ifindex(iface);
+        if let Some(ifindex) = read_ifindex(iface) {
+            return Some(ifindex);
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return None;
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100).min(remaining)).await;
     }
 }
 
@@ -610,10 +629,6 @@ pub fn read_device_ifindex(iface: &str) -> Option<u32> {
     std::fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
         .ok()
         .and_then(|raw| raw.trim().parse().ok())
-}
-
-fn device_path(iface: &str) -> String {
-    format!("/sys/class/net/{iface}")
 }
 
 /// `/proc/sys/net/ipv6` is absent when the kernel boots with `ipv6.disable=1`,
@@ -717,38 +732,37 @@ pub(crate) async fn xray_up(rt: &TunRuntime) -> HelperRun {
     run_helper(&rt.helper_path, &xray_up_args(rt), HELPER_TIMEOUT).await
 }
 
-pub(crate) fn xray_up_args(rt: &TunRuntime) -> Vec<String> {
-    let mut args = vec![
-        "xray-up".to_string(),
-        "--iface".to_string(),
-        rt.iface.clone(),
-        "--addr".to_string(),
-        rt.addr_v4.clone(),
+pub(crate) fn xray_up_args(rt: &TunRuntime) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "xray-up".into(),
+        "--iface".into(),
+        rt.iface.clone().into(),
+        "--addr".into(),
+        rt.addr_v4.clone().into(),
     ];
     if let Some(idx) = rt.device_ifindex {
-        args.extend(["--ifindex".to_string(), idx.to_string()]);
+        args.extend(["--ifindex".into(), idx.to_string().into()]);
     }
     if let Some(v6) = &rt.addr_v6 {
-        args.extend(["--addr6".to_string(), v6.clone()]);
+        args.extend(["--addr6".into(), v6.clone().into()]);
     }
     if let Some(uid) = rt.bypass_uid {
-        args.extend(["--bypass-uid".to_string(), uid.to_string()]);
+        args.extend(["--bypass-uid".into(), uid.to_string().into()]);
     }
     if rt.capture_dns {
-        args.push("--capture-dns".to_string());
+        args.push("--capture-dns".into());
     }
     if rt.strict {
-        args.push("--strict".to_string());
+        args.push("--strict".into());
     }
     for cidr in &rt.exclude_routes {
-        args.extend(["--exclude".to_string(), cidr.clone()]);
+        args.extend(["--exclude".into(), cidr.clone().into()]);
     }
     if let Some(journal) = &rt.journal {
         args.extend([
-            "--journal".to_string(),
-            journal.path.to_string_lossy().into_owned(),
-            "--session-id".to_string(),
-            journal.session_id.clone(),
+            flag_os("--journal", &journal.path),
+            "--session-id".into(),
+            journal.session_id.clone().into(),
         ]);
     }
     args
@@ -760,21 +774,20 @@ pub(crate) async fn xray_down(rt: &TunRuntime) -> HelperRun {
     run_helper(&rt.helper_path, &xray_down_args(rt), HELPER_TIMEOUT).await
 }
 
-pub(crate) fn xray_down_args(rt: &TunRuntime) -> Vec<String> {
-    let mut args = vec![
-        "xray-down".to_string(),
-        "--iface".to_string(),
-        rt.iface.clone(),
+pub(crate) fn xray_down_args(rt: &TunRuntime) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "xray-down".into(),
+        "--iface".into(),
+        rt.iface.clone().into(),
     ];
     if let Some(idx) = rt.device_ifindex {
-        args.extend(["--ifindex".to_string(), idx.to_string()]);
+        args.extend(["--ifindex".into(), idx.to_string().into()]);
     }
     if let Some(journal) = &rt.journal {
         args.extend([
-            "--journal".to_string(),
-            journal.path.to_string_lossy().into_owned(),
-            "--session-id".to_string(),
-            journal.session_id.clone(),
+            flag_os("--journal", &journal.path),
+            "--session-id".into(),
+            journal.session_id.clone().into(),
         ]);
     }
     args
@@ -886,8 +899,15 @@ async fn run_elevated_helper(helper: &Path, args: &[String], timeout: Duration) 
 /// Runs the route helper with its output captured and its lifetime bounded.
 /// `kill_on_drop` covers a caller that abandons the future mid-run; the
 /// timeout covers a helper wedged in a netlink call.
-pub async fn run_helper(helper: &Path, args: &[String], timeout: Duration) -> HelperRun {
-    let verb = args.first().map_or("helper", String::as_str);
+pub async fn run_helper<S: AsRef<std::ffi::OsStr>>(
+    helper: &Path,
+    args: &[S],
+    timeout: Duration,
+) -> HelperRun {
+    let verb = args
+        .first()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .unwrap_or(std::borrow::Cow::Borrowed("helper"));
     run_command(
         || {
             let mut cmd = Command::new(helper);
@@ -898,10 +918,51 @@ pub async fn run_helper(helper: &Path, args: &[String], timeout: Duration) -> He
                 .kill_on_drop(true);
             cmd
         },
-        verb,
+        &verb,
         timeout,
     )
     .await
+}
+
+struct ReaderGuard {
+    pending: std::vec::IntoIter<tokio::task::JoinHandle<()>>,
+    current: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ReaderGuard {
+    fn new(handles: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self {
+            pending: handles.into_iter(),
+            current: None,
+        }
+    }
+
+    async fn drain(mut self) {
+        for handle in self.pending.by_ref() {
+            self.current = Some(handle);
+            let current = self.current.as_mut().expect("current set");
+            if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, current)
+                .await
+                .is_err()
+                && let Some(handle) = self.current.take()
+            {
+                handle.abort();
+            } else {
+                self.current = None;
+            }
+        }
+    }
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.current.take() {
+            handle.abort();
+        }
+        for handle in self.pending.by_ref() {
+            handle.abort();
+        }
+    }
 }
 
 /// Shared spawn/reader/timeout body for every helper run. `build` is invoked
@@ -921,21 +982,23 @@ async fn run_command(build: impl FnMut() -> Command, verb: &str, timeout: Durati
     };
 
     // Readers own the buffer outside the timed wait, so lines printed before a
-    // timeout survive it.
+    // timeout survive it, and ReaderGuard aborts them if this future cancels.
     let output = Arc::new(Mutex::new(Vec::new()));
-    let readers: Vec<_> = [
-        child
-            .stdout
-            .take()
-            .map(|s| spawn_reader(s, Arc::clone(&output))),
-        child
-            .stderr
-            .take()
-            .map(|s| spawn_reader(s, Arc::clone(&output))),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let readers = ReaderGuard::new(
+        [
+            child
+                .stdout
+                .take()
+                .map(|s| spawn_reader(s, Arc::clone(&output))),
+            child
+                .stderr
+                .take()
+                .map(|s| spawn_reader(s, Arc::clone(&output))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    );
 
     let (mut result, timed_out, exit_code) = match tokio::time::timeout(timeout, child.wait()).await
     {
@@ -956,15 +1019,7 @@ async fn run_command(build: impl FnMut() -> Command, verb: &str, timeout: Durati
         }
     };
 
-    for reader in readers {
-        let abort = reader.abort_handle();
-        if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, reader)
-            .await
-            .is_err()
-        {
-            abort.abort();
-        }
-    }
+    readers.drain().await;
     let output = std::mem::take(&mut *output.lock().unwrap_or_else(|e| e.into_inner()));
     if let Err(message) = &mut result
         && let Some(line) = output.iter().rev().find(|line| !line.trim().is_empty())
@@ -1099,6 +1154,30 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_device_retries_transient_ifindex_miss() {
+        let mut calls = 0;
+        let idx = wait_for_device_with("tun0", Duration::from_secs(1), |_| {
+            calls += 1;
+            if calls < 3 { None } else { Some(42) }
+        })
+        .await;
+        assert_eq!(idx, Some(42));
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn reader_guard_aborts_pending_readers_on_drop() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let abort_check = handle.is_finished();
+        assert!(!abort_check);
+        let guard = ReaderGuard::new(vec![handle]);
+        drop(guard);
+        tokio::task::yield_now().await;
     }
 
     mod connected_subnets {
@@ -1552,11 +1631,25 @@ mod tests {
 
     #[test]
     fn helper_args_omit_ifindex_when_unknown() {
-        assert!(!xray_up_args(&xray_rt(false)).contains(&"--ifindex".to_string()));
+        assert!(!xray_up_args(&xray_rt(false)).contains(&std::ffi::OsString::from("--ifindex")));
         assert_eq!(
             xray_down_args(&xray_rt(false)),
             ["xray-down", "--iface", "tun0"]
         );
+    }
+
+    #[test]
+    fn helper_args_join_journal_with_equals_and_preserve_non_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut rt = xray_rt(false);
+        rt.journal = Some(TunJournal {
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(b"-journal-\xff.json")),
+            session_id: "sess-1".into(),
+        });
+        let expected =
+            std::ffi::OsString::from(std::ffi::OsStr::from_bytes(b"--journal=-journal-\xff.json"));
+        assert!(xray_up_args(&rt).contains(&expected));
+        assert!(xray_down_args(&rt).contains(&expected));
     }
 
     #[test]

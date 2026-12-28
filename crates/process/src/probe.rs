@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nix::sys::signal::{Signal, kill};
@@ -8,12 +10,14 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::manager::{config_credentials, sanitize_backend_output};
 use crate::spawn::spawn_with_etxtbsy_retry;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const STDERR_RING_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProbeError {
@@ -39,6 +43,8 @@ pub struct ProbeRunner {
     config_path: PathBuf,
     api_port: u16,
     child: Option<Child>,
+    stderr_buf: Arc<Mutex<VecDeque<u8>>>,
+    stderr_task: Option<JoinHandle<()>>,
     term_sent: bool,
     kill_sent: bool,
 }
@@ -50,6 +56,8 @@ impl ProbeRunner {
             config_path,
             api_port,
             child: None,
+            stderr_buf: Arc::new(Mutex::new(VecDeque::new())),
+            stderr_task: None,
             term_sent: false,
             kill_sent: false,
         }
@@ -67,7 +75,7 @@ impl ProbeRunner {
     pub async fn start(&mut self) -> Result<(), ProbeError> {
         let binary = self.binary.clone();
         let config_path = self.config_path.clone();
-        let child = spawn_with_etxtbsy_retry(move || {
+        let mut child = spawn_with_etxtbsy_retry(move || {
             let mut cmd = Command::new(&binary);
             cmd.arg("run")
                 .arg("-c")
@@ -80,6 +88,36 @@ impl ProbeRunner {
         })
         .await
         .map_err(ProbeError::Spawn)?;
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some(mut stderr) = child.stderr.take() {
+            let ring = Arc::clone(&self.stderr_buf);
+            self.stderr_task = Some(tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = stderr.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    let mut buf = ring.lock().unwrap_or_else(|e| e.into_inner());
+                    let slice = if read > STDERR_RING_CAP {
+                        &chunk[read - STDERR_RING_CAP..read]
+                    } else {
+                        &chunk[..read]
+                    };
+                    let overflow = (buf.len() + slice.len()).saturating_sub(STDERR_RING_CAP);
+                    if overflow > 0 {
+                        let drop_count = overflow.min(buf.len());
+                        buf.drain(..drop_count);
+                    }
+                    buf.extend(slice);
+                }
+            }));
+        }
         self.child = Some(child);
         self.term_sent = false;
         self.kill_sent = false;
@@ -104,18 +142,27 @@ impl ProbeRunner {
                 )));
             }
 
-            if TcpStream::connect(("127.0.0.1", self.api_port))
-                .await
-                .is_ok()
-            {
-                return Ok(());
-            }
-
             if Instant::now() >= deadline {
                 return Err(ProbeError::ApiNotReady(timeout));
             }
 
-            sleep(backoff).await;
+            match tokio::time::timeout_at(
+                deadline,
+                TcpStream::connect(("127.0.0.1", self.api_port)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(_)) => {}
+                Err(_) => return Err(ProbeError::ApiNotReady(timeout)),
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ProbeError::ApiNotReady(timeout));
+            }
+
+            sleep(backoff.min(remaining)).await;
             backoff = (backoff * 2).min(Duration::from_millis(200));
         }
     }
@@ -125,6 +172,7 @@ impl ProbeRunner {
     /// signal flags so a retry resumes from the same escalation stage.
     pub async fn stop(&mut self) -> Result<(), ProbeError> {
         let Some(child) = self.child.as_mut() else {
+            self.finish_stderr_task().await;
             return Ok(());
         };
         if !self.term_sent {
@@ -138,6 +186,7 @@ impl ProbeRunner {
                 Ok(status) => {
                     status.map_err(ProbeError::Wait)?;
                     self.child = None;
+                    self.finish_stderr_task().await;
                     return Ok(());
                 }
                 Err(_) => {
@@ -150,6 +199,7 @@ impl ProbeRunner {
             Ok(status) => {
                 status.map_err(ProbeError::Wait)?;
                 self.child = None;
+                self.finish_stderr_task().await;
                 Ok(())
             }
             Err(_) => Err(ProbeError::Wait(std::io::Error::new(
@@ -159,21 +209,34 @@ impl ProbeRunner {
         }
     }
 
-    async fn drain_stderr(&mut self) -> String {
-        if let Some(child) = self.child.as_mut()
-            && let Some(mut stderr) = child.stderr.take()
+    async fn finish_stderr_task(&mut self) {
+        if let Some(mut task) = self.stderr_task.take()
+            && tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
         {
-            let mut buf = Vec::new();
-            let _ = tokio::time::timeout(Duration::from_millis(500), stderr.read_to_end(&mut buf))
-                .await;
-            return String::from_utf8_lossy(&buf).trim().to_string();
+            task.abort();
         }
-        String::new()
+    }
+
+    async fn drain_stderr(&mut self) -> String {
+        self.finish_stderr_task().await;
+        let bytes: Vec<u8> = self
+            .stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        String::from_utf8_lossy(&bytes).trim().to_string()
     }
 }
 
 impl Drop for ProbeRunner {
     fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
         if let Some(child) = self.child.as_mut()
             && !self.kill_sent
         {
@@ -422,5 +485,67 @@ mod tests {
         runner.stop().await.unwrap();
         sleep(Duration::from_millis(100)).await;
         assert!(!pid_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn verbose_stderr_drains_continuously_into_bounded_ring() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("verbose-backend");
+        let mut f = std::fs::File::create(&binary).unwrap();
+        writeln!(
+            f,
+            "#!/bin/sh\nhead -c 163840 /dev/zero | tr '\\0' 'E' >&2\necho 'tail-marker' >&2\nexit 1"
+        )
+        .unwrap();
+        drop(f);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.path().join("probe.json");
+        std::fs::write(&config, "{}").unwrap();
+
+        let mut runner = ProbeRunner::new(binary, config, 1);
+        runner.start().await.unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            runner.wait_ready(Duration::from_secs(5)),
+        )
+        .await
+        .expect("wait_ready must not deadlock on >64 KiB stderr")
+        .unwrap_err();
+        match err {
+            ProbeError::ExitedEarly(text) => {
+                assert!(text.contains("tail-marker"), "{text}");
+                assert!(runner.stderr_buf.lock().unwrap().len() <= STDERR_RING_CAP);
+            }
+            other => panic!("expected ExitedEarly, got {other:?}"),
+        }
+        runner.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verbose_stderr_does_not_block_live_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("verbose-live-backend");
+        let ready = dir.path().join("ready");
+        let mut f = std::fs::File::create(&binary).unwrap();
+        writeln!(
+            f,
+            "#!/bin/sh\nhead -c 163840 /dev/zero | tr '\\0' 'E' >&2\n: > '{}'\nexec sleep 30",
+            ready.display()
+        )
+        .unwrap();
+        drop(f);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.path().join("probe.json");
+        std::fs::write(&config, "{}").unwrap();
+
+        let mut runner = ProbeRunner::new(binary, config, 1);
+        runner.start().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "backend blocked writing stderr");
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(runner.stderr_buf.lock().unwrap().len() <= STDERR_RING_CAP);
+        runner.stop().await.unwrap();
     }
 }

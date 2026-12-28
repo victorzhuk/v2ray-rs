@@ -36,11 +36,23 @@ fn format_triple((major, minor, patch): (u32, u32, u32)) -> String {
 }
 
 fn parse_semver_triple(text: &str) -> Option<(u32, u32, u32)> {
-    text.split_whitespace().find_map(|tok| {
-        let mut parts = tok.split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch = parts.next()?.parse().ok()?;
+    let first = text.lines().next()?;
+    first.split_whitespace().find_map(|tok| {
+        let tok = tok.strip_prefix('v').unwrap_or(tok);
+        let core = match tok.split_once(['-', '+']) {
+            Some((core, suffix)) if !suffix.is_empty() => core,
+            Some(_) => return None,
+            None => tok,
+        };
+        let mut parts = core.split('.');
+        let parse_num = |s: &str| -> Option<u32> {
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse().ok())
+                .flatten()
+        };
+        let major = parse_num(parts.next()?)?;
+        let minor = parse_num(parts.next()?)?;
+        let patch = parse_num(parts.next()?)?;
         parts.next().is_none().then_some((major, minor, patch))
     })
 }
@@ -321,8 +333,9 @@ pub struct ProcessManager {
     antidpi_engine: Option<AntidpiEngine>,
     antidpi_rules_installed: bool,
     /// Set when the engine's exit could be neither observed by its monitor
-    /// nor confirmed through the pidfd: rule removal and any replacement
-    /// engine stay blocked until operator recovery.
+    /// nor confirmed through the pidfd: replacement engines stay blocked
+    /// until operator recovery (or a completed same-owner rule removal when
+    /// rules were installed).
     antidpi_exit_unverified: bool,
     antidpi_session_id: Option<String>,
     antidpi_log_handles: Vec<tokio::task::JoinHandle<()>>,
@@ -535,12 +548,15 @@ fn exit_status_field(status: Option<&ExitStatus>) -> String {
 impl Drop for ProcessManager {
     fn drop(&mut self) {
         if let Some(ref mut child) = self.child {
-            if let Some(pid) = child.id() {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
+            if exited {
+                self.remove_pid_record();
+            } else if let Some(pid) = child.id() {
                 log::warn!("ProcessManager dropped with live child (pid {pid}); sending SIGKILL");
                 let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
-                let _ = child.try_wait();
+            } else {
+                self.remove_pid_record();
             }
-            self.remove_pid_record();
             for handle in self.log_handles.drain(..) {
                 handle.abort();
             }
