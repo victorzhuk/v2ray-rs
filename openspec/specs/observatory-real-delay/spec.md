@@ -70,11 +70,11 @@ The system SHALL use backend-native xray/v2ray observatory APIs only for measuri
 - **AND** v2ray-rs SHALL only generate config, start/stop the probe backend, call the observatory API, and persist mapped results
 
 ### Requirement: Observatory polling reuses channel and finishes when observations settle
-Observatory Real Delay polling SHALL reuse a single loopback gRPC channel across poll iterations, await channel readiness before issuing `GetOutboundStatus`, and return early once every probed outbound tag has reported an observation (or after alive observations settle past the initial probe window) instead of waiting until the full timeout on dead nodes.
+Observatory Real Delay polling SHALL reuse a single loopback gRPC channel across poll iterations, await channel readiness before issuing `GetOutboundStatus`, pre-mark omitted batch indices (absent from generated `outbounds`) as settled, and return early once every eligible probed outbound tag has reported an observation instead of waiting until the full timeout on dead or omitted nodes.
 
 #### Scenario: Batch with dead node finishes once observatory reports all tags
-- **WHEN** an xray Observatory probe runs with a 5000 ms timeout and xray reports statuses for both a live node (`alive = true, delay = 120`) and a dead node (`alive = false`) within 800 ms
-- **THEN** polling SHALL return those results immediately without sleeping the remaining 4200 ms
+- **WHEN** an xray or v2ray Observatory probe runs with a 5000 ms timeout, an omitted unsupported node, a live node, and a dead node
+- **THEN** polling SHALL return immediately once the live and dead eligible tags report without waiting the remaining timeout for the omitted index
 
 ### Requirement: Release acceptance exercises both observatory backends
 Release acceptance SHALL exercise the production Real Delay path against installed xray and v2ray binaries under a process deadline.

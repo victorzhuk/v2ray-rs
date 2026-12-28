@@ -5,7 +5,7 @@ Keep node latency fresh without disturbing active connections by using direct TC
 ## Requirements
 
 ### Requirement: Direct TCP latency refresh while connected
-Outside TUN sessions, manual and scheduled TCP latency probes SHALL leave the running backend unchanged. Each run SHALL bound simultaneous lookups and connections independently of the node count. During active TUN sessions, the UI SHALL disable direct TCP testing and explain that testing requires disconnecting TUN. Real Delay SHALL remain a separate manual action.
+Outside TUN sessions, manual and scheduled TCP latency probes SHALL leave the running backend unchanged. Each run SHALL bound simultaneous DNS lookups (holding DNS permits until `getaddrinfo` returns so timeouts cannot exhaust Tokio's blocking pool) and connections independently of the node count, and SHALL execute probes with `buffer_unordered` returning results in input order to avoid head-of-line blocking behind timed-out nodes. During active TUN sessions, the UI SHALL disable direct TCP testing and explain that testing requires disconnecting TUN. Real Delay SHALL remain a separate manual action.
 
 #### Scenario: Manual latency test while connected
 - **WHEN** the user requests TCP latency measurements while connected without TUN
@@ -20,6 +20,10 @@ Outside TUN sessions, manual and scheduled TCP latency probes SHALL leave the ru
 - **WHEN** the user chooses Test Latency outside TUN
 - **THEN** the system SHALL use TCP probes and leave Real Delay available as a separate action
 - **AND** startup and scheduled refreshes SHALL NOT invoke Real Delay
+
+#### Scenario: Stalled DNS lookup does not leak blocking-pool slots
+- **WHEN** many nodes time out during DNS resolution inside `ping_nodes`
+- **THEN** DNS concurrency permits SHALL stay held until lookup completion and fast nodes SHALL complete without head-of-line blocking
 
 #### Scenario: More nodes than concurrent probe slots
 - **WHEN** the number of eligible nodes exceeds the concurrency limit
