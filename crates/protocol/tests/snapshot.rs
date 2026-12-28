@@ -48,8 +48,10 @@ fn make_subscription_node(remark: String) -> SubscriptionNode {
 
 #[test]
 fn oversized_core_collections_split_and_round_trip_through_frames() {
-    let mut settings = AppSettings::default();
-    settings.socks_port = 10801;
+    let settings = AppSettings {
+        socks_port: 10801,
+        ..AppSettings::default()
+    };
 
     let escaped_pattern = "r\"\\\n".repeat(MAX_FRAME_BYTES / 7 + 1024);
     let routing_rules: RoutingRuleSet = serde_json::from_value(json!({

@@ -24,6 +24,10 @@ pub struct WorkspaceSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "owned wire value: boxing the Subscription payload would add an allocation on the snapshot path and change the constructed shape"
+)]
 pub enum SnapshotBody {
     Core {
         offset: usize,
@@ -202,7 +206,7 @@ fn subscription_header(subscription: &Subscription) -> Subscription {
         name: subscription.name.clone(),
         source: subscription.source.clone(),
         nodes: Vec::new(),
-        last_updated: subscription.last_updated.clone(),
+        last_updated: subscription.last_updated,
         auto_update_interval_secs: subscription.auto_update_interval_secs,
         enabled: subscription.enabled,
         imported_profile: subscription.imported_profile.clone(),

@@ -15,10 +15,10 @@ pub fn resolve_socket(input: &SocketDiscovery) -> PathBuf {
     if let Some(explicit) = &input.explicit {
         return explicit.clone();
     }
-    if let Some(env) = &input.env {
-        if !env.is_empty() {
-            return PathBuf::from(env);
-        }
+    if let Some(env) = &input.env
+        && !env.is_empty()
+    {
+        return PathBuf::from(env);
     }
     if input.production_profile && !input.directory_overrides {
         match std::fs::metadata(&input.system_socket) {

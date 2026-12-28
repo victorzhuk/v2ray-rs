@@ -239,13 +239,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
         let request = Request::new(id, method);
         self.send_request(request).await?;
         let response = self.read_until_response(id).await?;
-        if let Some(returned) = response.method.as_deref() {
-            if returned != method_name {
-                return Err(ProtocolError::MethodMismatch {
-                    expected: method_name.to_string(),
-                    got: Some(returned.to_string()),
-                });
-            }
+        if let Some(returned) = response.method.as_deref()
+            && returned != method_name
+        {
+            return Err(ProtocolError::MethodMismatch {
+                expected: method_name.to_string(),
+                got: Some(returned.to_string()),
+            });
         }
         Ok(response)
     }

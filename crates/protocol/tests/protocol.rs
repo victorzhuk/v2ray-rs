@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::io;
-use std::pin::Pin;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use serde_json::{Value, json};
@@ -321,11 +321,11 @@ fn snapshots_split_into_bounded_parts_and_require_complete_same_revision() {
         };
         let bytes = encode_frame(&Frame::Event(event)).unwrap();
         assert!(bytes.len() <= MAX_FRAME_BYTES);
-        if let SnapshotBody::Subscription { subscription, .. } = &part.body {
-            if subscription.name == "small" {
-                assert!(subscription.nodes.len() <= 256);
-                small_chunk_max = small_chunk_max.max(subscription.nodes.len());
-            }
+        if let SnapshotBody::Subscription { subscription, .. } = &part.body
+            && subscription.name == "small"
+        {
+            assert!(subscription.nodes.len() <= 256);
+            small_chunk_max = small_chunk_max.max(subscription.nodes.len());
         }
     }
     assert!(small_chunk_max > 0);
@@ -418,10 +418,9 @@ fn snapshots_split_into_bounded_parts_and_require_complete_same_revision() {
 
 #[test]
 fn response_preserves_explicit_null_result_and_rejects_missing_result() {
-    let explicit = decode_raw_frame(
-        br#"{"type":"response","id":7,"method":"unsubscribe","result":null}"#,
-    )
-    .unwrap();
+    let explicit =
+        decode_raw_frame(br#"{"type":"response","id":7,"method":"unsubscribe","result":null}"#)
+            .unwrap();
     let response = match explicit {
         RawFrame::Response(response) => response,
         _ => panic!("expected response frame"),

@@ -451,6 +451,10 @@ pub enum RawFrame {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "owned wire value: boxing the large variant would heap-allocate on the common request/response/event/log path and change the wire-facing shape"
+)]
 pub enum Frame {
     Request(Request),
     Response(Response),
