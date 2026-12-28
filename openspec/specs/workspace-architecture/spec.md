@@ -1,12 +1,12 @@
 # workspace-architecture Specification
 
 ## Purpose
-Defines crate dependency boundaries, headless session supervision ownership, shared DNS and node config contracts, and centralized state persistence across the nine-crate workspace.
+Defines crate dependency boundaries, headless session supervision ownership, shared DNS and node config contracts, and centralized state persistence across the eleven-crate workspace.
 
 ## Requirements
 
-### Requirement: Nine-crate workspace DAG and pure core state types
-The workspace SHALL maintain nine crates: `core`, `tun-session`, `netctl`, `run`, `antidpi`, `subscription`, `process`, `tray`, and `ui`. Direct normal Cargo dependencies SHALL match the workspace graph below. Executing a helper SHALL NOT imply a Cargo dependency on its crate.
+### Requirement: Eleven-crate workspace DAG and pure core state types
+The workspace SHALL maintain eleven crates: `core`, `tun-session`, `netctl`, `run`, `antidpi`, `subscription`, `process`, `tray`, `ui`, `protocol`, and `daemon`. Direct normal Cargo dependencies SHALL match the workspace graph below. Executing a helper SHALL NOT imply a Cargo dependency on its crate.
 `netctl` SHALL depend on `core` only for tests. The `subscription` dependency on `process` supports real-delay probing. Root `Cargo.toml` SHALL NOT force `tokio` `full` onto privileged or minimal crates (`netctl`, `tray`); `subscription` and `process` SHALL omit unused/duplicate manifest entries; `ipnet` in `ui` SHALL be gated under `gtk-ui`; `gpui-kit` dev-dependencies SHALL NOT build on GTK-only or headless tests; `v2ray-rs-core` integration tests SHALL run under `cargo test -p v2ray-rs-core` without requiring `test-utils`; and CI SHALL run `--locked` per-feature Clippy and `--all-targets` checks across default, `gtk-ui`, and `--no-default-features` combinations.
 
 #### Scenario: Direct workspace dependencies match the graph
@@ -15,6 +15,8 @@ The workspace SHALL maintain nine crates: `core`, `tun-session`, `netctl`, `run`
 
 | Crate | Direct normal workspace dependencies |
 |---|---|
+| `daemon` | `core`, `process`, `subscription`, `protocol` |
+| `protocol` | `core` |
 | `ui` | `core`, `process`, `subscription`, `tray` |
 | `subscription` | `core`, `process` |
 | `process`, `tray` | `core` |
@@ -211,3 +213,17 @@ Connect and restart SHALL await earlier accepted edits and receipts asynchronous
 - **THEN** each failed retry SHALL restore retry access without allowing Connect
 - **AND** a failed retry SHALL clear its in-flight state and resynchronize the runner gate
 - **AND** the successful retry SHALL resume quit after accepted edits are reconciled
+
+### Requirement: Protocol and daemon crates extend the workspace without GUI dependencies
+The workspace SHALL add `v2ray-rs-protocol` (`crates/protocol`) and `v2ray-rs-daemon` (`crates/daemon`, binary `v2ray-rsd`). `v2ray-rs-protocol` SHALL depend only on `v2ray-rs-core` among workspace crates. `v2ray-rs-daemon` SHALL depend only on `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, and `v2ray-rs-protocol`. Neither crate SHALL depend on `v2ray-rs-tray`, `v2ray-rs-ui`, `gpui-kit`, `relm4`, `zbus`, or any privileged helper crate (`netctl`, `antidpi`, `run`).
+
+#### Scenario: Protocol and daemon metadata contain zero GUI or helper Cargo dependencies
+- **WHEN** `cargo metadata --locked --no-deps` and `cargo tree --locked -e normal` is inspected for `v2ray-rs-protocol` and `v2ray-rs-daemon`
+- **THEN** `v2ray-rs-protocol` SHALL list only `v2ray-rs-core` as a workspace dependency
+- **AND** `v2ray-rs-daemon` SHALL list only `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, and `v2ray-rs-protocol` as workspace dependencies
+- **AND** neither crate SHALL transitively pull `gpui-kit`, `relm4`, `zbus`, or `v2ray-rs-tray`
+
+#### Scenario: Shared toolkit-free workspace store serves daemon without breaking UI
+- **WHEN** `v2ray-rs-daemon` and `v2ray-rs-ui` are both compiled during the staged migration
+- **THEN** `v2ray-rs-daemon` SHALL compile and pass tests in a headless environment with no display libraries
+- **AND** `v2ray-rs-ui` SHALL continue compiling and passing existing tests until migrated to the daemon client
