@@ -72,12 +72,36 @@ impl TrayHandle {
     }
 }
 
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.notifier.shutdown();
+        self.listener.abort();
+        drop(self.handle.shutdown());
+    }
+}
+
 struct AppTray {
     tray_id: String,
     process_state: ProcessState,
     connection: Option<ConnectionMetadata>,
     cleanup_pending: bool,
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
+}
+
+impl AppTray {
+    fn from_snapshot(
+        tray_id: String,
+        snapshot: TraySnapshot,
+        on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
+    ) -> Self {
+        Self {
+            tray_id,
+            process_state: snapshot.state,
+            connection: snapshot.connection,
+            cleanup_pending: snapshot.cleanup_pending,
+            on_action,
+        }
+    }
 }
 
 impl Tray for AppTray {
@@ -118,7 +142,9 @@ impl Tray for AppTray {
             (ProcessState::Stopping, _) => {
                 ("Disconnecting".to_string(), "Stopping backend".to_string())
             }
-            (ProcessState::Error(msg), _) => ("Error".to_string(), msg.clone()),
+            (ProcessState::Error(msg), _) => {
+                ("Error".to_string(), crate::notification::escape_markup(msg))
+            }
             _ => (
                 "Disconnected".to_string(),
                 "No active connection".to_string(),
@@ -239,8 +265,8 @@ fn tooltip_description(meta: &ConnectionMetadata) -> String {
         .unwrap_or_else(|| "n/a".into());
     format!(
         "{}\n{}\nLatency: {}\nBackend: {}\nStrategy: {}\nSince: {}",
-        meta.source,
-        meta.node_name,
+        crate::notification::escape_markup(&meta.source),
+        crate::notification::escape_markup(&meta.node_name),
         latency,
         meta.backend,
         meta.strategy,
@@ -304,7 +330,7 @@ impl AppTray {
 /// the latest published snapshot and never announces transitions: the
 /// watch coalesces intermediates by design, so firing the notifier here
 /// would drop real transitions and invent others.
-async fn apply_snapshot(handle: &Handle<AppTray>, snapshot: &TraySnapshot) {
+async fn apply_snapshot(handle: &Handle<AppTray>, snapshot: &TraySnapshot) -> bool {
     let state = snapshot.state.clone();
     let connection = snapshot.connection.clone();
     let cleanup_pending = snapshot.cleanup_pending;
@@ -314,7 +340,8 @@ async fn apply_snapshot(handle: &Handle<AppTray>, snapshot: &TraySnapshot) {
             tray.connection = connection;
             tray.cleanup_pending = cleanup_pending;
         })
-        .await;
+        .await
+        .is_some()
 }
 
 /// Converges on the latest published snapshot for the menu and icon. The
@@ -328,7 +355,9 @@ fn spawn_listener(
     tokio::spawn(async move {
         while snapshot_rx.changed().await.is_ok() {
             let snapshot = snapshot_rx.borrow_and_update().clone();
-            apply_snapshot(&handle, &snapshot).await;
+            if !apply_snapshot(&handle, &snapshot).await {
+                break;
+            }
         }
     })
 }
@@ -337,20 +366,14 @@ pub struct TrayService;
 
 impl TrayService {
     pub async fn spawn(
-        snapshot_rx: watch::Receiver<TraySnapshot>,
+        mut snapshot_rx: watch::Receiver<TraySnapshot>,
         notifier: Notifier,
         on_action: impl Fn(TrayAction) + Send + Sync + 'static,
         tray_id: String,
     ) -> Result<TrayHandle, ksni::Error> {
         let on_action = Arc::new(on_action);
-
-        let tray = AppTray {
-            tray_id,
-            process_state: ProcessState::Stopped,
-            connection: None,
-            cleanup_pending: false,
-            on_action,
-        };
+        let initial = snapshot_rx.borrow_and_update().clone();
+        let tray = AppTray::from_snapshot(tray_id, initial, on_action);
 
         let handle = tray.spawn().await?;
         let listener = spawn_listener(snapshot_rx, handle.clone());
@@ -413,6 +436,55 @@ mod tests {
         let description = tooltip_description(&meta);
         assert!(description.starts_with("Manual\nTest Node"));
         assert!(description.contains("Latency: 42 ms"));
+    }
+
+    #[test]
+    fn initial_non_default_snapshot_sets_tray_state_immediately() {
+        let snapshot = TraySnapshot {
+            state: ProcessState::Running,
+            connection: Some(sample_metadata()),
+            cleanup_pending: true,
+        };
+        let tray = AppTray::from_snapshot(
+            "com.github.v2ray-rs.test".into(),
+            snapshot,
+            Arc::new(|_| {}),
+        );
+        assert_eq!(tray.process_state, ProcessState::Running);
+        assert!(tray.connection.is_some());
+        assert!(tray.cleanup_pending);
+    }
+
+    #[test]
+    fn tooltip_escapes_html_in_connected_and_error_descriptions() {
+        let mut meta = sample_metadata();
+        meta.source = "Sub <A&B>".into();
+        meta.node_name = "Node <script>&1".into();
+        let connected = AppTray::from_snapshot(
+            "id".into(),
+            TraySnapshot {
+                state: ProcessState::Running,
+                connection: Some(meta),
+                cleanup_pending: false,
+            },
+            Arc::new(|_| {}),
+        );
+        let tip = Tray::tool_tip(&connected);
+        assert!(tip.description.contains("Sub &lt;A&amp;B&gt;"));
+        assert!(tip.description.contains("Node &lt;script&gt;&amp;1"));
+        assert!(!tip.description.contains("<script>"));
+
+        let errored = AppTray::from_snapshot(
+            "id".into(),
+            TraySnapshot {
+                state: ProcessState::Error("<b>fail</b> & retry".into()),
+                connection: None,
+                cleanup_pending: false,
+            },
+            Arc::new(|_| {}),
+        );
+        let err_tip = Tray::tool_tip(&errored);
+        assert_eq!(err_tip.description, "&lt;b&gt;fail&lt;/b&gt; &amp; retry");
     }
 
     #[test]

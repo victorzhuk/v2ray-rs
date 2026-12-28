@@ -96,18 +96,14 @@ pub enum ObservatoryError {
     Transport(String),
     #[error("gRPC status error {code}: {message}")]
     Status { code: i32, message: String },
-    #[error("observatory query timed out after {0:?}")]
-    Timeout(Duration),
 }
 
-impl From<tonic::transport::Error> for ObservatoryError {
-    fn from(error: tonic::transport::Error) -> Self {
+impl ObservatoryError {
+    pub(crate) fn from_transport(error: tonic::transport::Error) -> Self {
         Self::Transport(error.to_string())
     }
-}
 
-impl From<tonic::Status> for ObservatoryError {
-    fn from(status: tonic::Status) -> Self {
+    pub(crate) fn from_status(status: tonic::Status) -> Self {
         Self::Status {
             code: status.code() as i32,
             message: status.message().to_string(),
@@ -167,16 +163,23 @@ impl ObservatoryClient {
     }
 
     pub(crate) async fn connect(port: u16, service_path: &str) -> Result<Self, ObservatoryError> {
-        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+            .map_err(ObservatoryError::from_transport)?
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5));
 
-        let channel = endpoint.connect().await?;
+        let channel = endpoint
+            .connect()
+            .await
+            .map_err(ObservatoryError::from_transport)?;
         let mut grpc = Grpc::new(channel);
-        grpc.ready().await?;
+        grpc.ready()
+            .await
+            .map_err(ObservatoryError::from_transport)?;
 
-        let path: PathAndQuery = service_path.parse().map_err(|_| {
-            tonic::Status::invalid_argument(format!("Invalid service path: {}", service_path))
+        let path: PathAndQuery = service_path.parse().map_err(|_| ObservatoryError::Status {
+            code: tonic::Code::InvalidArgument as i32,
+            message: format!("Invalid service path: {service_path}"),
         })?;
 
         Ok(Self { grpc, path })
@@ -186,9 +189,16 @@ impl ObservatoryClient {
         let codec = ProstCodec::<GetOutboundStatusRequest, GetOutboundStatusResponse>::default();
         let request = Request::new(GetOutboundStatusRequest::default());
 
-        self.grpc.ready().await?;
+        self.grpc
+            .ready()
+            .await
+            .map_err(ObservatoryError::from_transport)?;
 
-        let response = self.grpc.unary(request, self.path.clone(), codec).await?;
+        let response = self
+            .grpc
+            .unary(request, self.path.clone(), codec)
+            .await
+            .map_err(ObservatoryError::from_status)?;
         let inner = response.into_inner();
 
         Ok(inner

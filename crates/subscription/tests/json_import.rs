@@ -1383,3 +1383,133 @@ fn flat_outbound_without_address_or_port_is_skipped_with_existing_reason() {
         );
     }
 }
+
+#[test]
+fn non_object_array_is_not_treated_as_bundle() {
+    assert!(parse_json_subscription("[1, 2, 3]").is_none());
+    assert!(parse_json_subscription(r#"[{"foo": 1}]"#).is_none());
+}
+
+#[test]
+fn oversized_bundle_array_bails_early_without_profile() {
+    let entry = serde_json::json!({"outbounds": []});
+    let oversized: Vec<serde_json::Value> = (0..16_385).map(|_| entry.clone()).collect();
+    let import = parse_json_subscription(&serde_json::to_string(&oversized).unwrap())
+        .expect("oversized bundle reports error");
+    assert!(import.result.nodes.is_empty());
+    assert!(import.profile.is_none());
+    assert_eq!(import.result.errors.len(), 1);
+    assert!(import.result.errors[0].1.to_string().contains("maximum of"));
+}
+
+#[test]
+fn unknown_stream_security_is_rejected_not_downgraded() {
+    for security in ["xtls", "bogus"] {
+        let bundle = serde_json::json!([{
+            "remarks": "UnknownSec",
+            "outbounds": [vless_outbound(
+                "proxy",
+                "bad.example.net",
+                serde_json::json!({"network": "tcp", "security": security})
+            )]
+        }]);
+        let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+        assert!(import.result.nodes.is_empty(), "security={security}");
+        assert_eq!(import.result.errors.len(), 1, "security={security}");
+    }
+}
+
+#[test]
+fn rule_allowlist_drops_unknown_matchers_and_non_string_type() {
+    let bundle = serde_json::json!([{
+        "remarks": "Rules",
+        "routing": {
+            "rules": [
+                {"type": "field", "outboundTag": "direct", "sourceIP": ["10.0.0.0/8"], "domain": ["example.com"]},
+                {"type": "field", "outboundTag": "direct", "localIP": ["127.0.0.1"]},
+                {"type": "field", "outboundTag": "direct", "process": ["curl"]},
+                {"type": "field", "outboundTag": "direct", "vlessRoute": "1"},
+                {"type": 123, "outboundTag": "direct", "domain": ["example.com"]},
+                {"type": "field", "outboundTag": "direct", "ip": ["geoip:private"], "ruleTag": "priv", "enabled": true}
+            ]
+        },
+        "outbounds": [
+            vless_outbound("proxy", "ok.example.net", serde_json::json!({"network": "tcp"})),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    assert_eq!(profile.rules.len(), 1, "{:?}", profile.rules);
+    assert!(
+        profile.skipped.iter().any(|w| w.contains("sourceIP")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile.skipped.iter().any(|w| w.contains("localIP")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile.skipped.iter().any(|w| w.contains("process")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile.skipped.iter().any(|w| w.contains("vlessRoute")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|w| w.contains("non-string rule type")),
+        "{:?}",
+        profile.skipped
+    );
+}
+
+#[test]
+fn imported_dns_hosts_reject_local_domains_and_preserve_object_port() {
+    let bundle = serde_json::json!([{
+        "remarks": "Dns",
+        "dns": {
+            "servers": [
+                {"address": "1.1.1.1", "port": 5353},
+                {"address": "8.8.8.8", "port": 0}
+            ],
+            "hosts": {
+                "localhost": "1.2.3.4",
+                "foo.localhost": "1.2.3.4",
+                "api.example.com": "1.2.3.4"
+            }
+        },
+        "outbounds": [
+            vless_outbound("proxy", "ok.example.net", serde_json::json!({"network": "tcp"}))
+        ]
+    }]);
+
+    let import = parse_json_subscription(&bundle.to_string()).expect("bundle detected");
+    let profile = import.profile.expect("profile extracted");
+    let dns = profile.dns.expect("dns extracted");
+    assert_eq!(dns.servers.len(), 1);
+    assert_eq!(dns.servers[0].port, Some(5353));
+    assert_eq!(dns.hosts.len(), 1);
+    assert_eq!(dns.hosts[0].domain, "api.example.com");
+    assert!(
+        profile
+            .skipped
+            .iter()
+            .any(|w| w.contains("local or private domain")),
+        "{:?}",
+        profile.skipped
+    );
+    assert!(
+        profile.skipped.iter().any(|w| w.contains("invalid port")),
+        "{:?}",
+        profile.skipped
+    );
+}

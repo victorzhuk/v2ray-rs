@@ -10,8 +10,11 @@ use v2ray_rs_core::models::{
 
 #[cfg(any(test, feature = "test-utils"))]
 use crate::fetch::fetch_with_client_allow_private;
-use crate::fetch::{FetchError, fetch_from_file, fetch_with_client};
-use crate::json_import::parse_json_subscription;
+use crate::fetch::{
+    FetchError, decode_raw_subscription_text, fetch_from_file, fetch_with_client,
+    split_subscription_lines,
+};
+use crate::json_import::parse_json_bundle_text;
 use crate::parser::{MAX_RECORDED_FAILURES, parse_subscription_uris, truncate_raw};
 use std::future::Future;
 
@@ -288,10 +291,11 @@ async fn update_subscription_impl(
     // base64 decoding and URI parsing are CPU-bound and must not stall the
     // async runtime that other subscriptions share.
     let (profile, import) = tokio::task::spawn_blocking(move || -> Result<_, UpdateError> {
-        match parse_json_subscription(&raw_content) {
+        let decoded = decode_raw_subscription_text(&raw_content);
+        match parse_json_bundle_text(&decoded) {
             Some(j) => Ok((j.profile, j.result)),
             None => {
-                let uris = crate::fetch::decode_subscription_content(&raw_content)?;
+                let uris = split_subscription_lines(&decoded)?;
                 Ok((None, parse_subscription_uris(&uris)))
             }
         }

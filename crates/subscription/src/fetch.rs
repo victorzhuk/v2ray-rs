@@ -1,13 +1,36 @@
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::alphabet::{STANDARD as STANDARD_ALPHABET, URL_SAFE as URL_SAFE_ALPHABET};
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use futures::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use thiserror::Error;
+
+const TOLERANT_CONFIG: GeneralPurposeConfig =
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+const STANDARD_TOLERANT: GeneralPurpose = GeneralPurpose::new(&STANDARD_ALPHABET, TOLERANT_CONFIG);
+const URL_SAFE_TOLERANT: GeneralPurpose = GeneralPurpose::new(&URL_SAFE_ALPHABET, TOLERANT_CONFIG);
+
+pub(crate) fn decode_base64_tolerant(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let cleaned: Cow<'_, str> = if input.bytes().any(|b| b.is_ascii_whitespace()) {
+        Cow::Owned(
+            input
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect::<String>(),
+        )
+    } else {
+        Cow::Borrowed(input)
+    };
+    STANDARD_TOLERANT
+        .decode(cleaned.as_bytes())
+        .or_else(|_| URL_SAFE_TOLERANT.decode(cleaned.as_bytes()))
+}
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -155,15 +178,15 @@ impl std::fmt::Display for PrivateTargetRejected {
 
 impl std::error::Error for PrivateTargetRejected {}
 
-fn is_private_target_rejection(err: &reqwest::Error) -> bool {
+fn private_target_rejection_host(err: &reqwest::Error) -> Option<String> {
     let mut source = err.source();
     while let Some(err) = source {
-        if err.downcast_ref::<PrivateTargetRejected>().is_some() {
-            return true;
+        if let Some(rejected) = err.downcast_ref::<PrivateTargetRejected>() {
+            return Some(rejected.host.clone());
         }
         source = err.source();
     }
-    false
+    None
 }
 
 /// OS-backed lookup passed to [`PublicTargetsResolver`] in production.
@@ -234,6 +257,7 @@ pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();
             let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
             let is_benchmarking = octets[0] == 198 && (octets[1] & 0xfe) == 18;
             let is_this_network = octets[0] == 0;
             let is_multicast = octets[0] & 0xf0 == 224;
@@ -244,6 +268,7 @@ pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || is_cgnat
+                || is_ietf_protocol
                 || is_benchmarking
                 || is_this_network
                 || is_multicast
@@ -257,6 +282,13 @@ pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
             // IPv4-compatible (::/96) and IPv4-translated (::ffff:0:0:0/96)
             // prefixes are not globally routable public unicast space.
             if segments[..6] == [0, 0, 0, 0, 0, 0] || segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                return true;
+            }
+            // Discard-only (100::/64), Teredo (2001::/32), and benchmarking (2001:2::/48).
+            if segments[..4] == [0x0100, 0, 0, 0]
+                || (segments[0] == 0x2001 && segments[1] == 0x0000)
+                || segments[..3] == [0x2001, 0x0002, 0]
+            {
                 return true;
             }
             // Local-use NAT64 prefix (RFC 8215).
@@ -279,6 +311,7 @@ pub(crate) fn ip_is_private_or_local(ip: std::net::IpAddr) -> bool {
                 || v6.is_unspecified()
                 || v6.is_unicast_link_local()
                 || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfec0
                 || (segments[0] & 0xff00) == 0xff00
         }
     }
@@ -323,6 +356,10 @@ pub enum FetchError {
     InvalidUrl(String),
     #[error("request construction failed: {0}")]
     RequestBuildError(String),
+    #[error("response too large: {0}")]
+    ResponseTooLarge(String),
+    #[error("invalid UTF-8 encoding: {0}")]
+    InvalidEncoding(String),
     #[error("subscription has more than {MAX_SUBSCRIPTION_LINES} lines")]
     TooManyLines,
 }
@@ -335,6 +372,8 @@ impl FetchError {
             Self::HttpError { status } => matches!(status, 408 | 429 | 500..=599),
             Self::InvalidUrl(_) => false,
             Self::RequestBuildError(_) => false,
+            Self::ResponseTooLarge(_) => false,
+            Self::InvalidEncoding(_) => false,
             Self::FileError(_) => false,
             Self::TooManyLines => false,
         }
@@ -379,15 +418,12 @@ async fn fetch_with_targets_policy(
     }
 
     let response = client.get(parsed).send().await.map_err(|e| {
-        if is_private_target_rejection(&e) {
-            let host = e
-                .url()
-                .and_then(|u| u.host_str())
-                .unwrap_or("unknown host")
-                .to_owned();
+        if let Some(host) = private_target_rejection_host(&e) {
             FetchError::InvalidUrl(format!(
                 "refusing DNS answer resolving to a private or local address (host {host})"
             ))
+        } else if e.is_redirect() {
+            FetchError::InvalidUrl(e.without_url().to_string())
         } else if e.is_timeout() {
             FetchError::Timeout
         } else if e.is_builder() {
@@ -407,24 +443,30 @@ async fn fetch_with_targets_policy(
     if let Some(len) = response.content_length()
         && len > MAX_SUBSCRIPTION_SIZE
     {
-        return Err(FetchError::NetworkError(format!(
-            "response too large: {len} bytes (max {MAX_SUBSCRIPTION_SIZE})"
+        return Err(FetchError::ResponseTooLarge(format!(
+            "{len} bytes (max {MAX_SUBSCRIPTION_SIZE})"
         )));
     }
 
     let mut data = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| FetchError::NetworkError(e.without_url().to_string()))?;
-        data.extend_from_slice(&chunk);
-        if data.len() as u64 > MAX_SUBSCRIPTION_SIZE {
-            return Err(FetchError::NetworkError(format!(
-                "response too large: > {MAX_SUBSCRIPTION_SIZE} bytes"
+        let chunk = chunk.map_err(|e| {
+            if e.is_timeout() {
+                FetchError::Timeout
+            } else {
+                FetchError::NetworkError(e.without_url().to_string())
+            }
+        })?;
+        if data.len().saturating_add(chunk.len()) as u64 > MAX_SUBSCRIPTION_SIZE {
+            return Err(FetchError::ResponseTooLarge(format!(
+                "> {MAX_SUBSCRIPTION_SIZE} bytes"
             )));
         }
+        data.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(data).map_err(|e| FetchError::NetworkError(e.to_string()))
+    String::from_utf8(data).map_err(|e| FetchError::InvalidEncoding(e.to_string()))
 }
 
 pub fn fetch_from_file(path: &str) -> Result<String, FetchError> {
@@ -464,18 +506,15 @@ pub fn fetch_from_file(path: &str) -> Result<String, FetchError> {
     Ok(data)
 }
 
-pub fn decode_subscription_content(raw: &str) -> Result<Vec<String>, FetchError> {
+pub(crate) fn decode_raw_subscription_text(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
+    match decode_base64_tolerant(trimmed) {
+        Ok(bytes) => Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(_) => Cow::Borrowed(trimmed),
+    }
+}
 
-    let decoded = STANDARD
-        .decode(trimmed)
-        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed));
-
-    let text = match decoded {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => trimmed.to_owned(),
-    };
-
+pub(crate) fn split_subscription_lines(text: &str) -> Result<Vec<String>, FetchError> {
     let mut lines = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -490,9 +529,15 @@ pub fn decode_subscription_content(raw: &str) -> Result<Vec<String>, FetchError>
     Ok(lines)
 }
 
+pub fn decode_subscription_content(raw: &str) -> Result<Vec<String>, FetchError> {
+    let text = decode_raw_subscription_text(raw);
+    split_subscription_lines(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use std::net::IpAddr;
     use std::sync::Once;
 
@@ -853,6 +898,7 @@ mod tests {
 
         let _ = test_client();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_millis(500))
             .build()
             .unwrap();
@@ -887,6 +933,7 @@ mod tests {
 
         let _ = test_client();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_millis(500))
             .timeout(Duration::from_secs(5))
             .build()
@@ -1108,5 +1155,152 @@ mod tests {
         let addrs = resolver.resolve(name).await.unwrap();
 
         assert_eq!(addrs.count(), 2);
+    }
+
+    #[test]
+    fn ip_guard_rejects_additional_rfc6890_non_global_ranges() {
+        for ip in ["fec0::1", "2001::1", "100::1", "2001:2::1", "192.0.0.1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(ip_is_private_or_local(ip), "{ip} must be rejected");
+        }
+        for ip in ["1.1.1.1", "2001:db8::1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!ip_is_private_or_local(ip), "{ip} must stay allowed");
+        }
+    }
+
+    #[test]
+    fn decode_base64_tolerant_handles_whitespace_and_unpadded() {
+        let payload = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443";
+        let std_b64 = STANDARD.encode(payload);
+        let wrapped = format!("  {}\r\n{}\n", &std_b64[..10], &std_b64[10..]);
+        assert_eq!(
+            decode_base64_tolerant(&wrapped).unwrap(),
+            payload.as_bytes()
+        );
+        let unpadded = URL_SAFE_NO_PAD.encode(payload);
+        assert_eq!(
+            decode_base64_tolerant(&unpadded).unwrap(),
+            payload.as_bytes()
+        );
+    }
+
+    #[test]
+    fn response_too_large_and_invalid_encoding_are_non_transient() {
+        assert!(!FetchError::ResponseTooLarge("big".into()).is_transient());
+        assert!(!FetchError::InvalidEncoding("bad".into()).is_transient());
+    }
+
+    #[tokio::test]
+    async fn redirect_refusal_maps_to_non_transient_invalid_url() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::task::spawn_blocking(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+
+        let _ = test_client();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(redirect_policy(1))
+            .build()
+            .unwrap();
+        let err = fetch_with_client_allow_private(&client, &format!("http://{addr}/start"))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(err, FetchError::InvalidUrl(_)), "{err:?}");
+        assert!(!err.is_transient());
+    }
+
+    #[tokio::test]
+    async fn oversized_invalid_utf8_and_midstream_timeout_are_classified() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        async fn serve_raw(raw: Vec<u8>, pause: Option<Duration>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::task::spawn_blocking(move || {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf);
+                    let _ = sock.write_all(&raw);
+                    let _ = sock.flush();
+                    if let Some(d) = pause {
+                        std::thread::sleep(d);
+                    }
+                }
+            });
+            format!("http://{addr}/sub")
+        }
+
+        let _ = test_client();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+
+        let big_len = MAX_SUBSCRIPTION_SIZE + 1;
+        let big_url = serve_raw(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {big_len}\r\nConnection: close\r\n\r\n")
+                .into_bytes(),
+            None,
+        )
+        .await;
+        let err = fetch_with_client_allow_private(&client, &big_url)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::ResponseTooLarge(_)), "{err:?}");
+        assert!(!err.is_transient());
+
+        let mut bad_utf8 =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n".to_vec();
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        let utf8_url = serve_raw(bad_utf8, None).await;
+        let err = fetch_with_client_allow_private(&client, &utf8_url)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::InvalidEncoding(_)), "{err:?}");
+        assert!(!err.is_transient());
+
+        let stall_url = serve_raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".to_vec(),
+            Some(Duration::from_millis(500)),
+        )
+        .await;
+        let err = fetch_with_client_allow_private(&client, &stall_url)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Timeout), "{err:?}");
+        assert!(err.is_transient());
+    }
+
+    #[tokio::test]
+    async fn private_target_rejection_reports_rejected_host_field() {
+        let _ = test_client();
+        let resolver = PublicTargetsResolver::with_inner(Arc::new(StaticResolver {
+            addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        }));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(resolver)
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let err = fetch_with_client(&client, "http://rebind.example.invalid/sub")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, FetchError::InvalidUrl(_)), "{err:?}");
+        assert!(msg.contains("rebind.example.invalid"), "{msg}");
     }
 }

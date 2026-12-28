@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
@@ -12,8 +10,11 @@ use v2ray_rs_core::models::{
     VmessConfig, WsSettings, XhttpSettings, validate_dns_rule_match, validate_rule_match,
 };
 
-use crate::fetch::ip_is_private_or_local;
-use crate::parser::{ImportResult, ParseError, truncate_raw, truncate_raw_to};
+use crate::fetch::{decode_base64_tolerant, host_is_private_or_local, ip_is_private_or_local};
+use crate::parser::{
+    ImportResult, ParseError, SecurityMode, non_empty, parse_alter_id, parse_security_mode,
+    truncate_raw, truncate_raw_to,
+};
 
 /// Config outbound protocols that never carry a proxy node.
 const NON_PROXY_PROTOCOLS: &[&str] = &["freedom", "blackhole", "dns", "loopback"];
@@ -69,43 +70,70 @@ pub struct JsonImport {
 /// sharing routing/DNS. Returns `None` when `raw` isn't this format, so the
 /// caller falls back to the base64 URI-list path.
 pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
-    let elements = detect_bundle(raw)?;
+    if let Some(import) = parse_json_bundle_text(raw) {
+        return Some(import);
+    }
+
+    let decoded = decode_base64_tolerant(raw.trim()).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    parse_json_bundle_text(&text)
+}
+
+pub(crate) fn parse_json_bundle_text(text: &str) -> Option<JsonImport> {
+    let elements = try_parse_bundle(text)?;
     if elements.is_empty() {
         return None;
     }
 
     let mut result = ImportResult::default();
+    if elements.len() > crate::fetch::MAX_SUBSCRIPTION_LINES {
+        result.record_error(
+            "<bundle>".to_string(),
+            ParseError::InvalidFormat(format!(
+                "subscription bundle exceeds the maximum of {} entries",
+                crate::fetch::MAX_SUBSCRIPTION_LINES
+            )),
+        );
+        return Some(JsonImport {
+            result,
+            profile: None,
+        });
+    }
+
     let mut skipped = SkipLog::default();
-    let mut profile_routing: Option<Value> = None;
-    let mut profile_dns: Option<Value> = None;
+    let profile_routing: Option<&Value> = elements[0].get("routing");
+    let profile_dns: Option<&Value> = elements[0].get("dns");
 
     for (i, element) in elements.iter().enumerate() {
         let label = element
             .get("remarks")
             .and_then(Value::as_str)
-            .map(str::to_string)
+            .and_then(non_empty)
             .unwrap_or_else(|| format!("entry {i}"));
 
         match import_node(element) {
             Ok(node) => match node.validate() {
-                Ok(()) => result.nodes.push(SubscriptionNode::new(node)),
+                Ok(()) => {
+                    result.nodes.push(SubscriptionNode::new(node));
+                    if result.nodes.len() > crate::update::MAX_SUBSCRIPTION_NODES {
+                        return Some(JsonImport {
+                            result,
+                            profile: None,
+                        });
+                    }
+                }
                 Err(e) => result.record_error(label, ParseError::InvalidFormat(e.to_string())),
             },
             Err(reason) => result.record_error(label, ParseError::InvalidFormat(reason)),
         }
 
-        let routing = element.get("routing").cloned();
-        let dns = element.get("dns").cloned();
-        if i == 0 {
-            profile_routing = routing;
-            profile_dns = dns;
-        } else {
-            if routing != profile_routing {
+        if i > 0 {
+            if element.get("routing") != profile_routing {
                 skipped.push(format!(
                     "entry {i}: routing differs from the shared profile, ignored"
                 ));
             }
-            if dns != profile_dns {
+            if element.get("dns") != profile_dns {
                 skipped.push(format!(
                     "entry {i}: dns differs from the shared profile, ignored"
                 ));
@@ -113,21 +141,21 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
         }
     }
 
-    let outbounds: Vec<Value> = elements[0]
+    let outbounds: &[Value] = elements[0]
         .get("outbounds")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut rules = Vec::new();
-    if let Some(routing) = &profile_routing {
-        let (parsed_rules, rule_skips) = map_routing_rules(routing, &outbounds);
+    if let Some(routing) = profile_routing {
+        let (parsed_rules, rule_skips) = map_routing_rules(routing, outbounds);
         rules = parsed_rules;
         skipped.merge(rule_skips);
     }
 
     let mut dns_config = None;
-    if let Some(dns) = &profile_dns {
+    if let Some(dns) = profile_dns {
         let (parsed_dns, dns_skips) = map_dns_config(dns);
         dns_config = parsed_dns;
         skipped.merge(dns_skips);
@@ -156,23 +184,15 @@ pub fn parse_json_subscription(raw: &str) -> Option<JsonImport> {
     })
 }
 
-fn detect_bundle(raw: &str) -> Option<Vec<Value>> {
-    if let Some(elements) = try_parse_bundle(raw) {
-        return Some(elements);
-    }
-
-    let trimmed = raw.trim();
-    let decoded = STANDARD
-        .decode(trimmed)
-        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    try_parse_bundle(&text)
-}
-
 fn try_parse_bundle(text: &str) -> Option<Vec<Value>> {
     if let Ok(array) = serde_json::from_str::<Vec<Value>>(text) {
-        return Some(array);
+        if !array.is_empty()
+            && array.iter().all(Value::is_object)
+            && array.iter().any(|item| item.get("outbounds").is_some())
+        {
+            return Some(array);
+        }
+        return None;
     }
     if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(text)
         && value.get("outbounds").is_some()
@@ -203,7 +223,7 @@ fn import_node(element: &Value) -> Result<ProxyNode, String> {
     let remark = element
         .get("remarks")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .and_then(non_empty);
     let stream = outbound.get("streamSettings");
     let transport = stream.map(map_transport).transpose()?.unwrap_or_default();
     let tls = match stream {
@@ -249,11 +269,8 @@ fn build_vless(
         .map(crate::parser::normalize_host)?;
     let port = as_port(&vnext["port"]).ok_or("vless: missing port")?;
     let uuid = user["id"].as_str().unwrap_or_default().to_string();
-    let encryption = user["encryption"].as_str().map(str::to_string);
-    let flow = user["flow"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let encryption = user["encryption"].as_str().and_then(non_empty);
+    let flow = user["flow"].as_str().and_then(non_empty);
 
     Ok(ProxyNode::Vless(VlessConfig {
         address,
@@ -280,7 +297,7 @@ fn build_vmess(
         .map(crate::parser::normalize_host)?;
     let port = as_port(&vnext["port"]).ok_or("vmess: missing port")?;
     let uuid = user["id"].as_str().unwrap_or_default().to_string();
-    let alter_id = user["alterId"].as_u64().unwrap_or(0) as u32;
+    let alter_id = parse_alter_id(user.get("alterId"))?;
     let security = user["security"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -355,8 +372,8 @@ fn map_transport(stream: &Value) -> Result<TransportSettings, String> {
             let path = ws["path"].as_str().unwrap_or_default().to_string();
             let host = ws["headers"]["Host"]
                 .as_str()
-                .or_else(|| ws["host"].as_str())
-                .map(str::to_string);
+                .and_then(non_empty)
+                .or_else(|| ws["host"].as_str().and_then(non_empty));
             Ok(TransportSettings::Ws(WsSettings {
                 path,
                 host,
@@ -379,7 +396,7 @@ fn map_transport(stream: &Value) -> Result<TransportSettings, String> {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
-                        .map(str::to_string)
+                        .filter_map(non_empty)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -389,7 +406,7 @@ fn map_transport(stream: &Value) -> Result<TransportSettings, String> {
         "xhttp" | "splithttp" => {
             let xhttp = &stream["xhttpSettings"];
             let path = xhttp["path"].as_str().unwrap_or_default().to_string();
-            let host = xhttp["host"].as_str().map(str::to_string);
+            let host = xhttp["host"].as_str().and_then(non_empty);
             let mode = xhttp["mode"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -402,17 +419,20 @@ fn map_transport(stream: &Value) -> Result<TransportSettings, String> {
 }
 
 fn map_tls(stream: &Value) -> Result<Option<TlsSettings>, String> {
-    let Some(security) = stream.get("security").and_then(Value::as_str) else {
-        return Ok(None);
+    let raw_security = match stream.get("security") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(other) => return Err(format!("unknown security value: {other}")),
     };
-    match security {
-        "tls" => {
+    match parse_security_mode(raw_security, false)? {
+        SecurityMode::None => Ok(None),
+        SecurityMode::Tls => {
             let t = &stream["tlsSettings"];
             if t["allowInsecure"].as_bool().unwrap_or(false) {
                 return Err("allowInsecure disables TLS certificate verification".into());
             }
             Ok(Some(TlsSettings {
-                server_name: t["serverName"].as_str().map(str::to_string),
+                server_name: t["serverName"].as_str().and_then(non_empty),
                 alpn: t["alpn"]
                     .as_array()
                     .map(|arr| {
@@ -424,27 +444,26 @@ fn map_tls(stream: &Value) -> Result<Option<TlsSettings>, String> {
                     })
                     .unwrap_or_default(),
                 verify: true,
-                fingerprint: t["fingerprint"].as_str().map(str::to_string),
+                fingerprint: t["fingerprint"].as_str().and_then(non_empty),
                 reality: false,
                 public_key: None,
                 short_id: None,
                 spider_x: None,
             }))
         }
-        "reality" => {
+        SecurityMode::Reality => {
             let r = &stream["realitySettings"];
             Ok(Some(TlsSettings {
-                server_name: r["serverName"].as_str().map(str::to_string),
+                server_name: r["serverName"].as_str().and_then(non_empty),
                 alpn: Vec::new(),
                 verify: true,
-                fingerprint: r["fingerprint"].as_str().map(str::to_string),
+                fingerprint: r["fingerprint"].as_str().and_then(non_empty),
                 reality: true,
-                public_key: r["publicKey"].as_str().map(str::to_string),
-                short_id: r["shortId"].as_str().map(str::to_string),
-                spider_x: r["spiderX"].as_str().map(str::to_string),
+                public_key: r["publicKey"].as_str().and_then(non_empty),
+                short_id: r["shortId"].as_str().and_then(non_empty),
+                spider_x: r["spiderX"].as_str().and_then(non_empty),
             }))
         }
-        _ => Ok(None),
     }
 }
 
@@ -471,17 +490,35 @@ fn outbound_actions(outbounds: &[Value]) -> HashMap<String, RuleAction> {
     actions
 }
 
+const ALLOWED_RULE_KEYS: &[&str] = &[
+    "type",
+    "outboundTag",
+    "domain",
+    "ip",
+    "protocol",
+    "port",
+    "network",
+    "ruleTag",
+    "enabled",
+];
+
 /// Xray rule fields with no single-condition equivalent in the routing model,
 /// or a meaning that would change silently when translated.
 fn unsupported_rule_match(rule: &Value) -> Option<String> {
-    if let Some(kind) = rule.get("type").and_then(Value::as_str)
-        && kind != "field"
-    {
-        return Some(format!("unsupported rule type '{}'", truncate_raw(kind)));
+    let Some(obj) = rule.as_object() else {
+        return Some("rule entry must be an object".to_string());
+    };
+    if let Some(kind_val) = obj.get("type") {
+        let Some(kind) = kind_val.as_str() else {
+            return Some("non-string rule type".to_string());
+        };
+        if kind != "field" {
+            return Some(format!("unsupported rule type '{}'", truncate_raw(kind)));
+        }
     }
-    for key in ["inboundTag", "source", "sourcePort", "user", "attrs"] {
-        if rule.get(key).is_some() {
-            return Some(format!("unsupported matcher '{key}'"));
+    for key in obj.keys() {
+        if !ALLOWED_RULE_KEYS.contains(&key.as_str()) {
+            return Some(format!("unsupported matcher '{}'", truncate_raw(key)));
         }
     }
     None
@@ -752,12 +789,22 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
     let mut rules = Vec::new();
 
     for (i, server) in servers.iter().enumerate() {
-        let (raw_address, domains) = match server {
-            Value::String(s) => (s.clone(), Vec::new()),
+        let (raw_address, object_port, domains) = match server {
+            Value::String(s) => (s.clone(), None, Vec::new()),
             Value::Object(_) => {
                 let Some(addr) = server.get("address").and_then(Value::as_str) else {
                     skipped.push(format!("dns server {i}: missing address, ignored"));
                     continue;
+                };
+                let object_port = match server.get("port") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match as_port(v) {
+                        Some(p) if p > 0 => Some(p),
+                        _ => {
+                            skipped.push(format!("dns server {i}: invalid port, ignored"));
+                            continue;
+                        }
+                    },
                 };
                 let domains = server
                     .get("domains")
@@ -769,7 +816,7 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                (addr.to_string(), domains)
+                (addr.to_string(), object_port, domains)
             }
             _ => {
                 skipped.push(format!("dns server {i}: unsupported shape, ignored"));
@@ -777,7 +824,7 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
             }
         };
 
-        let (protocol, address, port) = match parse_xray_dns_server(&raw_address) {
+        let (protocol, address, url_port) = match parse_xray_dns_server(&raw_address) {
             Ok(parsed) => parsed,
             Err(reason) => {
                 skipped.push(format!(
@@ -787,6 +834,7 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
                 continue;
             }
         };
+        let port = object_port.or(url_port);
         if !valid_dns_address(&address) {
             skipped.push(format!(
                 "dns server {i}: invalid address '{}', ignored",
@@ -873,6 +921,13 @@ fn map_dns_config(dns: &Value) -> (Option<DnsConfig>, SkipLog) {
                     {
                         skipped.push(format!(
                             "dns host '{}': non-public address, ignored",
+                            truncate_raw(domain)
+                        ));
+                        return None;
+                    }
+                    if host_is_private_or_local(domain) {
+                        skipped.push(format!(
+                            "dns host '{}': local or private domain, ignored",
                             truncate_raw(domain)
                         ));
                         return None;

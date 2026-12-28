@@ -43,16 +43,67 @@ fn percent_decode_component(value: &str) -> String {
         .into_owned()
 }
 
+pub(crate) enum SecurityMode {
+    None,
+    Tls,
+    Reality,
+}
+
+pub(crate) fn parse_security_mode(
+    raw: Option<&str>,
+    implicit_tls: bool,
+) -> Result<SecurityMode, String> {
+    match raw {
+        None | Some("") => Ok(if implicit_tls {
+            SecurityMode::Tls
+        } else {
+            SecurityMode::None
+        }),
+        Some(s) if s.eq_ignore_ascii_case("none") => Ok(SecurityMode::None),
+        Some(s) if s.eq_ignore_ascii_case("tls") => Ok(SecurityMode::Tls),
+        Some(s) if s.eq_ignore_ascii_case("reality") => Ok(SecurityMode::Reality),
+        Some(other) => Err(format!("unknown security value: {other}")),
+    }
+}
+
+pub(crate) fn non_empty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+pub(crate) fn parse_alter_id(value: Option<&serde_json::Value>) -> Result<u32, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("alterId out of range: {n}")),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid alterId: {s}"))
+            }
+        }
+        Some(other) => Err(format!("invalid alterId: {other}")),
+    }
+}
+
 pub fn parse_uri(uri: &str) -> Result<ProxyNode, ParseError> {
     let scheme = uri.split("://").next().unwrap_or("").to_lowercase();
 
-    match scheme.as_str() {
+    let node = match scheme.as_str() {
         "vless" => parse_vless(uri),
         "vmess" => parse_vmess(uri),
         "ss" => parse_ss(uri),
         "trojan" => parse_trojan(uri),
         other => Err(ParseError::UnsupportedScheme(truncate_raw(other))),
-    }
+    }?;
+    node.validate()
+        .map_err(|e| ParseError::InvalidFormat(e.to_string()))?;
+    Ok(node)
 }
 
 fn parse_url_transport(params: &HashMap<String, String>) -> Result<TransportSettings, ParseError> {
@@ -60,7 +111,7 @@ fn parse_url_transport(params: &HashMap<String, String>) -> Result<TransportSett
         None | Some("") | Some("tcp") => TransportSettings::Tcp,
         Some("ws") => {
             let path = params.get("path").cloned().unwrap_or_default();
-            let host = params.get("host").cloned();
+            let host = params.get("host").and_then(|h| non_empty(h));
             TransportSettings::Ws(WsSettings {
                 path,
                 host,
@@ -77,14 +128,15 @@ fn parse_url_transport(params: &HashMap<String, String>) -> Result<TransportSett
         Some("h2") | Some("http") => {
             let host = params
                 .get("host")
-                .map(|h| vec![h.clone()])
-                .unwrap_or_default();
+                .and_then(|h| non_empty(h))
+                .into_iter()
+                .collect();
             let path = params.get("path").cloned().unwrap_or_default();
             TransportSettings::H2(H2Settings { host, path })
         }
         Some("xhttp") | Some("splithttp") => TransportSettings::Xhttp(XhttpSettings {
             path: params.get("path").cloned().unwrap_or_default(),
-            host: params.get("host").cloned(),
+            host: params.get("host").and_then(|h| non_empty(h)),
             mode: params
                 .get("mode")
                 .filter(|mode| !mode.is_empty())
@@ -112,17 +164,20 @@ fn parse_url_tls(
             "allowInsecure disables TLS certificate verification".into(),
         ));
     }
-    match params.get("security").map(|s| s.as_str()) {
-        Some("tls") | Some("reality") => build_url_tls(params),
-        Some("none") => Ok(None),
-        None | Some("") if implicit_tls => build_url_tls(params),
-        _ => Ok(None),
+    match parse_security_mode(params.get("security").map(String::as_str), implicit_tls)
+        .map_err(ParseError::InvalidFormat)?
+    {
+        SecurityMode::None => Ok(None),
+        SecurityMode::Tls => build_url_tls(params, false),
+        SecurityMode::Reality => build_url_tls(params, true),
     }
 }
 
-fn build_url_tls(params: &HashMap<String, String>) -> Result<Option<TlsSettings>, ParseError> {
-    let reality = params.get("security").map(|s| s.as_str()) == Some("reality");
-    let server_name = params.get("sni").cloned();
+fn build_url_tls(
+    params: &HashMap<String, String>,
+    reality: bool,
+) -> Result<Option<TlsSettings>, ParseError> {
+    let server_name = params.get("sni").and_then(|s| non_empty(s));
     let alpn = params
         .get("alpn")
         .map(|a| {
@@ -132,10 +187,10 @@ fn build_url_tls(params: &HashMap<String, String>) -> Result<Option<TlsSettings>
                 .collect()
         })
         .unwrap_or_default();
-    let fingerprint = params.get("fp").cloned();
-    let public_key = params.get("pbk").cloned();
-    let short_id = params.get("sid").cloned();
-    let spider_x = params.get("spx").cloned();
+    let fingerprint = params.get("fp").and_then(|s| non_empty(s));
+    let public_key = params.get("pbk").and_then(|s| non_empty(s));
+    let short_id = params.get("sid").and_then(|s| non_empty(s));
+    let spider_x = params.get("spx").and_then(|s| non_empty(s));
     Ok(Some(TlsSettings {
         server_name,
         alpn,
@@ -176,8 +231,8 @@ fn parse_vless(uri: &str) -> Result<ProxyNode, ParseError> {
     let transport = parse_url_transport(&params)?;
     let tls = parse_url_tls(&params, false)?;
 
-    let flow = params.get("flow").cloned();
-    let encryption = params.get("encryption").cloned();
+    let flow = params.get("flow").and_then(|s| non_empty(s));
+    let encryption = params.get("encryption").and_then(|s| non_empty(s));
 
     Ok(ProxyNode::Vless(VlessConfig {
         address,
@@ -192,9 +247,6 @@ fn parse_vless(uri: &str) -> Result<ProxyNode, ParseError> {
 }
 
 fn parse_vmess(uri: &str) -> Result<ProxyNode, ParseError> {
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
-
     const MAX_VMESS_PAYLOAD: usize = 64 * 1024; // 64 KB
     const MAX_VMESS_ENCODED: usize = MAX_VMESS_PAYLOAD.div_ceil(3) * 4;
 
@@ -207,8 +259,7 @@ fn parse_vmess(uri: &str) -> Result<ProxyNode, ParseError> {
         )));
     }
 
-    let decoded = STANDARD
-        .decode(encoded)
+    let decoded = crate::fetch::decode_base64_tolerant(encoded)
         .map_err(|e| ParseError::InvalidFormat(format!("base64 decode failed: {e}")))?;
 
     if decoded.len() > MAX_VMESS_PAYLOAD {
@@ -236,13 +287,13 @@ fn parse_vmess(uri: &str) -> Result<ProxyNode, ParseError> {
         .as_str()
         .ok_or_else(|| ParseError::InvalidFormat("missing 'id' field".into()))?
         .to_owned();
-    let remark = json["ps"].as_str().map(|s| s.to_owned());
+    let remark = json["ps"].as_str().and_then(non_empty);
 
     let transport = match json["net"].as_str().filter(|net| !net.is_empty()) {
         None | Some("tcp") => TransportSettings::Tcp,
         Some("ws") => {
             let path = json["path"].as_str().unwrap_or("").to_owned();
-            let host = json["host"].as_str().map(|s| s.to_owned());
+            let host = json["host"].as_str().and_then(non_empty);
             TransportSettings::Ws(WsSettings {
                 path,
                 host,
@@ -259,14 +310,15 @@ fn parse_vmess(uri: &str) -> Result<ProxyNode, ParseError> {
         Some("h2") | Some("http") => {
             let host = json["host"]
                 .as_str()
-                .map(|h| vec![h.to_owned()])
-                .unwrap_or_default();
+                .and_then(non_empty)
+                .into_iter()
+                .collect();
             let path = json["path"].as_str().unwrap_or("").to_owned();
             TransportSettings::H2(H2Settings { host, path })
         }
         Some("xhttp") | Some("splithttp") => TransportSettings::Xhttp(XhttpSettings {
             path: json["path"].as_str().unwrap_or("").to_owned(),
-            host: json["host"].as_str().map(|s| s.to_owned()),
+            host: json["host"].as_str().and_then(non_empty),
             mode: json["mode"]
                 .as_str()
                 .filter(|mode| !mode.is_empty())
@@ -280,34 +332,71 @@ fn parse_vmess(uri: &str) -> Result<ProxyNode, ParseError> {
         }
     };
 
-    let tls = if json["tls"].as_str() == Some("tls") {
-        let insecure = json["allowInsecure"].as_bool().unwrap_or(false)
-            || json["allowInsecure"]
-                .as_str()
-                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-        if insecure {
-            return Err(ParseError::InvalidFormat(
-                "allowInsecure disables TLS certificate verification".into(),
-            ));
+    let raw_tls = match json.get("tls") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(other) => {
+            return Err(ParseError::InvalidFormat(format!(
+                "unknown security value: {other}"
+            )));
         }
-        let server_name = json["sni"]
-            .as_str()
-            .or_else(|| json["host"].as_str())
-            .map(|s| s.to_owned());
-        Some(TlsSettings {
-            server_name,
-            ..Default::default()
-        })
-    } else {
-        None
     };
+    let tls_mode = parse_security_mode(raw_tls, false).map_err(ParseError::InvalidFormat)?;
+    let tls = match tls_mode {
+        SecurityMode::None => None,
+        SecurityMode::Tls | SecurityMode::Reality => {
+            let insecure = json["allowInsecure"].as_bool().unwrap_or(false)
+                || json["allowInsecure"]
+                    .as_str()
+                    .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+            if insecure {
+                return Err(ParseError::InvalidFormat(
+                    "allowInsecure disables TLS certificate verification".into(),
+                ));
+            }
+            let server_name = json["sni"]
+                .as_str()
+                .and_then(non_empty)
+                .or_else(|| json["host"].as_str().and_then(non_empty));
+            let fingerprint = json["fp"]
+                .as_str()
+                .and_then(non_empty)
+                .or_else(|| json["fingerprint"].as_str().and_then(non_empty));
+            let alpn = json["alpn"]
+                .as_str()
+                .map(|a| {
+                    a.split(',')
+                        .map(|s| s.to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(TlsSettings {
+                server_name,
+                alpn,
+                verify: true,
+                fingerprint,
+                reality: matches!(tls_mode, SecurityMode::Reality),
+                public_key: json["pbk"].as_str().and_then(non_empty),
+                short_id: json["sid"].as_str().and_then(non_empty),
+                spider_x: json["spx"].as_str().and_then(non_empty),
+            })
+        }
+    };
+
+    let alter_id = parse_alter_id(json.get("aid")).map_err(ParseError::InvalidFormat)?;
+    let security = json["scy"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_owned();
 
     Ok(ProxyNode::Vmess(VmessConfig {
         address,
         port,
         uuid,
-        alter_id: json["aid"].as_u64().unwrap_or(0) as u32,
-        security: json["scy"].as_str().unwrap_or("auto").to_owned(),
+        alter_id,
+        security,
         transport,
         tls,
         remark,
@@ -315,8 +404,6 @@ fn parse_vmess(uri: &str) -> Result<ProxyNode, ParseError> {
 }
 
 fn parse_ss(uri: &str) -> Result<ProxyNode, ParseError> {
-    use base64::Engine;
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use v2ray_rs_core::models::ShadowsocksConfig;
 
     let without_scheme = strip_scheme(uri, "ss")?;
@@ -325,9 +412,7 @@ fn parse_ss(uri: &str) -> Result<ProxyNode, ParseError> {
         .split_once('@')
         .ok_or_else(|| ParseError::InvalidFormat("missing '@' separator".into()))?;
 
-    let decoded = URL_SAFE_NO_PAD
-        .decode(userinfo_part.trim())
-        .or_else(|_| STANDARD.decode(userinfo_part.trim()))
+    let decoded = crate::fetch::decode_base64_tolerant(userinfo_part.trim())
         .map_err(|e| ParseError::InvalidFormat(format!("base64 decode failed: {e}")))?;
     let userinfo = String::from_utf8(decoded)
         .map_err(|e| ParseError::InvalidFormat(format!("invalid UTF-8: {e}")))?;
@@ -341,6 +426,14 @@ fn parse_ss(uri: &str) -> Result<ProxyNode, ParseError> {
 
     let parsed = url::Url::parse(&format!("ss://{host_port}"))
         .map_err(|e| ParseError::InvalidFormat(format!("invalid host:port: {e}")))?;
+    if parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("plugin") && !v.trim().is_empty())
+    {
+        return Err(ParseError::InvalidFormat(
+            "SIP002 Shadowsocks plugin parameter is not supported".into(),
+        ));
+    }
     let address = parsed
         .host_str()
         .ok_or_else(|| ParseError::InvalidFormat("missing host".into()))
@@ -365,7 +458,11 @@ fn parse_trojan(uri: &str) -> Result<ProxyNode, ParseError> {
 
     let url = url::Url::parse(uri).map_err(|e| ParseError::InvalidFormat(e.to_string()))?;
 
-    let password = percent_decode_component(url.username());
+    let raw_userinfo = match url.password() {
+        Some(pass) => format!("{}:{pass}", url.username()),
+        None => url.username().to_owned(),
+    };
+    let password = percent_decode_component(&raw_userinfo);
     if password.is_empty() {
         return Err(ParseError::InvalidFormat("missing password".into()));
     }
@@ -386,24 +483,12 @@ fn parse_trojan(uri: &str) -> Result<ProxyNode, ParseError> {
         .collect();
 
     let transport = parse_url_transport(&params)?;
-    let security = params.get("security").map(String::as_str);
-    let implicit_tls = matches!(security, None | Some(""));
-    let tls = match security {
-        Some("none") => None,
-        Some("tls") | Some("reality") | None | Some("") => {
-            let mut tls =
-                parse_url_tls(&params, implicit_tls)?.expect("implicit tls yields settings");
-            if tls.server_name.is_none() {
-                tls.server_name = Some(address.clone());
-            }
-            Some(tls)
-        }
-        Some(other) => {
-            return Err(ParseError::InvalidFormat(format!(
-                "unknown security value: {other}"
-            )));
-        }
-    };
+    let mut tls = parse_url_tls(&params, true)?;
+    if let Some(tls) = tls.as_mut()
+        && tls.server_name.is_none()
+    {
+        tls.server_name = Some(address.clone());
+    }
 
     Ok(ProxyNode::Trojan(TrojanConfig {
         address,
@@ -536,12 +621,12 @@ mod tests {
 
     #[test]
     fn test_parse_vless_with_ws_tls() {
-        let uri = "vless://uuid@example.com:443?type=ws&host=example.com&path=/ws&security=tls&sni=example.com&fp=chrome&alpn=h2,http/1.1&flow=xtls-rprx-vision&encryption=none#Test";
+        let uri = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?type=ws&host=example.com&path=/ws&security=tls&sni=example.com&fp=chrome&alpn=h2,http/1.1&flow=xtls-rprx-vision&encryption=none#Test";
         let result = parse_uri(uri).unwrap();
 
         match result {
             ProxyNode::Vless(cfg) => {
-                assert_eq!(cfg.uuid, "uuid");
+                assert_eq!(cfg.uuid, "550e8400-e29b-41d4-a716-446655440000");
                 assert_eq!(cfg.encryption, Some("none".to_string()));
                 assert_eq!(cfg.flow, Some("xtls-rprx-vision".to_string()));
 
@@ -565,7 +650,7 @@ mod tests {
 
     #[test]
     fn test_parse_vless_with_grpc() {
-        let uri = "vless://uuid@example.com:443?type=grpc&serviceName=MyService&security=tls";
+        let uri = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?type=grpc&serviceName=MyService&security=tls";
         let result = parse_uri(uri).unwrap();
 
         match result {
@@ -584,7 +669,7 @@ mod tests {
 
     #[test]
     fn test_parse_vmess_basic() {
-        let vmess_json = r#"{"add":"example.com","port":"443","id":"uuid","aid":0,"ps":"Test"}"#;
+        let vmess_json = r#"{"add":"example.com","port":"443","id":"550e8400-e29b-41d4-a716-446655440000","aid":0,"ps":"Test"}"#;
         let encoded = base64::engine::general_purpose::STANDARD.encode(vmess_json);
         let uri = format!("vmess://{}", encoded);
 
@@ -594,7 +679,7 @@ mod tests {
             ProxyNode::Vmess(cfg) => {
                 assert_eq!(cfg.address, "example.com");
                 assert_eq!(cfg.port, 443);
-                assert_eq!(cfg.uuid, "uuid");
+                assert_eq!(cfg.uuid, "550e8400-e29b-41d4-a716-446655440000");
                 assert_eq!(cfg.alter_id, 0);
                 assert_eq!(cfg.remark, Some("Test".to_string()));
             }
@@ -604,7 +689,7 @@ mod tests {
 
     #[test]
     fn test_parse_vmess_with_ws_tls() {
-        let vmess_json = r#"{"add":"example.com","port":"443","id":"uuid","net":"ws","host":"example.com","path":"/ws","tls":"tls","sni":"example.com","ps":"Test"}"#;
+        let vmess_json = r#"{"add":"example.com","port":"443","id":"550e8400-e29b-41d4-a716-446655440000","net":"ws","host":"example.com","path":"/ws","tls":"tls","sni":"example.com","ps":"Test"}"#;
         let encoded = base64::engine::general_purpose::STANDARD.encode(vmess_json);
         let uri = format!("vmess://{}", encoded);
 
@@ -707,7 +792,7 @@ mod tests {
 
     #[test]
     fn test_parse_vless_missing_port() {
-        let uri = "vless://uuid@host";
+        let uri = "vless://550e8400-e29b-41d4-a716-446655440000@host";
         let result = parse_uri(uri);
 
         match result {
@@ -733,7 +818,7 @@ mod tests {
 
     #[test]
     fn test_parse_vmess_missing_fields() {
-        let vmess_json = r#"{"port":"443","id":"uuid"}"#;
+        let vmess_json = r#"{"port":"443","id":"550e8400-e29b-41d4-a716-446655440000"}"#;
         let encoded = base64::engine::general_purpose::STANDARD.encode(vmess_json);
         let uri = format!("vmess://{}", encoded);
 
@@ -776,7 +861,9 @@ mod tests {
     #[test]
     fn test_parse_vless_rejects_allow_insecure() {
         for flag in ["1", "true", "TRUE"] {
-            let uri = format!("vless://uuid@host:443?security=tls&allowInsecure={flag}#Insecure");
+            let uri = format!(
+                "vless://550e8400-e29b-41d4-a716-446655440000@host:443?security=tls&allowInsecure={flag}#Insecure"
+            );
             let err = parse_uri(&uri).expect_err("allowInsecure must be rejected");
             assert!(
                 err.to_string().contains("allowInsecure"),
@@ -795,24 +882,26 @@ mod tests {
     #[test]
     fn alpn_empty_tokens_are_dropped() {
         let ProxyNode::Vless(cfg) =
-            parse_uri("vless://uuid@example.com:443?security=tls&alpn=h2,,http/1.1").unwrap()
+            parse_uri("vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=tls&alpn=h2,,http/1.1").unwrap()
         else {
             panic!("expected Vless")
         };
         let tls = cfg.tls.expect("tls settings");
         assert_eq!(tls.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
 
-        let ProxyNode::Vless(cfg) =
-            parse_uri("vless://uuid@example.com:443?security=tls&alpn=h2,").unwrap()
-        else {
+        let ProxyNode::Vless(cfg) = parse_uri(
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=tls&alpn=h2,",
+        )
+        .unwrap() else {
             panic!("expected Vless")
         };
         let tls = cfg.tls.expect("tls settings");
         assert_eq!(tls.alpn, vec!["h2".to_string()]);
 
-        let ProxyNode::Vless(cfg) =
-            parse_uri("vless://uuid@example.com:443?security=tls&alpn=").unwrap()
-        else {
+        let ProxyNode::Vless(cfg) = parse_uri(
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=tls&alpn=",
+        )
+        .unwrap() else {
             panic!("expected Vless")
         };
         let tls = cfg.tls.expect("tls settings");
@@ -870,7 +959,8 @@ mod tests {
     #[test]
     fn test_parse_vless_security_none_yields_no_tls() {
         let ProxyNode::Vless(cfg) =
-            parse_uri("vless://uuid@example.com:443?security=none").unwrap()
+            parse_uri("vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=none")
+                .unwrap()
         else {
             panic!("expected VLESS")
         };
@@ -903,8 +993,9 @@ mod tests {
 
     #[test]
     fn test_parse_uri_dispatches_correctly() {
-        let vless_uri = "vless://uuid@host:443";
-        let vmess_json = r#"{"add":"host","port":"443","id":"uuid"}"#;
+        let vless_uri = "vless://550e8400-e29b-41d4-a716-446655440000@host:443";
+        let vmess_json =
+            r#"{"add":"host","port":"443","id":"550e8400-e29b-41d4-a716-446655440000"}"#;
         let vmess_uri = format!(
             "vmess://{}",
             base64::engine::general_purpose::STANDARD.encode(vmess_json)
@@ -931,7 +1022,7 @@ mod tests {
 
     #[test]
     fn test_parse_vless_xhttp_transport() {
-        let uri = "vless://uuid@example.com:443?type=xhttp&path=%2Fsplit&host=cdn.example.com&mode=packet-up";
+        let uri = "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?type=xhttp&path=%2Fsplit&host=cdn.example.com&mode=packet-up";
         let ProxyNode::Vless(cfg) = parse_uri(uri).unwrap() else {
             panic!("expected VLESS")
         };
@@ -948,7 +1039,8 @@ mod tests {
     #[test]
     fn test_parse_unknown_transport_is_rejected() {
         for kind in ["httpupgrade", "kcp"] {
-            let uri = format!("vless://uuid@example.com:443?type={kind}");
+            let uri =
+                format!("vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?type={kind}");
             let err = parse_uri(&uri).unwrap_err();
             assert!(
                 err.to_string().contains("unsupported transport"),
@@ -959,7 +1051,8 @@ mod tests {
 
     #[test]
     fn test_parse_uppercase_vmess_and_ss_schemes() {
-        let vmess_json = r#"{"add":"host","port":"443","id":"uuid"}"#;
+        let vmess_json =
+            r#"{"add":"host","port":"443","id":"550e8400-e29b-41d4-a716-446655440000"}"#;
         let vmess_uri = format!(
             "VMESS://{}",
             base64::engine::general_purpose::STANDARD.encode(vmess_json)
@@ -989,7 +1082,8 @@ mod tests {
         let oversized = format!("vmess://{}", "A".repeat((70 * 1024usize).div_ceil(3) * 4));
         assert!(parse_uri(&oversized).is_err());
 
-        let bad_port = r#"{"add":"host","port":"70000","id":"uuid"}"#;
+        let bad_port =
+            r#"{"add":"host","port":"70000","id":"550e8400-e29b-41d4-a716-446655440000"}"#;
         let uri = format!(
             "vmess://{}",
             base64::engine::general_purpose::STANDARD.encode(bad_port)
@@ -1029,5 +1123,114 @@ mod tests {
             .collect();
         assert!(error_schemes.contains(&"http"));
         assert!(error_schemes.contains(&"ss"));
+    }
+
+    #[test]
+    fn rejects_unknown_security_across_vless_vmess_and_trojan() {
+        for sec in ["bogus", "xtls"] {
+            let vless = format!(
+                "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security={sec}"
+            );
+            assert!(parse_uri(&vless).is_err(), "vless security={sec}");
+
+            let trojan = format!("trojan://pass@example.com:443?security={sec}");
+            assert!(parse_uri(&trojan).is_err(), "trojan security={sec}");
+
+            let vmess_json = serde_json::json!({
+                "add": "example.com",
+                "port": 443,
+                "id": "550e8400-e29b-41d4-a716-446655440000",
+                "tls": sec
+            });
+            let vmess = format!(
+                "vmess://{}",
+                base64::engine::general_purpose::STANDARD.encode(vmess_json.to_string())
+            );
+            assert!(parse_uri(&vmess).is_err(), "vmess tls={sec}");
+        }
+
+        let ProxyNode::Vless(cfg) =
+            parse_uri("vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=TLS")
+                .unwrap()
+        else {
+            panic!("expected VLESS");
+        };
+        assert!(cfg.tls.is_some());
+    }
+
+    #[test]
+    fn preserves_colons_in_trojan_password() {
+        let ProxyNode::Trojan(cfg) =
+            parse_uri("trojan://user:secret@example.com:443#node").unwrap()
+        else {
+            panic!("expected Trojan");
+        };
+        assert_eq!(cfg.password, "user:secret");
+
+        let ProxyNode::Trojan(cfg) = parse_uri("trojan://:secret@example.com:443#node").unwrap()
+        else {
+            panic!("expected Trojan");
+        };
+        assert_eq!(cfg.password, ":secret");
+    }
+
+    #[test]
+    fn filters_empty_optional_fields_and_parses_alter_id() {
+        let ProxyNode::Vless(cfg) = parse_uri(
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=tls&sni=&fp=&pbk=&sid=&spx=&flow=&encryption=",
+        )
+        .unwrap() else {
+            panic!("expected VLESS");
+        };
+        assert!(cfg.flow.is_none());
+        assert!(cfg.encryption.is_none());
+        let tls = cfg.tls.unwrap();
+        assert!(tls.server_name.is_none());
+        assert!(tls.fingerprint.is_none());
+        assert!(tls.public_key.is_none());
+        assert!(tls.short_id.is_none());
+        assert!(tls.spider_x.is_none());
+
+        let vmess_json = r#"{"add":"example.com","port":"443","id":"550e8400-e29b-41d4-a716-446655440000","aid":"64","scy":"","ps":"","tls":"tls","sni":"","fp":""}"#;
+        let uri = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(vmess_json)
+        );
+        let ProxyNode::Vmess(vm) = parse_uri(&uri).unwrap() else {
+            panic!("expected VMess");
+        };
+        assert_eq!(vm.alter_id, 64);
+        assert_eq!(vm.security, "auto");
+        assert!(vm.remark.is_none());
+        assert!(vm.tls.as_ref().unwrap().server_name.is_none());
+        assert!(vm.tls.as_ref().unwrap().fingerprint.is_none());
+
+        for bad_aid in [r#""-1""#, r#""abc""#, "4294967296"] {
+            let bad = format!(
+                r#"{{"add":"example.com","port":443,"id":"550e8400-e29b-41d4-a716-446655440000","aid":{bad_aid}}}"#
+            );
+            let uri = format!(
+                "vmess://{}",
+                base64::engine::general_purpose::STANDARD.encode(bad)
+            );
+            assert!(parse_uri(&uri).is_err(), "bad aid={bad_aid}");
+        }
+    }
+
+    #[test]
+    fn parse_uri_validates_nodes_and_ss_rejects_plugins() {
+        assert!(parse_uri("vless://not-a-uuid@example.com:443").is_err());
+        assert!(parse_uri("vless://550e8400-e29b-41d4-a716-446655440000@example.com:0").is_err());
+        assert!(
+            parse_uri(
+                "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?security=tls&fp=bogus"
+            )
+            .is_err()
+        );
+
+        let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("aes-256-gcm:pw");
+        let with_plugin =
+            format!("ss://{userinfo}@example.com:8388?plugin=obfs-local%3Bobfs%3Dhttp");
+        assert!(parse_uri(&with_plugin).is_err());
     }
 }

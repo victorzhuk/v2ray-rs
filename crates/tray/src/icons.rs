@@ -21,10 +21,14 @@ fn render_svg(svg_str: &str) -> Option<Icon> {
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    let rgba = pixmap.data();
-    let mut argb = Vec::with_capacity(rgba.len());
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        argb.extend_from_slice(&[a, r, g, b]);
+    let mut argb = Vec::with_capacity(pixmap.data().len());
+    for pixel in pixmap.pixels() {
+        if pixel.alpha() == 0 {
+            argb.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let c = pixel.demultiply();
+            argb.extend_from_slice(&[c.alpha(), c.red(), c.green(), c.blue()]);
+        }
     }
 
     Some(Icon {
@@ -51,4 +55,39 @@ pub fn connected_pixmap() -> Vec<Icon> {
 
 pub fn error_pixmap() -> Vec<Icon> {
     ERROR_PIXMAP.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_svgs_render_non_empty_22x22_straight_argb32() {
+        for (name, icons) in [
+            ("disconnected", disconnected_pixmap()),
+            ("connected", connected_pixmap()),
+            ("error", error_pixmap()),
+        ] {
+            assert_eq!(icons.len(), 1, "{name} should produce one icon");
+            let icon = &icons[0];
+            assert_eq!(icon.width, ICON_SIZE as i32, "{name} width");
+            assert_eq!(icon.height, ICON_SIZE as i32, "{name} height");
+            assert_eq!(
+                icon.data.len(),
+                (ICON_SIZE * ICON_SIZE * 4) as usize,
+                "{name} byte len"
+            );
+            let pixels = icon.data.as_chunks::<4>().0;
+            assert!(
+                pixels.iter().any(|&[a, ..]| a > 0),
+                "{name} must contain visible pixels"
+            );
+            assert!(
+                pixels
+                    .iter()
+                    .any(|&[a, r, g, b]| a > 0 && a < 255 && r.max(g).max(b) > a),
+                "{name} must contain demultiplied straight-alpha edge pixels"
+            );
+        }
+    }
 }

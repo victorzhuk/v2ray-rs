@@ -97,6 +97,27 @@ struct ObservatoryDelaysResult {
     diagnostic: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct SingboxDelaysResult {
+    results: Vec<Option<u64>>,
+    diagnostic: Option<String>,
+}
+
+fn present_probe_indices(config: &Value, count: usize) -> Vec<bool> {
+    let mut present = vec![false; count];
+    if let Some(outbounds) = config.get("outbounds").and_then(Value::as_array) {
+        for outbound in outbounds {
+            if let Some(tag) = outbound.get("tag").and_then(Value::as_str)
+                && let Some(idx) = parse_probe_index(tag)
+                && idx < count
+            {
+                present[idx] = true;
+            }
+        }
+    }
+    present
+}
+
 /// Measures the Real Delay of each node through an ephemeral backend instance,
 /// also observing each node's egress. No availability checks are run; use
 /// [`check_node_availability`] for that.
@@ -494,22 +515,29 @@ async fn measure_with_runner(
         )
     };
 
+    let present = present_probe_indices(config, len);
     match backend {
         BackendType::SingBox => {
-            let results =
-                singbox_delays(api_port, len, &cfg.test_url, cfg.timeout_ms, api_secret).await;
-            let extras = node_pass(config, &results).await;
-            finalize_report(results, extras, None)
+            let singbox = singbox_delays(
+                api_port,
+                &present,
+                &cfg.test_url,
+                cfg.timeout_ms,
+                api_secret,
+            )
+            .await;
+            let extras = node_pass(config, &singbox.results).await;
+            finalize_report(singbox.results, extras, singbox.diagnostic)
         }
         BackendType::Xray => {
             let obs_result =
-                observatory_delays(BackendType::Xray, api_port, len, cfg.timeout_ms).await;
+                observatory_delays(BackendType::Xray, api_port, &present, cfg.timeout_ms).await;
             let extras = node_pass(config, &obs_result.results).await;
             finalize_report(obs_result.results, extras, obs_result.diagnostic)
         }
         BackendType::V2ray => {
             let obs_result =
-                observatory_delays(BackendType::V2ray, api_port, len, cfg.timeout_ms).await;
+                observatory_delays(BackendType::V2ray, api_port, &present, cfg.timeout_ms).await;
             let extras = node_pass(config, &obs_result.results).await;
             finalize_report(obs_result.results, extras, obs_result.diagnostic)
         }
@@ -520,7 +548,7 @@ async fn measure_with_runner(
 async fn observatory_delays(
     backend: BackendType,
     api_port: u16,
-    count: usize,
+    present: &[bool],
     timeout_ms: u32,
 ) -> ObservatoryDelaysResult {
     let client: Arc<tokio::sync::Mutex<Option<ObservatoryClient>>> = Arc::new(Mutex::new(None));
@@ -546,7 +574,7 @@ async fn observatory_delays(
             result
         }
     };
-    observatory_delays_with_query(count, timeout_ms, query).await
+    observatory_delays_with_query(present, timeout_ms, query).await
 }
 
 /// Assembles the session report from the delay results and the per-node
@@ -676,24 +704,32 @@ async fn check_service(client: &reqwest::Client, check: &ServiceCheck) -> Verdic
 }
 
 /// Issues parallel `GET /proxies/{tag}/delay` requests against the sing-box
-/// Clash API and collects per-node results.
+/// Clash API and collects per-node results, skipping omitted indices.
 async fn singbox_delays(
     api_port: u16,
-    count: usize,
+    present: &[bool],
     test_url: &str,
     timeout_ms: u32,
     api_secret: Option<&str>,
-) -> Vec<Option<u64>> {
+) -> SingboxDelaysResult {
+    let count = present.len();
     let client = match reqwest::Client::builder().no_proxy().build() {
         Ok(c) => c,
-        Err(_) => return vec![None; count],
+        Err(err) => {
+            return SingboxDelaysResult {
+                results: vec![None; count],
+                diagnostic: Some(format!(
+                    "failed to initialize sing-box Clash API client: {err}"
+                )),
+            };
+        }
     };
     let encoded_url = utf8_percent_encode(test_url, NON_ALPHANUMERIC).to_string();
     // Allow the backend's own per-probe timeout to elapse before we give up.
     let request_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(3000));
     let api_secret = api_secret.map(str::to_owned);
 
-    let futures = (0..count).map(|i| {
+    let futures = present.iter().copied().enumerate().map(|(i, is_present)| {
         let client = client.clone();
         let api_secret = api_secret.clone();
         let url = format!(
@@ -701,10 +737,44 @@ async fn singbox_delays(
             tag = probe_tag(i),
         );
         async move {
-            query_singbox_delay(&client, &url, request_timeout, api_secret.as_deref()).await
+            if !is_present {
+                return None;
+            }
+            Some(query_singbox_delay(&client, &url, request_timeout, api_secret.as_deref()).await)
         }
     });
-    run_bounded(MAX_CONCURRENT_NODE_PROBES, futures).await
+    let outcomes = run_bounded(MAX_CONCURRENT_NODE_PROBES, futures).await;
+    let mut results = Vec::with_capacity(count);
+    let mut queried = 0usize;
+    let mut errors = 0usize;
+    let mut first_error = None;
+    for outcome in outcomes {
+        match outcome {
+            None => results.push(None),
+            Some(Ok(delay)) => {
+                queried += 1;
+                results.push(Some(delay));
+            }
+            Some(Err(err)) => {
+                queried += 1;
+                errors += 1;
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                results.push(None);
+            }
+        }
+    }
+    let diagnostic = if queried > 0 && errors == queried {
+        first_error
+            .map(|err| format!("sing-box Clash API failed for all {queried} probed node(s): {err}"))
+    } else {
+        None
+    };
+    SingboxDelaysResult {
+        results,
+        diagnostic,
+    }
 }
 
 /// Polls per-item futures with at most `limit` in flight, returning results
@@ -723,18 +793,23 @@ async fn query_singbox_delay(
     url: &str,
     timeout: Duration,
     api_secret: Option<&str>,
-) -> Option<u64> {
+) -> Result<u64, String> {
     let mut req = client.get(url).timeout(timeout);
     if let Some(secret) = api_secret.filter(|s| !s.is_empty()) {
         req = req.bearer_auth(secret);
     }
-    let mut response = req.send().await.ok()?;
+    let mut response = req.send().await.map_err(|e| e.without_url().to_string())?;
     if !response.status().is_success() {
-        return None;
+        return Err(format!("HTTP {}", response.status().as_u16()));
     }
-    let text = fetch_capped(&mut response, CLASH_API_BODY_CAP).await.ok()?;
-    let body: serde_json::Value = serde_json::from_str(&text).ok()?;
-    body.get("delay").and_then(serde_json::Value::as_u64)
+    let text = fetch_capped(&mut response, CLASH_API_BODY_CAP)
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let body: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid JSON response: {e}"))?;
+    body.get("delay")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "missing delay field in response".to_string())
 }
 
 /// Parses "probe-<idx>" tag suffix to extract the node index.
@@ -754,7 +829,7 @@ fn parse_probe_index(tag: &str) -> Option<usize> {
 /// - Zero results were collected
 /// - At least one gRPC error occurred during polling
 async fn observatory_delays_with_query<F, Fut>(
-    count: usize,
+    present: &[bool],
     timeout_ms: u32,
     query_fn: F,
 ) -> ObservatoryDelaysResult
@@ -762,14 +837,21 @@ where
     F: Fn() -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Result<Vec<ObservatoryStatus>, ObservatoryError>> + Send,
 {
-    // Minimum 2-second polling window
+    let count = present.len();
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(u64::from(timeout_ms).saturating_add(1500).max(2000));
     let poll_interval = Duration::from_millis(300);
 
     let mut results: Vec<Option<u64>> = vec![None; count];
-    let mut settled = vec![false; count];
+    let mut settled: Vec<bool> = present.iter().map(|&is_present| !is_present).collect();
     let mut had_grpc_error = false;
+
+    if settled.iter().all(|seen| *seen) {
+        return ObservatoryDelaysResult {
+            results,
+            diagnostic: None,
+        };
+    }
 
     loop {
         let query_result = match tokio::time::timeout_at(deadline, query_fn()).await {
@@ -1447,19 +1529,28 @@ mod tests {
     async fn singbox_delays_success_and_partial_failures() {
         install_crypto_provider();
         let port = spawn_mock_clash(vec![Some(120), None, Some(248)], Some("test-secret")).await;
-        let results = singbox_delays(
+        let present = [true, true, true];
+        let outcome = singbox_delays(
             port,
-            3,
+            &present,
             "https://www.gstatic.com/generate_204",
             5000,
             Some("test-secret"),
         )
         .await;
-        assert_eq!(results, vec![Some(120), None, Some(248)]);
+        assert_eq!(outcome.results, vec![Some(120), None, Some(248)]);
+        assert!(outcome.diagnostic.is_none());
 
-        let unauth_results =
-            singbox_delays(port, 3, "https://www.gstatic.com/generate_204", 5000, None).await;
-        assert_eq!(unauth_results, vec![None, None, None]);
+        let unauth_outcome = singbox_delays(
+            port,
+            &present,
+            "https://www.gstatic.com/generate_204",
+            5000,
+            None,
+        )
+        .await;
+        assert_eq!(unauth_outcome.results, vec![None, None, None]);
+        assert!(unauth_outcome.diagnostic.is_some());
     }
 
     #[tokio::test]
@@ -1470,15 +1561,71 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let results = singbox_delays(
+        let present = [true, true];
+        let outcome = singbox_delays(
             port,
-            2,
+            &present,
             "https://www.gstatic.com/generate_204",
             200,
             Some("secret"),
         )
         .await;
-        assert_eq!(results, vec![None, None]);
+        assert_eq!(outcome.results, vec![None, None]);
+        assert!(outcome.diagnostic.is_some());
+    }
+
+    #[tokio::test]
+    async fn singbox_delays_skips_omitted_indices_and_surfaces_total_api_failure() {
+        install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_task = Arc::clone(&seen_paths);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_paths = Arc::clone(&paths_task);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(first_line) = req.lines().next() {
+                        let path = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_owned();
+                        seen_paths.lock().unwrap().push(path);
+                    }
+                    let body = r#"{"delay":77}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let present = [false, true];
+        let outcome = singbox_delays(
+            port,
+            &present,
+            "https://www.gstatic.com/generate_204",
+            2000,
+            None,
+        )
+        .await;
+        assert_eq!(outcome.results, vec![None, Some(77)]);
+        assert!(outcome.diagnostic.is_none());
+        let recorded = seen_paths.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].contains("/proxies/probe-1/delay"));
+        assert!(!recorded.iter().any(|p| p.contains("probe-0")));
     }
 
     #[tokio::test]
@@ -1716,7 +1863,7 @@ mod tests {
             }
         };
 
-        let result = observatory_delays_with_query(3, 5000, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true, true], 5000, query_fn).await;
         assert_eq!(result.results, vec![Some(150), Some(300), Some(200)]);
         assert!(result.diagnostic.is_none());
         assert_eq!(call_count.load(Ordering::SeqCst), 1); // Should stop after first successful query
@@ -1774,7 +1921,7 @@ mod tests {
             }
         };
 
-        let result = observatory_delays_with_query(3, 5000, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true, true], 5000, query_fn).await;
         assert_eq!(result.results, vec![Some(150), Some(300), Some(200)]);
         assert!(result.diagnostic.is_none());
         assert!(call_count.load(Ordering::SeqCst) >= 2);
@@ -1817,7 +1964,7 @@ mod tests {
             }
         };
 
-        let result = observatory_delays_with_query(2, 5000, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true], 5000, query_fn).await;
         assert_eq!(result.results, vec![Some(0), None]);
         assert!(result.diagnostic.is_none());
         assert!(call_count.load(Ordering::SeqCst) >= 2);
@@ -1826,10 +1973,13 @@ mod tests {
     #[tokio::test]
     async fn observatory_delays_all_timeout_no_results() {
         // Mock that always fails with a connection error
-        let query_fn =
-            || async move { Err(tonic::Status::unavailable("connection refused").into()) };
+        let query_fn = || async move {
+            Err(ObservatoryError::from_status(tonic::Status::unavailable(
+                "connection refused",
+            )))
+        };
 
-        let result = observatory_delays_with_query(3, 5000, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true, true], 5000, query_fn).await;
         assert_eq!(result.results, vec![None, None, None]);
         assert!(result.diagnostic.is_some());
         assert!(
@@ -1851,7 +2001,9 @@ mod tests {
             async move {
                 let c = cc.fetch_add(1, Ordering::SeqCst) + 1;
                 if c < 3 {
-                    Err(tonic::Status::unavailable("connection refused").into())
+                    Err(ObservatoryError::from_status(tonic::Status::unavailable(
+                        "connection refused",
+                    )))
                 } else {
                     // Eventually return some results
                     Ok(vec![
@@ -1867,7 +2019,7 @@ mod tests {
             }
         };
 
-        let result = observatory_delays_with_query(3, 5000, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true, true], 5000, query_fn).await;
         assert_eq!(result.results, vec![Some(150), None, None]);
         // No diagnostic because we got at least one result
         assert!(result.diagnostic.is_none());
@@ -1900,7 +2052,7 @@ mod tests {
             }
         };
 
-        let result = observatory_delays_with_query(2, 100, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true], 100, query_fn).await;
         assert_eq!(result.results, vec![Some(100), Some(200)]);
         assert!(result.diagnostic.is_none());
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
@@ -1933,9 +2085,43 @@ mod tests {
         };
 
         let start = std::time::Instant::now();
-        let result = observatory_delays_with_query(2, 5000, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true], 5000, query_fn).await;
 
         assert_eq!(result.results, vec![None, None]);
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn observatory_delays_skips_omitted_indices_and_exits_early() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&call_count);
+        let query_fn = move || {
+            let cc = Arc::clone(&cc);
+            async move {
+                cc.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![
+                    ObservatoryStatus {
+                        outbound_tag: "probe-1".to_string(),
+                        delay_ms: Some(50),
+                        alive: true,
+                        last_error: None,
+                    },
+                    ObservatoryStatus {
+                        outbound_tag: "probe-2".to_string(),
+                        delay_ms: None,
+                        alive: false,
+                        last_error: Some("timeout".into()),
+                    },
+                ])
+            }
+        };
+
+        let start = std::time::Instant::now();
+        let result = observatory_delays_with_query(&[false, true, true], 5000, query_fn).await;
+        assert_eq!(result.results, vec![None, Some(50), None]);
+        assert!(result.diagnostic.is_none());
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
         assert!(start.elapsed() < Duration::from_secs(2));
     }
@@ -1946,11 +2132,14 @@ mod tests {
         use std::time::Instant;
 
         let start = Instant::now();
-        let query_fn =
-            || async move { Err(tonic::Status::unavailable("connection refused").into()) };
+        let query_fn = || async move {
+            Err(ObservatoryError::from_status(tonic::Status::unavailable(
+                "connection refused",
+            )))
+        };
 
         // Use a very small timeout (10ms) - should still poll for at least 2 seconds
-        let result = observatory_delays_with_query(2, 10, query_fn).await;
+        let result = observatory_delays_with_query(&[true, true], 10, query_fn).await;
         let elapsed = start.elapsed();
 
         assert_eq!(result.results, vec![None, None]);
@@ -1970,7 +2159,7 @@ mod tests {
             Ok::<Vec<ObservatoryStatus>, ObservatoryError>(Vec::new())
         };
 
-        let result = observatory_delays_with_query(1, 301, query_fn).await;
+        let result = observatory_delays_with_query(&[true], 301, query_fn).await;
         let elapsed = start.elapsed();
 
         assert_eq!(result.results, vec![None]);
@@ -1986,7 +2175,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let query_fn = || async { Ok::<Vec<ObservatoryStatus>, ObservatoryError>(Vec::new()) };
 
-        let result = observatory_delays_with_query(1, 301, query_fn).await;
+        let result = observatory_delays_with_query(&[true], 301, query_fn).await;
         let elapsed = start.elapsed();
 
         assert_eq!(result.results, vec![None]);
