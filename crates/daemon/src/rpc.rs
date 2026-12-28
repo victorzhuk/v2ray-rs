@@ -6,12 +6,18 @@ use v2ray_rs_core::models::{
 use v2ray_rs_protocol::frame::is_known_method;
 use v2ray_rs_protocol::{
     ConfigPreviewResult, ErrorBody, Method, MutationResult, PrivilegesReport, RawRequest,
-    RoutingRulesUpdateResult, SettingsUpdateResult, Success, WorkspaceSnapshotResult,
+    RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus, SettingsUpdate,
+    SettingsUpdateResult, Success, WorkspaceSnapshotResult,
 };
 
 use crate::controller::Controller;
 use crate::recovery;
 use crate::server::ConnectionHandle;
+
+#[path = "probes.rs"]
+mod probes;
+#[path = "session.rs"]
+mod session;
 
 pub async fn dispatch(
     controller: &Controller,
@@ -327,17 +333,118 @@ pub async fn dispatch(
                 v2ray_rs_protocol::DaemonShutdownResult { accepted: true },
             ))
         }
-        // Session and probe arms are implemented in S7.
-        Method::ProbePing { .. }
-        | Method::ProbeRealDelay { .. }
-        | Method::ProbeObservatory { .. }
-        | Method::ProbeGeoAvailability { .. }
-        | Method::Connect { .. }
-        | Method::ConnectNode { .. }
-        | Method::ApplyAndRestart { .. }
-        | Method::Disconnect => Err(ErrorBody::internal(
-            "session and probe RPCs are not wired yet",
+        Method::ProbePing { nodes } => Ok(Success::ProbePing(
+            probes::probe_ping(controller, nodes).await?,
         )),
+        Method::ProbeRealDelay { nodes } => Ok(Success::ProbeRealDelay(
+            probes::probe_real_delay(controller, nodes).await?,
+        )),
+        Method::ProbeObservatory { backend, port } => Ok(Success::ProbeObservatory(
+            probes::probe_observatory(controller, backend, port).await?,
+        )),
+        Method::ProbeGeoAvailability { nodes } => Ok(Success::ProbeGeoAvailability(
+            probes::probe_geo_availability(controller, nodes).await?,
+        )),
+        Method::Connect { target } => {
+            let status = session::connect(controller, target).await?;
+            Ok(Success::Connect(status))
+        }
+        Method::ConnectNode { node_ref } => {
+            let status = session::connect(controller, Some(node_ref)).await?;
+            Ok(Success::ConnectNode(status))
+        }
+        Method::Disconnect => {
+            let status = session::disconnect(controller).await?;
+            Ok(Success::Disconnect(status))
+        }
+        Method::ApplyAndRestart {
+            settings,
+            routing_rules,
+        } => {
+            let status =
+                apply_and_restart(controller, conn.peer_uid, settings, routing_rules).await?;
+            Ok(Success::ApplyAndRestart(status))
+        }
+    }
+}
+
+async fn apply_and_restart(
+    controller: &Controller,
+    peer_uid: u32,
+    settings: Option<SettingsUpdate>,
+    routing_rules: Option<RoutingRulesUpdate>,
+) -> Result<SessionStatus, ErrorBody> {
+    session::ensure_ready(controller)?;
+    let _guard = controller.lock_mutations().await;
+    session::ensure_ready(controller)?;
+
+    if let Some(update) = &settings {
+        let current = controller
+            .store
+            .settings_snapshot()
+            .map_err(|err| ErrorBody::internal(err.to_string()))?;
+        let revision = controller.store.revisioned().0;
+        if *current != update.expected {
+            return Err(ErrorBody::settings_conflict(
+                serde_json::to_value(&*current).unwrap_or(serde_json::Value::Null),
+                revision,
+            ));
+        }
+        check_settings_permission(controller, peer_uid, &update.expected, &update.next)?;
+    }
+    if let Some(update) = &routing_rules {
+        let current = controller
+            .store
+            .routing_rules_snapshot()
+            .map_err(|err| ErrorBody::internal(err.to_string()))?;
+        let revision = controller.store.revisioned().0;
+        if *current != update.expected {
+            return Err(ErrorBody::settings_conflict(
+                serde_json::to_value(&*current).unwrap_or(serde_json::Value::Null),
+                revision,
+            ));
+        }
+        validate_routing_rules(&update.next)?;
+    }
+
+    if let Some(update) = settings {
+        controller
+            .store
+            .enqueue_save_settings(update.next)
+            .await
+            .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+            .map_err(validation_error)?;
+        let revision = controller.store.revisioned().0;
+        controller.after_commit(revision);
+    }
+    if let Some(update) = routing_rules {
+        controller
+            .store
+            .enqueue_save_routing_rules(update.next)
+            .await
+            .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+            .map_err(validation_error)?;
+        let revision = controller.store.revisioned().0;
+        controller.after_commit(revision);
+    }
+
+    session::restart_if_active_locked(controller).await
+}
+
+pub(crate) fn map_preflight_failure(
+    failure: v2ray_rs_process::preflight::PreflightFailure,
+) -> ErrorBody {
+    use v2ray_rs_process::preflight::PreflightFailure;
+    match failure {
+        PreflightFailure::BackendMissing => ErrorBody::validation_failed(
+            "selected backend binary not found; configure it in Preferences -> System",
+        ),
+        PreflightFailure::TunIpv6Unavailable => {
+            ErrorBody::validation_failed(v2ray_rs_process::preflight::TUN_IPV6_DISABLED)
+        }
+        PreflightFailure::GeodataMissing => ErrorBody::validation_failed(
+            "GeoIP/GeoSite rules require geodata files; download geodata first",
+        ),
     }
 }
 
@@ -640,10 +747,29 @@ fn config_preview(
 mod tests {
     use super::*;
     use v2ray_rs_core::models::{BackendType, Language};
+    use v2ray_rs_process::preflight::PreflightFailure;
+    use v2ray_rs_protocol::ErrorCode;
     use v2ray_rs_protocol::RuntimeMode;
 
     const DAEMON_UID: u32 = 1000;
     const GROUP_UID: u32 = 1001;
+
+    #[test]
+    fn preflight_failures_map_to_validation_failed() {
+        for (failure, needle) in [
+            (PreflightFailure::BackendMissing, "backend binary"),
+            (PreflightFailure::TunIpv6Unavailable, "ipv6"),
+            (PreflightFailure::GeodataMissing, "geodata"),
+        ] {
+            let error = map_preflight_failure(failure);
+            assert_eq!(error.code, ErrorCode::ValidationFailed);
+            assert!(
+                error.message.to_lowercase().contains(needle),
+                "{needle} missing from {:?}",
+                error.message
+            );
+        }
+    }
 
     #[test]
     fn admin_gate_allows_root_daemon_uid_and_user_mode() {
