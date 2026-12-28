@@ -69,6 +69,31 @@ pub enum PersistenceError {
         second: String,
         path: PathBuf,
     },
+    #[error(
+        "override directories for {outer} and {inner} overlap at {path} — they must not be nested"
+    )]
+    OverridePathNested {
+        outer: String,
+        inner: String,
+        path: PathBuf,
+    },
+    #[error("invalid daemon socket path {path}: {reason}")]
+    InvalidDaemonSocket { path: PathBuf, reason: String },
+}
+
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/v2ray-rs";
+pub const SYSTEM_DATA_DIR: &str = "/var/lib/v2ray-rs/data";
+pub const SYSTEM_STATE_DIR: &str = "/var/lib/v2ray-rs/state";
+pub const SYSTEM_CACHE_DIR: &str = "/var/cache/v2ray-rs";
+pub const SYSTEM_RUNTIME_DIR: &str = "/run/v2ray-rs/private";
+pub const SYSTEM_SOCKET_PARENT_DIR: &str = "/run/v2ray-rs";
+pub const DAEMON_SOCKET_FILE: &str = "v2ray-rsd.sock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    System,
+    User,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +103,8 @@ pub struct AppPaths {
     cache_dir: PathBuf,
     runtime_dir: PathBuf,
     state_dir: PathBuf,
+    daemon_socket: PathBuf,
+    runtime_mode: RuntimeMode,
     profile: AppProfile,
 }
 
@@ -116,23 +143,31 @@ impl AppPaths {
             .map(|v| PathBuf::from(v).join(qualifier.as_str()))
             .unwrap_or_else(|| data_dir.join("state"));
 
+        let daemon_socket = runtime_dir.join(DAEMON_SOCKET_FILE);
+
         Ok(Self {
             config_dir: dirs.config_dir().to_path_buf(),
             data_dir,
             cache_dir: dirs.cache_dir().to_path_buf(),
             runtime_dir,
             state_dir,
+            daemon_socket,
+            runtime_mode: RuntimeMode::User,
             profile,
         })
     }
 
     pub fn for_profile_in(profile: AppProfile, root: &Path) -> Self {
+        let runtime_dir = root.join("runtime");
+        let daemon_socket = runtime_dir.join(DAEMON_SOCKET_FILE);
         Self {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-            runtime_dir: root.join("runtime"),
+            runtime_dir,
             state_dir: root.join("state"),
+            daemon_socket,
+            runtime_mode: RuntimeMode::User,
             profile,
         }
     }
@@ -143,12 +178,16 @@ impl AppPaths {
     )]
     pub fn from_paths(config_dir: PathBuf, data_dir: PathBuf) -> Self {
         // For backward compatibility, cache/runtime/state are derived from data_dir
+        let runtime_dir = data_dir.join("runtime");
+        let daemon_socket = runtime_dir.join(DAEMON_SOCKET_FILE);
         Self {
             data_dir: data_dir.clone(),
             config_dir,
             cache_dir: data_dir.join("cache"),
-            runtime_dir: data_dir.join("runtime"),
+            runtime_dir,
             state_dir: data_dir.join("state"),
+            daemon_socket,
+            runtime_mode: RuntimeMode::User,
             profile: AppProfile::Test,
         }
     }
@@ -158,44 +197,76 @@ impl AppPaths {
         overrides: &PathOverrides,
     ) -> Result<Self, PersistenceError> {
         let mut paths = Self::for_profile(profile)?;
+        paths.apply_overrides(overrides)?;
+        paths.validate_directory_collisions()?;
+        paths.daemon_socket = paths.runtime_dir.join(DAEMON_SOCKET_FILE);
+        Ok(paths)
+    }
 
-        if let Some(ref config_dir) = overrides.config_dir {
+    pub fn for_system(overrides: &PathOverrides) -> Result<Self, PersistenceError> {
+        let mut paths = Self {
+            config_dir: PathBuf::from(SYSTEM_CONFIG_DIR),
+            data_dir: PathBuf::from(SYSTEM_DATA_DIR),
+            cache_dir: PathBuf::from(SYSTEM_CACHE_DIR),
+            runtime_dir: PathBuf::from(SYSTEM_RUNTIME_DIR),
+            state_dir: PathBuf::from(SYSTEM_STATE_DIR),
+            daemon_socket: PathBuf::from(SYSTEM_SOCKET_PARENT_DIR).join(DAEMON_SOCKET_FILE),
+            runtime_mode: RuntimeMode::System,
+            profile: AppProfile::Production,
+        };
+        paths.apply_overrides(overrides)?;
+        paths.validate_directory_collisions()?;
+        paths.validate_system_directories()?;
+        paths.validate_daemon_socket_path(&paths.daemon_socket)?;
+        Ok(paths)
+    }
+
+    fn apply_overrides(&mut self, overrides: &PathOverrides) -> Result<(), PersistenceError> {
+        if let Some(config_dir) = &overrides.config_dir {
             let expanded = expand_home(config_dir)?;
             validate_override_path("config_dir", &expanded)?;
-            paths.config_dir = expanded;
+            self.config_dir = expanded;
         }
 
-        if let Some(ref data_dir) = overrides.data_dir {
+        if let Some(data_dir) = &overrides.data_dir {
             let expanded = expand_home(data_dir)?;
             validate_override_path("data_dir", &expanded)?;
-            paths.data_dir = expanded;
+            self.data_dir = expanded;
         }
 
-        if let Some(ref cache_dir) = overrides.cache_dir {
+        if let Some(cache_dir) = &overrides.cache_dir {
             let expanded = expand_home(cache_dir)?;
             validate_override_path("cache_dir", &expanded)?;
-            paths.cache_dir = expanded;
+            self.cache_dir = expanded;
         }
 
-        if let Some(ref runtime_dir) = overrides.runtime_dir {
+        if let Some(runtime_dir) = &overrides.runtime_dir {
             let expanded = expand_home(runtime_dir)?;
             validate_override_path("runtime_dir", &expanded)?;
-            paths.runtime_dir = expanded;
+            self.runtime_dir = expanded;
         }
 
-        if let Some(ref state_dir) = overrides.state_dir {
+        if let Some(state_dir) = &overrides.state_dir {
             let expanded = expand_home(state_dir)?;
             validate_override_path("state_dir", &expanded)?;
-            paths.state_dir = expanded;
+            self.state_dir = expanded;
         }
 
-        let dirs = [
-            ("config_dir", paths.config_dir.as_path()),
-            ("data_dir", paths.data_dir.as_path()),
-            ("cache_dir", paths.cache_dir.as_path()),
-            ("runtime_dir", paths.runtime_dir.as_path()),
-            ("state_dir", paths.state_dir.as_path()),
-        ];
+        Ok(())
+    }
+
+    fn directory_entries(&self) -> [(&'static str, &Path); 5] {
+        [
+            ("config_dir", self.config_dir.as_path()),
+            ("data_dir", self.data_dir.as_path()),
+            ("cache_dir", self.cache_dir.as_path()),
+            ("runtime_dir", self.runtime_dir.as_path()),
+            ("state_dir", self.state_dir.as_path()),
+        ]
+    }
+
+    fn validate_directory_collisions(&self) -> Result<(), PersistenceError> {
+        let dirs = self.directory_entries();
         for (i, (first, first_path)) in dirs.iter().enumerate() {
             for (second, second_path) in &dirs[i + 1..] {
                 let same_location = first_path == second_path
@@ -215,8 +286,140 @@ impl AppPaths {
                 }
             }
         }
+        Ok(())
+    }
 
-        Ok(paths)
+    fn validate_system_directories(&self) -> Result<(), PersistenceError> {
+        let dirs = self.directory_entries();
+        let resolved: Vec<Option<PathBuf>> = dirs
+            .iter()
+            .map(|(_, path)| resolve_path_alias(path))
+            .collect();
+        for (i, (first, first_path)) in dirs.iter().enumerate() {
+            for (j, (second, second_path)) in dirs.iter().enumerate().skip(i + 1) {
+                if second_path.starts_with(first_path) {
+                    return Err(PersistenceError::OverridePathNested {
+                        outer: (*first).to_string(),
+                        inner: (*second).to_string(),
+                        path: second_path.to_path_buf(),
+                    });
+                }
+                if first_path.starts_with(second_path) {
+                    return Err(PersistenceError::OverridePathNested {
+                        outer: (*second).to_string(),
+                        inner: (*first).to_string(),
+                        path: first_path.to_path_buf(),
+                    });
+                }
+                if let (Some(first_resolved), Some(second_resolved)) = (&resolved[i], &resolved[j])
+                {
+                    if second_resolved.starts_with(first_resolved)
+                        && second_resolved != first_resolved
+                    {
+                        return Err(PersistenceError::OverridePathNested {
+                            outer: (*first).to_string(),
+                            inner: (*second).to_string(),
+                            path: second_path.to_path_buf(),
+                        });
+                    }
+                    if first_resolved.starts_with(second_resolved)
+                        && first_resolved != second_resolved
+                    {
+                        return Err(PersistenceError::OverridePathNested {
+                            outer: (*second).to_string(),
+                            inner: (*first).to_string(),
+                            path: first_path.to_path_buf(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_daemon_socket_path(&self, path: &Path) -> Result<(), PersistenceError> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let invalid = |reason: &str| PersistenceError::InvalidDaemonSocket {
+            path: path.to_path_buf(),
+            reason: reason.to_string(),
+        };
+
+        if !path.is_absolute() {
+            return Err(invalid("must be an absolute path"));
+        }
+        if path.as_os_str().as_bytes().contains(&0) {
+            return Err(invalid("contains a NUL byte"));
+        }
+        if path
+            .as_os_str()
+            .as_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|segment| segment == b"." || segment == b"..")
+        {
+            return Err(invalid("must not contain '.' or '..' components"));
+        }
+
+        path.file_name()
+            .ok_or_else(|| invalid("must name a socket file"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("must have a parent directory"))?;
+
+        validate_override_path("daemon_socket", parent).map_err(|err| match err {
+            PersistenceError::InvalidOverridePath { .. } => invalid("must be an absolute path"),
+            PersistenceError::OverridePathIsRoot { .. } => {
+                invalid("parent directory must not be the filesystem root")
+            }
+            PersistenceError::OverridePathNotDirectory { .. } => {
+                invalid("parent path exists and is not a directory")
+            }
+            PersistenceError::OverridePathUnresolved { .. } => {
+                invalid("parent directory cannot be resolved")
+            }
+            other => other,
+        })?;
+
+        if self.runtime_mode == RuntimeMode::System {
+            let resolved_socket = resolve_path_alias(path);
+            for (field, storage) in [
+                ("config_dir", self.config_dir.as_path()),
+                ("data_dir", self.data_dir.as_path()),
+                ("state_dir", self.state_dir.as_path()),
+                ("cache_dir", self.cache_dir.as_path()),
+            ] {
+                let lexical_inside = path == storage || path.starts_with(storage);
+                let resolved_inside = match (&resolved_socket, resolve_path_alias(storage)) {
+                    (Some(socket), Some(storage)) => {
+                        socket == &storage || socket.starts_with(&storage)
+                    }
+                    _ => false,
+                };
+                if lexical_inside || resolved_inside {
+                    return Err(PersistenceError::InvalidDaemonSocket {
+                        path: path.to_path_buf(),
+                        reason: format!("must not be inside {field}"),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn runtime_mode(&self) -> RuntimeMode {
+        self.runtime_mode
+    }
+
+    pub fn daemon_socket_path(&self) -> &Path {
+        &self.daemon_socket
+    }
+
+    pub fn set_daemon_socket(&mut self, path: PathBuf) -> Result<(), PersistenceError> {
+        let path = expand_home(&path)?;
+        self.validate_daemon_socket_path(&path)?;
+        self.daemon_socket = path;
+        Ok(())
     }
 
     pub fn config_dir(&self) -> &Path {
@@ -1761,5 +1964,227 @@ mod tests {
         );
         assert_eq!(fs::read(&outside).unwrap(), b"secret");
         assert!(legacy.join("escape.txt").symlink_metadata().is_ok());
+    }
+
+    fn system_override_dirs(root: &Path) -> PathOverrides {
+        PathOverrides {
+            config_dir: Some(root.join("config")),
+            data_dir: Some(root.join("data")),
+            cache_dir: Some(root.join("cache")),
+            runtime_dir: Some(root.join("runtime")),
+            state_dir: Some(root.join("state")),
+            install_icons: None,
+        }
+    }
+
+    #[test]
+    fn for_system_resolves_fhs_layout() {
+        let paths = AppPaths::for_system(&PathOverrides::default()).unwrap();
+        assert_eq!(paths.runtime_mode(), RuntimeMode::System);
+        assert_eq!(paths.config_dir(), Path::new(SYSTEM_CONFIG_DIR));
+        assert_eq!(paths.data_dir(), Path::new(SYSTEM_DATA_DIR));
+        assert_eq!(paths.state_dir(), Path::new(SYSTEM_STATE_DIR));
+        assert_eq!(paths.cache_dir(), Path::new(SYSTEM_CACHE_DIR));
+        assert_eq!(paths.runtime_dir(), Path::new(SYSTEM_RUNTIME_DIR));
+        assert_eq!(
+            paths.daemon_socket_path(),
+            Path::new(SYSTEM_SOCKET_PARENT_DIR).join(DAEMON_SOCKET_FILE)
+        );
+    }
+
+    #[test]
+    fn for_system_applies_overrides_and_keeps_separate_socket() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let overrides = system_override_dirs(root);
+        let paths = AppPaths::for_system(&overrides).unwrap();
+        assert_eq!(paths.config_dir(), root.join("config"));
+        assert_eq!(paths.data_dir(), root.join("data"));
+        assert_eq!(paths.cache_dir(), root.join("cache"));
+        assert_eq!(paths.runtime_dir(), root.join("runtime"));
+        assert_eq!(paths.state_dir(), root.join("state"));
+        assert_eq!(
+            paths.daemon_socket_path(),
+            Path::new(SYSTEM_SOCKET_PARENT_DIR).join(DAEMON_SOCKET_FILE)
+        );
+    }
+
+    #[test]
+    fn for_system_rejects_colliding_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("same");
+        let mut overrides = system_override_dirs(tmp.path());
+        overrides.data_dir = Some(dir.clone());
+        overrides.runtime_dir = Some(dir.clone());
+        let err = AppPaths::for_system(&overrides).unwrap_err();
+        assert!(matches!(
+            &err,
+            PersistenceError::OverridePathCollision { first, second, path }
+                if first == "data_dir" && second == "runtime_dir" && path == &dir
+        ));
+    }
+
+    #[test]
+    fn for_system_rejects_nested_directories() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        let mut overrides = system_override_dirs(root);
+        overrides.data_dir = Some(data.clone());
+        overrides.runtime_dir = Some(data.join("runtime"));
+        let err = AppPaths::for_system(&overrides).unwrap_err();
+        assert!(matches!(
+            &err,
+            PersistenceError::OverridePathNested { outer, inner, .. }
+                if outer == "data_dir" && inner == "runtime_dir"
+        ));
+
+        let alias_root = tempfile::TempDir::new().unwrap();
+        let alias_data = alias_root.path().join("data");
+        create_dir_with_permissions(&alias_data).unwrap();
+        let alias = alias_root.path().join("alias");
+        std::os::unix::fs::symlink(&alias_data, &alias).unwrap();
+        let mut overrides = system_override_dirs(alias_root.path());
+        overrides.data_dir = Some(alias_data);
+        overrides.runtime_dir = Some(alias.join("runtime"));
+        let err = AppPaths::for_system(&overrides).unwrap_err();
+        assert!(matches!(
+            &err,
+            PersistenceError::OverridePathNested { outer, inner, .. }
+                if outer == "data_dir" && inner == "runtime_dir"
+        ));
+    }
+
+    #[test]
+    fn system_socket_validation_rejects_unsafe_paths_and_allows_custom_parent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let overrides = system_override_dirs(root);
+        let mut paths = AppPaths::for_system(&overrides).unwrap();
+
+        for dir in [
+            paths.config_dir().to_path_buf(),
+            paths.data_dir().to_path_buf(),
+            paths.state_dir().to_path_buf(),
+            paths.cache_dir().to_path_buf(),
+        ] {
+            let err = paths
+                .set_daemon_socket(dir.join("daemon.sock"))
+                .unwrap_err();
+            assert!(matches!(err, PersistenceError::InvalidDaemonSocket { .. }));
+        }
+
+        create_dir_with_permissions(paths.data_dir()).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(paths.data_dir(), &alias).unwrap();
+        let err = paths
+            .set_daemon_socket(alias.join("daemon.sock"))
+            .unwrap_err();
+        assert!(matches!(err, PersistenceError::InvalidDaemonSocket { .. }));
+
+        for bad in [
+            PathBuf::from("relative.sock"),
+            PathBuf::from("/"),
+            PathBuf::from("/daemon.sock"),
+            root.join("dir").join("..").join("daemon.sock"),
+        ] {
+            let err = paths.set_daemon_socket(bad).unwrap_err();
+            assert!(matches!(err, PersistenceError::InvalidDaemonSocket { .. }));
+        }
+
+        let file_path = root.join("occupied.sock");
+        fs::write(&file_path, b"unrelated").unwrap();
+        paths.set_daemon_socket(file_path.clone()).unwrap();
+        assert_eq!(paths.daemon_socket_path(), file_path);
+        assert_eq!(fs::read(&file_path).unwrap(), b"unrelated");
+
+        let dir_path = root.join("dir.sock");
+        create_dir_with_permissions(&dir_path).unwrap();
+        paths.set_daemon_socket(dir_path.clone()).unwrap();
+        assert!(dir_path.is_dir());
+
+        let link_path = root.join("link.sock");
+        std::os::unix::fs::symlink(root.join("target.sock"), &link_path).unwrap();
+        paths.set_daemon_socket(link_path.clone()).unwrap();
+        assert!(fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let custom_parent = root.join("custom");
+        create_dir_with_permissions(&custom_parent).unwrap();
+        let parent_link = root.join("custom-link");
+        std::os::unix::fs::symlink(&custom_parent, &parent_link).unwrap();
+        let custom_socket = parent_link.join("custom.sock");
+        paths.set_daemon_socket(custom_socket.clone()).unwrap();
+        assert_eq!(paths.daemon_socket_path(), custom_socket);
+    }
+
+    #[test]
+    fn existing_unrelated_file_at_default_socket_does_not_block_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let overrides = system_override_dirs(root);
+        let mut paths = AppPaths::for_system(&overrides).unwrap();
+
+        let default_like = root.join("default.sock");
+        fs::write(&default_like, b"unrelated").unwrap();
+        paths.validate_daemon_socket_path(&default_like).unwrap();
+
+        let explicit = root.join("explicit.sock");
+        paths.set_daemon_socket(explicit.clone()).unwrap();
+        assert_eq!(paths.daemon_socket_path(), explicit);
+        assert_eq!(fs::read(&default_like).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn user_paths_derive_socket_from_runtime_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, root);
+        assert_eq!(paths.runtime_mode(), RuntimeMode::User);
+        assert_eq!(
+            paths.daemon_socket_path(),
+            root.join("runtime").join(DAEMON_SOCKET_FILE)
+        );
+
+        let overrides = PathOverrides {
+            runtime_dir: Some(root.join("custom-runtime")),
+            ..PathOverrides::default()
+        };
+        let paths = AppPaths::with_overrides(AppProfile::Test, &overrides).unwrap();
+        assert_eq!(paths.runtime_mode(), RuntimeMode::User);
+        assert_eq!(
+            paths.daemon_socket_path(),
+            root.join("custom-runtime").join(DAEMON_SOCKET_FILE)
+        );
+
+        let mut env = MockEnv::new();
+        env.set("XDG_RUNTIME_DIR", "/tmp/xdg-runtime");
+        let paths = AppPaths::for_profile_with_env(AppProfile::Development, &env).unwrap();
+        assert_eq!(
+            paths.daemon_socket_path(),
+            paths.runtime_dir().join(DAEMON_SOCKET_FILE)
+        );
+    }
+
+    #[test]
+    fn runtime_mode_serde_uses_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&RuntimeMode::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RuntimeMode::User).unwrap(),
+            "\"user\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RuntimeMode>("\"system\"").unwrap(),
+            RuntimeMode::System
+        );
+        assert_eq!(
+            serde_json::from_str::<RuntimeMode>("\"user\"").unwrap(),
+            RuntimeMode::User
+        );
     }
 }
