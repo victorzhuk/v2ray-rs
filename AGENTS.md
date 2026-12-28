@@ -4,10 +4,10 @@ This file provides guidance to coding agents working in this repository.
 
 ## What This Is
 
-A Linux desktop GUI wrapper for v2ray/xray/sing-box CLI proxy tools. The app manages subscriptions, generates config files, handles process lifecycle, geo-routing, DNS, TUN mode, and anti-DPI desync orchestration — all without implementing proxy protocol logic. The protocol work is delegated entirely to the system-installed CLI binaries.
+A Linux desktop GUI and a headless daemon for v2ray/xray/sing-box CLI proxy tools. They manage subscriptions, generate config files, and coordinate backend lifecycle. The system-installed CLI binaries implement the proxy protocols.
 
-UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend.
-Crates: core, subscription, process, netctl, tray, ui, run, tun-session, antidpi.
+UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend. Both run their own desktop controller and do not connect to `v2ray-rsd`.
+Crates: core, subscription, process, protocol, daemon, netctl, tray, ui, run, tun-session, antidpi.
 
 ## Commands
 
@@ -19,6 +19,9 @@ cargo test -p v2ray-rs-core              # test only the core crate
 cargo test -p v2ray-rs-subscription      # test only the subscription crate
 cargo test -p v2ray-rs-process           # test only the process crate
 cargo test -p v2ray-rs-core -- test_name # run a single test by name
+cargo check -p v2ray-rs-protocol -p v2ray-rs-daemon
+timeout 5m cargo test -j 4 -p v2ray-rs-protocol -- --test-threads=4
+timeout 5m cargo test -j 4 -p v2ray-rs-daemon -- --test-threads=4
 ```
 
 ## Architecture
@@ -60,6 +63,8 @@ Production modules (`src/lib.rs`):
   - Test-only (`#[cfg(test)]`): `test_fixtures.rs`.
 
 - Top-level production modules: `ansi.rs` (`strip_ansi`), `backend.rs` (detect/validate v2ray/xray/sing-box binaries + install guidance), `cli.rs` (`CliPaths`), `fs.rs` (`atomic_write`), `geo_probe.rs` (builtin availability service checks, `AvailabilityVerdict`), `geodata.rs` (`GeodataManager`: `.dat` for v2ray/xray, per-tag `.srs` for sing-box), `geodata_index.rs` (`GeodataIndexManager` over `.dat`/`.srs`), `instance.rs` (`InstanceLock`, `InstanceStamp`, `check_compatibility`, `CURRENT_SCHEMA_VERSION = 1`), `log_buffer.rs` (circular `LogBuffer`, 10K lines max), `profile.rs` (`AppProfile`), `resolve.rs` (`ConnectionPlanner`, `ConnectionCandidate`, `LatencySnapshot`), `rotating_log.rs` (`RotatingFileWriter`, 5 MiB threshold, 3 rotated generations `.1`–`.3`), `routing_manager.rs` (`RoutingManager`), `runtime_snapshot.rs` (`RuntimeConfigSnapshot`), `state.rs` (pure `ProcessState`, `ProcessEvent`, `TransitionError`).
+- `workspace.rs` (`workspace` feature) — `WorkspaceStore` owns revisioned workspace snapshots and serializes persistence on a background writer thread. `SettingsBaseline` detects stale edits.
+- `geodata_service.rs` and `failure_streak.rs` — Shared geodata refresh logic and consecutive-failure tracking.
 
 - Integration tests (`tests/`): `dns_suffix_heal.rs`, `domain_keyword_validation.rs`, `routing_rules_wildcard_roundtrip.rs`, `singbox_check.rs`, `xray_check.rs`.
 
@@ -92,12 +97,21 @@ Production modules (`src/`):
 - `pid.rs` — `PidFile`, `PinnedProcess`, `confirm_exit_by_pidfd`, and `check_and_kill_orphaned()`.
 - `privilege/` — Production: `mod.rs`, `grant.rs`, `probes.rs`, `verify.rs` (capability probes via `getcap`, single `pkexec` elevation, safety/identity/ACL verification, `nosuid` detection). Test-only (`#[cfg(test)]`): `tests.rs`.
 - `probe.rs` — `ProbeRunner` spawning temporary backend instances for Real Delay and availability probes.
+- `preflight.rs` and `tun_recovery.rs` — Shared connect prerequisite checks and TUN journal recovery for the desktop and daemon.
 - `session/` — Headless connection supervisor. Production: `mod.rs` (`spawn`, `SessionRequest`, `SessionHandle`, `SessionEvent`, reliable control lane + bounded lossy log lane `LOG_LANE_CAPACITY = 32`), `backend_warning.rs` (warning/fatal pattern matching), `builders.rs` (TUN/anti-DPI runtime builders, hostname DNS pinning), `cleanup.rs` (`stop_or_park`, `finish_or_retry_cleanup`), `health.rs` (proxy reachability + DNS failure window), `probe.rs` (injectable `HealthProber` seam and plain HTTP fallback), `supervisor.rs` (coalesced host-tools lookup + candidate failover loop). Test-only (`#[cfg(test)]`): `tests.rs`.
 - `spawn.rs` — `spawn_with_etxtbsy_retry` (overlayfs/Docker race) and `read_bounded_line`.
 - `state.rs` — `StateManager` wrapping core state types with a `tokio::broadcast` channel for `ProcessEvent`; re-exports `ProcessState`, `ProcessEvent`, `TransitionError`, and `LogBuffer`/`LogLine`.
 - `tun.rs` — `TunRuntime`, `helper_access()`, `connected_subnets()`, `wait_for_device()`, `xray_up`/`xray_down`/`reserve`/`recover`, binary resolution (`pick_bin()`, `RELOCATE_DIR = /usr/local/lib/v2ray-rs`, `BYPASS_USER = v2ray-rs-bypass`).
 
 Test-only exports (`#[cfg(any(test, feature = "test-utils"))]`): `manager::HostProbe`, `session::spawn_configured`. Integration tests (`tests/`): `lifecycle.rs`, `singbox_routing.rs`.
+
+### `crates/protocol` (`v2ray-rs-protocol`)
+
+Owns the versioned daemon IPC contract: JSON frames, requests, responses, events, log batches, and workspace snapshot assembly. It also provides socket discovery, identity checks, and client helpers.
+
+### `crates/daemon` (`v2ray-rs-daemon`)
+
+`v2ray-rsd` serves authorized IPC clients over a Unix socket in user or system mode. The daemon owns workspace mutations, backend sessions, and background refreshes for its workspace. It uses core for persistence and process for backend supervision.
 
 ### `crates/run` (`v2ray-rs-run`)
 
@@ -150,20 +164,17 @@ Always-compiled shared / headless-capable production modules (`src/lib.rs`, plus
   - `import_link.rs` — `decode_import_link()` stripping `v2raytun://import/` deep links.
   - `intents.rs` — Connect/disconnect/stop intent validation, direct-target preservation, 3×5s reconnect timers, generation gating.
   - `persistence.rs` — Settings/routing draft reconciliation, revision/sequence ordering, quit/restart writer barriers.
-  - `preflight.rs` — `check_connect_prerequisites()` (backend binary presence, kernel IPv6 check for TUN, geodata presence for v2ray/xray).
+  - `preflight.rs` — Re-exports the connect prerequisite checks from `v2ray-rs-process`.
   - `probes.rs` — Bounded probe admission (`MAX_PROBE_JOBS = 32`), source/node/connection matching, transactional `ProbeResults`.
   - `projection.rs` — Session state/health projection, transition notifications, `TraySnapshot` synthesis, last-success updates.
   - `recovery.rs` — Quit/restart priority and recovery continuation orchestration.
   - `runner.rs` — `ServiceRunner`, `LogDelivery` (10,000-line tail behind coalesced paint wake), tray admission, runtime shutdown order.
   - `session.rs` — Connect-origin/strategy logging and session spawn adapter.
-  - `tun_recovery.rs` — Startup/release/operator TUN journal recovery helpers.
+  - `tun_recovery.rs` — Desktop recovery messages and re-exports of TUN journal recovery helpers from `v2ray-rs-process`.
   - `privileges.rs` (`#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]`) — Shared TUN/Anti-DPI privilege grant coordination.
-- `failure_streak.rs` — `FailureStreak` consecutive failure counter for background services.
-- `geodata_service.rs` — `GeodataRefreshService` (interval >= 60s), `resolve_backend_binary()`, `update_geodata()`, and sing-box rule-set tag collection.
 - `i18n.rs` — Shared `gettextrs` (`LC_MESSAGES` + `locale/{en_US,ru_RU}`) initialization and `tr()` used by both GPUI and GTK.
 - `logging.rs` — App logger initialization (`v2ray-rs.log` + stderr, `V2RAY_RS_LOG`).
 - `platform.rs` — Early startup orchestration (CLI parsing, locale, `InstanceLock`/`InstanceStamp`, display check preferring `WAYLAND_DISPLAY` over `DISPLAY`, `dbus_activation` under `gpui-ui`, `gtk_activation` under `gtk-ui && !gpui-ui`).
-- `workspace.rs` — Authoritative `WorkspaceStore`: in-memory `Arc` snapshots of settings, subscriptions, manual nodes, routing rules, and latency data, with serialized persistence on one background writer thread and `SettingsBaseline` stale-edit detection.
 - `qual_workload.rs` (`#[cfg(any(feature = "gtk-ui", feature = "gpui-ui"))]`) — Qualification log delivery helper.
 
 GPUI frontend (`#[cfg(feature = "gpui-ui")]`):

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Add `v2ray-rsd`, a headless daemon that manages workspace data and backend sessions over an authorized Unix socket in user or system mode. The desktop GUI continues to run independently.
+- Add `v2ray-rsd import-user-data` to copy a user workspace into the system workspace. Pass `--source-config`, `--source-data`, and `--source-state` explicitly. Pass `--source-runtime` if the command cannot infer the source runtime directory. The command refuses active workspaces and requires `--force` for a non-empty target. A pending import blocks daemon startup for that workspace. Run `v2ray-rsd import-user-data --recover` with the same target directory overrides to roll back the import without overwriting later edits.
+
 ### Fixed
 - Enable `v2ray-rs-core` integration tests (`dns_suffix_heal` and `routing_rules_wildcard_roundtrip`) without `test-utils`, remove unused `v2ray-rs-core/test-utils` feature, slim workspace `tokio` features per crate (removing `full` from `v2ray-rs-netctl` and `v2ray-rs-tray`), remove unused/duplicate Cargo dependencies (`serde`/`tempfile` in `subscription`, `uuid` in `process`), gate `ipnet` under `gtk-ui` and `gpui-kit` `test-support` behind `gpui-test-support` in `v2ray-rs-ui`, add `--locked` per-feature Clippy gates to CI and `Makefile`, and clear `--no-default-features` / no-`geodata-fetch` UI lint issues.
 - Sync `docs/ARCHITECTURE.md`, `AGENTS.md`, `docs/RELEASE.md`, `docs/real-delay-privacy.md`, `docs/TUN_ACCEPTANCE.md`, `README.md`, `CONTRIBUTING.md`, `Makefile` help, and `PKGBUILD` comments with current manifests, workflows, installers, grant signature, `netctl reserve`, and pixmap-only tray rendering.
