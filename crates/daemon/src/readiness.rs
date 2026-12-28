@@ -149,7 +149,7 @@ fn verify_replaceable_pid_target(path: &Path) -> Result<(), String> {
             if !meta.file_type().is_file() {
                 return Err(format!("pid path {} is not a regular file", path.display()));
             }
-            let euid = u32::from(unsafe { libc::geteuid() });
+            let euid = unsafe { libc::geteuid() };
             if meta.uid() != euid && meta.uid() != 0 {
                 return Err(format!(
                     "pid file {} is owned by uid {}, expected {euid} or 0",
@@ -168,12 +168,13 @@ fn remove_matching_file(path: &Path, dev: u64, ino: u64) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_file() && meta.dev() == dev && meta.ino() == ino {
-        if let Err(err) = fs::remove_file(path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!("remove temporary pid file {}: {err}", path.display());
-        }
+    if meta.file_type().is_file()
+        && meta.dev() == dev
+        && meta.ino() == ino
+        && let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("remove temporary pid file {}: {err}", path.display());
     }
 }
 
@@ -186,7 +187,7 @@ fn remove_owned_pid_file(path: &Path, dev: u64, ino: u64) {
             return;
         }
     };
-    let euid = u32::from(unsafe { libc::geteuid() });
+    let euid = unsafe { libc::geteuid() };
     if !meta.file_type().is_file()
         || meta.dev() != dev
         || meta.ino() != ino

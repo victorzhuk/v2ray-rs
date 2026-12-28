@@ -553,10 +553,8 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
                 });
                 controller.notify_session_changed();
             }
-            if running {
-                if let Some(meta) = metadata {
-                    update_last_success(controller.clone(), generation, meta);
-                }
+            if running && let Some(meta) = metadata {
+                update_last_success(controller.clone(), generation, meta);
             }
             if let Some(attempt) = reconnect {
                 schedule_reconnect(controller.clone(), generation, attempt);

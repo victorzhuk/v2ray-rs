@@ -782,7 +782,8 @@ mod tests {
     #[test]
     fn non_admin_system_settings_reject_protected_sections() {
         let base = AppSettings::default();
-        let mutations: [(&str, fn(&mut AppSettings)); 11] = [
+        type Mutation = (&'static str, fn(&mut AppSettings));
+        let mutations: [Mutation; 11] = [
             ("backend type", |s| {
                 s.backend.backend_type = BackendType::SingBox
             }),

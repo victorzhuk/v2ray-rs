@@ -281,10 +281,9 @@ fn remove_owned_socket(path: &Path, dev: u64, ino: u64) {
         && meta.dev() == dev
         && meta.ino() == ino
         && (meta.uid() == euid || meta.uid() == 0)
+        && let Err(err) = std::fs::remove_file(path)
     {
-        if let Err(err) = std::fs::remove_file(path) {
-            log::warn!("remove daemon socket {}: {err}", path.display());
-        }
+        log::warn!("remove daemon socket {}: {err}", path.display());
     }
 }
 
@@ -466,17 +465,16 @@ async fn writer_loop(write_half: OwnedWriteHalf, mut cmd_rx: mpsc::Receiver<Stre
                             log_subscription = None;
                         }
                         log::trace!("connection subscribe events={events} logs={logs}");
-                        if let Some(events) = initial_events {
-                            if write_snapshot_events(
+                        if let Some(events) = initial_events
+                            && write_snapshot_events(
                                 &mut writer,
                                 events,
                                 &mut last_snapshot_revision,
                             )
                             .await
                             .is_err()
-                            {
-                                break;
-                            }
+                        {
+                            break;
                         }
                     }
                     Some(StreamCmd::Close) | None => break,
@@ -518,14 +516,14 @@ async fn writer_loop(write_half: OwnedWriteHalf, mut cmd_rx: mpsc::Receiver<Stre
                     if write_frame(&mut writer, &Frame::Log(frame)).await.is_err() {
                         break 'outer;
                     }
-                } else if let Some(subscription) = log_subscription.as_ref() {
-                    if let Some(batch) = subscription.pop() {
-                        match batch.split() {
-                            Ok(frames) => pending_logs.extend(frames),
-                            Err(err) => {
-                                log::warn!("split daemon log batch: {err}");
-                                break 'outer;
-                            }
+                } else if let Some(subscription) = log_subscription.as_ref()
+                    && let Some(batch) = subscription.pop()
+                {
+                    match batch.split() {
+                        Ok(frames) => pending_logs.extend(frames),
+                        Err(err) => {
+                            log::warn!("split daemon log batch: {err}");
+                            break 'outer;
                         }
                     }
                 }
@@ -721,8 +719,90 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::controller::LOG_QUEUE_CAPACITY;
     use crate::peer_auth::UserAuthorizer;
-    use v2ray_rs_protocol::SnapshotBody;
+    use v2ray_rs_core::persistence::AppPaths;
+    use v2ray_rs_core::profile::AppProfile;
+    use v2ray_rs_core::workspace::WorkspaceStore;
+    use v2ray_rs_protocol::{RecoveryState, SnapshotBody};
+
+    #[tokio::test]
+    async fn log_overflow_reports_exact_drops_after_queued_control_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let store = Arc::new(WorkspaceStore::new(paths.clone()));
+        let controller = Controller::new(paths, store, RecoveryState::Clean);
+        let log_subscription = controller.subscribe_logs();
+        let control_rx = controller.subscribers.subscribe();
+
+        let mut expected_dropped = 0u64;
+        let mut first_retained = Vec::new();
+        let total = LOG_QUEUE_CAPACITY + 3;
+        for index in 0..total {
+            let line_count = (index % 4) + 1;
+            let lines: Vec<String> = (0..line_count)
+                .map(|line| format!("old-{index}-{line}"))
+                .collect();
+            if index < 3 {
+                expected_dropped += lines.len() as u64;
+            } else if index == 3 {
+                first_retained = lines.clone();
+            }
+            controller.publish_logs(LogBatch::new(1, lines, 0));
+        }
+        assert_eq!(expected_dropped, 6);
+
+        controller.publish_event(Event::Advisory {
+            message: "first-control".into(),
+            subscription_id: None,
+        });
+        controller.publish_event(Event::Advisory {
+            message: "second-control".into(),
+            subscription_id: None,
+        });
+
+        let (peer, server) = UnixStream::pair().expect("unix socket pair");
+        let (_, write_half) = server.into_split();
+        let mut reader = FrameReader::new(peer);
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let writer = tokio::spawn(writer_loop(write_half, cmd_rx));
+        cmd_tx
+            .send(StreamCmd::Configure {
+                events: true,
+                logs: true,
+                control_rx: Some(control_rx),
+                log_subscription: Some(log_subscription),
+                initial_events: None,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            for expected in ["first-control", "second-control"] {
+                let frame = reader.read_raw().await.unwrap().unwrap();
+                match frame {
+                    RawFrame::Event(Event::Advisory { message, .. }) => {
+                        assert_eq!(message, expected);
+                    }
+                    other => panic!("expected {expected} control event, got {other:?}"),
+                }
+            }
+
+            let frame = reader.read_raw().await.unwrap().unwrap();
+            match frame {
+                RawFrame::Log(batch) => {
+                    assert_eq!(batch.dropped, expected_dropped);
+                    assert_eq!(batch.lines, first_retained);
+                }
+                other => panic!("expected first retained log batch, got {other:?}"),
+            }
+
+            cmd_tx.send(StreamCmd::Close).await.unwrap();
+            writer.await.unwrap();
+        })
+        .await
+        .expect("writer streams control events before logs within deadline");
+    }
 
     #[tokio::test]
     async fn newer_direct_snapshot_suppresses_queued_older_commit() {

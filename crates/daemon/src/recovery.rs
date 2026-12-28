@@ -220,16 +220,17 @@ pub fn shutdown_clean(paths: &AppPaths) -> Result<(), String> {
     let anti_exists = antidpi_journal(paths).exists();
     match (tun_pending, anti_exists) {
         (false, false) => Ok(()),
-        (true, false) => Err(format!(
-            "TUN recovery journal remains; run v2ray-rs-netctl recover --force-legacy"
-        )),
+        (true, false) => Err(
+            "TUN recovery journal remains; run v2ray-rs-netctl recover --force-legacy".to_owned(),
+        ),
         (false, true) => Err(format!(
             "anti-DPI journal {} remains; run v2ray-rs-antidpi remove-rules --sweep",
             antidpi_journal(paths).display()
         )),
-        (true, true) => Err(format!(
+        (true, true) => Err(
             "TUN and anti-DPI journals remain; run v2ray-rs-netctl recover --force-legacy and v2ray-rs-antidpi remove-rules --sweep"
-        )),
+                .to_owned(),
+        ),
     }
 }
 
