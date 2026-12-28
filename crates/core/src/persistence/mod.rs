@@ -2106,10 +2106,12 @@ mod tests {
         let link_path = root.join("link.sock");
         std::os::unix::fs::symlink(root.join("target.sock"), &link_path).unwrap();
         paths.set_daemon_socket(link_path.clone()).unwrap();
-        assert!(fs::symlink_metadata(&link_path)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let custom_parent = root.join("custom");
         create_dir_with_permissions(&custom_parent).unwrap();
