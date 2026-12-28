@@ -2,22 +2,22 @@
 /// streak, so callers can toast on the clean -> failing transition and stay
 /// quiet while a failure repeats.
 #[derive(Default)]
-pub(crate) struct FailureStreak {
+pub struct FailureStreak {
     failed: bool,
 }
 
 impl FailureStreak {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self { failed: false }
     }
 
-    pub(crate) fn record_failure(&mut self) -> bool {
+    pub fn record_failure(&mut self) -> bool {
         let first = !self.failed;
         self.failed = true;
         first
     }
 
-    pub(crate) fn record_success(&mut self) {
+    pub fn record_success(&mut self) {
         self.failed = false;
     }
 }

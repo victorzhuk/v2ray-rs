@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-v2ray-rs-core.workspace = true
+v2ray-rs-core = { workspace = true, features = ["workspace"] }
 v2ray-rs-process.workspace = true
 v2ray-rs-subscription.workspace = true
 v2ray-rs-tray.workspace = true
@@ -25,6 +25,7 @@ base64.workspace = true
 percent-encoding.workspace = true
 
 [dev-dependencies]
+v2ray-rs-core = { workspace = true, features = ["workspace", "test-utils"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

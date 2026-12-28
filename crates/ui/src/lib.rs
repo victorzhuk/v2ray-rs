@@ -11,8 +11,6 @@ mod config_preview;
 #[cfg(feature = "gtk-ui")]
 mod connection;
 pub(crate) mod desktop;
-pub(crate) mod failure_streak;
-pub(crate) mod geodata_service;
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
 #[cfg(all(test, feature = "gtk-ui"))]
@@ -32,9 +30,11 @@ pub(crate) mod qual_workload;
 mod subscriptions;
 #[cfg(feature = "gtk-ui")]
 mod wizard;
-mod workspace;
 
-pub use workspace::WorkspaceStore;
+#[allow(unused_imports)]
+pub(crate) use v2ray_rs_core::failure_streak;
+pub use v2ray_rs_core::workspace::WorkspaceStore;
+pub(crate) use v2ray_rs_core::{geodata_service, workspace};
 
 #[cfg(feature = "gpui-ui")]
 pub fn run() {

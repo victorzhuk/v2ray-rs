@@ -1655,6 +1655,7 @@ impl SimpleComponent for App {
             subscriptions,
             manual_nodes,
             routing_rules,
+            presets,
             latency,
         } = warm;
         let (settings, settings_load_error) = match settings {
@@ -1685,6 +1686,9 @@ impl SimpleComponent for App {
                 RoutingRuleSet::default()
             }
         };
+        if let Err(err) = presets {
+            log::warn!("load presets for init: {err}");
+        }
         if let Err(err) = latency {
             log::warn!("load latency snapshot for init: {err}");
         }

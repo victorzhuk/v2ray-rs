@@ -2,10 +2,12 @@ pub mod ansi;
 pub mod backend;
 pub mod cli;
 pub mod config;
+pub mod failure_streak;
 pub mod fs;
 pub mod geo_probe;
 pub mod geodata;
 pub mod geodata_index;
+pub mod geodata_service;
 pub mod instance;
 pub mod log_buffer;
 pub mod models;
@@ -16,3 +18,5 @@ pub mod rotating_log;
 pub mod routing_manager;
 pub mod runtime_snapshot;
 pub mod state;
+#[cfg(feature = "workspace")]
+pub mod workspace;

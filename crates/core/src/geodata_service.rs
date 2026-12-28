@@ -1,15 +1,17 @@
+#[cfg(feature = "workspace")]
 use crate::failure_streak::FailureStreak;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "workspace")]
 use std::time::Duration;
 
-use v2ray_rs_core::backend::DetectedBackend;
-use v2ray_rs_core::geodata::canonical_rule_set_tag;
-use v2ray_rs_core::models::{
+use crate::backend::DetectedBackend;
+use crate::geodata::canonical_rule_set_tag;
+use crate::models::{
     AppSettings, BackendType, DnsConfig, DnsRuleMatch, RoutingRule, RoutingRuleSet, RuleMatch,
     Subscription,
 };
-use v2ray_rs_core::persistence::AppPaths;
+use crate::persistence::AppPaths;
 
 #[derive(Clone)]
 pub struct GeodataRefreshConfig {
@@ -72,12 +74,11 @@ fn resolve_backend_binary_with(
         .map(|b| b.binary_path)
 }
 
-pub(crate) fn resolve_backend_binary(settings: &AppSettings) -> Option<PathBuf> {
-    resolve_backend_binary_with(settings, v2ray_rs_core::backend::detect_all)
+pub fn resolve_backend_binary(settings: &AppSettings) -> Option<PathBuf> {
+    resolve_backend_binary_with(settings, crate::backend::detect_all)
 }
 
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn backend_available(settings: &AppSettings) -> bool {
+pub fn backend_available(settings: &AppSettings) -> bool {
     resolve_backend_binary(settings).is_some()
 }
 
@@ -87,7 +88,7 @@ pub(crate) fn backend_available(settings: &AppSettings) -> bool {
 /// the geodata actually in use. A profile's rules are otherwise invisible to
 /// this scan - without it, sing-box hits an uncached category at connect time
 /// and does a live, blocking, FATAL-on-failure fetch instead.
-pub(crate) fn singbox_rule_set_tags(
+pub fn singbox_rule_set_tags(
     rules: &RoutingRuleSet,
     subscriptions: &[Subscription],
     settings: &AppSettings,
@@ -153,13 +154,16 @@ fn rule_set_tag(rule: &RoutingRule) -> Option<String> {
     }
 }
 
+#[cfg(feature = "workspace")]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(feature = "workspace")]
 pub struct GeodataRefreshService {
     config_tx: tokio::sync::watch::Sender<GeodataRefreshConfig>,
     handle: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "workspace")]
 impl GeodataRefreshService {
     pub fn spawn(
         initial: GeodataRefreshConfig,
@@ -206,6 +210,7 @@ impl GeodataRefreshService {
     }
 }
 
+#[cfg(feature = "workspace")]
 fn refresh_outcome_toast(
     streak: &mut FailureStreak,
     outcome: &Result<(), String>,
@@ -221,6 +226,7 @@ fn refresh_outcome_toast(
     }
 }
 
+#[cfg(feature = "workspace")]
 async fn run_loop_with(
     mut config_rx: tokio::sync::watch::Receiver<GeodataRefreshConfig>,
     toasts: tokio::sync::mpsc::UnboundedSender<String>,
@@ -301,13 +307,14 @@ async fn run_loop_with(
     }
 }
 
+#[cfg(feature = "workspace")]
 fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), String> {
     #[cfg(feature = "geodata-fetch")]
     {
-        use v2ray_rs_core::geodata::{
+        use crate::geodata::{
             GeodataManager, check_and_download, download_singbox_rule_sets, rule_sets_to_fetch,
         };
-        use v2ray_rs_core::geodata_index::GeodataIndexManager;
+        use crate::geodata_index::GeodataIndexManager;
 
         let manager = GeodataManager::new(&config.paths);
         let index_manager = GeodataIndexManager::new(&config.paths);
@@ -356,14 +363,15 @@ fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), Str
     }
 }
 
-pub(crate) fn update_geodata(paths: &AppPaths, backend: BackendType) -> Result<(), String> {
+#[cfg(feature = "workspace")]
+pub fn update_geodata(paths: &AppPaths, backend: BackendType) -> Result<(), String> {
     #[cfg(feature = "geodata-fetch")]
     {
-        use v2ray_rs_core::geodata::{
+        use crate::geodata::{
             GeodataManager, download_geodata, download_singbox_rule_sets, rule_sets_to_fetch,
         };
-        use v2ray_rs_core::geodata_index::GeodataIndexManager;
-        use v2ray_rs_core::persistence::{
+        use crate::geodata_index::GeodataIndexManager;
+        use crate::persistence::{
             load_routing_rules, load_settings_or_default, load_subscriptions,
         };
 
@@ -408,8 +416,8 @@ pub(crate) fn update_geodata(paths: &AppPaths, backend: BackendType) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use v2ray_rs_core::models::{ImportedProfile, ProxyNode, RuleAction, SubscriptionNode};
-    use v2ray_rs_core::models::{TransportSettings, VlessConfig};
+    use crate::models::{ImportedProfile, ProxyNode, RuleAction, SubscriptionNode};
+    use crate::models::{TransportSettings, VlessConfig};
 
     fn geo_rule(condition: RuleMatch, enabled: bool) -> RoutingRule {
         RoutingRule {
@@ -461,8 +469,8 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.dns.enabled = true;
         settings.dns.use_custom_rules = true;
-        settings.dns.rules = vec![v2ray_rs_core::models::DnsRule {
-            match_condition: v2ray_rs_core::models::DnsRuleMatch::GeoSite {
+        settings.dns.rules = vec![crate::models::DnsRule {
+            match_condition: crate::models::DnsRuleMatch::GeoSite {
                 category: "OpenAI".into(),
             },
             server_tag: "remote".into(),
@@ -521,10 +529,8 @@ mod tests {
 
     #[test]
     fn auto_update_is_enabled_for_a_backend_on_path() {
-        let paths = AppPaths::for_profile_in(
-            v2ray_rs_core::profile::AppProfile::Test,
-            &std::env::temp_dir(),
-        );
+        let paths =
+            AppPaths::for_profile_in(crate::profile::AppProfile::Test, &std::env::temp_dir());
         let mut settings = AppSettings {
             auto_update_geodata: true,
             ..Default::default()
@@ -540,10 +546,11 @@ mod tests {
         assert!(cfg.enabled);
     }
 
+    #[cfg(feature = "workspace")]
     fn refresh_config(enabled: bool) -> GeodataRefreshConfig {
         GeodataRefreshConfig {
             paths: AppPaths::for_profile_in(
-                v2ray_rs_core::profile::AppProfile::Test,
+                crate::profile::AppProfile::Test,
                 &std::env::temp_dir(),
             ),
             backend_type: BackendType::SingBox,
@@ -553,6 +560,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn unchanged_refresh_config_does_not_notify() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -572,6 +580,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn changed_refresh_tags_notify() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -597,6 +606,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn disabled_refresh_service_shuts_down_without_network() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -613,6 +623,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn geodata_failure_toasts_once_per_streak() {
         let mut streak = FailureStreak::new();
@@ -730,6 +741,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn shutdown_returns_promptly_while_refresh_is_blocked() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -766,6 +778,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn config_change_sets_force_all_false_and_timer_sets_true() {
         let rt = tokio::runtime::Builder::new_current_thread()

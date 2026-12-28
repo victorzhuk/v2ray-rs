@@ -1,11 +1,12 @@
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use tokio::sync::oneshot;
-use v2ray_rs_core::models::{AppSettings, ManualNode, RoutingRuleSet, Subscription};
-use v2ray_rs_core::persistence::{self, AppPaths, PersistenceError};
-use v2ray_rs_core::resolve::LatencySnapshot;
 
-type TransactionResult<T> = Result<T, PersistenceError>;
+use crate::models::{AppSettings, ManualNode, Preset, RoutingRuleSet, Subscription};
+use crate::persistence::{self, AppPaths, PersistenceError};
+use crate::resolve::LatencySnapshot;
+
+pub type TransactionResult<T> = Result<T, PersistenceError>;
 
 /// Body of one queued transaction: read the committed snapshot, apply the
 /// mutation, persist it, publish the result, and answer the receipt.
@@ -39,7 +40,7 @@ struct BaselineInner {
 pub struct SettingsBaseline(Arc<Mutex<BaselineInner>>);
 
 impl SettingsBaseline {
-    pub(crate) fn new(settings: &AppSettings) -> Self {
+    pub fn new(settings: &AppSettings) -> Self {
         Self(Arc::new(Mutex::new(BaselineInner {
             committed: settings.clone(),
             queued_expected: settings.clone(),
@@ -48,8 +49,7 @@ impl SettingsBaseline {
         })))
     }
 
-    #[cfg(any(test, feature = "gtk-ui"))]
-    pub(crate) fn restore(&self, settings: &AppSettings) {
+    pub fn restore(&self, settings: &AppSettings) {
         let mut inner = self.0.lock().unwrap();
         inner.committed = settings.clone();
         inner.queued_expected = settings.clone();
@@ -57,13 +57,12 @@ impl SettingsBaseline {
         inner.failed_epoch = None;
     }
 
-    #[cfg(any(test, feature = "gpui-ui"))]
-    pub(crate) fn current(&self) -> AppSettings {
+    pub fn current(&self) -> AppSettings {
         self.0.lock().unwrap().committed.clone()
     }
 }
 
-pub(crate) fn keep_last_success(mut incoming: AppSettings, current: &AppSettings) -> AppSettings {
+pub fn keep_last_success(mut incoming: AppSettings, current: &AppSettings) -> AppSettings {
     incoming.last_success = current.last_success.clone();
     incoming
 }
@@ -128,14 +127,14 @@ impl<T: Send + 'static> Transaction for Pending<T> {
 /// The GTK recovery tests reuse it to prove the loop stays responsive while an
 /// ordered write is in flight: arm it, queue a transaction, observe
 /// `is_parked`, then release.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
-pub(crate) struct WriterLatch {
+pub struct WriterLatch {
     state: std::sync::Mutex<LatchState>,
     changed: std::sync::Condvar,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct LatchState {
     armed: bool,
@@ -143,9 +142,9 @@ struct LatchState {
     released: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl WriterLatch {
-    pub(crate) fn arm(&self) {
+    pub fn arm(&self) {
         let mut state = self.lock();
         state.armed = true;
         state.parked = false;
@@ -172,7 +171,7 @@ impl WriterLatch {
     }
 
     /// Blocks the test until the writer actually reaches the latch.
-    pub(crate) fn wait_until_parked(&self) {
+    pub fn wait_until_parked(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut state = self.lock();
         while !state.parked {
@@ -189,14 +188,13 @@ impl WriterLatch {
         }
     }
 
-    #[cfg(all(test, feature = "gtk-ui"))]
-    pub(crate) fn is_parked(&self) -> bool {
+    pub fn is_parked(&self) -> bool {
         self.lock().parked
     }
 
     /// Releases the parked job and waits until the writer leaves the latch, so
     /// consecutive arm/release cycles are deterministic.
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         let mut state = self.lock();
         state.released = true;
         self.changed.notify_all();
@@ -222,22 +220,22 @@ impl WriterLatch {
 /// run.
 struct Writer {
     tx: mpsc::Sender<Box<dyn Transaction>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     latch: Arc<WriterLatch>,
 }
 
 impl Writer {
     fn new(paths: AppPaths, snapshot: Arc<RwLock<Snapshot>>) -> Self {
         let (tx, rx) = mpsc::channel::<Box<dyn Transaction>>();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let latch = Arc::new(WriterLatch::default());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         let thread_latch = latch.clone();
         std::thread::Builder::new()
             .name("workspace-writer".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-utils"))]
                     thread_latch.wait_before_job();
                     job.run(&paths, &snapshot);
                 }
@@ -245,7 +243,7 @@ impl Writer {
             .expect("spawn workspace writer");
         Self {
             tx,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             latch,
         }
     }
@@ -325,14 +323,55 @@ fn cached_load_error(message: String) -> PersistenceError {
 }
 
 #[derive(Clone, Default)]
-struct Snapshot {
+pub struct Snapshot {
+    revision: u64,
     settings: Option<Cached<AppSettings>>,
     subscriptions: Option<Cached<Vec<Subscription>>>,
     manual_nodes: Option<Cached<Vec<ManualNode>>>,
     routing_rules: Option<Cached<RoutingRuleSet>>,
+    presets: Option<Cached<Vec<Preset>>>,
     latency: Option<Cached<LatencySnapshot>>,
     subscriptions_write_error: Option<String>,
     manual_nodes_write_error: Option<String>,
+}
+
+impl Snapshot {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn settings(&self) -> TransactionResult<Arc<AppSettings>> {
+        snapshot_entry(self.settings.clone(), "settings")
+    }
+
+    pub fn subscriptions(&self) -> TransactionResult<Arc<Vec<Subscription>>> {
+        snapshot_entry(self.subscriptions.clone(), "subscriptions")
+    }
+
+    pub fn manual_nodes(&self) -> TransactionResult<Arc<Vec<ManualNode>>> {
+        snapshot_entry(self.manual_nodes.clone(), "manual nodes")
+    }
+
+    pub fn routing_rules(&self) -> TransactionResult<Arc<RoutingRuleSet>> {
+        snapshot_entry(self.routing_rules.clone(), "routing rules")
+    }
+
+    pub fn presets(&self) -> TransactionResult<Arc<Vec<Preset>>> {
+        snapshot_entry(self.presets.clone(), "presets")
+    }
+
+    pub fn latency(&self) -> TransactionResult<Arc<LatencySnapshot>> {
+        snapshot_entry(self.latency.clone(), "latency")
+    }
+}
+
+fn snapshot_entry<T>(entry: Option<Cached<T>>, name: &str) -> TransactionResult<Arc<T>> {
+    match entry {
+        Some(cached) => cached_result(cached),
+        None => Err(cached_load_error(format!(
+            "{name} snapshot has not been loaded"
+        ))),
+    }
 }
 
 fn with_snapshot<T>(snapshot: &RwLock<Snapshot>, read: impl FnOnce(&Snapshot) -> T) -> T {
@@ -341,6 +380,15 @@ fn with_snapshot<T>(snapshot: &RwLock<Snapshot>, read: impl FnOnce(&Snapshot) ->
 
 fn publish<T>(snapshot: &RwLock<Snapshot>, mutate: impl FnOnce(&mut Snapshot) -> T) -> T {
     mutate(&mut snapshot.write().unwrap_or_else(|error| error.into_inner()))
+}
+
+/// Publishes a committed write and advances the shared revision under the same
+/// lock so readers never observe new data with an old revision or the reverse.
+fn publish_commit<T>(snapshot: &RwLock<Snapshot>, mutate: impl FnOnce(&mut Snapshot) -> T) -> T {
+    let mut state = snapshot.write().unwrap_or_else(|error| error.into_inner());
+    let output = mutate(&mut state);
+    state.revision = state.revision.wrapping_add(1);
+    output
 }
 
 /// Installs a value loaded by a reader only when no writer or warm job
@@ -434,6 +482,16 @@ fn committed_latency(
     }
 }
 
+fn committed_presets(
+    snapshot: &RwLock<Snapshot>,
+    paths: &AppPaths,
+) -> TransactionResult<Arc<Vec<Preset>>> {
+    match with_snapshot(snapshot, |state| state.presets.clone()) {
+        Some(cached) => cached_result(cached),
+        None => Ok(Arc::new(persistence::load_custom_presets(paths)?)),
+    }
+}
+
 fn save_settings_job(
     settings: AppSettings,
 ) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<AppSettings>> + Send + 'static
@@ -441,7 +499,7 @@ fn save_settings_job(
     move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         persistence::save_settings(paths, &settings)?;
         let committed = Arc::new(settings);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.settings = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -460,14 +518,13 @@ where
         let output = mutate(&mut settings);
         persistence::save_settings(paths, &settings)?;
         let committed = Arc::new(settings);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.settings = Some(Cached::Loaded(committed.clone()))
         });
         Ok((output, committed))
     }
 }
 
-#[cfg(test)]
 fn save_subscriptions_job(
     subscriptions: Vec<Subscription>,
 ) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<Vec<Subscription>>>
@@ -476,7 +533,7 @@ fn save_subscriptions_job(
     move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         persistence::save_subscriptions(paths, &subscriptions)?;
         let committed = Arc::new(subscriptions);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.subscriptions = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -485,7 +542,6 @@ fn save_subscriptions_job(
 
 type SharedSubscriptions = Arc<Vec<Subscription>>;
 type SubscriptionsUpdate<R> = TransactionResult<(R, SharedSubscriptions)>;
-#[cfg(feature = "gpui-ui")]
 type GuardedSubscriptionsUpdate<R> = TransactionResult<Result<(R, SharedSubscriptions), String>>;
 
 fn persist_subscriptions(
@@ -495,7 +551,7 @@ fn persist_subscriptions(
 ) -> TransactionResult<SharedSubscriptions> {
     persistence::save_subscriptions(paths, &subscriptions)?;
     let committed = Arc::new(subscriptions);
-    publish(snapshot, |state| {
+    publish_commit(snapshot, |state| {
         state.subscriptions = Some(Cached::Loaded(committed.clone()))
     });
     Ok(committed)
@@ -516,7 +572,6 @@ where
     }
 }
 
-#[cfg(feature = "gpui-ui")]
 fn update_subscriptions_job_guarded<F, R>(
     mutate: F,
 ) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> GuardedSubscriptionsUpdate<R> + Send + 'static
@@ -535,7 +590,6 @@ where
     }
 }
 
-#[cfg(test)]
 fn save_manual_nodes_job(
     nodes: Vec<ManualNode>,
 ) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<Vec<ManualNode>>> + Send + 'static
@@ -543,7 +597,7 @@ fn save_manual_nodes_job(
     move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         persistence::save_manual_nodes(paths, &nodes)?;
         let committed = Arc::new(nodes);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.manual_nodes = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -565,7 +619,7 @@ where
         let output = mutate(&mut nodes);
         persistence::save_manual_nodes(paths, &nodes)?;
         let committed = Arc::new(nodes);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.manual_nodes = Some(Cached::Loaded(committed.clone()))
         });
         Ok((output, committed))
@@ -579,15 +633,13 @@ fn save_routing_rules_job(
     move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         persistence::save_routing_rules(paths, &rules)?;
         let committed = Arc::new(rules);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.routing_rules = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
     }
 }
 
-#[cfg(test)]
-#[cfg(all(test, feature = "gtk-ui"))]
 fn save_latency_job(
     latency: LatencySnapshot,
 ) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<LatencySnapshot>> + Send + 'static
@@ -595,7 +647,7 @@ fn save_latency_job(
     move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         persistence::save_latency_snapshot(paths, &latency)?;
         let committed = Arc::new(latency);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.latency = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -616,7 +668,7 @@ where
         let output = mutate(&mut latency);
         persistence::save_latency_snapshot(paths, &latency)?;
         let committed = Arc::new(latency);
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.latency = Some(Cached::Loaded(committed.clone()))
         });
         Ok((output, committed))
@@ -629,7 +681,7 @@ fn reset_settings_job()
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         move_aside(paths.settings_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(AppSettings::default());
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.settings = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -643,7 +695,7 @@ fn reset_subscriptions_job()
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         move_aside(paths.subscriptions_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(Vec::new());
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.subscriptions = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -656,7 +708,7 @@ fn reset_manual_nodes_job()
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
         move_aside(paths.custom_nodes_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(Vec::new());
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.manual_nodes = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
@@ -672,8 +724,39 @@ fn reset_routing_rules_job()
         move_aside(paths.routing_rules_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(RoutingRuleSet::new());
         persistence::save_routing_rules(paths, &committed)?;
-        publish(snapshot, |state| {
+        publish_commit(snapshot, |state| {
             state.routing_rules = Some(Cached::Loaded(committed.clone()))
+        });
+        Ok(committed)
+    }
+}
+
+fn save_preset_job(
+    preset: Preset,
+) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<Vec<Preset>>> + Send + 'static
+{
+    move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
+        persistence::save_preset(paths, &preset)?;
+        let committed = Arc::new(persistence::load_custom_presets(paths)?);
+        publish_commit(snapshot, |state| {
+            state.presets = Some(Cached::Loaded(committed.clone()))
+        });
+        Ok(committed)
+    }
+}
+
+fn delete_preset_job(
+    name: String,
+) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<Vec<Preset>>> + Send + 'static
+{
+    move |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
+        let removed = persistence::delete_preset(paths, &name)?;
+        if !removed {
+            return committed_presets(snapshot, paths);
+        }
+        let committed = Arc::new(persistence::load_custom_presets(paths)?);
+        publish_commit(snapshot, |state| {
+            state.presets = Some(Cached::Loaded(committed.clone()))
         });
         Ok(committed)
     }
@@ -690,6 +773,7 @@ pub struct WarmResult {
     pub subscriptions: Result<Arc<Vec<Subscription>>, PersistenceError>,
     pub manual_nodes: Result<Arc<Vec<ManualNode>>, PersistenceError>,
     pub routing_rules: Result<Arc<RoutingRuleSet>, PersistenceError>,
+    pub presets: Result<Arc<Vec<Preset>>, PersistenceError>,
     pub latency: Result<Arc<LatencySnapshot>, PersistenceError>,
 }
 
@@ -721,6 +805,12 @@ fn warm_job()
                 |state| &mut state.routing_rules,
                 || persistence::load_routing_rules(paths),
             ),
+            presets: warm_store(
+                snapshot,
+                |state| state.presets.clone(),
+                |state| &mut state.presets,
+                || persistence::load_custom_presets(paths),
+            ),
             latency: warm_store(
                 snapshot,
                 |state| state.latency.clone(),
@@ -751,6 +841,15 @@ impl WorkspaceStore {
 
     pub fn paths(&self) -> &AppPaths {
         &self.paths
+    }
+
+    /// Captures the committed snapshot and its revision under one read lock.
+    pub fn revisioned(&self) -> (u64, Snapshot) {
+        let state = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        (state.revision, state.clone())
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, PersistenceError> {
@@ -811,6 +910,18 @@ impl WorkspaceStore {
         publish_if_absent(&self.snapshot, loaded, |state| &mut state.routing_rules)
     }
 
+    pub fn load_presets(&self) -> Result<Vec<Preset>, PersistenceError> {
+        Ok((*self.presets_snapshot()?).clone())
+    }
+
+    pub fn presets_snapshot(&self) -> Result<Arc<Vec<Preset>>, PersistenceError> {
+        if let Some(cached) = with_snapshot(&self.snapshot, |state| state.presets.clone()) {
+            return cached_result(cached);
+        }
+        let loaded = Arc::new(persistence::load_custom_presets(&self.paths)?);
+        publish_if_absent(&self.snapshot, loaded, |state| &mut state.presets)
+    }
+
     pub fn load_latency_snapshot(&self) -> Result<LatencySnapshot, PersistenceError> {
         Ok((*self.latency_snapshot()?).clone())
     }
@@ -824,15 +935,14 @@ impl WorkspaceStore {
     }
 
     /// Enqueues a whole save transaction and returns its receipt.
-    #[cfg(any(test, feature = "gtk-ui"))]
-    pub(crate) fn enqueue_save_settings(
+    pub fn enqueue_save_settings(
         &self,
         settings: AppSettings,
     ) -> PersistenceReceipt<Arc<AppSettings>> {
         self.writer.enqueue(save_settings_job(settings))
     }
 
-    pub(crate) fn enqueue_preferences(
+    pub fn enqueue_preferences(
         &self,
         baseline: SettingsBaseline,
         settings: AppSettings,
@@ -879,7 +989,7 @@ impl WorkspaceStore {
     /// Mutates the latest committed settings inside the writer transaction.
     /// The closure must not call queue-submitting store methods: it already
     /// runs on the writer thread.
-    pub(crate) fn enqueue_update_settings<F, R>(
+    pub fn enqueue_update_settings<F, R>(
         &self,
         mutate: F,
     ) -> PersistenceReceipt<(R, Arc<AppSettings>)>
@@ -890,15 +1000,14 @@ impl WorkspaceStore {
         self.writer.enqueue(update_settings_job(mutate))
     }
 
-    #[cfg(test)]
-    pub(crate) fn enqueue_save_subscriptions(
+    pub fn enqueue_save_subscriptions(
         &self,
         subscriptions: Vec<Subscription>,
     ) -> PersistenceReceipt<Arc<Vec<Subscription>>> {
         self.writer.enqueue(save_subscriptions_job(subscriptions))
     }
 
-    pub(crate) fn enqueue_update_subscriptions<F, R>(
+    pub fn enqueue_update_subscriptions<F, R>(
         &self,
         mutate: F,
     ) -> PersistenceReceipt<(R, Arc<Vec<Subscription>>)>
@@ -912,8 +1021,7 @@ impl WorkspaceStore {
             })
     }
 
-    #[cfg(any(test, feature = "gtk-ui"))]
-    pub(crate) fn enqueue_refresh_subscriptions<F, R>(
+    pub fn enqueue_refresh_subscriptions<F, R>(
         &self,
         mutate: F,
     ) -> PersistenceReceipt<(R, Arc<Vec<Subscription>>)>
@@ -924,8 +1032,7 @@ impl WorkspaceStore {
         self.writer.enqueue(update_subscriptions_job(mutate))
     }
 
-    #[cfg(feature = "gpui-ui")]
-    pub(crate) fn enqueue_guarded_refresh_subscriptions<F, R>(
+    pub fn enqueue_guarded_refresh_subscriptions<F, R>(
         &self,
         mutate: F,
     ) -> PersistenceReceipt<Result<(R, SharedSubscriptions), String>>
@@ -937,15 +1044,14 @@ impl WorkspaceStore {
             .enqueue(update_subscriptions_job_guarded(mutate))
     }
 
-    #[cfg(test)]
-    pub(crate) fn enqueue_save_manual_nodes(
+    pub fn enqueue_save_manual_nodes(
         &self,
         nodes: Vec<ManualNode>,
     ) -> PersistenceReceipt<Arc<Vec<ManualNode>>> {
         self.writer.enqueue(save_manual_nodes_job(nodes))
     }
 
-    pub(crate) fn enqueue_update_manual_nodes<F, R>(
+    pub fn enqueue_update_manual_nodes<F, R>(
         &self,
         mutate: F,
     ) -> PersistenceReceipt<(R, Arc<Vec<ManualNode>>)>
@@ -959,23 +1065,21 @@ impl WorkspaceStore {
             })
     }
 
-    pub(crate) fn enqueue_save_routing_rules(
+    pub fn enqueue_save_routing_rules(
         &self,
         rules: RoutingRuleSet,
     ) -> PersistenceReceipt<Arc<RoutingRuleSet>> {
         self.writer.enqueue(save_routing_rules_job(rules))
     }
 
-    #[cfg(test)]
-    #[cfg(all(test, feature = "gtk-ui"))]
-    pub(crate) fn enqueue_save_latency_snapshot(
+    pub fn enqueue_save_latency_snapshot(
         &self,
         latency: LatencySnapshot,
     ) -> PersistenceReceipt<Arc<LatencySnapshot>> {
         self.writer.enqueue(save_latency_job(latency))
     }
 
-    pub(crate) fn enqueue_update_latency_snapshot<F, R>(
+    pub fn enqueue_update_latency_snapshot<F, R>(
         &self,
         mutate: F,
     ) -> PersistenceReceipt<(R, Arc<LatencySnapshot>)>
@@ -986,31 +1090,39 @@ impl WorkspaceStore {
         self.writer.enqueue(update_latency_job(mutate))
     }
 
-    pub(crate) fn enqueue_reset_settings(&self) -> PersistenceReceipt<Arc<AppSettings>> {
+    pub fn enqueue_reset_settings(&self) -> PersistenceReceipt<Arc<AppSettings>> {
         self.writer.enqueue(reset_settings_job())
     }
 
-    pub(crate) fn enqueue_reset_subscriptions(&self) -> PersistenceReceipt<Arc<Vec<Subscription>>> {
+    pub fn enqueue_reset_subscriptions(&self) -> PersistenceReceipt<Arc<Vec<Subscription>>> {
         self.writer
             .enqueue_edit(reset_subscriptions_job(), |state| {
                 &mut state.subscriptions_write_error
             })
     }
 
-    pub(crate) fn enqueue_reset_manual_nodes(&self) -> PersistenceReceipt<Arc<Vec<ManualNode>>> {
+    pub fn enqueue_reset_manual_nodes(&self) -> PersistenceReceipt<Arc<Vec<ManualNode>>> {
         self.writer.enqueue_edit(reset_manual_nodes_job(), |state| {
             &mut state.manual_nodes_write_error
         })
     }
 
-    pub(crate) fn enqueue_reset_routing_rules(&self) -> PersistenceReceipt<Arc<RoutingRuleSet>> {
+    pub fn enqueue_reset_routing_rules(&self) -> PersistenceReceipt<Arc<RoutingRuleSet>> {
         self.writer.enqueue(reset_routing_rules_job())
+    }
+
+    pub fn enqueue_save_preset(&self, preset: Preset) -> PersistenceReceipt<Arc<Vec<Preset>>> {
+        self.writer.enqueue(save_preset_job(preset))
+    }
+
+    pub fn enqueue_delete_preset(&self, name: String) -> PersistenceReceipt<Arc<Vec<Preset>>> {
+        self.writer.enqueue(delete_preset_job(name))
     }
 
     /// Resolves after earlier jobs, including collection edits whose receipts
     /// may still be waiting on the UI. Reporting consumes the failures so the
     /// user can explicitly quit after seeing which edits were lost.
-    pub(crate) fn enqueue_barrier(&self) -> PersistenceReceipt<()> {
+    pub fn enqueue_barrier(&self) -> PersistenceReceipt<()> {
         self.writer.enqueue(|_, snapshot| {
             let (subscriptions, manual_nodes) = publish(snapshot, |state| {
                 (
@@ -1032,7 +1144,7 @@ impl WorkspaceStore {
 
     /// Warms every store on the writer thread. Call this after the instance
     /// lock, before the interactive app reads or writes the workspace.
-    pub(crate) fn enqueue_warm(&self) -> PersistenceReceipt<WarmResult> {
+    pub fn enqueue_warm(&self) -> PersistenceReceipt<WarmResult> {
         self.writer.enqueue(warm_job())
     }
 
@@ -1040,24 +1152,23 @@ impl WorkspaceStore {
     /// the same receipt `enqueue_warm` returns, so the writer owns one reply
     /// path. Tokio blocking waits are avoided because the joined GTK tests warm
     /// the store with a runtime already entered.
-    pub(crate) fn warm(&self) -> TransactionResult<WarmResult> {
+    pub fn warm(&self) -> TransactionResult<WarmResult> {
         wait_for_receipt(self.enqueue_warm())
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl WorkspaceStore {
     /// Test-only handle for holding an ordered write in flight. Shared with the
     /// GTK recovery tests; production builds do not compile the latch.
-    pub(crate) fn test_writer_latch(&self) -> &Arc<WriterLatch> {
+    pub fn test_writer_latch(&self) -> &Arc<WriterLatch> {
         &self.writer.latch
     }
 
     /// Test-only fixture seeds used by suites that build the workspace before
     /// launching the GTK app. They block on the same receipts the production
     /// enqueue path returns.
-    #[cfg(all(test, feature = "gtk-ui"))]
-    pub(crate) fn save_subscriptions(
+    pub fn save_subscriptions(
         &self,
         subscriptions: &[Subscription],
     ) -> Result<(), PersistenceError> {
@@ -1065,14 +1176,12 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "gtk-ui"))]
-    pub(crate) fn save_manual_nodes(&self, nodes: &[ManualNode]) -> Result<(), PersistenceError> {
+    pub fn save_manual_nodes(&self, nodes: &[ManualNode]) -> Result<(), PersistenceError> {
         wait_for_receipt(self.enqueue_save_manual_nodes(nodes.to_vec()))?;
         Ok(())
     }
 
-    #[cfg(all(test, feature = "gtk-ui"))]
-    pub(crate) fn save_latency_snapshot(
+    pub fn save_latency_snapshot(
         &self,
         snapshot: &LatencySnapshot,
     ) -> Result<(), PersistenceError> {
@@ -1120,8 +1229,8 @@ fn move_aside(path: std::path::PathBuf) -> Result<(), std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::AppProfile;
     use uuid::Uuid;
-    use v2ray_rs_core::profile::AppProfile;
 
     fn store() -> (tempfile::TempDir, WorkspaceStore) {
         let tmp = tempfile::tempdir().unwrap();
@@ -1193,7 +1302,7 @@ mod tests {
 
     #[test]
     fn queued_edits_from_one_dialog_preserve_intervening_connection_history() {
-        use v2ray_rs_core::models::{ConnectionNodeRef, LastSuccessMetadata};
+        use crate::models::{ConnectionNodeRef, LastSuccessMetadata};
 
         let (_tmp, store) = store();
         let mut settings = store.load_settings().unwrap();
@@ -1228,7 +1337,7 @@ mod tests {
         external.http_port = original.http_port.wrapping_add(3);
         commit(store.enqueue_save_settings(external.clone()));
 
-        let baseline = crate::workspace::SettingsBaseline::new(&original);
+        let baseline = SettingsBaseline::new(&original);
         let mut first = original.clone();
         first.antidpi.queue = 1234;
         let mut second = first.clone();
@@ -1301,11 +1410,10 @@ mod tests {
         let (_tmp, store) = store();
         let workers = 8;
         let per_worker = 25;
-        let node_ref =
-            |worker: usize, i: usize| v2ray_rs_core::models::ConnectionNodeRef::Subscription {
-                subscription_id: Uuid::from_u128(worker as u128),
-                node_id: Uuid::from_u128(i as u128),
-            };
+        let node_ref = |worker: usize, i: usize| crate::models::ConnectionNodeRef::Subscription {
+            subscription_id: Uuid::from_u128(worker as u128),
+            node_id: Uuid::from_u128(i as u128),
+        };
         let handles: Vec<_> = (0..workers)
             .map(|worker| {
                 let store = store.clone();
@@ -1376,78 +1484,69 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "gpui-ui")]
     #[tokio::test]
-    async fn refresh_does_not_replace_an_edited_source() {
-        use crate::gpui_app::live::commit_refreshed_subscription;
-        use v2ray_rs_core::models::SubscriptionSource;
-
+    async fn revision_advances_only_for_committed_writes() {
         let (_tmp, store) = store();
-        let original = Subscription::new_from_url("S", "https://example.com/s1");
-        let expected_source = original.source.clone();
+        let (revision, _) = store.revisioned();
+        assert_eq!(revision, 0);
+
         store
-            .enqueue_save_subscriptions(vec![original.clone()])
+            .enqueue_update_subscriptions(|subscriptions| {
+                subscriptions.push(Subscription::new_from_url("A", "https://example.com/a"));
+            })
             .await
             .unwrap()
             .unwrap();
+        let (revision, snapshot) = store.revisioned();
+        assert_eq!(revision, 1);
+        assert_eq!(snapshot.revision(), 1);
 
-        let mut edited = original.clone();
-        edited.source = SubscriptionSource::Url {
-            url: "https://example.com/s2".into(),
-        };
-        let edit = store.enqueue_update_subscriptions(move |subscriptions| {
-            *subscriptions = vec![edited];
+        let failed = store.enqueue_update_settings(|settings| {
+            settings.antidpi.enabled = true;
+            settings.antidpi.queue = 0;
         });
-        commit(edit);
+        assert!(failed.await.unwrap().is_err());
+        assert_eq!(store.revisioned().0, 1);
 
-        let committed = store.subscriptions_snapshot().unwrap();
-        let path = store.paths().subscriptions_path();
-        let saved = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        store.enqueue_barrier().await.unwrap().unwrap();
+        assert_eq!(store.revisioned().0, 1);
+    }
 
-        let fetched = original.clone();
-        let result = commit_refreshed_subscription(&store, fetched, expected_source.clone()).await;
-
+    #[tokio::test]
+    async fn preset_writes_update_the_snapshot_and_disk() {
+        let (_tmp, store) = store();
+        let preset = Preset::from_rules("Saved", "Custom preset", &[]);
+        let committed = store
+            .enqueue_save_preset(preset.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(store.presets_snapshot().unwrap()[0].name, "Saved");
         assert_eq!(
-            result.unwrap_err(),
-            "Subscription source changed during the refresh"
+            persistence::load_custom_presets(store.paths())
+                .unwrap()
+                .len(),
+            1
         );
-        assert!(Arc::ptr_eq(
-            &committed,
-            &store.subscriptions_snapshot().unwrap()
-        ));
-        assert_eq!(
-            committed[0].source,
-            SubscriptionSource::Url {
-                url: "https://example.com/s2".into()
-            }
-        );
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, &saved).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let (revision, snapshot) = store.revisioned();
+        assert_eq!(revision, 1);
+        assert_eq!(snapshot.presets().unwrap()[0].name, "Saved");
 
-        let delete = store.enqueue_update_subscriptions(Vec::clear);
-        commit(delete);
-        let committed = store.subscriptions_snapshot().unwrap();
-        assert!(committed.is_empty());
-        let saved = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        store
+            .enqueue_delete_preset("Saved".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.presets_snapshot().unwrap().is_empty());
+        assert_eq!(store.revisioned().0, 2);
 
-        let result = commit_refreshed_subscription(&store, original, expected_source).await;
-
-        assert_eq!(
-            result.unwrap_err(),
-            "Subscription source changed during the refresh"
-        );
-        assert!(Arc::ptr_eq(
-            &committed,
-            &store.subscriptions_snapshot().unwrap()
-        ));
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, &saved).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        store
+            .enqueue_delete_preset("Missing".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.revisioned().0, 2);
     }
 
     #[tokio::test]
