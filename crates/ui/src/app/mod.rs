@@ -590,7 +590,7 @@ impl App {
             let _lifecycle = lifecycle.lock().await;
             let outcome = recover_tun_session(&paths, &v2ray_rs_process::helper_path())
                 .await
-                .map_err(|failure| failure.toast());
+                .map_err(|failure| recovery_failure_toast(&failure));
             s.emit(AppMsg::TunReleased(outcome));
         });
     }
@@ -1716,7 +1716,7 @@ impl SimpleComponent for App {
                 .await;
                 let outcome = recover_tun_session(&bg_paths, &v2ray_rs_process::helper_path())
                     .await
-                    .map_err(|failure| failure.toast());
+                    .map_err(|failure| recovery_failure_toast(&failure));
                 s.emit(AppMsg::StartupRecoveryFinished(outcome));
             });
         }
@@ -4360,15 +4360,15 @@ mod tests {
             journal_file: Some("tun_session.v1.json".into()),
         };
         assert_eq!(
-            failed.toast(),
+            recovery_failure_toast(&failed),
             "TUN route recovery failed for xray interface tun9. Inspect logs before operator recovery"
         );
         assert_eq!(
-            timed_out.toast(),
+            recovery_failure_toast(&timed_out),
             "TUN route recovery timed out for xray interface tun9. Inspect logs before operator recovery"
         );
         assert_eq!(
-            unverifiable.toast(),
+            recovery_failure_toast(&unverifiable),
             "TUN route recovery failed for xray interface tun9. Inspect logs before operator recovery. Remove tun_session.v1.json only after verified cleanup"
         );
     }
@@ -4898,22 +4898,18 @@ mod tests {
     }
 }
 
-impl RecoveryFailure {
-    fn toast(&self) -> String {
-        let Some(session) = &self.session else {
-            return "TUN journal cannot be read. Explicit operator recovery is required".into();
-        };
-        let hint = recovery_hint(session);
-        let base = if self.timed_out {
-            format!(
-                "TUN route recovery timed out for {hint}. Inspect logs before operator recovery"
-            )
-        } else {
-            format!("TUN route recovery failed for {hint}. Inspect logs before operator recovery")
-        };
-        match &self.journal_file {
-            Some(file) => format!("{base}. Remove {file} only after verified cleanup"),
-            None => base,
-        }
+fn recovery_failure_toast(failure: &RecoveryFailure) -> String {
+    let Some(session) = &failure.session else {
+        return "TUN journal cannot be read. Explicit operator recovery is required".into();
+    };
+    let hint = recovery_hint(session);
+    let base = if failure.timed_out {
+        format!("TUN route recovery timed out for {hint}. Inspect logs before operator recovery")
+    } else {
+        format!("TUN route recovery failed for {hint}. Inspect logs before operator recovery")
+    };
+    match &failure.journal_file {
+        Some(file) => format!("{base}. Remove {file} only after verified cleanup"),
+        None => base,
     }
 }
