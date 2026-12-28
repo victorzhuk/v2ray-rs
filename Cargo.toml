@@ -41,6 +41,8 @@ libc = "0.2"
 v2ray-rs-core = { path = "crates/core", default-features = false }
 v2ray-rs-process = { path = "crates/process" }
 v2ray-rs-subscription = { path = "crates/subscription" }
+v2ray-rs-protocol = { path = "crates/protocol" }
+v2ray-rs-daemon = { path = "crates/daemon" }
 v2ray-rs-tray = { path = "crates/tray" }
 ksni = "0.3"
 notify-rust = "4"

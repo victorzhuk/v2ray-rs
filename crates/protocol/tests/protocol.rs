@@ -1,0 +1,560 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::task::{Context, Poll, Waker};
+
+use serde_json::json;
+use tokio::io::{AsyncWriteExt, duplex};
+use v2ray_rs_core::models::{AppSettings, RoutingRuleSet, Subscription, SubscriptionNode};
+use v2ray_rs_core::persistence::RuntimeMode;
+use v2ray_rs_protocol::{
+    ClientConnection, DirectoryIdentity, ErrorBody, ErrorCode, Event, ExpectedIdentity, Frame,
+    FrameReader, FrameWriter, HelloRequest, HelloResponse, LogBatch, MAX_FRAME_BYTES,
+    MAX_LOG_BATCH_BYTES, Method, ProtocolError, RawFrame, Request, RequestDecodeError, Response,
+    SnapshotAssembler, SnapshotBody, SocketDiscovery, SubscribeResult, Success, WorkspaceSnapshot,
+    decode_raw_frame, encode_frame, resolve_socket, split_log_batch, split_snapshot,
+    verify_identity,
+};
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut future = Box::pin(future);
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("test future unexpectedly pending"),
+    }
+}
+
+fn make_node(remark: String) -> SubscriptionNode {
+    serde_json::from_value(json!({
+        "node": {
+            "protocol": "vless",
+            "address": "example.com",
+            "port": 443,
+            "uuid": "u",
+            "remark": remark
+        },
+        "enabled": true
+    }))
+    .expect("valid subscription node fixture")
+}
+
+fn make_snapshot() -> WorkspaceSnapshot {
+    let mut big = Subscription::new_from_url("big", "https://example.com/big");
+    for _ in 0..80 {
+        big.nodes.push(make_node("x".repeat(80_000)));
+    }
+    let mut small = Subscription::new_from_url("small", "https://example.com/small");
+    for i in 0..300 {
+        small.nodes.push(make_node(format!("node-{i}")));
+    }
+    let empty = Subscription::new_from_url("empty", "https://example.com/empty");
+    WorkspaceSnapshot {
+        revision: 42,
+        settings: AppSettings::default(),
+        routing_rules: RoutingRuleSet::default(),
+        presets: Vec::new(),
+        subscriptions: vec![big, small, empty],
+        manual_nodes: Vec::new(),
+        latency: Default::default(),
+    }
+}
+
+#[test]
+fn requests_and_responses_round_trip_and_decode_in_two_phases() {
+    let methods = [
+        Method::Hello(HelloRequest::new("client", vec!["logs".into()])),
+        Method::Subscribe {
+            events: true,
+            logs: false,
+        },
+        Method::Unsubscribe,
+        Method::Connect { target: None },
+        Method::DaemonStatus,
+    ];
+    for (idx, method) in methods.into_iter().enumerate() {
+        let id = idx as u64 + 1;
+        let expected_name = method.name();
+        let request = Request::new(id, method);
+        let bytes = encode_frame(&Frame::Request(request)).unwrap();
+        assert_eq!(*bytes.last().unwrap(), b'\n');
+        let raw = decode_raw_frame(&bytes).unwrap();
+        let header = match &raw {
+            RawFrame::Request(request) => request.header(),
+            _ => panic!("expected request frame"),
+        };
+        assert_eq!(header.id, id);
+        assert_eq!(header.method, expected_name);
+        let decoded = match raw {
+            RawFrame::Request(request) => request.decode().unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(decoded.method_name(), expected_name);
+    }
+
+    let unknown = br#"{"type":"request","id":9,"method":"bogus","params":null}"#;
+    let err = decode_raw_frame(unknown).unwrap().into_frame().unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::UnknownMethod(RequestDecodeError::UnknownMethod { id: 9, .. })
+    ));
+
+    let invalid =
+        br#"{"type":"request","id":10,"method":"subscribe","params":{"events":"yes","logs":true}}"#;
+    let err = decode_raw_frame(invalid).unwrap().into_frame().unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::UnknownMethod(RequestDecodeError::InvalidParams { id: 10, .. })
+    ));
+
+    let success = Success::Subscribe(SubscribeResult {
+        events: true,
+        logs: false,
+    });
+    let response = Response::success(7, success).unwrap();
+    let bytes = encode_frame(&Frame::Response(response)).unwrap();
+    let raw = decode_raw_frame(&bytes).unwrap();
+    let response = match raw {
+        RawFrame::Response(response) => response,
+        _ => panic!("expected response frame"),
+    };
+    let decoded: SubscribeResult = response.decode("subscribe").unwrap();
+    assert_eq!(
+        decoded,
+        SubscribeResult {
+            events: true,
+            logs: false
+        }
+    );
+    assert!(matches!(
+        response.decode::<SubscribeResult>("daemon_status"),
+        Err(ProtocolError::MethodMismatch { .. })
+    ));
+
+    let error_response = Response::error(
+        8,
+        Some("daemon_status".into()),
+        ErrorBody::settings_conflict(json!({"language": "en"}), 12),
+    );
+    let err = error_response
+        .decode::<SubscribeResult>("daemon_status")
+        .unwrap_err();
+    match err {
+        ProtocolError::Remote(body) => {
+            assert_eq!(body.code, ErrorCode::SettingsConflict);
+            assert_eq!(body.details["revision"], 12);
+            assert_eq!(body.details["settings"]["language"], "en");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn frame_bounds_include_newline_and_log_batches_split_with_dropped_count() {
+    let base = encode_frame(&Frame::Event(Event::Advisory {
+        message: String::new(),
+        subscription_id: None,
+    }))
+    .unwrap();
+    let ok_len = MAX_FRAME_BYTES - base.len();
+    let ok = Frame::Event(Event::Advisory {
+        message: "a".repeat(ok_len),
+        subscription_id: None,
+    });
+    let bytes = encode_frame(&ok).unwrap();
+    assert_eq!(bytes.len(), MAX_FRAME_BYTES);
+    let decoded = decode_raw_frame(&bytes).unwrap();
+    assert!(matches!(decoded, RawFrame::Event(Event::Advisory { .. })));
+
+    let too_big = Frame::Event(Event::Advisory {
+        message: "a".repeat(ok_len + 1),
+        subscription_id: None,
+    });
+    assert!(matches!(
+        encode_frame(&too_big),
+        Err(ProtocolError::PayloadTooLarge {
+            limit: MAX_FRAME_BYTES
+        })
+    ));
+
+    let mut truncated = bytes.clone();
+    truncated.pop();
+    truncated.extend_from_slice(b"a\n");
+    let mut reader = FrameReader::new(truncated.as_slice());
+    assert!(matches!(
+        block_on(reader.read_raw()),
+        Err(ProtocolError::PayloadTooLarge {
+            limit: MAX_FRAME_BYTES
+        })
+    ));
+
+    let mut writer = FrameWriter::new(Vec::new());
+    assert!(matches!(
+        block_on(writer.write_frame(&too_big)),
+        Err(ProtocolError::PayloadTooLarge { .. })
+    ));
+    assert!(writer.get_ref().is_empty());
+
+    let log_base = encode_frame(&Frame::Log(LogBatch::new(5, Vec::new(), 7))).unwrap();
+    let max_line_len = MAX_LOG_BATCH_BYTES - log_base.len() - 2;
+    let at_limit = LogBatch::new(5, vec!["b".repeat(max_line_len)], 7);
+    let encoded = encode_frame(&Frame::Log(at_limit.clone())).unwrap();
+    assert_eq!(encoded.len(), MAX_LOG_BATCH_BYTES);
+    assert!(matches!(
+        encode_frame(&Frame::Log(LogBatch::new(
+            5,
+            vec!["b".repeat(max_line_len + 1)],
+            7
+        ))),
+        Err(ProtocolError::PayloadTooLarge {
+            limit: MAX_LOG_BATCH_BYTES
+        })
+    ));
+    let mut log_reader = FrameReader::new(encoded.as_slice());
+    assert!(matches!(
+        block_on(log_reader.read_raw()),
+        Ok(Some(RawFrame::Log(_)))
+    ));
+
+    let mut lines: Vec<String> = (0..2000)
+        .map(|i| format!("{i:04}:{}", "z".repeat(96)))
+        .collect();
+    let original = lines.clone();
+    let batch = LogBatch::new(9, std::mem::take(&mut lines), 7);
+    assert!(encode_frame(&Frame::Log(batch.clone())).is_err());
+    let chunks = split_log_batch(batch).unwrap();
+    assert!(chunks.len() > 1);
+    assert_eq!(chunks[0].dropped, 7);
+    assert!(chunks[1..].iter().all(|chunk| chunk.dropped == 0));
+    let mut joined = Vec::new();
+    for chunk in chunks {
+        assert!(encode_frame(&Frame::Log(chunk.clone())).unwrap().len() <= MAX_LOG_BATCH_BYTES);
+        joined.extend(chunk.lines);
+    }
+    assert_eq!(joined, original);
+}
+
+#[test]
+fn snapshots_split_into_bounded_parts_and_require_complete_same_revision() {
+    let snapshot = make_snapshot();
+    let parts = split_snapshot(&snapshot).unwrap();
+    assert!(parts.len() > 1);
+
+    let mut small_chunk_max = 0usize;
+    for part in &parts {
+        let event = Event::SnapshotPart {
+            revision: part.revision,
+            part_index: part.part_index,
+            part_count: part.part_count,
+            body: part.body.clone(),
+        };
+        let bytes = encode_frame(&Frame::Event(event)).unwrap();
+        assert!(bytes.len() <= MAX_FRAME_BYTES);
+        if let SnapshotBody::Subscription { subscription, .. } = &part.body {
+            if subscription.name == "small" {
+                assert!(subscription.nodes.len() <= 256);
+                small_chunk_max = small_chunk_max.max(subscription.nodes.len());
+            }
+        }
+    }
+    assert!(small_chunk_max > 0);
+
+    let mut assembler = SnapshotAssembler::new();
+    for part in &parts {
+        let event = Event::SnapshotPart {
+            revision: part.revision,
+            part_index: part.part_index,
+            part_count: part.part_count,
+            body: part.body.clone(),
+        };
+        assert!(assembler.apply_event(&event).unwrap().is_none());
+    }
+    let rebuilt = assembler
+        .apply_event(&Event::SnapshotCommit { revision: 42 })
+        .unwrap()
+        .expect("complete snapshot");
+    assert_eq!(rebuilt.revision, 42);
+    assert_eq!(rebuilt.subscriptions.len(), 3);
+    assert_eq!(rebuilt.subscriptions[0].nodes.len(), 80);
+    assert_eq!(rebuilt.subscriptions[1].nodes.len(), 300);
+    assert_eq!(rebuilt.subscriptions[2].nodes.len(), 0);
+
+    let mut lossy = SnapshotAssembler::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx == 1 {
+            continue;
+        }
+        let event = Event::SnapshotPart {
+            revision: part.revision,
+            part_index: part.part_index,
+            part_count: part.part_count,
+            body: part.body.clone(),
+        };
+        assert!(lossy.apply_event(&event).unwrap().is_none());
+    }
+    assert!(
+        lossy
+            .apply_event(&Event::SnapshotCommit { revision: 42 })
+            .unwrap()
+            .is_none()
+    );
+
+    let mut mixed = SnapshotAssembler::new();
+    let first = &parts[0];
+    mixed
+        .push_part(v2ray_rs_protocol::SnapshotPart {
+            revision: 42,
+            part_index: first.part_index,
+            part_count: first.part_count,
+            body: first.body.clone(),
+        })
+        .unwrap();
+    let err = mixed
+        .push_part(v2ray_rs_protocol::SnapshotPart {
+            revision: 43,
+            part_index: parts[1].part_index,
+            part_count: parts[1].part_count,
+            body: parts[1].body.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::MixedSnapshotRevision {
+            expected: 42,
+            got: 43
+        }
+    ));
+
+    let mut huge = Subscription::new_from_url("huge", "https://example.com/huge");
+    huge.nodes
+        .push(make_node("q".repeat(MAX_FRAME_BYTES + 1024)));
+    let oversized = WorkspaceSnapshot {
+        revision: 1,
+        settings: AppSettings::default(),
+        routing_rules: RoutingRuleSet::default(),
+        presets: Vec::new(),
+        subscriptions: vec![huge],
+        manual_nodes: Vec::new(),
+        latency: Default::default(),
+    };
+    assert!(matches!(
+        split_snapshot(&oversized),
+        Err(ProtocolError::PayloadTooLarge {
+            limit: MAX_FRAME_BYTES
+        })
+    ));
+}
+
+#[test]
+fn discovery_prefers_explicit_then_env_then_active_system_socket() {
+    let dir = std::env::temp_dir().join(format!(
+        "v2ray-rs-protocol-discovery-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let system = dir.join("system.sock");
+    std::fs::write(&system, b"").unwrap();
+    let user = PathBuf::from("/tmp/user-runtime/v2ray-rsd.sock");
+    let explicit = PathBuf::from("/tmp/explicit.sock");
+    let base = SocketDiscovery {
+        explicit: None,
+        env: None,
+        system_socket: system.clone(),
+        production_profile: true,
+        directory_overrides: false,
+        user_socket: user.clone(),
+    };
+
+    let mut with_explicit = base.clone();
+    with_explicit.explicit = Some(explicit.clone());
+    with_explicit.env = Some("/tmp/env.sock".into());
+    assert_eq!(resolve_socket(&with_explicit), explicit);
+
+    let mut with_env = base.clone();
+    with_env.env = Some("/tmp/env.sock".into());
+    assert_eq!(resolve_socket(&with_env), PathBuf::from("/tmp/env.sock"));
+
+    let mut empty_env = base.clone();
+    empty_env.env = Some("".into());
+    assert_eq!(resolve_socket(&empty_env), system);
+
+    let mut dev = base.clone();
+    dev.production_profile = false;
+    assert_eq!(resolve_socket(&dev), user);
+
+    let mut overrides = base.clone();
+    overrides.directory_overrides = true;
+    assert_eq!(resolve_socket(&overrides), user);
+
+    let mut missing = base.clone();
+    missing.system_socket = dir.join("absent.sock");
+    assert_eq!(resolve_socket(&missing), user);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hello_version_and_identity_checks_and_client_event_demux() {
+    let request = HelloRequest::new("client", vec!["logs".into()]);
+    assert!(request.validate_version().is_ok());
+    let mut wrong = request.clone();
+    wrong.protocol_version = 2;
+    let error = wrong.validate_version().unwrap_err();
+    assert_eq!(error.code, ErrorCode::VersionMismatch);
+    assert_eq!(error.details["supported"], json!([1]));
+
+    let directories = DirectoryIdentity {
+        config_dir: PathBuf::from("/tmp/cfg"),
+        data_dir: PathBuf::from("/tmp/data"),
+        cache_dir: PathBuf::from("/tmp/cache"),
+        runtime_dir: PathBuf::from("/tmp/run"),
+        state_dir: PathBuf::from("/tmp/state"),
+    };
+    let hello = HelloResponse {
+        server_version: "0.23.1".into(),
+        protocol_version: 1,
+        capabilities: vec!["logs".into()],
+        runtime_mode: RuntimeMode::User,
+        profile: "default".into(),
+        directories: Some(directories.clone()),
+        daemon_uid: 1000,
+    };
+    let expected = ExpectedIdentity {
+        runtime_mode: RuntimeMode::User,
+        profile: "default".into(),
+        directories: Some(directories.clone()),
+    };
+    assert!(verify_identity(&hello, &expected).is_ok());
+    let mut other = expected.clone();
+    other.profile = "dev".into();
+    assert!(matches!(
+        verify_identity(&hello, &other),
+        Err(ProtocolError::IdentityMismatch(_))
+    ));
+    let mut mode = expected.clone();
+    mode.runtime_mode = RuntimeMode::System;
+    mode.directories = None;
+    assert!(matches!(
+        verify_identity(&hello, &mode),
+        Err(ProtocolError::IdentityMismatch(_))
+    ));
+
+    let (mut server, client_stream) = duplex(1024 * 1024);
+    let mut preload = Vec::new();
+    preload.extend(
+        encode_frame(&Frame::Event(Event::Advisory {
+            message: "notice".into(),
+            subscription_id: None,
+        }))
+        .unwrap(),
+    );
+    preload.extend(encode_frame(&Frame::Log(LogBatch::new(3, vec!["line".into()], 1))).unwrap());
+    let response = Response::success(
+        1,
+        Success::Subscribe(SubscribeResult {
+            events: true,
+            logs: false,
+        }),
+    )
+    .unwrap();
+    preload.extend(encode_frame(&Frame::Response(response)).unwrap());
+    block_on(server.write_all(&preload)).unwrap();
+
+    let mut client = ClientConnection::new(client_stream);
+    let response = block_on(client.call(Method::Subscribe {
+        events: true,
+        logs: false,
+    }))
+    .unwrap();
+    let result: SubscribeResult = response.decode("subscribe").unwrap();
+    assert!(result.events);
+    let event = block_on(client.read_event()).unwrap();
+    match event {
+        Event::Advisory { message, .. } => assert_eq!(message, "notice"),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let log = block_on(client.read_log()).unwrap();
+    assert_eq!(log.generation, 3);
+    assert_eq!(log.lines, vec!["line".to_string()]);
+    assert_eq!(log.dropped, 1);
+
+    let (mut server, client_stream) = duplex(1024 * 1024);
+    let hello_response = Response::success(1, Success::Hello(hello.clone())).unwrap();
+    let bytes = encode_frame(&Frame::Response(hello_response)).unwrap();
+    block_on(server.write_all(&bytes)).unwrap();
+    let mut client = ClientConnection::new(client_stream);
+    let negotiated = block_on(client.hello(request)).unwrap();
+    assert_eq!(negotiated.runtime_mode, RuntimeMode::User);
+    assert_eq!(negotiated.profile, "default");
+}
+
+#[test]
+fn opposite_lane_log_flood_evicts_oldest_and_reports_exact_dropped() {
+    let (mut server, client_stream) = duplex(1024 * 1024);
+    let mut preload = Vec::new();
+    for index in 0u64..70 {
+        let batch = LogBatch::new(
+            5,
+            vec![format!("line-{index}"), format!("line-{index}-b")],
+            index,
+        );
+        preload.extend(encode_frame(&Frame::Log(batch)).unwrap());
+    }
+    preload.extend(
+        encode_frame(&Frame::Event(Event::Advisory {
+            message: "notice".into(),
+            subscription_id: None,
+        }))
+        .unwrap(),
+    );
+    block_on(server.write_all(&preload)).unwrap();
+
+    let mut client = ClientConnection::new(client_stream);
+    let event = block_on(client.read_event()).unwrap();
+    match event {
+        Event::Advisory { message, .. } => assert_eq!(message, "notice"),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let mut evicted = 0u64;
+    for index in 0u64..6 {
+        evicted += 2 + index;
+    }
+    let first = block_on(client.read_log()).unwrap();
+    assert_eq!(
+        first.lines,
+        vec!["line-6".to_string(), "line-6-b".to_string()]
+    );
+    assert_eq!(first.dropped, 6 + evicted);
+    for index in 7u64..70 {
+        let batch = block_on(client.read_log()).unwrap();
+        assert_eq!(batch.lines[0], format!("line-{index}"));
+        assert_eq!(batch.dropped, index);
+    }
+}
+
+#[test]
+fn opposite_lane_event_flood_fails_terminally_without_dropping_control() {
+    let (mut server, client_stream) = duplex(1024 * 1024);
+    let mut preload = Vec::new();
+    for index in 0..257u64 {
+        preload.extend(
+            encode_frame(&Frame::Event(Event::Advisory {
+                message: format!("event-{index}"),
+                subscription_id: None,
+            }))
+            .unwrap(),
+        );
+    }
+    preload.extend(encode_frame(&Frame::Log(LogBatch::new(5, vec!["line".into()], 0))).unwrap());
+    block_on(server.write_all(&preload)).unwrap();
+
+    let mut client = ClientConnection::new(client_stream);
+    assert!(matches!(
+        block_on(client.read_log()),
+        Err(ProtocolError::MalformedFrame(_))
+    ));
+    assert!(matches!(
+        block_on(client.read_event()),
+        Err(ProtocolError::MalformedFrame(_))
+    ));
+}

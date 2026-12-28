@@ -8771,6 +8771,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "v2ray-rs-protocol"
+version = "0.23.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "v2ray-rs-core",
+]
+
+[[package]]
 name = "v2ray-rs-run"
 version = "0.23.1"
 dependencies = [
