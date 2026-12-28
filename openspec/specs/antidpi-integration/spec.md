@@ -7,7 +7,15 @@ TBD - created by archiving change add-antidpi-integration. Update Purpose after 
 ## Requirements
 
 ### Requirement: Anti-DPI engine lifecycle is session-scoped
-Anti-DPI SHALL run for every backend only when enabled, with or without TUN. A one-shot helper SHALL validate input and install owned rules before backend spawn. The managed engine SHALL report readiness before connection success. Teardown SHALL remove only owned rules and retain unverified cleanup. All helper calls SHALL have deadlines, terminate on cancellation, and send output and failures to the process log.
+Anti-DPI SHALL run for every backend only when enabled, with or without TUN. A one-shot helper SHALL validate input and install owned rules before backend spawn. The process crate SHALL pass `--strategy=`, `--host=`, and `--hosts=` as single `=`-joined `OsString` arguments so values starting with `-` (including `--help` and `-h`) cannot be parsed as `clap` flags. The managed engine SHALL report readiness before connection success; post-exit pipe draining inside `wait_engine_ready` SHALL honor its deadline. Teardown SHALL remove only owned rules, drain `antidpi_log_handles` unconditionally on failure/cancel/stop, handle `antidpi_exit_unverified` even when `antidpi_rules_installed` is false, and retain unverified cleanup. All helper calls SHALL have deadlines, terminate on cancellation, and send output and failures to the process log.
+
+#### Scenario: Hyphen-prefixed strategy or hostlist cannot trigger clap help
+- **WHEN** `strategies` contains `"--help"` or `hostlist_path` is `"-hosts.txt"`
+- **THEN** `v2ray-rs-antidpi` SHALL receive `--strategy=--help` or `--hosts=-hosts.txt` as a literal value rather than exiting 0 with help output
+
+#### Scenario: Post-exit open pipe cannot hang wait_engine_ready
+- **WHEN** the anti-DPI engine exits while a descendant keeps stdout or stderr open
+- **THEN** `wait_engine_ready` SHALL exit its drain loop at the deadline and drain `antidpi_log_handles`
 
 #### Scenario: Rule installation failure blocks the start
 - **WHEN** strategy, hostlist, helper, capability, or netlink validation prevents rule installation

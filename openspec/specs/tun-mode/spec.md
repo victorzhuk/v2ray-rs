@@ -187,11 +187,15 @@ The system SHALL include a minimal privileged helper binary that programs and re
 - **THEN** the helper SHALL remove any leftover TUN device and its policy rules, flush its dedicated routing table (2023 for xray) including the fallback routes, and for sing-box additionally flush the routing rules and table its `auto_route` uses, leaving system networking clean
 
 ### Requirement: Proxy hostname resolution is bootstrapped
-For TUN connections only, the system SHALL resolve hostname-addressed proxy nodes through the OS resolver before tunnel routes block unmarked lookups, carrying both address families into static host overrides while connections without TUN never pin node hostnames. When no fail-closed TUN routing state is installed (`sing-box` TUN or non-strict `xray` TUN), hostnames SHALL be resolved lazily per candidate; before strict `xray` TUN installs routes, pre-pinning SHALL be bounded to at most 8 planned candidates (and their `via_node`s). When dead fail-closed routes from `Error` remain installed, reconnect SHALL skip live OS lookups and TCP pin probes in favor of `last_good_pins`, and `Stop` SHALL cancel in-flight lookups and probes immediately. Kernel DNS capture SHALL be armed only when every hostname-addressed node of the candidate has a usable override, notifying and logging once per attempt when capture stays off, with the TUN runtime built from the same effective settings as the config.
+For TUN connections only, the system SHALL resolve hostname-addressed proxy nodes (comparing normalized ASCII-lowercase domains without trailing dots) through the OS resolver on isolated threads off Tokio's blocking pool before tunnel routes block unmarked lookups, carrying both address families into static host overrides while connections without TUN never pin node hostnames. When no fail-closed TUN routing state is installed (`sing-box` TUN or non-strict `xray` TUN), hostnames SHALL be resolved lazily per candidate; before strict `xray` TUN installs routes, pre-pinning SHALL be bounded to at most 8 planned candidates (and their `via_node`s). When dead fail-closed routes from `Error` remain installed, reconnect SHALL skip live OS lookups and TCP pin probes in favor of `last_good_pins`, and `Stop` SHALL cancel in-flight lookups and probes immediately. Kernel DNS capture SHALL be armed only when every hostname-addressed node of the candidate has a usable override, notifying and logging once per attempt when capture stays off, with the TUN runtime built from the same effective settings as the config.
 
 #### Scenario: Hostname node is pinned before the tunnel exists
 - **WHEN** a connection starts with TUN enabled and the selected node is addressed by a hostname
 - **THEN** the system SHALL resolve it through the operating-system resolver before the route helper runs, and the generated config SHALL contain a host override for that hostname
+
+#### Scenario: Mixed-case hostname matches lowercase pin or host override
+- **WHEN** a proxy node uses `Node.Example.COM` and `dns.hosts` or `last_good_pins` holds `node.example.com`
+- **THEN** pinning and DNS-capture checks SHALL match them without duplicating entries or disabling capture
 
 #### Scenario: No pinning without TUN
 - **WHEN** a connection starts with TUN disabled and the selected node is addressed by a hostname
@@ -505,11 +509,27 @@ Each `xray-up` run on an owned TUN session SHALL reconcile optional UID-bypass (
 - **THEN** the prior pref 8998 rule SHALL be removed from both kernel policy state and the ownership journal
 
 ### Requirement: Startup preflight checks nosuid on canonical backend and helper paths
-Preflight SHALL check file capability support on canonical backend, route helper, and anti-DPI helper paths. Helper search SHALL ignore relative directories and verify protected parents. Grant staging SHALL create parents under `umask 022`, pass `--` before `id` and `getcap` operands, and verify pinned source device and inode on open against prior inspection. Mount parsing SHALL skip malformed rows. ACL probes SHALL NOT deadlock on stderr.
+Preflight and `grant()` SHALL check file capability support on canonical backend, route helper, and anti-DPI helper paths (checking the canonical deepest existing ancestor for `dest_dir`). Helper search SHALL ignore relative directories and verify protected parents. `getcap` fallback SHALL probe `/usr/sbin/getcap`, `/sbin/getcap`, and `/usr/bin/getcap` with executable-file checks when resolving `"getcap"`. Grant staging SHALL create parents under `umask 022`, pass `--` before `id` and `getcap` operands (and use single-token `--journal=` args for route helper calls), verify pinned source device and inode on open against prior inspection, write `$STATE` atomically, retain `$STATE` whenever rollback fails, reconcile `check_prior` after rolling back an interrupted target, and preserve captured stderr/state when `pkexec` closes stdin (`BrokenPipe`) before payload streaming completes. Mount parsing SHALL decode octal escapes as raw bytes before UTF-8 conversion and skip malformed rows. Enrollment verification (`account_enrolled`) SHALL use `getgrouplist` matching `tun::account_membership`. ACL probes SHALL NOT deadlock on stderr.
+
+#### Scenario: BrokenPipe on relocating grant preserves polkit stderr
+- **WHEN** a user cancels polkit or a pre-copy check rejects a multi-megabyte relocating grant
+- **THEN** `stream_payloads` SHALL collect stdout/stderr and exit status instead of hiding the refusal behind a `Broken pipe` probe error
+
+#### Scenario: Interrupted relocating grant recovers on first retry
+- **WHEN** a prior relocating grant died after replacing a destination binary and the user retries Grant
+- **THEN** `recover_interrupted` and `check_prior` SHALL reconcile against the pre-interruption state so the first retry succeeds
+
+#### Scenario: Non-ASCII mount path with space keeps nosuid/noexec/ro flags
+- **WHEN** `/proc/self/mounts` lists a mount such as `/mnt/Диск\0401` with `nosuid` or `ro`
+- **THEN** `unescape_mount` SHALL preserve UTF-8 bytes so mount checks enforce `nosuid`/`noexec`/`ro`
+
+#### Scenario: Debian minimal PATH finds /usr/sbin/getcap
+- **WHEN** `PATH` omits `/usr/sbin` and `/sbin` on a host with `/usr/sbin/getcap` installed
+- **THEN** `resolve_getcap_program` SHALL locate `/usr/sbin/getcap`
 
 #### Scenario: Symlinked backend pointing onto a nosuid mount is caught at preflight
 - **WHEN** a backend path resolves through a symlink to a `nosuid` mount
-- **THEN** preflight SHALL refuse before spawn and report the reason
+- **THEN** both `grant()` and preflight SHALL refuse before elevation or spawn and report the reason
 
 #### Scenario: Helper on a nosuid mount fails preflight cleanly
 - **WHEN** the canonical route helper or anti-DPI helper is on a `nosuid` mount

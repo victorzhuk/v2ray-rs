@@ -16,7 +16,11 @@ The system SHALL provide a user-triggered "Real Delay" latency probe that measur
 - **THEN** the system SHALL NOT stop, restart, or reconfigure the user-facing backend process, and the active connection SHALL remain established
 
 ### Requirement: Ephemeral isolated backend for probes
-Real Delay SHALL use a short-lived backend separate from the user session. Its API SHALL bind only to a port assigned by binding `127.0.0.1:0`. It SHALL expose no user inbound, persist no PID file, and send no state to the tray or main log buffer. Unexpected exits SHALL be reported without restart. The runner SHALL retain the single-backend slot, temporary config, and child until bounded stop confirms reap, including after cancellation.
+Real Delay SHALL use a short-lived backend separate from the user session. Its API SHALL bind only to a port assigned by binding `127.0.0.1:0`. It SHALL expose no user inbound, persist no PID file, and send no state to the tray or main log buffer. The runner SHALL continuously drain the backend's `stderr` into a bounded ring buffer (at most 64 KiB) from `start()` until exit/stop so verbose backends cannot deadlock on a full pipe, and SHALL bound API readiness `TcpStream::connect` calls by the startup deadline. Unexpected exits SHALL be reported without restart. The runner SHALL retain the single-backend slot, temporary config, and child until bounded stop confirms reap, including after cancellation.
+
+#### Scenario: Verbose stderr does not deadlock a probe batch
+- **WHEN** an ephemeral probe backend emits more than 64 KiB on `stderr` during a batch
+- **THEN** `ProbeRunner` SHALL keep draining into a bounded buffer and finish the batch without deadlocking
 
 #### Scenario: Probe session lifecycle
 - **WHEN** the probe starts
