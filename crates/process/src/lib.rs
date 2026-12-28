@@ -1,12 +1,14 @@
 mod antidpi;
 mod manager;
 pub mod pid;
+pub mod preflight;
 mod privilege;
 mod probe;
 pub mod session;
 mod spawn;
 mod state;
 mod tun;
+pub mod tun_recovery;
 
 pub use antidpi::{
     ANTIDPI_BIN, AntiDpiRuntime, antidpi_path, bundled_antidpi_path, relocated_antidpi_path,

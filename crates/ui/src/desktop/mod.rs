@@ -6,8 +6,7 @@ use v2ray_rs_core::models::AutoResolveStrategy;
 #[cfg(any(test, feature = "gtk-ui"))]
 use v2ray_rs_core::models::LastSuccessMetadata;
 use v2ray_rs_core::models::{
-    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, HostOverride, ManualNode,
-    Subscription, TunConfig,
+    AppSettings, ConnectionMetadata, ConnectionNodeRef, HostOverride, ManualNode, Subscription,
 };
 use v2ray_rs_core::resolve::ConnectionCandidate;
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;

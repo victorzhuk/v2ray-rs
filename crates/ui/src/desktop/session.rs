@@ -150,17 +150,6 @@ pub(crate) fn apply_node_pins(
     store.extend(pins);
 }
 
-pub(crate) fn tun_ipv6_unavailable(
-    tun: &TunConfig,
-    backend: BackendType,
-    host_has_ipv6: bool,
-) -> bool {
-    tun.enabled
-        && matches!(backend, BackendType::SingBox | BackendType::Xray)
-        && tun.address_v6.is_some()
-        && !host_has_ipv6
-}
-
 /// Only sessions picked by the configured strategy fail over for health, only
 /// when another node is left to try, and only within a budget that a
 /// successful probe or a user action refills.
