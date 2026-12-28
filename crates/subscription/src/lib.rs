@@ -14,7 +14,10 @@ pub use fetch::{
 };
 pub use health_probe::HttpHealthProber;
 pub use json_import::{JsonImport, parse_json_subscription};
-pub use manager::{SubscriptionError, SubscriptionImportOutcome, SubscriptionService};
+pub use manager::{
+    SubscriptionError, SubscriptionImportOutcome, SubscriptionService,
+    commit_refreshed_subscription,
+};
 pub use observatory::{
     ObservatoryError, ObservatoryStatus, query_v2ray_observatory, query_xray_observatory,
 };

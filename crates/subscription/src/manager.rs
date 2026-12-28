@@ -5,14 +5,59 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 use v2ray_rs_core::models::{Subscription, SubscriptionSource};
+use v2ray_rs_core::workspace::WorkspaceStore;
 
 use crate::fetch::{
     CONNECT_TIMEOUT, PublicTargetsResolver, REDIRECT_CAP, REQUEST_TIMEOUT, USER_AGENT,
     redirect_policy,
 };
-use crate::update::{self, UpdateError, UpdateResult};
+use crate::update::{self, UpdateError, UpdateResult, same_connection};
 
 const MAX_CONCURRENT_REFRESHES: usize = 4;
+
+pub async fn commit_refreshed_subscription(
+    store: &WorkspaceStore,
+    fetched: Subscription,
+    expected_source: SubscriptionSource,
+) -> Result<(usize, Arc<Vec<Subscription>>), String> {
+    let count = fetched.nodes.len();
+    let sub_id = fetched.id;
+    let receipt = store.enqueue_guarded_refresh_subscriptions(move |subscriptions| {
+        let Some(slot) = subscriptions.iter_mut().find(|s| s.id == sub_id) else {
+            return Err("Subscription source changed during the refresh".to_string());
+        };
+        if slot.source != expected_source {
+            return Err("Subscription source changed during the refresh".to_string());
+        }
+        let Subscription {
+            mut nodes,
+            last_updated,
+            imported_profile,
+            ..
+        } = fetched;
+        for node in &mut nodes {
+            if let Some(existing) = slot
+                .nodes
+                .iter()
+                .find(|old| old.id == node.id && same_connection(&old.node, &node.node))
+            {
+                node.enabled = existing.enabled;
+                node.last_latency_ms = existing.last_latency_ms;
+                node.last_real_delay_ms = existing.last_real_delay_ms;
+            }
+        }
+        slot.nodes = nodes;
+        slot.last_updated = last_updated;
+        slot.imported_profile = imported_profile;
+        Ok(count)
+    });
+    match receipt.await {
+        Ok(Ok(Ok(pair))) => Ok(pair),
+        Ok(Ok(Err(err))) => Err(err),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("workspace writer stopped".to_string()),
+    }
+}
 
 /// Process-wide default admission gate shared by all `SubscriptionService`
 /// instances so separate services cannot exceed `MAX_CONCURRENT_REFRESHES`.

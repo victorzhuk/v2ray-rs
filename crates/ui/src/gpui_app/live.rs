@@ -22,7 +22,7 @@ use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, ManualNode,
-    Preset, RoutingRuleSet, Subscription, SubscriptionNode, SubscriptionSource, VerdictRecord,
+    Preset, RoutingRuleSet, Subscription, SubscriptionNode, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -32,8 +32,8 @@ use v2ray_rs_process::session::{
 };
 use v2ray_rs_process::{ProcessState, StopReason};
 use v2ray_rs_subscription::{
-    RealDelayReport, SubscriptionService, check_node_availability, measure_real_delay, ping_nodes,
-    probe_batch_count, same_connection,
+    RealDelayReport, SubscriptionService, check_node_availability, commit_refreshed_subscription,
+    measure_real_delay, ping_nodes, probe_batch_count, same_connection,
 };
 use v2ray_rs_tray::{TrayHandle, TraySnapshot};
 
@@ -1342,50 +1342,6 @@ async fn discard_runtime_changes(
         Err(_) => return Err("workspace writer stopped".to_string()),
     }
     Ok(settings)
-}
-
-pub(crate) async fn commit_refreshed_subscription(
-    store: &WorkspaceStore,
-    fetched: Subscription,
-    expected_source: SubscriptionSource,
-) -> Result<(usize, Arc<Vec<Subscription>>), String> {
-    let count = fetched.nodes.len();
-    let sub_id = fetched.id;
-    let receipt = store.enqueue_guarded_refresh_subscriptions(move |subscriptions| {
-        let Some(slot) = subscriptions.iter_mut().find(|s| s.id == sub_id) else {
-            return Err("Subscription source changed during the refresh".to_string());
-        };
-        if slot.source != expected_source {
-            return Err("Subscription source changed during the refresh".to_string());
-        }
-        let Subscription {
-            mut nodes,
-            last_updated,
-            imported_profile,
-            ..
-        } = fetched;
-        for node in &mut nodes {
-            if let Some(existing) = slot
-                .nodes
-                .iter()
-                .find(|old| old.id == node.id && same_connection(&old.node, &node.node))
-            {
-                node.enabled = existing.enabled;
-                node.last_latency_ms = existing.last_latency_ms;
-                node.last_real_delay_ms = existing.last_real_delay_ms;
-            }
-        }
-        slot.nodes = nodes;
-        slot.last_updated = last_updated;
-        slot.imported_profile = imported_profile;
-        Ok(count)
-    });
-    match receipt.await {
-        Ok(Ok(Ok(pair))) => Ok(pair),
-        Ok(Ok(Err(err))) => Err(err),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("workspace writer stopped".to_string()),
-    }
 }
 
 fn start_routing_write(live: &LiveRuntime, desktop: &mut Desktop, draft: RoutingDraft) -> u64 {
@@ -4583,87 +4539,6 @@ mod tests {
         let backup = paths.subscriptions_path().with_extension("json.corrupt");
         assert!(backup.exists(), "expected corrupt backup at {backup:?}");
         let _ = cx;
-    }
-
-    #[tokio::test]
-    async fn refresh_does_not_replace_an_edited_source() {
-        use v2ray_rs_core::models::SubscriptionSource;
-
-        let tmp = TempDir::new().expect("temporary profile directory");
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-        paths.ensure_dirs().unwrap();
-        let store = WorkspaceStore::new(paths);
-        let original = Subscription::new_from_url("S", "https://example.com/s1");
-        let expected_source = original.source.clone();
-        store
-            .enqueue_save_subscriptions(vec![original.clone()])
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut edited = original.clone();
-        edited.source = SubscriptionSource::Url {
-            url: "https://example.com/s2".into(),
-        };
-        store
-            .enqueue_update_subscriptions(move |subscriptions| {
-                *subscriptions = vec![edited];
-            })
-            .await
-            .unwrap()
-            .unwrap();
-
-        let committed = store.subscriptions_snapshot().unwrap();
-        let path = store.paths().subscriptions_path();
-        let saved = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-
-        let fetched = original.clone();
-        let result = commit_refreshed_subscription(&store, fetched, expected_source.clone()).await;
-
-        assert_eq!(
-            result.unwrap_err(),
-            "Subscription source changed during the refresh"
-        );
-        assert!(Arc::ptr_eq(
-            &committed,
-            &store.subscriptions_snapshot().unwrap()
-        ));
-        assert_eq!(
-            committed[0].source,
-            SubscriptionSource::Url {
-                url: "https://example.com/s2".into()
-            }
-        );
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, &saved).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
-
-        store
-            .enqueue_update_subscriptions(Vec::clear)
-            .await
-            .unwrap()
-            .unwrap();
-        let committed = store.subscriptions_snapshot().unwrap();
-        assert!(committed.is_empty());
-        let saved = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-
-        let result = commit_refreshed_subscription(&store, original, expected_source).await;
-
-        assert_eq!(
-            result.unwrap_err(),
-            "Subscription source changed during the refresh"
-        );
-        assert!(Arc::ptr_eq(
-            &committed,
-            &store.subscriptions_snapshot().unwrap()
-        ));
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, &saved).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 
     #[test]
