@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
@@ -11,6 +10,7 @@ use v2ray_rs_core::models::{
     validate_exclude_route, validate_ip_cidr, validate_tun_interface_name,
 };
 
+use crate::desktop::privileges::{capability_status, grant_confirmed, probe_helper};
 use crate::i18n::tr;
 
 use super::{SettingsCallback, SettingsObservers, ToastCallback, subscribe_settings};
@@ -18,325 +18,6 @@ use super::{SettingsCallback, SettingsObservers, ToastCallback, subscribe_settin
 type RenderFn = Rc<dyn Fn()>;
 
 pub(crate) const TUN_PAGE_NAME: &str = "tun";
-
-/// One blocking snapshot of the route-helper and anti-DPI-helper facts.
-/// Everything here hits the filesystem or NSS, so it must be collected off
-/// the GTK thread.
-#[derive(Clone)]
-struct HelperProbe {
-    helper: PathBuf,
-    access: v2ray_rs_process::HelperAccess,
-    /// `has_net_admin` on the helper, probed only when access is `Ready`.
-    capability: Option<Result<bool, String>>,
-    /// Whether the relocated helper predates the bundled source.
-    stale: bool,
-    /// Whether a grant can install the helper by relocating the bundled copy.
-    missing_installable: bool,
-    /// The anti-DPI helper facts, probed in the same pass: the engine runs
-    /// with every backend, so its helper is decided regardless of the TUN
-    /// stack, and the shared grant repairs it in the same elevation.
-    antidpi: AntiDpiProbe,
-}
-
-/// One blocking snapshot of the resolved anti-DPI helper facts.
-#[derive(Clone)]
-struct AntiDpiProbe {
-    path: PathBuf,
-    access: v2ray_rs_process::HelperAccess,
-    /// `has_antidpi_caps` on the resolved path, probed only when access is
-    /// `Ready`; a Ready access already implies an absolute path.
-    capability: Option<Result<bool, String>>,
-    /// Whether the installed copy predates the bundled source.
-    stale: bool,
-    /// Whether the grant planner trusts this path as a target: a packaged
-    /// or relocated copy it can repair, including installing a missing
-    /// helper from the bundled source. An unmanaged copy is package
-    /// repair and never a grant target.
-    grant_eligible: bool,
-}
-
-fn probe_helper() -> HelperProbe {
-    let helper = v2ray_rs_process::helper_path();
-    let access = v2ray_rs_process::helper_access(&helper);
-    let ready = access == v2ray_rs_process::HelperAccess::Ready;
-    let capability =
-        ready.then(|| v2ray_rs_process::has_net_admin(&helper).map_err(|err| err.to_string()));
-    let stale = ready && v2ray_rs_process::helpers_stale(&helper);
-    let missing_installable = v2ray_rs_process::relocation_required();
-    HelperProbe {
-        helper,
-        access,
-        capability,
-        stale,
-        missing_installable,
-        antidpi: probe_antidpi(),
-    }
-}
-
-fn probe_antidpi() -> AntiDpiProbe {
-    let path = v2ray_rs_process::antidpi_path();
-    let access = v2ray_rs_process::helper_access(&path);
-    let ready = access == v2ray_rs_process::HelperAccess::Ready;
-    let capability =
-        ready.then(|| v2ray_rs_process::has_antidpi_caps(&path).map_err(|err| err.to_string()));
-    let stale = ready && antidpi_stale(&path);
-    // The grant planner owns target eligibility: only a packaged or
-    // relocated copy is in the trusted target set, and eligibility also
-    // covers installing a missing helper from the bundled source. The
-    // trusted set is never expanded from here.
-    let grant_eligible = v2ray_rs_process::antidpi_grant_eligible(Some(&path));
-    AntiDpiProbe {
-        path,
-        access,
-        capability,
-        stale,
-        grant_eligible,
-    }
-}
-
-/// Whether the installed anti-DPI helper predates the bundled one. Mirrors
-/// the route helper's metadata-only rule; `helpers_stale` keeps that rule
-/// bound to the route helper's source, so the same size/mtime comparison is
-/// repeated here against the anti-DPI bundle.
-fn antidpi_stale(installed: &Path) -> bool {
-    let Some(src) = v2ray_rs_process::bundled_antidpi_path() else {
-        return false;
-    };
-    let (Ok(src_meta), Ok(dst_meta)) = (src.metadata(), installed.metadata()) else {
-        return false;
-    };
-    if src_meta.len() != dst_meta.len() {
-        return true;
-    }
-    match (src_meta.modified().ok(), dst_meta.modified().ok()) {
-        (Some(src), Some(dst)) => src > dst,
-        // Unreadable timestamps are not evidence of staleness; a same-size
-        // helper is far more likely current than not.
-        _ => false,
-    }
-}
-
-/// Maps the probed helper facts to `(message, grant_visible)`, or `None` when
-/// the helper is fully ready. The backend holding CAP_NET_ADMIN says nothing
-/// about the helper, which is granted separately and can be missing, stale, or
-/// simply never have taken the capability -- the package hook tolerates
-/// `setcap` failing with a warning.
-fn helper_install_reason(probe: &HelperProbe) -> Option<(String, bool)> {
-    let message = |access: &v2ray_rs_process::HelperAccess| {
-        v2ray_rs_process::ProcessError::from_helper_access(&probe.helper, access.clone())
-            .expect("non-Ready access always maps to an error")
-            .to_string()
-    };
-    match &probe.access {
-        v2ray_rs_process::HelperAccess::Ready => {
-            if probe.stale {
-                return Some((
-                    "Installed route helper is out of date; grant again".to_string(),
-                    true,
-                ));
-            }
-            match &probe.capability {
-                Some(Ok(true)) | None => None,
-                Some(Ok(false)) => Some(("Route helper lacks CAP_NET_ADMIN".to_string(), true)),
-                // Unreadable capabilities are not proof of absence; do not
-                // offer a grant that may be redundant.
-                Some(Err(err)) => Some((format!("Cannot read capabilities: {err}"), false)),
-            }
-        }
-        v2ray_rs_process::HelperAccess::Missing => {
-            if probe.missing_installable {
-                Some((
-                    "Route helper needs installing before TUN can start".to_string(),
-                    true,
-                ))
-            } else {
-                Some((
-                    "Route helper is not installed; install the v2ray-rs distribution package"
-                        .to_string(),
-                    false,
-                ))
-            }
-        }
-        access @ (v2ray_rs_process::HelperAccess::EnrollmentRequired
-        | v2ray_rs_process::HelperAccess::Permissions) => Some((message(access), true)),
-        access @ (v2ray_rs_process::HelperAccess::ReloginRequired
-        | v2ray_rs_process::HelperAccess::NoExec
-        | v2ray_rs_process::HelperAccess::ProbeFailed(_)) => Some((message(access), false)),
-    }
-}
-
-/// How the capability row treats the optional anti-DPI helper. The helper is
-/// optional: only a terminal verdict on a grant-eligible helper may outrank
-/// a fixable backend, and a helper outside the trusted target set never does.
-enum AntidpiVerdict {
-    Ready,
-    /// The grant-eligible helper is repaired by the shared grant.
-    Fixable(String),
-    /// Reported without a grant because no grant can repair it; it also
-    /// outranks a fixable backend.
-    Terminal(String),
-    /// Outside the trusted target set (absent without a bundled source, or
-    /// an unmanaged copy): repair by installing the distribution package,
-    /// never by the shared grant.
-    PackageRepair(String),
-}
-
-fn package_repair_message() -> String {
-    tr("Anti-DPI helper is not managed by v2ray-rs; install the distribution package")
-}
-
-/// Maps the probed anti-DPI facts to a verdict. Same repair matrix as the
-/// route helper for a grant-eligible helper: missing-but-installable, stale,
-/// caps-less, unenrolled, and wrong-mode copies are fixed by the shared
-/// grant; verification failures and terminal classifications are reported
-/// without one. A helper the grant planner does not trust (absent without a
-/// bundled source, or an unmanaged copy) is downgraded to package repair so
-/// it can neither offer nor block a grant.
-fn antidpi_install_reason(probe: &AntiDpiProbe) -> AntidpiVerdict {
-    let message = |access: &v2ray_rs_process::HelperAccess| {
-        v2ray_rs_process::ProcessError::from_antidpi_access(&probe.path, access.clone())
-            .expect("non-Ready access always maps to an error")
-            .to_string()
-    };
-    let classify = |fixable: bool, message: String| {
-        if !probe.grant_eligible {
-            return AntidpiVerdict::PackageRepair(package_repair_message());
-        }
-        if fixable {
-            AntidpiVerdict::Fixable(message)
-        } else {
-            AntidpiVerdict::Terminal(message)
-        }
-    };
-    match &probe.access {
-        v2ray_rs_process::HelperAccess::Ready => {
-            if probe.stale {
-                return classify(
-                    true,
-                    tr("Installed anti-DPI helper is out of date; grant again"),
-                );
-            }
-            match &probe.capability {
-                Some(Ok(true)) | None => AntidpiVerdict::Ready,
-                Some(Ok(false)) => classify(
-                    true,
-                    tr("Anti-DPI helper lacks cap_net_admin or cap_net_raw; grant again"),
-                ),
-                // Unreadable capabilities are not proof of absence; do not
-                // offer a grant that may be redundant.
-                Some(Err(err)) => classify(
-                    false,
-                    format!("{}: {err}", tr("Cannot read anti-DPI capabilities")),
-                ),
-            }
-        }
-        v2ray_rs_process::HelperAccess::Missing => {
-            if probe.grant_eligible {
-                AntidpiVerdict::Fixable(tr(
-                    "Anti-DPI helper needs installing before the anti-DPI engine can start",
-                ))
-            } else {
-                AntidpiVerdict::PackageRepair(message(&probe.access))
-            }
-        }
-        access @ (v2ray_rs_process::HelperAccess::EnrollmentRequired
-        | v2ray_rs_process::HelperAccess::Permissions) => classify(true, message(access)),
-        access @ (v2ray_rs_process::HelperAccess::ReloginRequired
-        | v2ray_rs_process::HelperAccess::NoExec
-        | v2ray_rs_process::HelperAccess::ProbeFailed(_)) => classify(false, message(access)),
-    }
-}
-
-/// Chooses the capability row's message and Grant visibility from the probed
-/// backend, route-helper, and anti-DPI-helper facts. A terminal (no-grant)
-/// verdict on the route helper, or on a grant-eligible anti-DPI helper, wins
-/// over a fixable backend, so the shared grant button is never offered for a
-/// click that cannot repair everything it touches. The optional anti-DPI
-/// helper is decided regardless of backend: the engine runs with every
-/// backend. A helper outside the trusted target set never suppresses a
-/// fixable backend or route grant; its package guidance rides along in the
-/// message instead.
-fn capability_status(
-    backend_caps: Option<&Result<bool, String>>,
-    helper_needed: bool,
-    probe: &HelperProbe,
-) -> (String, bool) {
-    let helper_status = helper_needed
-        .then(|| helper_install_reason(probe))
-        .flatten();
-    if let Some((message, false)) = helper_status {
-        return (message, false);
-    }
-    let antidpi_status = antidpi_install_reason(&probe.antidpi);
-    if let AntidpiVerdict::Terminal(message) = &antidpi_status {
-        return (message.clone(), false);
-    }
-    let antidpi_repair = match &antidpi_status {
-        AntidpiVerdict::Fixable(message) => Some(message.clone()),
-        AntidpiVerdict::PackageRepair(message) => Some(message.clone()),
-        _ => None,
-    };
-    match backend_caps {
-        None => ("Configure a backend binary first".to_string(), false),
-        Some(Ok(true)) => match helper_status {
-            Some((message, grant)) => match &antidpi_status {
-                // A route or backend grant stays visible; the unmanaged
-                // helper's package guidance rides along instead of being
-                // discarded.
-                AntidpiVerdict::PackageRepair(extra) => (format!("{message}; {extra}"), grant),
-                _ => (message, grant),
-            },
-            None => match antidpi_repair {
-                Some(message) => {
-                    let grant = matches!(antidpi_status, AntidpiVerdict::Fixable(_));
-                    (message, grant)
-                }
-                None => ("CAP_NET_ADMIN granted".to_string(), false),
-            },
-        },
-        Some(Ok(false)) => match antidpi_repair {
-            Some(message) => (
-                format!("{}; {}", "Backend lacks CAP_NET_ADMIN", message),
-                true,
-            ),
-            None => ("Backend lacks CAP_NET_ADMIN".to_string(), true),
-        },
-        // An unreadable verdict is not "definitely missing", so no grant.
-        Some(Err(err)) => (format!("Cannot read capabilities: {err}"), false),
-    }
-}
-
-/// Whether a fresh post-grant probe verifies the destinations the elevation
-/// reported: the same backend holds CAP_NET_ADMIN, the resolved route helper
-/// is the path the grant verified, and an anti-DPI helper the grant targeted
-/// ends up ready at the receipt's destination. Package guidance or a
-/// still-fixable copy the grant never targeted is not a failed repair: the
-/// grant never promised to touch it; only a terminal verdict is.
-fn grant_confirmed(
-    backend_caps: Option<&Result<bool, String>>,
-    helper_needed: bool,
-    targets: &v2ray_rs_process::GrantedTargets,
-    probe: &HelperProbe,
-) -> bool {
-    if !matches!(backend_caps, Some(Ok(true))) {
-        return false;
-    }
-    if probe.helper != targets.helper {
-        return false;
-    }
-    if helper_needed
-        .then(|| helper_install_reason(probe))
-        .flatten()
-        .is_some()
-    {
-        return false;
-    }
-    let antidpi = antidpi_install_reason(&probe.antidpi);
-    match &targets.antidpi {
-        Some(target) => probe.antidpi.path == *target && matches!(antidpi, AntidpiVerdict::Ready),
-        None => !matches!(antidpi, AntidpiVerdict::Terminal(_)),
-    }
-}
 
 /// Turns the elevation result into the single toast the grant click shows.
 /// Only a verified receipt reaches the post-grant probe; a refusal carries no
@@ -415,6 +96,14 @@ pub(super) fn build_tun_page(
         .show_apply_button(true)
         .build();
     primary.add(&address_row);
+
+    let address_v6_row = adw::EntryRow::builder()
+        .title("IPv6 address (CIDR, optional)")
+        .text(state.borrow().tun.address_v6.as_deref().unwrap_or(""))
+        .show_apply_button(true)
+        .sensitive(!is_v2ray)
+        .build();
+    primary.add(&address_v6_row);
 
     let mtu_row = adw::SpinRow::builder()
         .title("MTU")
@@ -1025,12 +714,13 @@ pub(super) fn build_tun_page(
     }
 
     // --- Handlers -----------------------------------------------------------
+    let suppress = Rc::new(Cell::new(false));
     {
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
         let warned = Rc::new(Cell::new(false));
-        let guard = Rc::new(Cell::new(false));
+        let guard = suppress.clone();
         enable_row.connect_active_notify(move |row| {
             if guard.get() {
                 return;
@@ -1055,7 +745,11 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
+        let guard = suppress.clone();
         iface_row.connect_apply(move |row| {
+            if guard.get() {
+                return;
+            }
             let value = row.text().trim().to_string();
             match validate_tun_interface_name(&value) {
                 Ok(()) => {
@@ -1065,12 +759,16 @@ pub(super) fn build_tun_page(
                         Ok(())
                     }) {
                         toast_cb(&format!("Failed to save TUN setting: {err}"));
-                        row.set_text(&state.borrow().tun.interface_name);
+                        with_rollback_guard(&guard, || {
+                            row.set_text(&state.borrow().tun.interface_name);
+                        });
                     }
                 }
                 Err(_) => {
                     row.add_css_class("error");
-                    row.set_text(&state.borrow().tun.interface_name);
+                    with_rollback_guard(&guard, || {
+                        row.set_text(&state.borrow().tun.interface_name);
+                    });
                 }
             }
         });
@@ -1079,7 +777,11 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
+        let guard = suppress.clone();
         address_row.connect_apply(move |row| {
+            if guard.get() {
+                return;
+            }
             let value = row.text().trim().to_string();
             match validate_ip_cidr(&value) {
                 Ok(()) => {
@@ -1089,12 +791,16 @@ pub(super) fn build_tun_page(
                         Ok(())
                     }) {
                         toast_cb(&format!("Failed to save TUN setting: {err}"));
-                        row.set_text(&state.borrow().tun.address_v4);
+                        with_rollback_guard(&guard, || {
+                            row.set_text(&state.borrow().tun.address_v4);
+                        });
                     }
                 }
                 Err(_) => {
                     row.add_css_class("error");
-                    row.set_text(&state.borrow().tun.address_v4);
+                    with_rollback_guard(&guard, || {
+                        row.set_text(&state.borrow().tun.address_v4);
+                    });
                 }
             }
         });
@@ -1103,7 +809,40 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
-        let guard = Rc::new(Cell::new(false));
+        let guard = suppress.clone();
+        address_v6_row.connect_apply(move |row| {
+            if guard.get() {
+                return;
+            }
+            let value = row.text().trim().to_string();
+            let next_v6 = if value.is_empty() {
+                None
+            } else if validate_ip_cidr(&value).is_ok() {
+                Some(value.clone())
+            } else {
+                row.add_css_class("error");
+                with_rollback_guard(&guard, || {
+                    row.set_text(state.borrow().tun.address_v6.as_deref().unwrap_or(""));
+                });
+                return;
+            };
+            row.remove_css_class("error");
+            if let Err(err) = apply_tun_mutation(&state, &cb, |s| {
+                s.tun.address_v6 = next_v6.clone();
+                Ok(())
+            }) {
+                toast_cb(&format!("Failed to save TUN setting: {err}"));
+                with_rollback_guard(&guard, || {
+                    row.set_text(state.borrow().tun.address_v6.as_deref().unwrap_or(""));
+                });
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let cb = cb.clone();
+        let toast_cb = toast_cb.clone();
+        let guard = suppress.clone();
         mtu_row.connect_changed(move |row| {
             if guard.get() {
                 return;
@@ -1124,7 +863,7 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
-        let guard = Rc::new(Cell::new(false));
+        let guard = suppress.clone();
         stack_row.connect_selected_notify(move |row| {
             if guard.get() {
                 return;
@@ -1145,7 +884,7 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
-        let guard = Rc::new(Cell::new(false));
+        let guard = suppress.clone();
         strict_row.connect_active_notify(move |row| {
             if guard.get() {
                 return;
@@ -1166,7 +905,7 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
-        let guard = Rc::new(Cell::new(false));
+        let guard = suppress.clone();
         hijack_row.connect_selected_notify(move |row| {
             if guard.get() {
                 return;
@@ -1187,6 +926,10 @@ pub(super) fn build_tun_page(
     // --- Reactive backend / capability gating -------------------------------
     {
         let enable_row = enable_row.clone();
+        let iface_row = iface_row.clone();
+        let address_row = address_row.clone();
+        let address_v6_row = address_v6_row.clone();
+        let mtu_row = mtu_row.clone();
         let backend_note = backend_note.clone();
         let advanced_note = advanced_note.clone();
         let apps_note = apps_note.clone();
@@ -1197,11 +940,32 @@ pub(super) fn build_tun_page(
         let domains_group = domains_group.clone();
         let run_group = run_group.clone();
         let apps_group = apps_group.clone();
+        let render_routes = render_routes.clone();
+        let render_domains = render_domains.clone();
+        let render_apps = render_apps.clone();
         let refresh_caps = refresh_caps.clone();
+        let suppress = suppress.clone();
         subscribe_settings(observers, move |settings| {
             let backend = settings.backend.backend_type;
             let singbox_only = backend == BackendType::SingBox;
+            suppress.set(true);
+            enable_row.set_active(settings.tun.enabled);
+            iface_row.remove_css_class("error");
+            iface_row.set_text(&settings.tun.interface_name);
+            address_row.remove_css_class("error");
+            address_row.set_text(&settings.tun.address_v4);
+            address_v6_row.remove_css_class("error");
+            address_v6_row.set_text(settings.tun.address_v6.as_deref().unwrap_or(""));
+            mtu_row.set_value(f64::from(settings.tun.mtu));
+            stack_row.set_selected(stack_to_index(settings.tun.stack));
+            strict_row.set_active(settings.tun.strict_route);
+            hijack_row.set_selected(hijack_to_index(settings.tun.dns_hijack));
+            render_routes();
+            render_domains();
+            render_apps();
+            suppress.set(false);
             enable_row.set_sensitive(backend != BackendType::V2ray);
+            address_v6_row.set_sensitive(backend != BackendType::V2ray);
             backend_note.set_visible(backend == BackendType::V2ray);
             advanced_note.set_visible(backend == BackendType::Xray);
             run_group.set_visible(backend == BackendType::Xray);
@@ -1421,194 +1185,6 @@ mod tests {
         assert_eq!(excluded_domains_description(BackendType::V2ray), bypass);
     }
 
-    fn probe(
-        access: v2ray_rs_process::HelperAccess,
-        capability: Option<Result<bool, String>>,
-        stale: bool,
-        missing_installable: bool,
-    ) -> HelperProbe {
-        HelperProbe {
-            helper: PathBuf::from("/usr/local/bin/v2ray-rs-netctl"),
-            access,
-            capability,
-            stale,
-            missing_installable,
-            antidpi: antidpi_probe(
-                v2ray_rs_process::HelperAccess::Ready,
-                Some(Ok(true)),
-                false,
-                true,
-            ),
-        }
-    }
-
-    fn antidpi_probe(
-        access: v2ray_rs_process::HelperAccess,
-        capability: Option<Result<bool, String>>,
-        stale: bool,
-        grant_eligible: bool,
-    ) -> AntiDpiProbe {
-        AntiDpiProbe {
-            path: PathBuf::from("/usr/local/bin/v2ray-rs-antidpi"),
-            access,
-            capability,
-            stale,
-            grant_eligible,
-        }
-    }
-
-    #[test]
-    fn ready_helper_with_capability_is_silent() {
-        assert!(
-            helper_install_reason(&probe(
-                v2ray_rs_process::HelperAccess::Ready,
-                Some(Ok(true)),
-                false,
-                false,
-            ))
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn stale_relocated_helper_offers_grant() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            false,
-        ))
-        .expect("stale helper has a reason");
-        assert!(message.contains("out of date"));
-        assert!(grant);
-    }
-
-    #[test]
-    fn missing_helper_capability_offers_grant() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        ))
-        .expect("missing capability has a reason");
-        assert!(message.contains("lacks CAP_NET_ADMIN"));
-        assert!(grant);
-    }
-
-    #[test]
-    fn failed_capability_probe_shows_error_without_grant() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Err("getcap crashed".to_string())),
-            false,
-            false,
-        ))
-        .expect("probe error has a reason");
-        assert!(message.contains("Cannot read capabilities"));
-        assert!(message.contains("getcap crashed"));
-        assert!(!grant);
-    }
-
-    #[test]
-    fn enrollment_and_permissions_offer_grant() {
-        for access in [
-            v2ray_rs_process::HelperAccess::EnrollmentRequired,
-            v2ray_rs_process::HelperAccess::Permissions,
-        ] {
-            let (message, grant) = helper_install_reason(&probe(access, None, false, false))
-                .expect("repairable access has a reason");
-            assert!(grant, "{message}");
-        }
-    }
-
-    #[test]
-    fn relogin_noexec_and_probe_failure_show_error_without_grant() {
-        for access in [
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            v2ray_rs_process::HelperAccess::NoExec,
-            v2ray_rs_process::HelperAccess::ProbeFailed("mount unreadable".to_string()),
-        ] {
-            let (message, grant) = helper_install_reason(&probe(access, None, false, false))
-                .expect("nonrepairable access has a reason");
-            assert!(!grant, "{message}");
-        }
-    }
-
-    #[test]
-    fn missing_helper_grant_tracks_relocation_source() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Missing,
-            None,
-            false,
-            true,
-        ))
-        .expect("missing helper has a reason");
-        assert!(message.contains("needs installing"));
-        assert!(grant);
-
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Missing,
-            None,
-            false,
-            false,
-        ))
-        .expect("missing helper has a reason");
-        assert!(message.contains("distribution package"));
-        assert!(!grant);
-    }
-
-    #[test]
-    fn nonrepairable_helper_blocker_wins_over_backend_grant() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            false,
-        );
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &helper);
-        assert!(message.contains("log out and back in"));
-        assert!(!grant);
-    }
-
-    #[test]
-    fn helper_skipped_when_backend_does_not_need_it() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            false,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-        let (message, grant) = capability_status(Some(&backend_ready), false, &helper);
-        assert_eq!(message, "CAP_NET_ADMIN granted");
-        assert!(!grant);
-    }
-
-    #[test]
-    fn backend_decisions_unchanged_by_ready_helper() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &helper);
-        assert_eq!(message, "Backend lacks CAP_NET_ADMIN");
-        assert!(grant);
-
-        let (message, grant) = capability_status(None, true, &helper);
-        assert_eq!(message, "Configure a backend binary first");
-        assert!(!grant);
-
-        let backend_probe = Err::<bool, String>("getcap not installed".to_string());
-        let (message, grant) = capability_status(Some(&backend_probe), true, &helper);
-        assert!(message.contains("Cannot read capabilities"));
-        assert!(!grant);
-    }
-
     /// The dialog surfaces exactly this error string inline, and
     /// `apply_tun_mutation` must have left the settings untouched.
     #[test]
@@ -1660,587 +1236,11 @@ mod tests {
         assert_eq!(state.borrow().tun.exclude_routes.len(), 256);
     }
 
-    #[test]
-    fn antidpi_caps_missing_offers_grant_when_backend_and_helper_are_healthy() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            true,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert_eq!(
-            message,
-            tr("Anti-DPI helper lacks cap_net_admin or cap_net_raw; grant again")
-        );
-        assert!(grant);
-
-        // Same verdict with sing-box, where no route helper is consulted.
-        let (message, grant) = capability_status(Some(&backend_ready), false, &full);
-        assert_eq!(
-            message,
-            tr("Anti-DPI helper lacks cap_net_admin or cap_net_raw; grant again")
-        );
-        assert!(grant);
-    }
-
-    #[test]
-    fn unreadable_antidpi_probe_reports_without_grant() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        // An unreadable probe on a grant-eligible helper is unverified
-        // absence: no grant, and it still outranks a fixable backend.
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Err("getcap crashed".to_string())),
-            false,
-            true,
-        );
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &full);
-        let prefix = tr("Cannot read anti-DPI capabilities");
-        assert!(message.starts_with(&prefix), "{message}");
-        assert!(message.contains("getcap crashed"), "{message}");
-        assert!(!grant);
-
-        // The same failure on an unmanaged copy is package repair: it
-        // never suppresses the backend grant, and the guidance rides
-        // along in the message.
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::ProbeFailed("metadata unreadable".to_string()),
-            None,
-            false,
-            false,
-        );
-        let (message, grant) = capability_status(Some(&backend_missing), true, &full);
-        assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
-        assert!(
-            message.contains("install the distribution package"),
-            "{message}"
-        );
-        assert!(grant);
-    }
-
-    #[test]
-    fn ready_antidpi_changes_no_backend_or_helper_message() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &helper);
-        assert_eq!(message, "CAP_NET_ADMIN granted");
-        assert!(!grant);
-
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &helper);
-        assert_eq!(message, "Backend lacks CAP_NET_ADMIN");
-        assert!(grant);
-    }
-
-    #[test]
-    fn stale_antidpi_helper_offers_grant() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            true,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert_eq!(
-            message,
-            tr("Installed anti-DPI helper is out of date; grant again")
-        );
-        assert!(grant);
-    }
-
-    #[test]
-    fn antidpi_missing_helper_grant_tracks_the_install_source() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-
-        full.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, true);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert_eq!(
-            message,
-            tr("Anti-DPI helper needs installing before the anti-DPI engine can start")
-        );
-        assert!(grant);
-
-        full.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, false);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert!(message.contains("not found"), "{message}");
-        assert!(!grant);
-    }
-
-    #[test]
-    fn antidpi_enrollment_and_permissions_offer_grant_terminal_ones_do_not() {
-        let backend_ready = Ok::<bool, String>(true);
-        for (access, expect_grant) in [
-            (v2ray_rs_process::HelperAccess::EnrollmentRequired, true),
-            (v2ray_rs_process::HelperAccess::Permissions, true),
-            (v2ray_rs_process::HelperAccess::ReloginRequired, false),
-            (v2ray_rs_process::HelperAccess::NoExec, false),
-        ] {
-            let mut full = probe(
-                v2ray_rs_process::HelperAccess::Ready,
-                Some(Ok(true)),
-                false,
-                false,
-            );
-            full.antidpi = antidpi_probe(access, None, false, true);
-            let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-            assert!(message.contains("anti-DPI"), "{message}");
-            assert_eq!(grant, expect_grant, "{message}");
-        }
-    }
-
-    /// TUN-only install (no route helper consulted): backend caps missing
-    /// plus a broken managed anti-DPI helper. The managed helper rides
-    /// along with the backend grant instead of outranking it.
-    #[test]
-    fn tun_only_missing_backend_caps_with_broken_managed_helper() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            true,
-        );
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), false, &full);
-        assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
-        assert!(
-            message.contains("lacks cap_net_admin or cap_net_raw"),
-            "{message}"
-        );
-        assert!(grant);
-    }
-
-    /// A PATH-only unmanaged copy is package repair: no grant for the
-    /// helper itself, and it never suppresses a fixable backend grant.
-    #[test]
-    fn path_only_unmanaged_helper_shows_package_guidance() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let guidance =
-            tr("Anti-DPI helper is not managed by v2ray-rs; install the distribution package");
-
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert_eq!(message, guidance);
-        assert!(!grant);
-
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &full);
-        assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
-        assert!(
-            message.contains("install the distribution package"),
-            "{message}"
-        );
-        assert!(grant);
-
-        // An absent helper without a bundled source is package repair too.
-        full.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &full);
-        assert!(message.contains("not found"), "{message}");
-        assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
-        assert!(grant);
-    }
-
-    /// A stale grant-eligible helper offers the grant; a stale unmanaged
-    /// copy falls back to package guidance.
-    #[test]
-    fn grant_eligible_stale_helper_offers_grant() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            true,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert_eq!(
-            message,
-            tr("Installed anti-DPI helper is out of date; grant again")
-        );
-        assert!(grant);
-
-        // The stale managed helper rides along with a backend grant.
-        let backend_missing = Ok::<bool, String>(false);
-        let (message, grant) = capability_status(Some(&backend_missing), true, &full);
-        assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
-        assert!(message.contains("out of date"), "{message}");
-        assert!(grant);
-
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            false,
-        );
-        let (message, grant) = capability_status(Some(&backend_ready), true, &full);
-        assert_eq!(
-            message,
-            tr("Anti-DPI helper is not managed by v2ray-rs; install the distribution package")
-        );
-        assert!(!grant);
-    }
-
-    /// Post-grant verification: confirmed only when the receipt's exact
-    /// destinations verify clean on the fresh probe.
-    #[test]
-    fn grant_confirmation_requires_verified_targets() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: full.helper.clone(),
-            antidpi: None,
-        };
-        assert!(grant_confirmed(backend_ready, true, &targets, &full));
-
-        // A targeted anti-DPI helper must end up ready at the receipt path.
-        let mut capsless = full.clone();
-        capsless.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            true,
-        );
-        let targeted = v2ray_rs_process::GrantedTargets {
-            antidpi: Some(full.antidpi.path.clone()),
-            ..targets.clone()
-        };
-        assert!(!grant_confirmed(backend_ready, true, &targeted, &capsless));
-        assert!(grant_confirmed(backend_ready, true, &targets, &capsless));
-
-        // Package guidance for a copy the elevation never targeted is not a
-        // failed repair.
-        let mut unmanaged = full.clone();
-        unmanaged.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        );
-        assert!(grant_confirmed(backend_ready, true, &targets, &unmanaged));
-
-        // A helper that disappeared or resolved to a different copy does
-        // not confirm the repair.
-        let mut relocated = full.clone();
-        relocated.antidpi.path = PathBuf::from("/home/user/.local/bin/v2ray-rs-antidpi");
-        assert!(!grant_confirmed(backend_ready, true, &targeted, &relocated));
-        let mut moved_helper = full.clone();
-        moved_helper.helper = PathBuf::from("/run/user/1000/bin/v2ray-rs-netctl");
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &moved_helper
-        ));
-
-        let unreadable = Err::<bool, String>("getcap missing".to_string());
-        assert!(!grant_confirmed(Some(&unreadable), true, &targets, &full));
-    }
-
-    /// A relogin requirement is terminal for the targeted helper: the grant
-    /// cannot confirm it, so the UI keeps the blocked verdict.
-    #[test]
-    fn receipt_does_not_confirm_a_relogin_blocked_helper() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: full.helper.clone(),
-            antidpi: Some(full.antidpi.path.clone()),
-        };
-
-        let mut route_blocked = probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            false,
-        );
-        route_blocked.antidpi = full.antidpi.clone();
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &route_blocked
-        ));
-
-        let mut antidpi_blocked = full.clone();
-        antidpi_blocked.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            true,
-        );
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &antidpi_blocked
-        ));
-    }
-
     /// A refused elevation returns no receipt, so the click can only report
     /// failure -- never a partially applied repair.
     #[tokio::test]
     async fn refusal_without_receipt_is_reported_as_failure() {
         let message = grant_toast(Err("polkit authorization denied".into()), true).await;
         assert_eq!(message, "Grant failed: polkit authorization denied");
-    }
-
-    /// The receipt, not a pre-grant prediction, names a relocating grant's
-    /// destinations: the fixed paths the elevation published.
-    #[test]
-    fn relocating_grant_confirmation_uses_receipt_destinations() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let bundled_helper = PathBuf::from("/tmp/appimg/bin/v2ray-rs-netctl");
-        let bundled_antidpi = PathBuf::from("/tmp/appimg/bin/v2ray-rs-antidpi");
-        let relocated_helper = PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-netctl");
-        let relocated_antidpi = PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-antidpi");
-
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: relocated_helper.clone(),
-            antidpi: Some(relocated_antidpi.clone()),
-        };
-
-        // Post-grant probe: both published copies ready and managed.
-        let mut relocated = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        relocated.helper = relocated_helper.clone();
-        relocated.antidpi.path = relocated_antidpi.clone();
-        assert!(grant_confirmed(backend_ready, true, &targets, &relocated));
-        assert!(grant_confirmed(backend_ready, false, &targets, &relocated));
-
-        // A probe that still resolves the bundled copies does not confirm
-        // the receipt's published paths.
-        let mut still_bundled = relocated.clone();
-        still_bundled.helper = bundled_helper.clone();
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &targets,
-            &still_bundled
-        ));
-        let mut stale_antidpi = relocated.clone();
-        stale_antidpi.antidpi.path = bundled_antidpi.clone();
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &targets,
-            &stale_antidpi
-        ));
-
-        // An in-place receipt keeps the resolved paths.
-        let inplace = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: bundled_helper.clone(),
-            antidpi: Some(bundled_antidpi.clone()),
-        };
-        let mut inplace_probe = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        inplace_probe.helper = bundled_helper.clone();
-        inplace_probe.antidpi.path = bundled_antidpi.clone();
-        assert!(grant_confirmed(
-            backend_ready,
-            true,
-            &inplace,
-            &inplace_probe
-        ));
-
-        // The planner omits an unavailable optional helper, so a fixable copy
-        // the elevation never carried cannot fail the grant.
-        let helper_only = v2ray_rs_process::GrantedTargets {
-            antidpi: None,
-            ..inplace
-        };
-        let mut fixable = inplace_probe.clone();
-        fixable.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            true,
-        );
-        assert!(grant_confirmed(
-            backend_ready,
-            false,
-            &helper_only,
-            &fixable
-        ));
-
-        // A terminal verdict on the untargeted helper still fails.
-        let mut terminal = fixable.clone();
-        terminal.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::NoExec, None, false, true);
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &helper_only,
-            &terminal
-        ));
-    }
-
-    /// The receipt's destination is the only destination that confirms a
-    /// repair: a helper that was healthy before elevation, or stays healthy
-    /// elsewhere afterwards -- a PATH install, an unrelated directory, a bare
-    /// fallback name -- is not the grant's work.
-    #[test]
-    fn healthy_helper_elsewhere_does_not_confirm_the_receipt() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-netctl"),
-            antidpi: Some(PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-antidpi")),
-        };
-
-        // The selection was healthy before elevation, but the elevation
-        // published the receipts' paths; a fresh probe resolving the old
-        // healthy copy is a wrong destination even though every verdict
-        // reads ready.
-        let mut wrong_helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        wrong_helper.helper = PathBuf::from("/usr/local/bin/v2ray-rs-netctl");
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &wrong_helper
-        ));
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &targets,
-            &wrong_helper
-        ));
-
-        // A healthy targeted anti-DPI helper at the wrong place fails too;
-        // rejection is by destination, not by verdict.
-        let mut wrong_antidpi = wrong_helper.clone();
-        wrong_antidpi.helper = targets.helper.clone();
-        wrong_antidpi.antidpi.path = PathBuf::from("/usr/local/bin/v2ray-rs-antidpi");
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &wrong_antidpi
-        ));
-
-        // A bare fallback name (nothing installed anywhere resolvable) is
-        // equally wrong.
-        let mut unresolved = wrong_antidpi.clone();
-        unresolved.antidpi.path = PathBuf::from("v2ray-rs-antidpi");
-        assert!(!grant_confirmed(backend_ready, true, &targets, &unresolved));
-
-        // An untargeted copy elsewhere was never the receipt's promise; it
-        // does not fail the grant either -- only a terminal verdict would.
-        let untargeted = v2ray_rs_process::GrantedTargets {
-            antidpi: None,
-            ..targets
-        };
-        assert!(grant_confirmed(
-            backend_ready,
-            false,
-            &untargeted,
-            &wrong_antidpi
-        ));
-    }
-
-    /// A healthy backend with a fixable route helper keeps the grant visible
-    /// while an unmanaged anti-DPI helper's package guidance rides along.
-    #[test]
-    fn route_helper_repair_keeps_unmanaged_antidpi_guidance_visible() {
-        let mut helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        );
-        helper.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::ProbeFailed("metadata unreadable".to_string()),
-            None,
-            false,
-            false,
-        );
-        let backend_ready = Ok::<bool, String>(true);
-        let (message, grant) = capability_status(Some(&backend_ready), true, &helper);
-        assert!(message.contains("lacks CAP_NET_ADMIN"), "{message}");
-        assert!(
-            message.contains("install the distribution package"),
-            "{message}"
-        );
-        assert!(grant);
     }
 }

@@ -26,6 +26,7 @@ struct LogTail {
 pub(crate) struct LogUpdate {
     pub(crate) replace: bool,
     pub(crate) lines: Vec<String>,
+    #[cfg(any(test, feature = "gpui-ui"))]
     pub(crate) dropped: u64,
 }
 
@@ -78,10 +79,13 @@ impl LogDelivery {
         if replace {
             dropped += painted_evicted;
         }
+        #[cfg(not(any(test, feature = "gpui-ui")))]
+        let _ = dropped;
         tail.paint_pending = false;
         LogUpdate {
             replace,
             lines,
+            #[cfg(any(test, feature = "gpui-ui"))]
             dropped,
         }
     }
@@ -301,6 +305,7 @@ impl ServiceRunner {
         admission
     }
 
+    #[cfg(feature = "gtk-ui")]
     pub(crate) fn suspend_early_stop(&self) {
         self.state.lock().unwrap().session.may_stop = false;
     }

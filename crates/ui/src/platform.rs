@@ -1,7 +1,6 @@
-#![allow(dead_code)]
-
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use clap::Parser;
@@ -10,19 +9,70 @@ use v2ray_rs_core::instance::{InstanceError, InstanceLock};
 use v2ray_rs_core::models::AppSettings;
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::profile::{AppProfile, StdEnv};
+use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};
+use v2ray_rs_process::PidFile;
 
 use crate::cli::CliArgs;
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 pub(crate) const APP_ICON_SCALABLE_SVG: &[u8] =
     include_bytes!("../icons/hicolor/scalable/apps/com.github.v2ray-rs.svg");
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 pub(crate) const APP_ICON_SYMBOLIC_SVG: &[u8] =
     include_bytes!("../icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg");
+
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+pub(crate) fn status_notifier_watcher_queries() -> [(&'static str, &'static str); 2] {
+    [
+        (
+            "org.kde.StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        ),
+        (
+            "org.freedesktop.StatusNotifierWatcher",
+            "org.freedesktop.StatusNotifierWatcher",
+        ),
+    ]
+}
+
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+pub(crate) fn cleanup_orphaned_backend(paths: &AppPaths) -> std::io::Result<bool> {
+    let pid_file = PidFile::new(paths.pid_file_path());
+    pid_file.check_and_kill_orphaned()
+}
+
+/// The PID file is removed on every clean stop and crash exit, so finding one
+/// at startup means the previous run ended without cleaning up.
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+pub(crate) fn record_unclean_previous_run(paths: &AppPaths) -> bool {
+    let pid_file = PidFile::new(paths.pid_file_path());
+    if !paths.pid_file_path().exists() {
+        return false;
+    }
+    let pid = match pid_file.read() {
+        Ok(Some(record)) => record.pid.to_string(),
+        _ => "unknown".to_string(),
+    };
+    let killed = cleanup_orphaned_backend(paths).unwrap_or_else(|err| {
+        log::warn!("failed to clean orphaned backend process: {err}");
+        false
+    });
+    match RotatingFileWriter::open(paths.logs_dir().join("backend.log"), DEFAULT_MAX_BYTES) {
+        Ok(log) => log.append_line(
+            "notice",
+            &format!("unclean previous run left backend pid={pid} killed={killed}"),
+        ),
+        Err(err) => log::warn!("open backend log: {err}"),
+    }
+    killed
+}
 
 pub(crate) struct EarlyContext {
     pub(crate) cli_args: CliArgs,
     pub(crate) profile: AppProfile,
     pub(crate) overrides: PathOverrides,
     pub(crate) paths: AppPaths,
+    #[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
     pub(crate) app_id: String,
 }
 
@@ -72,25 +122,32 @@ pub(crate) fn init_early_context_from_args(cli_args: CliArgs) -> Result<EarlyCon
         log::warn!("load settings language during startup: {err}");
     }
 
+    #[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
     let app_id = profile.app_id();
     Ok(EarlyContext {
         cli_args,
         profile,
         overrides,
         paths,
+        #[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
         app_id,
     })
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 pub(crate) enum LockOutcome {
     Acquired(InstanceLock),
     Activated,
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 const ACTIVATION_ATTEMPTS: usize = 5;
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 const ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(200);
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 const MAX_ACTIVATION_TOKEN_BYTES: usize = 256;
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 pub(crate) fn bounded_activation_token(raw: &str) -> Option<String> {
     let mut token = String::new();
     for ch in raw.chars().filter(|ch| !ch.is_control()) {
@@ -119,6 +176,7 @@ pub(crate) fn acquire_lock_or_exit(paths: &AppPaths) -> Result<InstanceLock, Str
     })
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 pub(crate) fn acquire_lock_or_activate(
     rt: &tokio::runtime::Handle,
     paths: &AppPaths,
@@ -150,16 +208,7 @@ fn activate_running_instance(
     gtk_activation::try_activate_running_instance(app_id, holder_pid, activation_token)
 }
 
-#[cfg(not(any(feature = "gpui-ui", feature = "gtk-ui")))]
-fn activate_running_instance(
-    _rt: &tokio::runtime::Handle,
-    _app_id: &str,
-    _holder_pid: Option<u32>,
-    _activation_token: Option<&str>,
-) -> bool {
-    false
-}
-
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 fn acquire_lock_with_activation(
     paths: &AppPaths,
     mut activate: impl FnMut(Option<u32>) -> bool,
@@ -411,6 +460,7 @@ fn resolve_keep_path(path: &Path) -> PathBuf {
     resolve_reset_path(parent).join(name)
 }
 
+#[cfg(test)]
 pub(crate) fn remove_dir_contents_except(
     dir: &Path,
     skip: Option<&Path>,
@@ -454,6 +504,7 @@ fn remove_entries(dir: &Path, keep: &[PathBuf]) -> Result<(), InstanceError> {
     Ok(())
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 pub(crate) fn tray_id(
     profile: &AppProfile,
     has_directory_overrides: bool,
@@ -474,12 +525,14 @@ pub(crate) fn tray_id(
     format!("{base}-{:016x}", hasher.finish())
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 pub(crate) fn should_install_icons(profile: &AppProfile, overrides: &PathOverrides) -> bool {
     *profile == AppProfile::Production || overrides.install_icons.unwrap_or(false)
 }
 
 /// Matches GApplication's D-Bus object path mapping: dots become `/`, hyphens
 /// become `_` (e.g. `com.github.v2ray-rs` -> `/com/github/v2ray_rs`).
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 pub(crate) fn dbus_object_path_for_app_id(app_id: &str) -> String {
     let mut path = String::with_capacity(app_id.len() + 1);
     path.push('/');
@@ -493,6 +546,7 @@ pub(crate) fn dbus_object_path_for_app_id(app_id: &str) -> String {
     path
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 pub(crate) fn install_embedded_icons_in(profile: &AppProfile, data_dir: &Path) -> bool {
     let app_id = profile.app_id();
     let installed = write_icon_if_changed(
@@ -509,15 +563,26 @@ pub(crate) fn install_embedded_icons_in(profile: &AppProfile, data_dir: &Path) -
 
     if installed {
         let theme_dir = data_dir.join("icons/hicolor");
-        let _ = std::process::Command::new("gtk-update-icon-cache")
+        if let Ok(mut child) = std::process::Command::new("gtk-update-icon-cache")
             .arg("-f")
             .arg("-t")
             .arg(&theme_dir)
-            .spawn();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let _ = std::thread::Builder::new()
+                .name("reap-icon-cache".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
     installed
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 pub(crate) fn install_embedded_icons_for_compositor(profile: &AppProfile) -> bool {
     let data_dir = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -528,6 +593,7 @@ pub(crate) fn install_embedded_icons_for_compositor(profile: &AppProfile) -> boo
     install_embedded_icons_in(profile, &data_dir)
 }
 
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
 fn write_icon_if_changed(data_dir: &Path, subdir: &str, filename: &str, bytes: &[u8]) -> bool {
     let icon_dir = data_dir.join(format!("icons/hicolor/{subdir}"));
     let icon_path = icon_dir.join(filename);
@@ -547,6 +613,7 @@ fn write_icon_if_changed(data_dir: &Path, subdir: &str, filename: &str, bytes: &
     true
 }
 
+#[cfg(any(feature = "gpui-ui", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisplayBackend {
     Wayland,
@@ -556,6 +623,7 @@ pub(crate) enum DisplayBackend {
 /// Validates that a graphical display environment is present and headless mode
 /// was not requested, matching Linux Wayland-before-X11 selection rules without
 /// silently falling back to an invisible headless launch.
+#[cfg(feature = "gpui-ui")]
 pub(crate) fn check_graphical_display_env() -> Result<DisplayBackend, String> {
     let headless = std::env::var("GPUI_HEADLESS").ok();
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
@@ -563,6 +631,7 @@ pub(crate) fn check_graphical_display_env() -> Result<DisplayBackend, String> {
     classify_graphical_display(headless.as_deref(), wayland.as_deref(), x11.as_deref())
 }
 
+#[cfg(any(feature = "gpui-ui", test))]
 pub(crate) fn classify_graphical_display(
     gpui_headless: Option<&str>,
     wayland_display: Option<&str>,
@@ -587,6 +656,40 @@ pub(crate) fn classify_graphical_display(
         "no graphical display found (set WAYLAND_DISPLAY or DISPLAY before launching v2ray-rs)"
             .to_string(),
     )
+}
+
+#[cfg(feature = "gtk-ui")]
+pub(crate) fn status_notifier_host_registered_gtk() -> bool {
+    use relm4::gtk::gio;
+    use relm4::gtk::glib;
+    use relm4::gtk::glib::prelude::ToVariant;
+
+    let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
+        return false;
+    };
+
+    for (bus_name, interface) in status_notifier_watcher_queries() {
+        let arguments = (interface, "IsStatusNotifierHostRegistered");
+        let reply = connection.call_sync(
+            Some(bus_name),
+            "/StatusNotifierWatcher",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&arguments.to_variant()),
+            Some(glib::VariantTy::new("(v)").expect("valid variant type")),
+            gio::DBusCallFlags::NONE,
+            1_000,
+            None::<&gio::Cancellable>,
+        );
+        if let Ok(reply) = reply
+            && let Some((value,)) = reply.get::<(glib::Variant,)>()
+            && let Some(registered) = value.get::<bool>()
+        {
+            return registered;
+        }
+    }
+
+    false
 }
 
 #[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]
@@ -856,20 +959,14 @@ pub(crate) mod dbus_activation {
     pub(crate) async fn status_notifier_host_registered_async() -> bool {
         let query = async {
             let connection = zbus::Connection::session().await.ok()?;
-            for bus_name in [
-                "org.kde.StatusNotifierWatcher",
-                "org.freedesktop.StatusNotifierWatcher",
-            ] {
+            for (bus_name, interface) in super::status_notifier_watcher_queries() {
                 let reply = connection
                     .call_method(
                         Some(bus_name),
                         "/StatusNotifierWatcher",
                         Some("org.freedesktop.DBus.Properties"),
                         "Get",
-                        &(
-                            "org.kde.StatusNotifierWatcher",
-                            "IsStatusNotifierHostRegistered",
-                        ),
+                        &(interface, "IsStatusNotifierHostRegistered"),
                     )
                     .await;
                 if let Ok(message) = reply
@@ -885,10 +982,6 @@ pub(crate) mod dbus_activation {
             tokio::time::timeout(DBUS_TIMEOUT, query).await,
             Ok(Some(true))
         )
-    }
-
-    pub(crate) fn status_notifier_host_registered(runtime: &tokio::runtime::Handle) -> bool {
-        runtime.block_on(status_notifier_host_registered_async())
     }
 }
 
@@ -927,21 +1020,44 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
     #[test]
     fn embedded_icons_install_for_profile_and_idempotently_skip_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
-        let profile = AppProfile::Custom("work".to_string());
-        assert!(install_embedded_icons_in(&profile, tmp.path()));
-        let app_id = profile.app_id();
-        let scalable = tmp
-            .path()
-            .join(format!("icons/hicolor/scalable/apps/{app_id}.svg"));
-        let symbolic = tmp
-            .path()
-            .join(format!("icons/hicolor/symbolic/apps/{app_id}-symbolic.svg"));
-        assert_eq!(std::fs::read(&scalable).unwrap(), APP_ICON_SCALABLE_SVG);
-        assert_eq!(std::fs::read(&symbolic).unwrap(), APP_ICON_SYMBOLIC_SVG);
-        assert!(!install_embedded_icons_in(&profile, tmp.path()));
+        for profile in [
+            AppProfile::Development,
+            AppProfile::Custom("work".to_string()),
+        ] {
+            assert!(install_embedded_icons_in(&profile, tmp.path()));
+            let app_id = profile.app_id();
+            let scalable = tmp
+                .path()
+                .join(format!("icons/hicolor/scalable/apps/{app_id}.svg"));
+            let symbolic = tmp
+                .path()
+                .join(format!("icons/hicolor/symbolic/apps/{app_id}-symbolic.svg"));
+            assert_eq!(std::fs::read(&scalable).unwrap(), APP_ICON_SCALABLE_SVG);
+            assert_eq!(std::fs::read(&symbolic).unwrap(), APP_ICON_SYMBOLIC_SVG);
+            assert!(!install_embedded_icons_in(&profile, tmp.path()));
+        }
+    }
+
+    #[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+    #[test]
+    fn status_notifier_watcher_queries_match_bus_name_and_interface() {
+        assert_eq!(
+            status_notifier_watcher_queries(),
+            [
+                (
+                    "org.kde.StatusNotifierWatcher",
+                    "org.kde.StatusNotifierWatcher",
+                ),
+                (
+                    "org.freedesktop.StatusNotifierWatcher",
+                    "org.freedesktop.StatusNotifierWatcher",
+                ),
+            ]
+        );
     }
 
     #[test]

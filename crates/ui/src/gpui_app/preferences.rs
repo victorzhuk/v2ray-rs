@@ -42,6 +42,13 @@ use crate::i18n::tr;
 
 const PRIVATE_DNS_WARNING: &str = "Queries to this private address go through the proxy and reach the proxy server's network, not yours. Set Detour to 'direct' if this resolver is on your network.";
 
+fn add_antidpi_domain(domains: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    let mut candidate = domains.clone();
+    candidate.push(raw.to_string());
+    *domains = v2ray_rs_core::models::normalize_inline_domains(&candidate)?;
+    Ok(())
+}
+
 fn dns_validation_message(err: DnsValidationError) -> String {
     let prefix = match &err {
         DnsValidationError::InvalidClientSubnet(_) => "DNS: Client Subnet: ",
@@ -1029,6 +1036,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
         .clone()
         .unwrap_or_else(|| "Default Dark".to_string());
     let border = cx.theme().border;
+    let theme_errors = theme::theme_load_errors(cx);
     let themes_dir_path = PathBuf::from(&view.state.themes_dir_display);
     let language = settings.language;
     let selected_backend = settings.backend.backend_type;
@@ -1207,7 +1215,20 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                         cx.notify();
                     })),
                 cx,
-            )),
+            ))
+            .when(!theme_errors.is_empty(), |card| {
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .pt_2()
+                        .children(theme_errors.into_iter().map(|(file, msg)| {
+                            Label::new(format!("{file}: {msg}"))
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                        })),
+                )
+            }),
         )
         // Language & Backend
         .child(
@@ -4164,7 +4185,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
         })
         .child(stacked_setting_row(
             tr("Client Subnet (ECS)"),
-            Some("Optional CIDR sent as EDNS Client Subnet"),
+            Some("Optional IP address sent as EDNS Client Subnet"),
             div()
                 .w_full()
                 .min_w_0()
@@ -4567,7 +4588,15 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.dns.enabled = !next.dns.enabled;
-                            this.commit_settings(next, window, cx);
+                            if let Err(err) =
+                                dns_change_is_valid(&this.state.desktop.settings, &next)
+                            {
+                                this.state.preferences_error = Some(err);
+                                cx.notify();
+                                return;
+                            }
+                            this.state.preferences_error = None;
+                            this.commit_dns_settings(next, window, cx);
                         })),
                     cx,
                 ))
@@ -4593,7 +4622,15 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
                                     next.dns.strategy = st;
-                                    this.commit_settings(next, window, cx);
+                                    if let Err(err) =
+                                        dns_change_is_valid(&this.state.desktop.settings, &next)
+                                    {
+                                        this.state.preferences_error = Some(err);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.state.preferences_error = None;
+                                    this.commit_dns_settings(next, window, cx);
                                 }))
                         }),
                     ),
@@ -4608,10 +4645,43 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
 fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoElement {
     let settings = &view.state.desktop.settings;
     let tun = &settings.tun;
+    let backend = settings.backend.backend_type;
+    let tun_supported = backend != BackendType::V2ray;
+    let is_singbox = backend == BackendType::SingBox;
+    let is_xray = backend == BackendType::Xray;
     let border = cx.theme().border;
     let ready = view.state.tun_net_admin_ready;
+    let cap_message = view
+        .state
+        .tun_capability_message
+        .as_deref()
+        .unwrap_or(if ready {
+            "Required capabilities detected on backend/helper"
+        } else {
+            "Grant CAP_NET_ADMIN before enabling TUN mode"
+        });
+    let grant_visible = view.state.tun_grant_visible;
+    let bypass_enabled = is_xray && view.state.bypass_wrapper_ready;
+    let bypass_note = if !is_xray {
+        tr("Bypass wrapper applies to xray TUN only")
+    } else if let Some(note) = &view.state.bypass_wrapper_note {
+        note.clone()
+    } else {
+        tr("Runs a command under v2ray-rs-bypass UID to skip xray TUN")
+    };
+    let process_note = if !tun_supported {
+        tr("TUN requires sing-box or xray")
+    } else if !is_singbox {
+        tr("xray cannot match TUN traffic by process name")
+    } else {
+        tr("Exclude processes by executable name or full path")
+    };
 
-    let mut exclusions_card = section_card(tr("TUN Exclusions"), None, cx);
+    let mut exclusions_card = section_card(
+        tr("TUN Exclusions"),
+        (!tun_supported).then(|| tr("TUN requires sing-box or xray")),
+        cx,
+    );
     for (idx, route) in tun.exclude_routes.iter().enumerate() {
         let r = route.clone();
         exclusions_card = exclusions_card.child(
@@ -4635,6 +4705,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     Button::new(("tun-ex-route-del", idx))
                         .ghost()
                         .xsmall()
+                        .disabled(!tun_supported)
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -4664,6 +4735,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 "tun:exclude-route-add".to_string(),
                 Button::new("tun-add-exclude-route")
                     .small()
+                    .disabled(!tun_supported)
                     .label(tr("Add Route"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let val = this
@@ -4715,6 +4787,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     Button::new(("tun-ex-dom-del", idx))
                         .ghost()
                         .xsmall()
+                        .disabled(!tun_supported)
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -4744,6 +4817,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 "tun:exclude-domain-add".to_string(),
                 Button::new("tun-add-exclude-domain")
                     .small()
+                    .disabled(!tun_supported)
                     .label(tr("Add Domain"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let val = this
@@ -4796,6 +4870,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     Button::new(("tun-ex-proc-del", idx))
                         .ghost()
                         .xsmall()
+                        .disabled(!is_singbox)
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -4806,53 +4881,60 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 )),
         );
     }
-    exclusions_card = exclusions_card.child(
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                tracked_focus_region(
-                    "tun:exclude-process-input".to_string(),
-                    Input::new(&view.inputs.tun_exclude_process),
-                    cx,
-                )
+    exclusions_card = exclusions_card
+        .child(
+            Label::new(process_note)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            h_flex()
                 .w_full()
-                .min_w_0(),
-            )
-            .child(tracked_focus_region(
-                "tun:exclude-process-add".to_string(),
-                Button::new("tun-add-exclude-process")
-                    .small()
-                    .label(tr("Add Process"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let val = this
-                            .inputs
-                            .tun_exclude_process
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .to_string();
-                        if val.is_empty() {
-                            return;
-                        }
-                        let mut next = this.state.desktop.settings.clone();
-                        next.tun.exclude_processes.push(val);
-                        if let Err(err) = next.tun.validate() {
-                            this.state.preferences_error = Some(err.to_string());
-                            cx.notify();
-                            return;
-                        }
-                        this.state.preferences_error = None;
-                        this.inputs
-                            .tun_exclude_process
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.commit_settings(next, window, cx);
-                    })),
-                cx,
-            )),
-    );
+                .min_w_0()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    tracked_focus_region(
+                        "tun:exclude-process-input".to_string(),
+                        Input::new(&view.inputs.tun_exclude_process),
+                        cx,
+                    )
+                    .w_full()
+                    .min_w_0(),
+                )
+                .child(tracked_focus_region(
+                    "tun:exclude-process-add".to_string(),
+                    Button::new("tun-add-exclude-process")
+                        .small()
+                        .disabled(!is_singbox)
+                        .label(tr("Add Process"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let val = this
+                                .inputs
+                                .tun_exclude_process
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            if val.is_empty() {
+                                return;
+                            }
+                            let mut next = this.state.desktop.settings.clone();
+                            next.tun.exclude_processes.push(val);
+                            if let Err(err) = next.tun.validate() {
+                                this.state.preferences_error = Some(err.to_string());
+                                cx.notify();
+                                return;
+                            }
+                            this.state.preferences_error = None;
+                            this.inputs
+                                .tun_exclude_process
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.commit_settings(next, window, cx);
+                        })),
+                    cx,
+                )),
+        );
 
     v_flex()
         .w_full()
@@ -4861,15 +4943,12 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
             section_card(tr("TUN Mode & Privileges"), None, cx)
                 .child(stacked_setting_row(
                     tr("CAP_NET_ADMIN Status"),
-                    Some(if ready {
-                        "Required capabilities detected on backend/helper"
-                    } else {
-                        "Grant CAP_NET_ADMIN before enabling TUN mode"
-                    }),
+                    Some(cap_message),
                     Button::new("tun-grant-privs")
                         .when(!ready, |b| b.primary())
                         .when(ready, |b| b.ghost())
                         .small()
+                        .disabled(!grant_visible)
                         .label(if ready {
                             tr("Re-grant Privileges")
                         } else {
@@ -4883,9 +4962,14 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 ))
                 .child(setting_row(
                     tr("Enable TUN Mode"),
-                    Some("Route all system traffic through the virtual interface"),
+                    Some(if tun_supported {
+                        "Route all system traffic through the virtual interface"
+                    } else {
+                        "TUN requires sing-box or xray"
+                    }),
                     Switch::new("pref-tun-enabled")
                         .checked(tun.enabled)
+                        .disabled(!tun_supported)
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.tun.enabled = !next.tun.enabled;
@@ -4895,9 +4979,14 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 ))
                 .child(setting_row(
                     tr("Strict Route"),
-                    Some("Prevent traffic leaks outside the TUN interface"),
+                    Some(if tun_supported {
+                        "Prevent traffic leaks outside the TUN interface"
+                    } else {
+                        "TUN requires sing-box or xray"
+                    }),
                     Switch::new("pref-tun-strict")
                         .checked(tun.strict_route)
+                        .disabled(!tun_supported)
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.tun.strict_route = !next.tun.strict_route;
@@ -4907,7 +4996,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 ))
                 .child(stacked_setting_row(
                     tr("Network Stack"),
-                    None,
+                    (!is_singbox).then_some("Stack applies to sing-box only"),
                     h_flex().w_full().min_w_0().gap_1().flex_wrap().children(
                         [
                             (TunStack::System, "System"),
@@ -4919,6 +5008,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         .map(|(idx, (st, lbl))| {
                             Button::new(("pref-tun-stack", idx))
                                 .xsmall()
+                                .disabled(!is_singbox)
                                 .when(st == tun.stack, |b| b.primary())
                                 .when(st != tun.stack, |b| b.ghost())
                                 .label(lbl)
@@ -4933,7 +5023,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 ))
                 .child(stacked_setting_row(
                     tr("DNS Hijack"),
-                    None,
+                    (!tun_supported).then_some("TUN requires sing-box or xray"),
                     h_flex().w_full().min_w_0().gap_1().flex_wrap().children(
                         [
                             (DnsHijackMode::Hijack, "Hijack"),
@@ -4945,6 +5035,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         .map(|(idx, (mode, lbl))| {
                             Button::new(("pref-tun-dns-hijack", idx))
                                 .xsmall()
+                                .disabled(!tun_supported)
                                 .when(mode == tun.dns_hijack, |b| b.primary())
                                 .when(mode != tun.dns_hijack, |b| b.ghost())
                                 .label(lbl)
@@ -4990,6 +5081,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         Button::new("pref-apply-tun")
                             .primary()
                             .small()
+                            .disabled(!tun_supported)
                             .label(tr("Apply TUN Interface"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let iface =
@@ -5024,14 +5116,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
         )
         .child(exclusions_card)
         .child(
-            section_card(
-                tr("Run Command with Bypass"),
-                Some(tr(
-                    "Runs a command under v2ray-rs-bypass UID to skip xray TUN",
-                )),
-                cx,
-            )
-            .child(
+            section_card(tr("Run Command with Bypass"), Some(bypass_note), cx).child(
                 h_flex()
                     .w_full()
                     .min_w_0()
@@ -5050,6 +5135,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         "tun:bypass-run".to_string(),
                         Button::new("tun-run-bypass")
                             .small()
+                            .disabled(!bypass_enabled)
                             .icon(IconName::SquareTerminal)
                             .label(tr("Run"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -5287,7 +5373,11 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                             return;
                         }
                         let mut next = this.state.desktop.settings.clone();
-                        next.antidpi.domains.push(val);
+                        if let Err(err) = add_antidpi_domain(&mut next.antidpi.domains, &val) {
+                            this.state.preferences_error = Some(err);
+                            cx.notify();
+                            return;
+                        }
                         if let Err(err) = next.antidpi.validate() {
                             this.state.preferences_error = Some(err.to_string());
                             cx.notify();
@@ -5621,5 +5711,29 @@ mod tests {
             dns_rule_row_subtitle(&rule),
             Err("invalid domain suffix: bad domain".to_string())
         );
+    }
+
+    #[test]
+    fn antidpi_domain_add_normalizes_and_rejects_duplicates_and_invalid() {
+        let mut domains = vec!["example.com".to_string()];
+        let err = super::add_antidpi_domain(&mut domains, "  EXAMPLE.COM.  ").unwrap_err();
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+        assert_eq!(domains, vec!["example.com".to_string()]);
+        super::add_antidpi_domain(&mut domains, "  Sub.Example.Org. ").unwrap();
+        assert_eq!(
+            domains,
+            vec!["example.com".to_string(), "sub.example.org".to_string()]
+        );
+        assert!(super::add_antidpi_domain(&mut domains, "bad domain!").is_err());
+    }
+
+    #[test]
+    fn dns_strategy_change_rejects_invalid_dns_config() {
+        let saved = AppSettings::default();
+        let mut next = saved.clone();
+        next.dns.enabled = true;
+        next.dns.servers.clear();
+        next.dns.strategy = v2ray_rs_core::models::DnsStrategy::Ipv4Only;
+        assert!(dns_change_is_valid(&saved, &next).is_err());
     }
 }

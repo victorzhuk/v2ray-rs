@@ -1,8 +1,13 @@
+#[cfg(feature = "gtk-ui")]
 use crate::workspace::SettingsBaseline;
 use std::collections::BTreeSet;
+#[cfg(feature = "gtk-ui")]
+use v2ray_rs_core::models::AutoResolveStrategy;
+#[cfg(any(test, feature = "gtk-ui"))]
+use v2ray_rs_core::models::LastSuccessMetadata;
 use v2ray_rs_core::models::{
-    AppSettings, AutoResolveStrategy, BackendType, ConnectionMetadata, ConnectionNodeRef,
-    HostOverride, LastSuccessMetadata, ManualNode, Subscription, TunConfig,
+    AppSettings, BackendType, ConnectionMetadata, ConnectionNodeRef, HostOverride, ManualNode,
+    Subscription, TunConfig,
 };
 use v2ray_rs_core::resolve::ConnectionCandidate;
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
@@ -12,6 +17,8 @@ mod import_link;
 mod intents;
 mod persistence;
 mod preflight;
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+pub(crate) mod privileges;
 mod probes;
 mod projection;
 mod recovery;
@@ -29,6 +36,7 @@ pub(crate) use session::*;
 
 pub(crate) const MAX_AUTO_RECONNECTS: u32 = 3;
 pub(crate) const AUTO_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(feature = "gtk-ui")]
 pub(crate) const SETTINGS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
 pub(crate) struct Desktop {
@@ -50,12 +58,14 @@ pub(crate) struct Desktop {
     pub(crate) pending_direct_target: Option<ConnectionNodeRef>,
     pub(crate) deferred_connect: Option<DeferredConnect>,
     pub(crate) session_target: Option<SessionTarget>,
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) pending_settings: Option<PendingSettings>,
     pub(crate) settings_seq: u64,
     pub(crate) settings_applied_seq: u64,
     pub(crate) settings_save_error: Option<(u64, String)>,
     pub(crate) settings_writes_in_flight: BTreeSet<u64>,
     pub(crate) settings_flush_wait: Option<SettingsFlushWait>,
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) preferences_dialog_id: u64,
     pub(crate) persistence_flush: Option<PersistenceKind>,
     pub(crate) quit_flush_abandoned: bool,
@@ -84,6 +94,7 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn adopt_history(&mut self, seq: u64, committed: &AppSettings) -> bool {
         if seq <= self.settings_applied_seq {
             return false;
@@ -122,12 +133,14 @@ impl Desktop {
             pending_direct_target: None,
             deferred_connect: None,
             session_target: None,
+            #[cfg(any(test, feature = "gtk-ui"))]
             pending_settings: None,
             settings_seq: 0,
             settings_applied_seq: 0,
             settings_save_error: None,
             settings_writes_in_flight: BTreeSet::new(),
             settings_flush_wait: None,
+            #[cfg(any(test, feature = "gtk-ui"))]
             preferences_dialog_id: 0,
             persistence_flush: None,
             quit_flush_abandoned: false,
@@ -170,11 +183,14 @@ pub(crate) enum DeferredConnect {
 }
 
 /// One accepted preferences edit waiting for the debounce or a flush.
+#[cfg(any(test, feature = "gtk-ui"))]
 #[derive(Debug, Clone)]
 pub(crate) struct PendingSettings {
     pub(crate) dialog_id: u64,
     pub(crate) revision: u64,
+    #[cfg(feature = "gtk-ui")]
     pub(crate) settings: AppSettings,
+    #[cfg(feature = "gtk-ui")]
     pub(crate) baseline: SettingsBaseline,
 }
 
@@ -240,28 +256,5 @@ impl HealthFailover {
         self.count = 0;
         self.excluded = None;
         self.reconnect_pending = false;
-    }
-
-    pub(crate) fn note_health(&mut self, health: &Health) {
-        if matches!(health, Health::Healthy) {
-            self.cancel();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failover_budget_survives_readiness_and_resets_on_health() {
-        let mut failover = HealthFailover::default();
-        failover.begin(None);
-        failover.begin(None);
-        assert_eq!(failover.count, 2);
-        failover.note_health(&Health::Unhealthy("x".into()));
-        assert_eq!(failover.count, 2);
-        failover.note_health(&Health::Healthy);
-        assert_eq!(failover.count, 0);
     }
 }

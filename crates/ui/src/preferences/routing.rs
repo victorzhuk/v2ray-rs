@@ -265,41 +265,28 @@ fn render_routing_rules(ctx: &RenderCtx) {
     }
 
     let total = rules.len();
-    let mut seen: Vec<Option<String>> = Vec::new();
-    for rule in rules.iter() {
-        if !seen.contains(&rule.group) {
-            seen.push(rule.group.clone());
-        }
-    }
-
     let mut added = ctx.added_groups.borrow_mut();
-    for group_name in &seen {
-        let group_rules: Vec<(usize, &RoutingRule)> = rules
+    for run_ids in rs.runs() {
+        let group_rules: Vec<(usize, &RoutingRule)> = run_ids
             .iter()
-            .enumerate()
-            .filter(|(_, r)| &r.group == group_name)
+            .filter_map(|id| rules.iter().enumerate().find(|(_, r)| r.id == *id))
             .collect();
-
+        if group_rules.is_empty() {
+            continue;
+        }
+        let group_name = group_rules[0].1.group.clone();
         let title = group_name.as_deref().unwrap_or("Custom Rules");
         let pref_group = adw::PreferencesGroup::builder().title(title).build();
 
-        if let Some(name) = group_name {
+        if group_name.is_some() {
             let remove_btn = gtk::Button::builder()
                 .label("Remove")
                 .css_classes(["destructive-action"])
                 .valign(gtk::Align::Center)
                 .build();
-            let gname = name.clone();
+            let ids = run_ids.clone();
             let ctx = ctx.clone();
             remove_btn.connect_clicked(move |_| {
-                let ids: Vec<Uuid> = ctx
-                    .draft
-                    .borrow()
-                    .rules()
-                    .iter()
-                    .filter(|r| r.group.as_deref() == Some(&gname))
-                    .map(|r| r.id)
-                    .collect();
                 {
                     let mut rs = ctx.draft.borrow_mut();
                     for id in &ids {
@@ -509,10 +496,13 @@ fn build_routing_rule_row(
 
 /// Nodes a rule can be pinned to. Useful when one provider tears down idle
 /// streams sooner than another and only some destinations can afford it.
-fn via_node_choices(store: &WorkspaceStore) -> Vec<(ConnectionNodeRef, String)> {
+fn via_node_choices_from(
+    subscriptions: &[v2ray_rs_core::models::Subscription],
+    manual_nodes: &[v2ray_rs_core::models::ManualNode],
+) -> Vec<(ConnectionNodeRef, String)> {
     let mut choices = Vec::new();
 
-    for sub in store.load_subscriptions().unwrap_or_default() {
+    for sub in subscriptions.iter().filter(|s| s.enabled) {
         for node in sub.nodes.iter().filter(|n| n.enabled) {
             let label = node.node.remark().unwrap_or_else(|| node.node.address());
             choices.push((
@@ -525,11 +515,7 @@ fn via_node_choices(store: &WorkspaceStore) -> Vec<(ConnectionNodeRef, String)> 
         }
     }
 
-    for manual in store
-        .load_manual_nodes_or_default()
-        .iter()
-        .filter(|n| n.enabled)
-    {
+    for manual in manual_nodes.iter().filter(|n| n.enabled) {
         let label = manual
             .node
             .remark()
@@ -541,6 +527,13 @@ fn via_node_choices(store: &WorkspaceStore) -> Vec<(ConnectionNodeRef, String)> 
     }
 
     choices
+}
+
+fn via_node_choices(store: &WorkspaceStore) -> Vec<(ConnectionNodeRef, String)> {
+    via_node_choices_from(
+        &store.load_subscriptions().unwrap_or_default(),
+        &store.load_manual_nodes_or_default(),
+    )
 }
 
 fn rule_match_from_input(type_idx: u32, value: &str) -> Result<RuleMatch, String> {
@@ -1394,5 +1387,71 @@ mod routing_row_tests {
         assert!(created.enabled);
         assert_eq!(created.group, None);
         assert_eq!(created.via_node, via);
+    }
+
+    #[test]
+    fn via_node_choices_skips_disabled_subscriptions_and_runs_split_interleaved_groups() {
+        let make_node = |remark: &str| {
+            v2ray_rs_core::models::ProxyNode::Vless(v2ray_rs_core::models::VlessConfig {
+                address: "192.0.2.1".into(),
+                port: 443,
+                uuid: Uuid::new_v4().to_string(),
+                encryption: None,
+                flow: None,
+                transport: Default::default(),
+                tls: None,
+                remark: Some(remark.into()),
+            })
+        };
+        let mut enabled_sub =
+            v2ray_rs_core::models::Subscription::new_from_file("Enabled", "enabled.txt");
+        enabled_sub.enabled = true;
+        enabled_sub
+            .nodes
+            .push(v2ray_rs_core::models::SubscriptionNode {
+                id: Uuid::from_u128(1),
+                node: make_node("E1"),
+                enabled: true,
+                last_latency_ms: None,
+                last_real_delay_ms: None,
+            });
+        let mut disabled_sub =
+            v2ray_rs_core::models::Subscription::new_from_file("Disabled", "disabled.txt");
+        disabled_sub.enabled = false;
+        disabled_sub
+            .nodes
+            .push(v2ray_rs_core::models::SubscriptionNode {
+                id: Uuid::from_u128(2),
+                node: make_node("D1"),
+                enabled: true,
+                last_latency_ms: None,
+                last_real_delay_ms: None,
+            });
+        let choices = via_node_choices_from(&[enabled_sub, disabled_sub], &[]);
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].1.contains("Enabled"));
+
+        let mut rs = RoutingRuleSet::new();
+        for (id, group) in [(1, Some("A")), (2, Some("B")), (3, Some("A"))] {
+            rs.add_validated(RoutingRule {
+                id: Uuid::from_u128(id),
+                match_condition: RuleMatch::Domain {
+                    pattern: format!("h{id}.example"),
+                },
+                action: RuleAction::Proxy,
+                enabled: true,
+                group: group.map(str::to_string),
+                via_node: None,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            rs.runs(),
+            vec![
+                vec![Uuid::from_u128(1)],
+                vec![Uuid::from_u128(2)],
+                vec![Uuid::from_u128(3)],
+            ]
+        );
     }
 }

@@ -5,15 +5,69 @@
 //! `gsettings` / `gtk-3.0/settings.ini` fallbacks when a minimal WM has no
 //! portal preference) and watches `<config_dir>/themes` for custom JSON themes.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
 use gpui_kit::component::theme::{Theme, ThemeColor, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Hsla, SharedString, Window, WindowAppearance};
+use gpui_kit::{App, Global, Hsla, SharedString, Window, WindowAppearance};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use v2ray_rs_core::models::{AppearanceSettings, ThemePreference};
 use v2ray_rs_core::persistence::AppPaths;
 
 const BUILTIN_THEMES_JSON: &str = include_str!("builtin_themes.json");
+
+const BUILTIN_THEME_NAMES: &[&str] = &[
+    "Adwaita Light",
+    "Adwaita Dark",
+    "Catppuccin Latte",
+    "Catppuccin Mocha",
+    "Tokyo Night Day",
+    "Tokyo Night",
+    "Nord Light",
+    "Nord Dark",
+];
+
+#[derive(Default)]
+struct ThemeWatcherState {
+    appearance: AppearanceSettings,
+    fallback_dark: bool,
+    reloading: bool,
+}
+
+impl Global for ThemeWatcherState {}
+
+fn ensure_watcher_state(cx: &mut App) {
+    if !cx.has_global::<ThemeWatcherState>() {
+        cx.set_global(ThemeWatcherState::default());
+    }
+}
+
+fn ensure_builtin_themes_present(cx: &mut App) {
+    let missing = {
+        let registry = ThemeRegistry::global(cx);
+        BUILTIN_THEME_NAMES
+            .iter()
+            .any(|name| !registry.themes().contains_key(&SharedString::from(*name)))
+    };
+    if missing {
+        load_builtin_themes(cx);
+    }
+}
+
+/// Returns `(filename, message)` pairs for theme JSON files that failed to load
+/// on the most recent directory scan.
+pub fn theme_load_errors(cx: &App) -> Vec<(String, String)> {
+    ThemeRegistry::global(cx)
+        .failed_files()
+        .iter()
+        .map(|err| {
+            let name = err
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| err.path.display().to_string());
+            (name, err.message.to_string())
+        })
+        .collect()
+}
 
 /// Preview swatch colors for one registered theme.
 #[derive(Debug, Clone)]
@@ -37,11 +91,19 @@ pub fn open_user_themes_dir(dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to open {}: {e}", dir.display()))
+        .map_err(|e| format!("failed to open {}: {e}", dir.display()))?;
+    let _ = std::thread::Builder::new()
+        .name("reap-xdg-open".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// Directory where user-installed GPUI/Zed JSON themes live.
@@ -194,9 +256,37 @@ pub fn registered_theme_choices(mode: ThemeMode, cx: &App) -> Vec<ThemeChoice> {
 }
 
 /// Applies `appearance` (mode + optional custom light/dark theme names) to the
-/// global `gpui_kit::component::theme::Theme`.
+/// global `gpui_kit::component::theme::Theme` using the cached Linux dark
+/// fallback so UI calls never block on `gsettings` or disk reads.
 pub fn apply_theme_preference(
     appearance: &AppearanceSettings,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    ensure_watcher_state(cx);
+    let fallback_dark = {
+        let state = cx.global_mut::<ThemeWatcherState>();
+        state.appearance = appearance.clone();
+        state.fallback_dark
+    };
+    apply_theme_with_fallback(appearance, fallback_dark, window, cx);
+}
+
+/// Updates the asynchronously detected Linux dark-mode fallback and re-applies
+/// the active `AppearanceSettings` if System mode is selected.
+pub fn set_linux_dark_fallback(fallback_dark: bool, window: Option<&mut Window>, cx: &mut App) {
+    ensure_watcher_state(cx);
+    let appearance = {
+        let state = cx.global_mut::<ThemeWatcherState>();
+        state.fallback_dark = fallback_dark;
+        state.appearance.clone()
+    };
+    apply_theme_with_fallback(&appearance, fallback_dark, window, cx);
+}
+
+fn apply_theme_with_fallback(
+    appearance: &AppearanceSettings,
+    fallback_dark: bool,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
@@ -204,12 +294,6 @@ pub fn apply_theme_preference(
         .as_ref()
         .map(|w| w.appearance())
         .unwrap_or_else(|| cx.window_appearance());
-    let fallback_dark = matches!(appearance.theme_mode, ThemePreference::System)
-        && !matches!(
-            window_appearance,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        )
-        && detect_linux_dark_fallback();
     let mode = resolve_theme_mode(appearance.theme_mode, window_appearance, fallback_dark);
 
     let (light_cfg, dark_cfg) = {
@@ -238,11 +322,34 @@ pub fn apply_theme_preference(
     Theme::change(mode, window, cx);
 }
 
+fn reapply_after_reload(cx: &mut App) {
+    ensure_watcher_state(cx);
+    if cx.global::<ThemeWatcherState>().reloading {
+        return;
+    }
+    cx.global_mut::<ThemeWatcherState>().reloading = true;
+    ensure_builtin_themes_present(cx);
+    let (appearance, fallback_dark) = {
+        let state = cx.global::<ThemeWatcherState>();
+        (state.appearance.clone(), state.fallback_dark)
+    };
+    apply_theme_with_fallback(&appearance, fallback_dark, None, cx);
+    cx.refresh_windows();
+    cx.global_mut::<ThemeWatcherState>().reloading = false;
+}
+
 /// Starts watching `<config_dir>/themes` for custom JSON theme sets so user
-/// themes hot-reload without restarting the app.
+/// themes hot-reload without restarting the app or wiping built-in themes.
 pub fn init_user_theme_watcher(paths: &AppPaths, cx: &mut App) {
+    ensure_watcher_state(cx);
+    cx.observe_global::<ThemeRegistry>(|cx| {
+        reapply_after_reload(cx);
+    })
+    .detach();
     let dir = user_themes_dir(paths);
-    if let Err(err) = ThemeRegistry::watch_dir(dir.clone(), cx, |_| {}) {
+    if let Err(err) = ThemeRegistry::watch_dir(dir.clone(), cx, |cx| {
+        reapply_after_reload(cx);
+    }) {
         log::debug!(
             "theme directory watcher unavailable ({}): {err}",
             dir.display()
@@ -316,5 +423,74 @@ mod tests {
         let dark = parsed.themes.iter().filter(|t| t.mode.is_dark()).count();
         assert_eq!(light, 4);
         assert_eq!(dark, 4);
+    }
+
+    #[gpui_kit::test]
+    fn watch_dir_reload_preserves_builtins_custom_theme_and_reports_errors(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(v2ray_rs_core::profile::AppProfile::Test, tmp.path());
+        let themes_dir = user_themes_dir(&paths);
+        std::fs::create_dir_all(&themes_dir).unwrap();
+
+        let mut custom_set: gpui_kit::component::theme::ThemeSet =
+            serde_json::from_str(BUILTIN_THEMES_JSON).expect("builtin themes parse");
+        custom_set.themes.truncate(1);
+        custom_set.themes[0].name = SharedString::from("User Test Theme");
+        let custom_mode = custom_set.themes[0].mode;
+        let custom_json = serde_json::to_string(&custom_set).unwrap();
+        std::fs::write(themes_dir.join("user-theme.json"), custom_json).unwrap();
+        std::fs::write(themes_dir.join("broken.json"), "{invalid json").unwrap();
+
+        let mut appearance = AppearanceSettings::default();
+        if custom_mode.is_dark() {
+            appearance.theme_mode = ThemePreference::Dark;
+            appearance.dark_theme = Some("User Test Theme".to_string());
+        } else {
+            appearance.theme_mode = ThemePreference::Light;
+            appearance.light_theme = Some("User Test Theme".to_string());
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            load_builtin_themes(cx);
+            apply_theme_preference(&appearance, None, cx);
+            init_user_theme_watcher(&paths, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let parsed: gpui_kit::component::theme::ThemeSet =
+                serde_json::from_str(BUILTIN_THEMES_JSON).expect("parse builtin_themes.json");
+            let parsed_names: Vec<&str> = parsed.themes.iter().map(|t| t.name.as_ref()).collect();
+            assert_eq!(parsed_names, BUILTIN_THEME_NAMES);
+            let registry = ThemeRegistry::global(cx);
+            for name in BUILTIN_THEME_NAMES {
+                assert!(
+                    registry.themes().contains_key(&SharedString::from(*name)),
+                    "missing built-in theme after reload: {name}"
+                );
+            }
+            assert!(
+                registry
+                    .themes()
+                    .contains_key(&SharedString::from("User Test Theme")),
+                "custom theme missing after reload"
+            );
+            let active = Theme::global(cx);
+            let active_name = if custom_mode.is_dark() {
+                active.dark_theme.name.as_ref()
+            } else {
+                active.light_theme.name.as_ref()
+            };
+            assert_eq!(active_name, "User Test Theme");
+            let errors = theme_load_errors(cx);
+            assert!(
+                errors.iter().any(|(name, _)| name == "broken.json"),
+                "expected broken.json load error, got {errors:?}"
+            );
+        });
     }
 }

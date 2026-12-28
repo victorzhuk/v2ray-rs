@@ -94,14 +94,6 @@ pub(super) fn stop_cancels_queued_connect(effect: &StopEffect) -> bool {
     !matches!(effect, StopEffect::Stop(StopReason::HealthFailover))
 }
 
-/// The tray blocks Connect while cleanup is pending or a foreign controller
-/// owns the TUN routes; the window owns recovery in both cases.
-pub(super) fn tray_snapshot_for(desktop: &Desktop) -> TraySnapshot {
-    let mut snapshot = desktop.tray_snapshot();
-    snapshot.cleanup_pending |= desktop.foreign_tun_owner.is_some();
-    snapshot
-}
-
 /// Tray and resumed connect requests stay blocked while onboarding or the
 /// broken-settings repair flow is active.
 pub(super) fn setup_blocks_connect(show_wizard: bool, settings_load_error: Option<&str>) -> bool {

@@ -1,7 +1,7 @@
 use adw::prelude::*;
 use relm4::adw;
 use relm4::gtk;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use v2ray_rs_core::models::{AppSettings, BackendLogLevel, BackendType, Language};
@@ -61,14 +61,20 @@ pub(super) fn build_system_page(
 
     drop(s);
 
-    let (diagnostics_group, _, _) = build_diagnostics_group(state, cb, observers);
+    let suppress = Rc::new(Cell::new(false));
+    let (diagnostics_group, level_row, connection_row) =
+        build_diagnostics_group(state, cb, observers, &suppress);
     page.add(&diagnostics_group);
 
     {
         let st = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
+        let suppress = suppress.clone();
         lang_row.connect_selected_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             let next = match row.selected() {
                 1 => Language::Russian,
                 _ => Language::English,
@@ -86,7 +92,11 @@ pub(super) fn build_system_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         tray_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().minimize_to_tray = row.is_active();
             emit(&st, &cb);
         });
@@ -94,9 +104,38 @@ pub(super) fn build_system_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         notif_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().notifications_enabled = row.is_active();
             emit(&st, &cb);
+        });
+    }
+    {
+        let lang_row = lang_row.clone();
+        let tray_row = tray_row.clone();
+        let notif_row = notif_row.clone();
+        let level_row = level_row.clone();
+        let connection_row = connection_row.clone();
+        let suppress = suppress.clone();
+        subscribe_settings(observers, move |settings| {
+            suppress.set(true);
+            lang_row.set_selected(match settings.language {
+                Language::English => 0,
+                Language::Russian => 1,
+            });
+            tray_row.set_active(settings.minimize_to_tray);
+            notif_row.set_active(settings.notifications_enabled);
+            level_row.set_selected(
+                BackendLogLevel::ALL
+                    .iter()
+                    .position(|l| *l == settings.logging.backend_level)
+                    .unwrap_or_default() as u32,
+            );
+            connection_row.set_active(settings.logging.connection_log);
+            suppress.set(false);
         });
     }
 
@@ -114,6 +153,7 @@ fn build_diagnostics_group(
     state: &Rc<RefCell<AppSettings>>,
     cb: &SettingsCallback,
     observers: &SettingsObservers,
+    suppress: &Rc<Cell<bool>>,
 ) -> (adw::PreferencesGroup, adw::ComboRow, adw::SwitchRow) {
     let group = adw::PreferencesGroup::builder()
         .title(tr("Diagnostics"))
@@ -146,7 +186,11 @@ fn build_diagnostics_group(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         level_row.connect_selected_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             let Some(level) = BackendLogLevel::ALL.get(row.selected() as usize) else {
                 return;
             };
@@ -157,7 +201,11 @@ fn build_diagnostics_group(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         connection_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().logging.connection_log = row.is_active();
             emit(&st, &cb);
         });
@@ -201,7 +249,9 @@ mod tests {
             let cb: SettingsCallback = Rc::new(|_| {});
             let observers: SettingsObservers = Rc::new(RefCell::new(Vec::new()));
 
-            let (_, level_row, switch_row) = build_diagnostics_group(&state, &cb, &observers);
+            let suppress = Rc::new(Cell::new(false));
+            let (_, level_row, switch_row) =
+                build_diagnostics_group(&state, &cb, &observers, &suppress);
             assert_eq!(level_row.selected(), 1);
             assert!(!switch_row.is_active());
             assert!(switch_row.is_sensitive());

@@ -1,4 +1,6 @@
-use super::{Desktop, PendingSettings, PersistenceKind, SettingsFlushWait};
+#[cfg(any(test, feature = "gtk-ui"))]
+use super::PendingSettings;
+use super::{Desktop, PersistenceKind, SettingsFlushWait};
 use v2ray_rs_core::models::{AppSettings, RoutingRuleSet};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,16 +25,19 @@ pub(crate) enum RoutingEdit {
 
 #[derive(Debug)]
 pub(crate) struct RoutingDraft {
+    #[cfg(feature = "gtk-ui")]
     pub(crate) dialog_id: u64,
     pub(crate) revision: u64,
     pub(crate) rules: RoutingRuleSet,
 }
 
 impl Desktop {
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn stage_settings(&mut self, pending: PendingSettings) {
         self.pending_settings = Some(pending);
     }
 
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn settings_timer_elapsed(
         &mut self,
         dialog_id: u64,
@@ -42,6 +47,7 @@ impl Desktop {
             .take_if(|pending| (pending.dialog_id, pending.revision) == (dialog_id, revision))
     }
 
+    #[cfg(feature = "gtk-ui")]
     pub(crate) fn settings_ready_to_flush(&self) -> bool {
         self.persistence_flush.is_none() && self.pending_settings.is_some()
     }
@@ -95,11 +101,13 @@ impl Desktop {
         true
     }
 
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn rejected_edit_revision(&self, dialog: Option<(u64, u64)>) -> Option<u64> {
         let (dialog_id, revision) = dialog?;
         (self.preferences_dialog_id == dialog_id).then_some(revision)
     }
 
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn flush_will_report_failure(&self, seq: u64) -> bool {
         self.pending_exit
             || self.persistence_flush.is_some()
@@ -179,7 +187,11 @@ impl Desktop {
             };
         }
         if kind == PersistenceKind::Quit || self.pending_exit {
-            if self.pending_settings.is_some()
+            #[cfg(any(test, feature = "gtk-ui"))]
+            let has_pending_settings = self.pending_settings.is_some();
+            #[cfg(not(any(test, feature = "gtk-ui")))]
+            let has_pending_settings = false;
+            if has_pending_settings
                 || !self.settings_writes_in_flight.is_empty()
                 || self.pending_routing.is_some()
                 || !self.routing_writes_in_flight.is_empty()
@@ -196,6 +208,7 @@ impl Desktop {
         FlushDecision::Restart
     }
 
+    #[cfg(feature = "gtk-ui")]
     pub(crate) fn has_unflushed_edits(&self) -> bool {
         self.pending_settings.is_some()
             || self.pending_routing.is_some()
@@ -250,6 +263,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gtk-ui")]
     use crate::workspace::SettingsBaseline;
 
     #[test]
@@ -259,9 +273,12 @@ mod tests {
         desktop.stage_settings(PendingSettings {
             dialog_id: 2,
             revision: 1,
+            #[cfg(feature = "gtk-ui")]
             baseline: SettingsBaseline::new(&settings),
+            #[cfg(feature = "gtk-ui")]
             settings,
         });
+        let _ = settings;
 
         assert!(desktop.settings_timer_elapsed(1, 1).is_none());
         assert!(desktop.settings_timer_elapsed(2, 1).is_some());
@@ -358,6 +375,7 @@ mod tests {
         let earlier = desktop.begin_routing_write();
         assert!(matches!(
             desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 1,
                 revision: 1,
                 rules: RoutingRuleSet::default(),

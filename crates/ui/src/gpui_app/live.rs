@@ -16,27 +16,31 @@ use std::time::Duration;
 use gpui_kit::{AppContext as _, QuitMode, TitlebarOptions, WindowOptions, px, size};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
-use v2ray_rs_core::backend::detect_all;
+use v2ray_rs_core::backend::{DetectedBackend, detect_all};
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
 use v2ray_rs_core::geo_probe::builtin_service_checks;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, ConnectionNodeRef, EgressSample, LastSuccessMetadata, ManualNode,
-    Preset, Subscription, SubscriptionNode, SubscriptionSource, VerdictRecord,
+    Preset, RoutingRuleSet, Subscription, SubscriptionNode, SubscriptionSource, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_process::session::{
-    Health, HealthTiming, SessionEvent, SessionHandle, SessionRequest, SessionStopError,
-    TunLifecycle,
+    HealthTiming, SessionEvent, SessionHandle, SessionRequest, SessionStopError, TunLifecycle,
 };
 use v2ray_rs_process::{ProcessState, StopReason};
 use v2ray_rs_subscription::{
-    SubscriptionService, check_node_availability, measure_real_delay, ping_nodes, same_connection,
+    RealDelayReport, SubscriptionService, check_node_availability, measure_real_delay, ping_nodes,
+    probe_batch_count, same_connection,
 };
-use v2ray_rs_tray::TraySnapshot;
+use v2ray_rs_tray::{TrayHandle, TraySnapshot};
 
+use crate::desktop::privileges::{
+    AntidpiVerdict, BypassProbe, antidpi_install_reason, capability_status, grant_confirmed,
+    helper_install_reason, probe_bypass_wrapper, probe_helper,
+};
 use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::desktop::tun_recovery::{
     OperatorRecoveryOutcome, OperatorRecoveryTargetError, RecoveryOutcome,
@@ -44,11 +48,11 @@ use crate::desktop::tun_recovery::{
     operator_recovery_target, recover_tun_session, retire_stopped_tun_journal,
 };
 use crate::desktop::{
-    ConnectOrigin, ConnectPreflight, DeferredConnect, Desktop, FlushDecision, LatencyWriteState,
-    MAX_AUTO_RECONNECTS, PersistenceKind, PreflightFailure, ProbeKind, ProbeSample, ProbeTarget,
-    QuitEffect, QuitPlan, ReconnectTimer, RecoveryContinuation, RecoveryKind, RoutingDraft,
-    RoutingEdit, SessionFollowUp, SessionTarget, TUN_IPV6_DISABLED, check_connect_prerequisites,
-    probe_targets,
+    ConnectOrigin, ConnectPreflight, ConnectPreparation, DeferredConnect, Desktop, FlushDecision,
+    LatencyWriteState, PersistenceKind, PreflightFailure, ProbeGuard, ProbeJob, ProbeKind,
+    ProbeResults, ProbeSample, ProbeTarget, QuitEffect, QuitPlan, ReconnectTimer,
+    RecoveryContinuation, RecoveryKind, RoutingDraft, RoutingEdit, SessionFollowUp, SessionTarget,
+    StopEffect, TUN_IPV6_DISABLED, ToggleEffect, check_connect_prerequisites, probe_targets,
 };
 use crate::geodata_service::{self, GeodataRefreshConfig, GeodataRefreshService};
 use crate::gpui_app::lifecycle::{
@@ -66,7 +70,7 @@ use crate::i18n::tr;
 use crate::platform;
 use crate::platform::bounded_activation_token;
 use crate::platform::dbus_activation::{
-    ActivationInbox, PrimaryActivationService, status_notifier_host_registered,
+    ActivationInbox, PrimaryActivationService, status_notifier_host_registered_async,
 };
 use crate::workspace::{SettingsBaseline, WorkspaceStore};
 
@@ -90,18 +94,33 @@ enum UiEvent {
     },
     GeodataFinished(Result<(), String>),
     AutoReconnectFire(u32),
+    BackendsDetected(Vec<DetectedBackend>),
+    CapabilitiesProbed {
+        message: String,
+        grant_visible: bool,
+        tun_ready: bool,
+        antidpi_ready: bool,
+    },
+    LinuxDarkFallbackDetected(bool),
+    TrayHostRegistered(bool),
+    BypassProbeFinished(BypassProbe),
+    SettingsResetFinished(Result<Arc<AppSettings>, String>),
+    RoutingRulesResetFinished(Result<Arc<RoutingRuleSet>, String>),
+    SubscriptionsResetFinished(Result<Arc<Vec<Subscription>>, String>),
+    ManualNodesResetFinished(Result<Arc<Vec<ManualNode>>, String>),
     SubscriptionRefreshed {
         sub_id: Uuid,
-        revision: u64,
         result: Result<(usize, Arc<Vec<Subscription>>), String>,
     },
     SubscriptionPinged {
+        job: ProbeJob,
         sub_id: Uuid,
         targets: Vec<ProbeTarget>,
         revision: u64,
         latencies: Vec<(Uuid, Option<u64>)>,
     },
     SubscriptionProbeFinished {
+        job: ProbeJob,
         sub_id: Uuid,
         is_availability: bool,
         targets: Vec<ProbeTarget>,
@@ -129,12 +148,15 @@ enum UiEvent {
         result: Result<(), String>,
     },
     ManualNodePinged {
+        job: ProbeJob,
         target: ProbeTarget,
         revision: u64,
         latency_ms: Option<u64>,
     },
     PrivilegesFinished {
         result: Result<(), String>,
+        message: String,
+        grant_visible: bool,
         tun_ready: bool,
         antidpi_ready: bool,
     },
@@ -164,6 +186,13 @@ enum WindowStateSource {
 
 type RoutingCompletion = (u64, Result<(), String>);
 
+struct CapabilitySnapshot {
+    message: String,
+    grant_visible: bool,
+    tun_ready: bool,
+    antidpi_ready: bool,
+}
+
 struct LiveRuntime {
     rt: tokio::runtime::Handle,
     paths: AppPaths,
@@ -172,12 +201,15 @@ struct LiveRuntime {
     tun_lifecycle: TunLifecycle,
     snapshot_tx: watch::Sender<TraySnapshot>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
+    tray_handle: Mutex<Option<TrayHandle>>,
     active_session: Mutex<Option<Arc<SessionHandle>>>,
     geodata_service: Mutex<Option<GeodataRefreshService>>,
     main_window: Arc<Mutex<Option<MainWindow>>>,
     routing_completions: Mutex<HashMap<u64, RoutingCompletion>>,
     latency_writes: Arc<Mutex<LatencyWriteState>>,
-    subscriptions_save_revision: Arc<AtomicU64>,
+    probe_results: Arc<Mutex<ProbeResults<()>>>,
+    subscriptions_applied_revision: AtomicU64,
+    manual_nodes_applied_revision: AtomicU64,
     activation_token: Arc<Mutex<Option<String>>>,
     activation_pending: Arc<AtomicBool>,
     app_id: String,
@@ -192,22 +224,53 @@ impl LiveRuntime {
         geodata_service::resolve_backend_binary(settings)
     }
 
-    fn probe_capabilities(&self, settings: &AppSettings) -> (bool, bool) {
-        let backend_ok = self
+    fn notify_tray_transition(&self, from: &ProcessState, to: &ProcessState) {
+        if let Some(handle) = self.tray_handle.lock().unwrap().as_ref() {
+            handle.notify_state_change(from, to);
+        }
+    }
+
+    fn set_tray_notifications_enabled(&self, enabled: bool) {
+        if let Some(handle) = self.tray_handle.lock().unwrap().as_mut() {
+            handle.set_notifications_enabled(enabled);
+        }
+    }
+
+    fn probe_capability_snapshot(&self, settings: &AppSettings) -> CapabilitySnapshot {
+        let backend_caps = self
             .resolve_backend_binary(settings)
-            .and_then(|p| v2ray_rs_process::has_net_admin(&p).ok())
-            .unwrap_or(false);
-        let helper = v2ray_rs_process::helper_path();
-        let helper_ok =
-            helper.exists() && v2ray_rs_process::has_net_admin(&helper).unwrap_or(false);
-        let tun_ready = match settings.backend.backend_type {
-            BackendType::Xray => backend_ok && helper_ok,
-            BackendType::SingBox | BackendType::V2ray => backend_ok,
-        };
-        let antidpi = v2ray_rs_process::antidpi_path();
-        let antidpi_ready =
-            antidpi.exists() && v2ray_rs_process::has_antidpi_caps(&antidpi).unwrap_or(false);
-        (tun_ready, antidpi_ready)
+            .map(|p| v2ray_rs_process::has_net_admin(&p).map_err(|e| e.to_string()));
+        let helper_needed = settings.backend.backend_type == BackendType::Xray;
+        let probe = probe_helper();
+        let (message, grant_visible) =
+            capability_status(backend_caps.as_ref(), helper_needed, &probe);
+        let tun_ready = matches!(backend_caps, Some(Ok(true)))
+            && (!helper_needed || helper_install_reason(&probe).is_none());
+        let antidpi_ready = matches!(
+            antidpi_install_reason(&probe.antidpi),
+            AntidpiVerdict::Ready
+        );
+        CapabilitySnapshot {
+            message,
+            grant_visible,
+            tun_ready,
+            antidpi_ready,
+        }
+    }
+
+    fn spawn_capability_and_bypass_probes(self: &Arc<Self>, settings: AppSettings) {
+        let live_bg = Arc::clone(self);
+        self.rt.spawn_blocking(move || {
+            let cap = live_bg.probe_capability_snapshot(&settings);
+            let _ = live_bg.ui_tx.send(UiEvent::CapabilitiesProbed {
+                message: cap.message,
+                grant_visible: cap.grant_visible,
+                tun_ready: cap.tun_ready,
+                antidpi_ready: cap.antidpi_ready,
+            });
+            let bypass = probe_bypass_wrapper();
+            let _ = live_bg.ui_tx.send(UiEvent::BypassProbeFinished(bypass));
+        });
     }
 
     fn refresh_config_preview(&self, shell: &mut ShellState) {
@@ -233,14 +296,20 @@ impl LiveRuntime {
             return;
         };
 
-        let mut rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
+        let global_rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
+        let (mut rules, effective_settings) = v2ray_rs_core::models::resolve_effective_config(
+            &first.node_ref,
+            &shell.subscriptions,
+            &global_rules,
+            settings,
+        );
         let via_nodes = v2ray_rs_core::resolve::resolve_via_nodes(
             &mut rules,
             &shell.subscriptions,
             &shell.manual_nodes,
         );
         let node_set = ResolvedNodeSet::new(&first.node, &via_nodes);
-        match generate_config_preview(&node_set, &rules, settings) {
+        match generate_config_preview(&node_set, &rules, &effective_settings) {
             Ok(preview) => {
                 shell.config_preview_redacted = preview.redacted;
                 shell.config_preview_json = preview.raw;
@@ -260,42 +329,72 @@ impl LiveRuntime {
         self.sync_geodata_refresh(shell);
     }
 
-    fn start_connection(
-        &self,
-        shell: &mut ShellState,
-        pinned: Option<ConnectionNodeRef>,
-        origin: ConnectOrigin,
-    ) {
-        let request = match pinned {
-            Some(node) => DeferredConnect::Node(node, origin),
-            None => DeferredConnect::Plan(origin),
-        };
+    fn request_connect(&self, shell: &mut ShellState, request: DeferredConnect) {
         let has_handle = self.active_session.lock().unwrap().is_some();
         if !shell.desktop.admit_connect(&request, has_handle) {
             self.publish_tray(shell);
             return;
         }
-        let settings = shell.desktop.settings.clone();
-        let latency = self.store.load_latency_snapshot().unwrap_or_default();
-        let planner = ConnectionPlanner::new(
-            settings.auto_resolve_strategy,
-            settings.last_success.clone(),
-            latency,
-        )
-        .with_real_delay_for_lowest_latency(settings.real_delay.use_for_lowest_latency);
-        let mut candidates = planner.plan(&shell.subscriptions, &shell.manual_nodes);
-
-        if let Some(target) = pinned
-            && let Some(pos) = candidates.iter().position(|c| c.node_ref == target)
+        if !shell.desktop.settings_writes_in_flight.is_empty()
+            || !shell.desktop.routing_writes_in_flight.is_empty()
+            || shell.desktop.pending_routing.is_some()
         {
-            let chosen = candidates.remove(pos);
-            candidates.insert(0, chosen);
-        }
-
-        if candidates.is_empty() {
-            shell.status_notice = Some(tr("No enabled proxy nodes available to connect"));
+            shell.connect_after_flush = true;
+            shell.desktop.deferred_connect = Some(request);
+            self.flush_workspace(shell, PersistenceKind::Connect);
             return;
         }
+        self.launch_connect(shell, request);
+    }
+
+    fn launch_connect(&self, shell: &mut ShellState, request: DeferredConnect) {
+        let journal =
+            if v2ray_rs_core::persistence::tun_session_pending(&self.paths).unwrap_or(false) {
+                v2ray_rs_core::persistence::load_tun_session(&self.paths)
+            } else {
+                None
+            };
+        if journal.is_some()
+            && shell
+                .desktop
+                .defer_for_parked_tun(&request, journal.as_ref())
+        {
+            self.release_tun_session(shell);
+            return;
+        }
+
+        let settings = shell.desktop.settings.clone();
+        let latency = self.store.load_latency_snapshot().unwrap_or_default();
+        let has_handle = self.active_session.lock().unwrap().is_some();
+        let candidates = match shell.desktop.prepare_connect(
+            &request,
+            &shell.subscriptions,
+            &shell.manual_nodes,
+            latency,
+            has_handle,
+        ) {
+            ConnectPreparation::Start(candidates) => candidates,
+            ConnectPreparation::SwitchNode => {
+                self.stop_connection(shell, StopReason::NodeSwitch);
+                return;
+            }
+            ConnectPreparation::NoEnabledNodes => {
+                shell.desktop.connection_start_result(request, false);
+                shell.status_notice = Some(tr("No enabled proxy nodes available to connect"));
+                self.publish_tray(shell);
+                return;
+            }
+            ConnectPreparation::UnavailableNode => {
+                shell.desktop.connection_start_result(request, false);
+                shell.status_notice = Some(tr("Selected node is unavailable or disabled"));
+                self.publish_tray(shell);
+                return;
+            }
+            ConnectPreparation::UsePlanner => {
+                self.launch_connect(shell, DeferredConnect::Plan(request.origin()));
+                return;
+            }
+        };
 
         let host_has_ipv6 = v2ray_rs_process::host_has_ipv6();
         let binary_path = match check_connect_prerequisites(&ConnectPreflight {
@@ -308,6 +407,7 @@ impl LiveRuntime {
         }) {
             Ok(binary_path) => binary_path,
             Err(failure) => {
+                shell.desktop.connection_start_result(request, false);
                 match failure {
                     PreflightFailure::BackendMissing => {
                         shell.status_notice = Some(tr(
@@ -324,25 +424,13 @@ impl LiveRuntime {
                         ));
                     }
                 }
+                self.publish_tray(shell);
                 return;
             }
         };
         shell.missing_geodata_notice = false;
         let enabled_rules: Vec<_> = shell.routing_rules.enabled_rules().cloned().collect();
-
-        if origin == ConnectOrigin::User {
-            shell.desktop.health_failover.cancel();
-        }
-        if let Some(excluded) = shell.desktop.health_failover.excluded
-            && candidates.len() > 1
-        {
-            candidates.retain(|c| c.node_ref != excluded);
-        }
-        shell.desktop.health_failover.candidates = candidates.len();
-        if origin != ConnectOrigin::AutoReconnect {
-            shell.desktop.cancel_auto_reconnect();
-            shell.desktop.auto_reconnect_attempts = 0;
-        }
+        let origin = request.origin();
         shell.desktop.reconnect_pending = false;
 
         let generation = shell.desktop.begin_session();
@@ -368,13 +456,21 @@ impl LiveRuntime {
             logging: settings.logging,
             timestamp: chrono::Utc::now().timestamp(),
         });
+        if settings.tun.enabled && settings.backend.backend_type != BackendType::V2ray {
+            shell.tun_marker_present = true;
+        }
 
         shell.desktop.connection_origin = origin;
         shell.desktop.restart_required = false;
+        shell.desktop.connection_start_result(request, true);
         let _ = shell
             .desktop
             .session_state(generation, &ProcessState::Starting, None);
-        let _ = shell.desktop.project(&ProcessState::Starting);
+        let prev = shell.desktop.process_state.clone();
+        let transition = shell.desktop.project(&ProcessState::Starting);
+        if transition.notify {
+            self.notify_tray_transition(&prev, &ProcessState::Starting);
+        }
         shell.logs.set_running(true);
         shell.status_notice = None;
         self.publish_tray(shell);
@@ -427,21 +523,48 @@ impl LiveRuntime {
         *self.active_session.lock().unwrap() = Some(handle);
     }
 
+    fn request_stop(&self, shell: &mut ShellState) {
+        if !shell.desktop.stop_requested() {
+            return;
+        }
+        let has_handle = self.active_session.lock().unwrap().is_some();
+        let marker_present =
+            v2ray_rs_core::persistence::tun_session_pending(&self.paths).unwrap_or(false);
+        shell.tun_marker_present = marker_present;
+        match shell.desktop.stop_effect(has_handle, marker_present) {
+            StopEffect::Stop(reason) => self.stop_connection(shell, reason),
+            StopEffect::Release => self.release_tun_session(shell),
+            StopEffect::Idle => self.publish_tray(shell),
+        }
+    }
+
     fn stop_connection(&self, shell: &mut ShellState, reason: StopReason) {
+        if shell.desktop.cleanup_pending || self.runner.cleanup_blocks_connect() {
+            self.publish_tray(shell);
+            return;
+        }
         let generation = shell.desktop.connection_generation;
         if let Err(err) = self.runner.stop(generation, reason) {
             log::debug!("stop session {generation} skipped: {err:?}");
             let _ = shell
                 .desktop
                 .session_state(generation, &ProcessState::Stopped, None);
-            let _ = shell.desktop.project(&ProcessState::Stopped);
+            let prev = shell.desktop.process_state.clone();
+            let transition = shell.desktop.project(&ProcessState::Stopped);
+            if transition.notify {
+                self.notify_tray_transition(&prev, &ProcessState::Stopped);
+            }
             shell.active_node = None;
             shell.logs.set_running(false);
         } else {
             let _ = shell
                 .desktop
                 .session_state(generation, &ProcessState::Stopping, None);
-            let _ = shell.desktop.project(&ProcessState::Stopping);
+            let prev = shell.desktop.process_state.clone();
+            let transition = shell.desktop.project(&ProcessState::Stopping);
+            if transition.notify {
+                self.notify_tray_transition(&prev, &ProcessState::Stopping);
+            }
         }
         self.publish_tray(shell);
     }
@@ -500,10 +623,7 @@ impl LiveRuntime {
     }
 
     fn start_deferred_connection(&self, shell: &mut ShellState, request: DeferredConnect) {
-        match request {
-            DeferredConnect::Plan(origin) => self.start_connection(shell, None, origin),
-            DeferredConnect::Node(node, origin) => self.start_connection(shell, Some(node), origin),
-        }
+        self.request_connect(shell, request);
     }
 
     fn schedule_auto_reconnect(&self, timer: ReconnectTimer) {
@@ -739,24 +859,33 @@ pub fn run_production_gpui() -> Result<(), String> {
         tun_lifecycle: TunLifecycle::default(),
         snapshot_tx,
         ui_tx: ui_tx.clone(),
+        tray_handle: Mutex::new(tray_handle),
         active_session: Mutex::new(None),
         geodata_service: Mutex::new(None),
         main_window: Arc::new(Mutex::new(None)),
         routing_completions: Mutex::new(HashMap::new()),
         latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
-        subscriptions_save_revision: Arc::new(AtomicU64::new(0)),
+        probe_results: Arc::new(Mutex::new(ProbeResults::default())),
+        subscriptions_applied_revision: AtomicU64::new(0),
+        manual_nodes_applied_revision: AtomicU64::new(0),
         activation_token,
         activation_pending,
         app_id: ctx.app_id.clone(),
     });
 
-    // Startup TUN recovery pass: clears stale journals or parks operator recovery.
+    // Startup orphan reap and TUN recovery run under the lifecycle lock so a
+    // connect cannot race recovery.
     {
         let paths_rec = ctx.paths.clone();
         let ui_tx_rec = ui_tx.clone();
         let lifecycle = live.tun_lifecycle.clone();
         rt.spawn(async move {
             let _lifecycle = lifecycle.lock().await;
+            let paths_reap = paths_rec.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                platform::record_unclean_previous_run(&paths_reap);
+            })
+            .await;
             let helper = v2ray_rs_process::helper_path();
             let outcome = match recover_tun_session(&paths_rec, &helper).await {
                 Ok(outcome) => Ok(outcome),
@@ -801,7 +930,6 @@ pub fn run_production_gpui() -> Result<(), String> {
     let ticker_handle = {
         let store_auto = store.clone();
         let ui_tx_auto = ui_tx.clone();
-        let revision_auto = Arc::clone(&live.subscriptions_save_revision);
         rt.spawn(async move {
             tokio::select! {
                 _ = ticker_shutdown.changed() => return,
@@ -826,7 +954,6 @@ pub fn run_production_gpui() -> Result<(), String> {
                     continue;
                 }
                 let svc = SubscriptionService::new();
-                let refresh_revision = revision_auto.load(Ordering::Acquire);
                 let outcomes = tokio::select! {
                     _ = ticker_shutdown.changed() => return,
                     outcomes = svc.refresh_all_overdue(subs, settings.subscription_update_interval_secs) => outcomes,
@@ -841,11 +968,7 @@ pub fn run_production_gpui() -> Result<(), String> {
                                 expected_source,
                             )
                             .await;
-                            let _ = ui_tx_auto.send(UiEvent::SubscriptionRefreshed {
-                                sub_id,
-                                revision: refresh_revision,
-                                result,
-                            });
+                            let _ = ui_tx_auto.send(UiEvent::SubscriptionRefreshed { sub_id, result });
                         }
                         Err(err) => {
                             log::warn!("auto-update subscription {sub_id} failed: {err}");
@@ -858,11 +981,19 @@ pub fn run_production_gpui() -> Result<(), String> {
 
     let mut state = ShellState::new(startup_settings.clone());
     state.desktop.startup_recovery_pending = true;
-    if let Ok(subs) = &warm.subscriptions {
-        state.subscriptions = (**subs).clone();
+    match &warm.subscriptions {
+        Ok(subs) => state.subscriptions = (**subs).clone(),
+        Err(err) => {
+            log::warn!("load subscriptions during startup: {err}");
+            state.subscriptions_repair_error = Some(err.to_string());
+        }
     }
-    if let Ok(nodes) = &warm.manual_nodes {
-        state.manual_nodes = (**nodes).clone();
+    match &warm.manual_nodes {
+        Ok(nodes) => state.manual_nodes = (**nodes).clone(),
+        Err(err) => {
+            log::warn!("load manual nodes during startup: {err}");
+            state.manual_nodes_repair_error = Some(err.to_string());
+        }
     }
     if let Ok(rules) = &warm.routing_rules {
         state.routing_rules = (**rules).clone();
@@ -876,10 +1007,6 @@ pub fn run_production_gpui() -> Result<(), String> {
         state.hydrate_latency(latency);
     }
     state.sync_save_baselines();
-    state.detected_backends = detect_all();
-    let (tun_ready, antidpi_ready) = live.probe_capabilities(&startup_settings);
-    state.tun_net_admin_ready = tun_ready;
-    state.antidpi_caps_ready = antidpi_ready;
     state.themes_dir_display = theme::user_themes_dir(&ctx.paths).display().to_string();
     state.recompute_active_nodes();
     live.refresh_config_preview(&mut state);
@@ -893,8 +1020,33 @@ pub fn run_production_gpui() -> Result<(), String> {
         state.surface = PrimarySurface::Onboarding;
     }
     state.lifecycle.minimize_to_tray = startup_settings.minimize_to_tray;
-    state.lifecycle.tray_service_active = tray_handle.is_some();
-    state.lifecycle.tray_host_registered = status_notifier_host_registered(rt.handle());
+    state.lifecycle.tray_service_active = live.tray_handle.lock().unwrap().is_some();
+    state.lifecycle.tray_host_registered = false;
+    state.tun_marker_present =
+        v2ray_rs_core::persistence::tun_session_pending(&ctx.paths).unwrap_or(false);
+
+    {
+        let tx = ui_tx.clone();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(UiEvent::BackendsDetected(detect_all()));
+        });
+    }
+    live.spawn_capability_and_bypass_probes(startup_settings.clone());
+    {
+        let tx = ui_tx.clone();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(UiEvent::LinuxDarkFallbackDetected(
+                theme::detect_linux_dark_fallback(),
+            ));
+        });
+    }
+    {
+        let tx = ui_tx.clone();
+        rt.spawn(async move {
+            let registered = status_notifier_host_registered_async().await;
+            let _ = tx.send(UiEvent::TrayHostRegistered(registered));
+        });
+    }
 
     let rt_handle = rt.handle().clone();
     let paths_for_theme = ctx.paths.clone();
@@ -953,6 +1105,7 @@ pub fn run_production_gpui() -> Result<(), String> {
     ticker_shutdown_tx.send_replace(true);
     let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(5), ticker_handle));
 
+    let tray_handle = live.tray_handle.lock().unwrap().take();
     if let Some(handle) = tray_handle {
         rt.block_on(handle.shutdown());
     }
@@ -985,7 +1138,7 @@ async fn open_main_window(
     };
     let pending_state = Rc::new(RefCell::new(initial_state));
     let live_for_window = Arc::clone(live);
-    let rt_for_open = rt_handle.clone();
+    let _ = rt_handle;
     let holder_for_window = Rc::clone(&pending_state);
     let retained_for_window = retained_view.clone();
 
@@ -1025,11 +1178,10 @@ async fn open_main_window(
             });
 
             let view_for_close = view.clone();
-            let rt_for_close = rt_for_open.clone();
             let live_for_close = Arc::clone(&live_for_window);
             window.on_window_should_close(cx, move |_window, cx| {
-                let host_registered = status_notifier_host_registered(&rt_for_close);
                 let decision = view_for_close.update(cx, |shell, _| {
+                    let host_registered = shell.state.lifecycle.tray_host_registered;
                     let desktop = &shell.state.desktop;
                     shell
                         .state
@@ -1259,20 +1411,20 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
     ShellCallbacks {
         on_toggle_connect: {
             let live = Arc::clone(&live);
-            Box::new(move |shell| match shell.desktop.process_state {
-                ProcessState::Stopped | ProcessState::Error(_) => {
-                    live.start_connection(shell, None, ConnectOrigin::User);
+            Box::new(move |shell| match shell.desktop.toggle_effect() {
+                Some(ToggleEffect::Connect) => {
+                    live.request_connect(shell, DeferredConnect::Plan(ConnectOrigin::User));
                 }
-                ProcessState::Starting | ProcessState::Running => {
-                    live.stop_connection(shell, StopReason::UserStop);
+                Some(ToggleEffect::Disconnect) => {
+                    live.request_stop(shell);
                 }
-                ProcessState::Stopping => {}
+                None => {}
             })
         },
         on_connect_node: {
             let live = Arc::clone(&live);
             Box::new(move |shell, target, origin| {
-                live.start_connection(shell, Some(target), origin);
+                live.request_connect(shell, DeferredConnect::Node(target, origin));
             })
         },
         on_apply_restart: {
@@ -1321,7 +1473,10 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 }
                 if let Err(err) = live.runner.retry_cleanup(generation) {
                     shell.desktop.cleanup_retry_in_flight = false;
-                    shell.status_notice = Some(format!("Retry cleanup failed: {err:?}"));
+                    let detail = format!("Retry cleanup failed: {err:?}");
+                    shell.desktop.park_local_cleanup(&detail);
+                    shell.status_notice = Some(detail);
+                    live.publish_tray(shell);
                 }
             })
         },
@@ -1329,38 +1484,64 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
                 let receipt = live.store.enqueue_reset_settings();
-                match live.rt.block_on(receipt) {
-                    Ok(Ok(_)) => shell.confirm_settings_repair(),
-                    Ok(Err(err)) => {
-                        shell.status_notice =
-                            Some(format!("{}: {err}", tr("Failed to reset settings")));
-                    }
-                    Err(_) => {
-                        shell.status_notice = Some(format!(
-                            "{}: workspace writer stopped",
-                            tr("Failed to reset settings")
-                        ));
-                    }
-                }
+                let ui_tx = live.ui_tx.clone();
+                shell.status_notice = Some(tr("Resetting settings..."));
+                live.rt.spawn(async move {
+                    let result = match receipt.await {
+                        Ok(Ok(settings)) => Ok(settings),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("workspace writer stopped".to_string()),
+                    };
+                    let _ = ui_tx.send(UiEvent::SettingsResetFinished(result));
+                });
             })
         },
         on_reset_routing_rules: {
             let live = Arc::clone(&live);
             Box::new(move |shell| {
                 let receipt = live.store.enqueue_reset_routing_rules();
-                match live.rt.block_on(receipt) {
-                    Ok(Ok(_)) => shell.confirm_routing_repair(),
-                    Ok(Err(err)) => {
-                        shell.status_notice =
-                            Some(format!("{}: {err}", tr("Failed to reset routing rules")));
-                    }
-                    Err(_) => {
-                        shell.status_notice = Some(format!(
-                            "{}: workspace writer stopped",
-                            tr("Failed to reset routing rules")
-                        ));
-                    }
-                }
+                let ui_tx = live.ui_tx.clone();
+                shell.status_notice = Some(tr("Resetting routing rules..."));
+                live.rt.spawn(async move {
+                    let result = match receipt.await {
+                        Ok(Ok(rules)) => Ok(rules),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("workspace writer stopped".to_string()),
+                    };
+                    let _ = ui_tx.send(UiEvent::RoutingRulesResetFinished(result));
+                });
+            })
+        },
+        on_reset_subscriptions: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                let receipt = live.store.enqueue_reset_subscriptions();
+                let ui_tx = live.ui_tx.clone();
+                shell.status_notice = Some(tr("Resetting subscriptions..."));
+                live.rt.spawn(async move {
+                    let result = match receipt.await {
+                        Ok(Ok(subs)) => Ok(subs),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("workspace writer stopped".to_string()),
+                    };
+                    let _ = ui_tx.send(UiEvent::SubscriptionsResetFinished(result));
+                });
+            })
+        },
+        on_reset_manual_nodes: {
+            let live = Arc::clone(&live);
+            Box::new(move |shell| {
+                let receipt = live.store.enqueue_reset_manual_nodes();
+                let ui_tx = live.ui_tx.clone();
+                shell.status_notice = Some(tr("Resetting manual nodes..."));
+                live.rt.spawn(async move {
+                    let result = match receipt.await {
+                        Ok(Ok(nodes)) => Ok(nodes),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("workspace writer stopped".to_string()),
+                    };
+                    let _ = ui_tx.send(UiEvent::ManualNodesResetFinished(result));
+                });
             })
         },
         on_save_settings: {
@@ -1381,28 +1562,32 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_save_subscriptions: {
             let live = Arc::clone(&live);
-            let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
                 if shell.discard_in_flight {
                     return;
                 }
                 let (revision, subs) = shell.begin_subscriptions_save();
-                live.subscriptions_save_revision
-                    .store(revision, Ordering::Release);
+                let mutations = shell.take_pending_subscription_mutations();
+                shell.record_subscription_mutation_batch(revision, mutations.clone());
                 live.update_restart_banner(shell);
                 live.refresh_config_preview(shell);
                 live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
-                let applied = Arc::clone(&applied_revision);
+                let live_bg = Arc::clone(&live);
                 live.rt.spawn(async move {
                     let result =
                         match store
                             .enqueue_update_subscriptions(move |target| {
-                                let mut applied = applied.lock().unwrap();
-                                if revision > *applied {
-                                    *applied = revision;
-                                    *target = subs;
+                                let prev = live_bg
+                                    .subscriptions_applied_revision
+                                    .fetch_max(revision, Ordering::AcqRel);
+                                if revision > prev {
+                                    if mutations.is_empty() {
+                                        *target = subs;
+                                    } else {
+                                        shell::apply_subscription_mutations(target, &mutations);
+                                    }
                                 }
                             })
                             .await
@@ -1418,7 +1603,6 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
         },
         on_save_manual_nodes: {
             let live = Arc::clone(&live);
-            let applied_revision = Arc::new(Mutex::new(0u64));
             Box::new(move |shell| {
                 if shell.discard_in_flight {
                     return;
@@ -1429,13 +1613,14 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                 live.sync_geodata_refresh(shell);
                 let store = live.store.clone();
                 let ui_tx = live.ui_tx.clone();
-                let applied = Arc::clone(&applied_revision);
+                let live_bg = Arc::clone(&live);
                 live.rt.spawn(async move {
                     let result = match store
                         .enqueue_update_manual_nodes(move |target| {
-                            let mut applied = applied.lock().unwrap();
-                            if revision > *applied {
-                                *applied = revision;
+                            let prev = live_bg
+                                .manual_nodes_applied_revision
+                                .fetch_max(revision, Ordering::AcqRel);
+                            if revision > prev {
                                 *target = nodes;
                             }
                         })
@@ -1473,6 +1658,7 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 }
                 let draft = RoutingDraft {
+                    #[cfg(feature = "gtk-ui")]
                     dialog_id: 0,
                     revision,
                     rules,
@@ -1544,7 +1730,6 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 };
                 shell.refreshing_subs.insert(sub_id);
-                let revision = shell.subscriptions_save_revision;
                 let ui_tx = live.ui_tx.clone();
                 let store = live.store.clone();
                 live.rt.spawn(async move {
@@ -1555,25 +1740,35 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         }
                         Err(err) => Err(err.to_string()),
                     };
-                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed {
-                        sub_id,
-                        revision,
-                        result,
-                    });
+                    let _ = ui_tx.send(UiEvent::SubscriptionRefreshed { sub_id, result });
                 });
             })
         },
         on_ping_subscription: {
             let live = Arc::clone(&live);
             Box::new(move |shell, sub_id| {
+                if shell.tun_active_for_probes() {
+                    shell.status_notice = Some(tr("Ping is unavailable while TUN is active"));
+                    return;
+                }
                 let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
+                    return;
+                };
+                let Some(job) = live
+                    .probe_results
+                    .lock()
+                    .unwrap()
+                    .admit(sub_id, ProbeKind::Latency)
+                else {
                     return;
                 };
                 shell.pinging_subs.insert(sub_id);
                 let targets = probe_targets(&sub.nodes);
                 let revision = live.next_latency_revision();
                 let ui_tx = live.ui_tx.clone();
+                let probe_results = Arc::clone(&live.probe_results);
                 live.rt.spawn(async move {
+                    let mut guard = ProbeGuard::new(probe_results, job);
                     let results = ping_nodes(&sub.nodes).await;
                     let latencies: Vec<(Uuid, Option<u64>)> = sub
                         .nodes
@@ -1581,18 +1776,34 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         .zip(results)
                         .map(|(n, ms)| (n.id, ms))
                         .collect();
-                    let _ = ui_tx.send(UiEvent::SubscriptionPinged {
-                        sub_id,
-                        targets,
-                        revision,
-                        latencies,
-                    });
+                    if ui_tx
+                        .send(UiEvent::SubscriptionPinged {
+                            job,
+                            sub_id,
+                            targets,
+                            revision,
+                            latencies,
+                        })
+                        .is_ok()
+                    {
+                        guard.disarm();
+                    }
                 });
             })
         },
         on_real_delay_subscription: {
             let live = Arc::clone(&live);
             Box::new(move |shell, sub_id| {
+                if shell.tun_active_for_probes() {
+                    shell.status_notice = Some(tr("Real Delay is unavailable while TUN is active"));
+                    return;
+                }
+                if !shell.real_delay_available() {
+                    shell.status_notice = Some(tr(
+                        "Real Delay is disabled or unsupported by the active backend",
+                    ));
+                    return;
+                }
                 let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
                     return;
                 };
@@ -1601,21 +1812,47 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     shell.status_notice = Some(tr("Backend binary not found for Real Delay probe"));
                     return;
                 };
+                let Some(job) = live
+                    .probe_results
+                    .lock()
+                    .unwrap()
+                    .admit(sub_id, ProbeKind::RealDelay)
+                else {
+                    return;
+                };
                 shell.real_delay_subs.insert(sub_id);
                 let paths = live.paths.clone();
                 let targets = probe_targets(&sub.nodes);
                 let revision = live.next_latency_revision();
+                let node_count = sub.nodes.len();
                 let ui_tx = live.ui_tx.clone();
+                let probe_results = Arc::clone(&live.probe_results);
                 live.rt.spawn(async move {
-                    let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
-                    let report = measure_real_delay(
-                        settings.backend.backend_type,
-                        &binary,
-                        &node_refs,
-                        &settings.real_delay,
-                        &paths,
-                    )
-                    .await;
+                    let mut guard = ProbeGuard::new(probe_results, job);
+                    let per_batch = u64::from(settings.real_delay.timeout_ms) + 15_000;
+                    let batches = probe_batch_count(node_count).max(1) as u64;
+                    let timeout = Duration::from_millis(per_batch.saturating_mul(batches));
+                    let report = match tokio::time::timeout(timeout, async {
+                        let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
+                        measure_real_delay(
+                            settings.backend.backend_type,
+                            &binary,
+                            &node_refs,
+                            &settings.real_delay,
+                            &paths,
+                        )
+                        .await
+                    })
+                    .await
+                    {
+                        Ok(report) => report,
+                        Err(_) => RealDelayReport {
+                            results: vec![None; node_count],
+                            egress: vec![None; node_count],
+                            verdicts: vec![HashMap::new(); node_count],
+                            diagnostic: Some("Real Delay probe timed out".to_string()),
+                        },
+                    };
                     let delays: Vec<(Uuid, Option<u64>)> = sub
                         .nodes
                         .iter()
@@ -1628,22 +1865,40 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         .zip(report.egress)
                         .map(|(n, eg)| (n.id, eg))
                         .collect();
-                    let _ = ui_tx.send(UiEvent::SubscriptionProbeFinished {
-                        sub_id,
-                        is_availability: false,
-                        targets,
-                        revision,
-                        delays,
-                        egress,
-                        verdicts: Vec::new(),
-                        diagnostic: report.diagnostic,
-                    });
+                    if ui_tx
+                        .send(UiEvent::SubscriptionProbeFinished {
+                            job,
+                            sub_id,
+                            is_availability: false,
+                            targets,
+                            revision,
+                            delays,
+                            egress,
+                            verdicts: Vec::new(),
+                            diagnostic: report.diagnostic,
+                        })
+                        .is_ok()
+                    {
+                        guard.disarm();
+                    }
                 });
             })
         },
         on_availability_subscription: {
             let live = Arc::clone(&live);
             Box::new(move |shell, sub_id| {
+                if shell.tun_active_for_probes() {
+                    shell.status_notice = Some(tr(
+                        "Availability checks are unavailable while TUN is active",
+                    ));
+                    return;
+                }
+                if !shell.real_delay_available() {
+                    shell.status_notice = Some(tr(
+                        "Real Delay is disabled or unsupported by the active backend",
+                    ));
+                    return;
+                }
                 let Some(sub) = shell.subscriptions.iter().find(|s| s.id == sub_id).cloned() else {
                     return;
                 };
@@ -1653,23 +1908,52 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         Some(tr("Backend binary not found for availability check"));
                     return;
                 };
+                let Some(job) = live
+                    .probe_results
+                    .lock()
+                    .unwrap()
+                    .admit(sub_id, ProbeKind::Availability)
+                else {
+                    return;
+                };
                 shell.availability_subs.insert(sub_id);
                 let paths = live.paths.clone();
                 let targets = probe_targets(&sub.nodes);
                 let revision = live.next_latency_revision();
+                let node_count = sub.nodes.len();
+                let services = builtin_service_checks();
+                let service_count = services.len();
                 let ui_tx = live.ui_tx.clone();
+                let probe_results = Arc::clone(&live.probe_results);
                 live.rt.spawn(async move {
-                    let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
-                    let services = builtin_service_checks();
-                    let report = check_node_availability(
-                        settings.backend.backend_type,
-                        &binary,
-                        &node_refs,
-                        &settings.real_delay,
-                        &paths,
-                        services,
-                    )
-                    .await;
+                    let mut guard = ProbeGuard::new(probe_results, job);
+                    let per_batch = u64::from(settings.real_delay.timeout_ms)
+                        .saturating_add(15_000)
+                        .saturating_add(30_000 * service_count as u64);
+                    let batches = probe_batch_count(node_count).max(1) as u64;
+                    let timeout = Duration::from_millis(per_batch.saturating_mul(batches));
+                    let report = match tokio::time::timeout(timeout, async {
+                        let node_refs: Vec<&SubscriptionNode> = sub.nodes.iter().collect();
+                        check_node_availability(
+                            settings.backend.backend_type,
+                            &binary,
+                            &node_refs,
+                            &settings.real_delay,
+                            &paths,
+                            services,
+                        )
+                        .await
+                    })
+                    .await
+                    {
+                        Ok(report) => report,
+                        Err(_) => RealDelayReport {
+                            results: vec![None; node_count],
+                            egress: vec![None; node_count],
+                            verdicts: vec![HashMap::new(); node_count],
+                            diagnostic: Some("Availability check timed out".to_string()),
+                        },
+                    };
                     let delays: Vec<(Uuid, Option<u64>)> = sub
                         .nodes
                         .iter()
@@ -1688,23 +1972,41 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         .zip(report.verdicts)
                         .map(|(n, v)| (n.id, v))
                         .collect();
-                    let _ = ui_tx.send(UiEvent::SubscriptionProbeFinished {
-                        sub_id,
-                        is_availability: true,
-                        targets,
-                        revision,
-                        delays,
-                        egress,
-                        verdicts,
-                        diagnostic: report.diagnostic,
-                    });
+                    if ui_tx
+                        .send(UiEvent::SubscriptionProbeFinished {
+                            job,
+                            sub_id,
+                            is_availability: true,
+                            targets,
+                            revision,
+                            delays,
+                            egress,
+                            verdicts,
+                            diagnostic: report.diagnostic,
+                        })
+                        .is_ok()
+                    {
+                        guard.disarm();
+                    }
                 });
             })
         },
         on_ping_manual_node: {
             let live = Arc::clone(&live);
             Box::new(move |shell, node_id| {
+                if shell.tun_active_for_probes() {
+                    shell.status_notice = Some(tr("Ping is unavailable while TUN is active"));
+                    return;
+                }
                 let Some(manual) = shell.manual_nodes.iter().find(|n| n.id == node_id).cloned()
+                else {
+                    return;
+                };
+                let Some(job) = live
+                    .probe_results
+                    .lock()
+                    .unwrap()
+                    .admit(node_id, ProbeKind::Latency)
                 else {
                     return;
                 };
@@ -1714,7 +2016,9 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     connection: manual.node.clone(),
                 };
                 let revision = live.next_latency_revision();
+                let probe_results = Arc::clone(&live.probe_results);
                 live.rt.spawn(async move {
+                    let mut guard = ProbeGuard::new(probe_results, job);
                     let synthetic = [SubscriptionNode {
                         id: manual.id,
                         node: manual.node,
@@ -1723,11 +2027,17 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         last_real_delay_ms: None,
                     }];
                     let latency_ms = ping_nodes(&synthetic).await.into_iter().next().flatten();
-                    let _ = ui_tx.send(UiEvent::ManualNodePinged {
-                        target,
-                        revision,
-                        latency_ms,
-                    });
+                    if ui_tx
+                        .send(UiEvent::ManualNodePinged {
+                            job,
+                            target,
+                            revision,
+                            latency_ms,
+                        })
+                        .is_ok()
+                    {
+                        guard.disarm();
+                    }
                 });
             })
         },
@@ -1765,26 +2075,45 @@ fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                     return;
                 };
                 let helper_path = v2ray_rs_process::helper_path();
-                if !helper_path.exists() {
-                    shell.preferences_error = Some(tr("v2ray-rs-netctl helper binary not found"));
-                    return;
-                }
                 let antidpi_path = v2ray_rs_process::antidpi_path();
-                let antidpi_opt = antidpi_path.exists().then_some(antidpi_path);
                 let live_bg = Arc::clone(&live);
                 shell.preferences_feedback =
                     Some(tr("Requesting elevated privileges via pkexec..."));
                 live.rt.spawn_blocking(move || {
-                    let result = v2ray_rs_process::grant(
-                        &backend_path,
-                        &helper_path,
-                        antidpi_opt.as_deref(),
-                    )
-                    .map(|_| ())
-                    .map_err(|e| e.to_string());
-                    let (tun_ready, antidpi_ready) = live_bg.probe_capabilities(&settings);
+                    let grant_res =
+                        v2ray_rs_process::grant(&backend_path, &helper_path, Some(&antidpi_path));
+                    let backend_caps = Some(
+                        v2ray_rs_process::has_net_admin(&backend_path).map_err(|e| e.to_string()),
+                    );
+                    let helper_needed = settings.backend.backend_type == BackendType::Xray;
+                    let probe = probe_helper();
+                    let (message, grant_visible) =
+                        capability_status(backend_caps.as_ref(), helper_needed, &probe);
+                    let tun_ready = matches!(backend_caps, Some(Ok(true)))
+                        && (!helper_needed || helper_install_reason(&probe).is_none());
+                    let antidpi_ready = matches!(
+                        antidpi_install_reason(&probe.antidpi),
+                        AntidpiVerdict::Ready
+                    );
+                    let result = match grant_res {
+                        Ok(targets) => {
+                            if grant_confirmed(
+                                backend_caps.as_ref(),
+                                helper_needed,
+                                &targets,
+                                &probe,
+                            ) {
+                                Ok(())
+                            } else {
+                                Err(message.clone())
+                            }
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
                     let _ = live_bg.ui_tx.send(UiEvent::PrivilegesFinished {
                         result,
+                        message,
+                        grant_visible,
                         tun_ready,
                         antidpi_ready,
                     });
@@ -2024,7 +2353,13 @@ fn apply_flush_decision(
             live.stop_connection(shell, StopReason::ApplyRestart);
             false
         }
-        FlushDecision::Connect => false,
+        FlushDecision::Connect => {
+            shell.connect_after_flush = false;
+            if let Some(request) = shell.desktop.deferred_connect.take() {
+                live.launch_connect(shell, request);
+            }
+            false
+        }
     }
 }
 
@@ -2045,6 +2380,15 @@ fn finish_quit(live: &Arc<LiveRuntime>, shell: &mut ShellState, cx: &mut gpui_ki
             shell.status_notice = Some(format!(
                 "{}: {error}. {}",
                 tr("Failed to save settings"),
+                tr("Your edits were not saved")
+            ));
+            present_recovery_window(live, shell, cx);
+            false
+        }
+        QuitEffect::ReportUnsavedRouting(error) => {
+            shell.status_notice = Some(format!(
+                "{}: {error}. {}",
+                tr("Failed to save routing rules"),
                 tr("Your edits were not saved")
             ));
             present_recovery_window(live, shell, cx);
@@ -2173,6 +2517,8 @@ fn on_discard_finished(
         Ok(settings) => {
             shell.complete_discard(Ok(()));
             shell.desktop.settings = settings;
+            shell.lifecycle.minimize_to_tray = shell.desktop.settings.minimize_to_tray;
+            live.set_tray_notifications_enabled(shell.desktop.settings.notifications_enabled);
             shell.committed_settings = shell.desktop.settings.clone();
             shell.settings_baseline = SettingsBaseline::new(&shell.committed_settings);
             shell.manual_nodes = snapshot.restore_manual_nodes();
@@ -2183,8 +2529,6 @@ fn on_discard_finished(
                 .lock()
                 .unwrap()
                 .retain(|&seq, _| seq > cutoff);
-            live.subscriptions_save_revision
-                .store(shell.subscriptions_save_revision, Ordering::Release);
             crate::gpui_app::preferences::invalidate_routing_saves(cx, &shell.routing_rules);
             shell.recompute_active_nodes();
             shell.bump_collection_revision();
@@ -2317,7 +2661,21 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         if matches!(state, ProcessState::Running) {
                             shell.state.logs.set_running(true);
                         }
-                        let _ = shell.state.desktop.project(&state);
+                        let prev = shell.state.desktop.process_state.clone();
+                        let transition = shell.state.desktop.project(&state);
+                        if transition.notify {
+                            live.notify_tray_transition(&prev, &state);
+                        }
+                        shell.state.tun_marker_present =
+                            v2ray_rs_core::persistence::tun_session_pending(&live.paths)
+                                .unwrap_or(false);
+                        if let Some(error) = transition.error {
+                            shell.state.status_notice = Some(error);
+                        } else if change.grant.is_some() {
+                            shell.state.status_notice = Some(tr(
+                                "TUN mode requires CAP_NET_ADMIN — grant privileges in Preferences → TUN",
+                            ));
+                        }
                         if change.stopped && shell.state.desktop.pending_exit {
                             let continuation = shell.state.desktop.after_session_terminal();
                             live.publish_tray(&shell.state);
@@ -2343,10 +2701,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                                     live.schedule_auto_reconnect(timer);
                                 }
                                 Some(SessionFollowUp::ReleaseParkedTun)
-                                    if v2ray_rs_core::persistence::tun_session_pending(
-                                        &live.paths,
-                                    )
-                                    .unwrap_or(false) =>
+                                    if shell.state.tun_marker_present =>
                                 {
                                     live.release_tun_session(&mut shell.state);
                                 }
@@ -2355,35 +2710,36 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         }
                     }
                     SessionEvent::Toast(text) => {
-                        if source == shell.state.desktop.connection_generation {
+                        if shell.state.desktop.accepts(source) {
                             shell.state.status_notice = Some(text);
                         }
                     }
                     SessionEvent::Health(generation, health) => {
-                        if generation == shell.state.desktop.connection_generation {
-                            shell.state.desktop.health_failover.note_health(&health);
-                            let trigger_failover = matches!(health, Health::Unhealthy(_))
-                                && shell.state.desktop.settings.health_check.failover
-                                && shell.state.desktop.health_failover.candidates > 1
-                                && shell.state.desktop.health_failover.count < MAX_AUTO_RECONNECTS;
-                            shell.state.desktop.health = Some(health);
-                            if trigger_failover {
-                                let failed = shell.state.active_node;
-                                shell.state.desktop.health_failover.begin(failed);
+                        let has_handle = live.active_session.lock().unwrap().is_some();
+                        if let Some(effect) = shell
+                            .state
+                            .desktop
+                            .observe_health(generation, health, has_handle)
+                        {
+                            if effect.failover {
                                 shell.state.status_notice =
                                     Some(tr("Health check failed — failing over to next node"));
                                 live.stop_connection(&mut shell.state, StopReason::HealthFailover);
+                            } else if let Some(reason) = effect.announce {
+                                shell.state.status_notice =
+                                    Some(format!("{}: {reason}", tr("Connection unhealthy")));
                             }
                         }
                     }
                     SessionEvent::DnsHealth(generation, failing) => {
-                        if generation == shell.state.desktop.connection_generation && failing {
+                        if shell.state.desktop.observe_dns(generation, failing) && failing {
                             shell.state.status_notice =
                                 Some(tr("DNS probes are failing on the active connection"));
                         }
                     }
                     SessionEvent::TunGrantRequired(generation) => {
-                        if generation == shell.state.desktop.connection_generation {
+                        if shell.state.desktop.accepts(generation) {
+                            shell.state.desktop.arm_grant(generation);
                             shell.state.status_notice = Some(tr(
                                 "TUN mode requires CAP_NET_ADMIN — grant privileges in Preferences → TUN",
                             ));
@@ -2395,6 +2751,9 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                             .desktop
                             .accept_cleanup_failure(generation, &message, false)
                         {
+                            shell.state.tun_marker_present =
+                                v2ray_rs_core::persistence::tun_session_pending(&live.paths)
+                                    .unwrap_or(false);
                             live.publish_tray(&shell.state);
                         }
                     }
@@ -2404,22 +2763,25 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                             .desktop
                             .accept_cleanup_failure(generation, &message, true)
                         {
+                            shell.state.tun_marker_present =
+                                v2ray_rs_core::persistence::tun_session_pending(&live.paths)
+                                    .unwrap_or(false);
                             live.publish_tray(&shell.state);
                         }
                     }
                     SessionEvent::EngineDegraded { generation, detail } => {
-                        if generation == shell.state.desktop.connection_generation {
+                        if shell.state.desktop.accept_degradation(generation) {
                             shell.state.status_notice =
                                 Some(format!("{}: {detail}", tr("Anti-DPI degraded")));
                         }
                     }
                     SessionEvent::NodePins(generation, pins) => {
-                        if generation == shell.state.desktop.connection_generation {
-                            shell.state.desktop.last_good_pins = pins;
-                        }
+                        shell.state.desktop.node_pins(generation, pins);
                     }
                     SessionEvent::OfferSubscriptionRefresh { message, .. } => {
-                        shell.state.status_notice = Some(message);
+                        if shell.state.desktop.accepts(source) {
+                            shell.state.status_notice = Some(message);
+                        }
                     }
                 }
                 cx.notify();
@@ -2431,18 +2793,27 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                     TrayInput::Connect => {
                         view.update(cx, |shell, cx| {
                             if matches!(
-                                shell.state.desktop.process_state,
-                                ProcessState::Stopped | ProcessState::Error(_)
+                                shell.state.desktop.toggle_effect(),
+                                Some(ToggleEffect::Connect)
                             ) {
-                                live.start_connection(&mut shell.state, None, ConnectOrigin::User);
+                                live.request_connect(
+                                    &mut shell.state,
+                                    DeferredConnect::Plan(ConnectOrigin::User),
+                                );
                                 cx.notify();
                             }
                         });
                     }
-                    TrayInput::Disconnect(_) => {
+                    TrayInput::Disconnect(generation) => {
                         view.update(cx, |shell, cx| {
-                            live.stop_connection(&mut shell.state, StopReason::UserStop);
-                            cx.notify();
+                            let accepted = generation.map_or_else(
+                                || live.active_session.lock().unwrap().is_none(),
+                                |id| shell.state.desktop.accepts(id),
+                            );
+                            if accepted {
+                                live.request_stop(&mut shell.state);
+                                cx.notify();
+                            }
                         });
                     }
                     TrayInput::ShowWindow => present_main_window(live, None, cx),
@@ -2517,7 +2888,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             view.update(cx, |shell, cx| {
                 let recovered = match result {
                     Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
-                        shell.state.desktop.foreign_tun_owner = Some(pid);
+                        shell.state.desktop.confirm_foreign_owner(pid);
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
                         false
                     }
@@ -2531,6 +2902,8 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         false
                     }
                 };
+                shell.state.tun_marker_present =
+                    v2ray_rs_core::persistence::tun_session_pending(&live.paths).unwrap_or(false);
                 let continuation = shell
                     .state
                     .desktop
@@ -2550,7 +2923,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         true
                     }
                     Ok(RecoveryOutcome::ForeignControllerAlive { pid }) => {
-                        shell.state.desktop.foreign_tun_owner = Some(pid);
+                        shell.state.desktop.confirm_foreign_owner(pid);
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
                         false
                     }
@@ -2559,6 +2932,8 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         false
                     }
                 };
+                shell.state.tun_marker_present =
+                    v2ray_rs_core::persistence::tun_session_pending(&live.paths).unwrap_or(false);
                 let continuation = shell
                     .state
                     .desktop
@@ -2588,7 +2963,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         true
                     }
                     Ok(OperatorRecoveryOutcome::ForeignControllerAlive { pid }) => {
-                        shell.state.desktop.foreign_tun_owner = Some(pid);
+                        shell.state.desktop.confirm_foreign_owner(pid);
                         shell.state.status_notice = Some(foreign_controller_notice(pid));
                         false
                     }
@@ -2599,6 +2974,8 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                         false
                     }
                 };
+                shell.state.tun_marker_present =
+                    v2ray_rs_core::persistence::tun_session_pending(&live.paths).unwrap_or(false);
                 let continuation = shell
                     .state
                     .desktop
@@ -2642,62 +3019,164 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
                 }
             });
         }
-        UiEvent::SubscriptionRefreshed {
-            sub_id,
-            revision,
-            result,
+        UiEvent::BackendsDetected(backends) => {
+            view.update(cx, |shell, cx| {
+                shell.state.detected_backends = backends;
+                cx.notify();
+            });
+        }
+        UiEvent::CapabilitiesProbed {
+            message,
+            grant_visible,
+            tun_ready,
+            antidpi_ready,
         } => {
             view.update(cx, |shell, cx| {
-                shell.state.refreshing_subs.remove(&sub_id);
-                if revision != shell.state.subscriptions_save_revision
-                    || shell.state.pending_subscriptions_save.is_some()
-                {
-                    cx.notify();
-                    return;
+                shell.state.tun_capability_message = Some(message);
+                shell.state.tun_grant_visible = grant_visible;
+                shell.state.tun_net_admin_ready = tun_ready;
+                shell.state.antidpi_caps_ready = antidpi_ready;
+                cx.notify();
+            });
+        }
+        UiEvent::LinuxDarkFallbackDetected(fallback_dark) => {
+            let main = live.main_window.lock().unwrap().clone();
+            if let Some(main) = main {
+                let _ = main.handle.update(cx, |_, window, cx| {
+                    theme::set_linux_dark_fallback(fallback_dark, Some(window), cx);
+                });
+            } else {
+                theme::set_linux_dark_fallback(fallback_dark, None, cx);
+            }
+            view.update(cx, |_, cx| cx.notify());
+        }
+        UiEvent::TrayHostRegistered(registered) => {
+            view.update(cx, |shell, cx| {
+                shell.state.lifecycle.tray_host_registered = registered;
+                cx.notify();
+            });
+        }
+        UiEvent::BypassProbeFinished(probe) => {
+            view.update(cx, |shell, cx| {
+                shell.state.apply_bypass_probe(probe);
+                cx.notify();
+            });
+        }
+        UiEvent::SettingsResetFinished(result) => {
+            view.update(cx, |shell, cx| {
+                match result {
+                    Ok(_) => {
+                        shell.state.confirm_settings_repair();
+                        shell.state.inputs_stale = true;
+                        live.set_tray_notifications_enabled(
+                            shell.state.desktop.settings.notifications_enabled,
+                        );
+                        live.spawn_capability_and_bypass_probes(
+                            shell.state.desktop.settings.clone(),
+                        );
+                        live.refresh_config_preview(&mut shell.state);
+                        live.update_restart_banner(&mut shell.state);
+                        live.sync_geodata_refresh(&shell.state);
+                    }
+                    Err(err) => {
+                        shell.state.status_notice =
+                            Some(format!("{}: {err}", tr("Failed to reset settings")));
+                    }
                 }
+                cx.notify();
+            });
+        }
+        UiEvent::RoutingRulesResetFinished(result) => {
+            view.update(cx, |shell, cx| {
+                match result {
+                    Ok(_) => {
+                        shell.state.confirm_routing_repair();
+                        live.refresh_routing_dependents(&mut shell.state);
+                    }
+                    Err(err) => {
+                        shell.state.status_notice =
+                            Some(format!("{}: {err}", tr("Failed to reset routing rules")));
+                    }
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::SubscriptionsResetFinished(result) => {
+            view.update(cx, |shell, cx| {
+                match result {
+                    Ok(_) => {
+                        shell.state.confirm_subscriptions_repair();
+                        live.refresh_config_preview(&mut shell.state);
+                        live.update_restart_banner(&mut shell.state);
+                        live.sync_geodata_refresh(&shell.state);
+                    }
+                    Err(err) => {
+                        shell.state.status_notice =
+                            Some(format!("{}: {err}", tr("Failed to reset subscriptions")));
+                    }
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::ManualNodesResetFinished(result) => {
+            view.update(cx, |shell, cx| {
+                match result {
+                    Ok(_) => {
+                        shell.state.confirm_manual_nodes_repair();
+                        live.refresh_config_preview(&mut shell.state);
+                        live.update_restart_banner(&mut shell.state);
+                    }
+                    Err(err) => {
+                        shell.state.status_notice =
+                            Some(format!("{}: {err}", tr("Failed to reset manual nodes")));
+                    }
+                }
+                cx.notify();
+            });
+        }
+        UiEvent::SubscriptionRefreshed { sub_id, result } => {
+            view.update(cx, |shell, cx| {
+                shell.state.refreshing_subs.remove(&sub_id);
                 match result {
                     Ok((count, committed)) => {
-                        let Some(updated) = committed.iter().find(|s| s.id == sub_id).cloned()
-                        else {
+                        let Some(updated) = committed.iter().find(|s| s.id == sub_id) else {
                             cx.notify();
                             return;
                         };
                         let name = updated.name.clone();
-                        let mut invalidated = Vec::new();
-                        if let Some(slot) = shell
+                        let invalidated: Vec<Uuid> = shell
                             .state
                             .subscriptions
-                            .iter_mut()
+                            .iter()
                             .find(|s| s.id == sub_id)
-                        {
-                            for old in &slot.nodes {
-                                if !updated.nodes.iter().any(|node| {
-                                    node.id == old.id && same_connection(&old.node, &node.node)
-                                }) {
-                                    invalidated.push(old.id);
-                                }
+                            .map(|slot| {
+                                slot.nodes
+                                    .iter()
+                                    .filter(|old| {
+                                        !updated.nodes.iter().any(|node| {
+                                            node.id == old.id
+                                                && same_connection(&old.node, &node.node)
+                                        })
+                                    })
+                                    .map(|old| old.id)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if shell.state.merge_refreshed_subscription(sub_id, &committed) {
+                            for node_id in invalidated {
+                                let key = ConnectionNodeRef::Subscription {
+                                    subscription_id: sub_id,
+                                    node_id,
+                                };
+                                shell.state.node_real_delay.remove(&key);
+                                shell.state.node_tcp_latency.remove(&key);
                             }
-                            *slot = updated;
+                            live.update_restart_banner(&mut shell.state);
+                            live.refresh_config_preview(&mut shell.state);
+                            live.sync_geodata_refresh(&shell.state);
+                            shell.state.status_notice =
+                                Some(format!("{name}: {count} {}", tr("nodes updated")));
                         }
-                        for node_id in invalidated {
-                            let key = ConnectionNodeRef::Subscription {
-                                subscription_id: sub_id,
-                                node_id,
-                            };
-                            shell.state.node_real_delay.remove(&key);
-                            shell.state.node_tcp_latency.remove(&key);
-                        }
-                        shell.state.recompute_active_nodes();
-                        shell.state.bump_collection_revision();
-                        shell.state.committed_subscriptions = (*committed).clone();
-                        shell.state.sources.committed_subscriptions =
-                            shell.state.committed_subscriptions.clone();
-                        shell.state.subscriptions_committed_revision =
-                            shell.state.subscriptions_committed_revision.max(revision);
-                        shell.state.subscriptions_rolled_back = false;
-                        live.refresh_config_preview(&mut shell.state);
-                        shell.state.status_notice =
-                            Some(format!("{name}: {count} {}", tr("nodes updated")));
                     }
                     Err(err) => {
                         shell.state.status_notice =
@@ -2709,14 +3188,29 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::SettingsSaved { seq, result } => {
             view.update(cx, |shell, cx| {
+                let prev_backend = (
+                    shell.state.committed_settings.backend.backend_type,
+                    shell.state.committed_settings.backend.binary_path.clone(),
+                );
                 if shell.state.on_settings_saved(seq, result) {
-                    let (tun_ready, antidpi_ready) =
-                        live.probe_capabilities(&shell.state.desktop.settings);
-                    shell.state.tun_net_admin_ready = tun_ready;
-                    shell.state.antidpi_caps_ready = antidpi_ready;
+                    let next_backend = (
+                        shell.state.committed_settings.backend.backend_type,
+                        shell.state.committed_settings.backend.binary_path.clone(),
+                    );
+                    if next_backend != prev_backend {
+                        live.probe_results.lock().unwrap().invalidate_backend_jobs();
+                    }
+                    live.set_tray_notifications_enabled(
+                        shell.state.desktop.settings.notifications_enabled,
+                    );
+                    live.spawn_capability_and_bypass_probes(shell.state.desktop.settings.clone());
                     live.refresh_config_preview(&mut shell.state);
                     live.update_restart_banner(&mut shell.state);
                     live.sync_geodata_refresh(&shell.state);
+                } else {
+                    live.set_tray_notifications_enabled(
+                        shell.state.desktop.settings.notifications_enabled,
+                    );
                 }
                 let decision = shell.state.desktop.resume_deferred_flush();
                 if apply_flush_decision(live, &mut shell.state, cx, decision) {
@@ -2766,13 +3260,24 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             });
         }
         UiEvent::SubscriptionPinged {
+            job,
             sub_id,
             targets,
             revision,
             latencies,
         } => {
             view.update(cx, |shell, cx| {
+                let job_accepted = {
+                    let mut probes = live.probe_results.lock().unwrap();
+                    let ok = probes.accepts(job);
+                    probes.abandon(job);
+                    ok
+                };
                 shell.state.pinging_subs.remove(&sub_id);
+                if !job_accepted {
+                    cx.notify();
+                    return;
+                }
                 let Some(sub_name) = shell
                     .state
                     .subscriptions
@@ -2813,6 +3318,7 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             });
         }
         UiEvent::SubscriptionProbeFinished {
+            job,
             sub_id,
             is_availability,
             targets,
@@ -2823,10 +3329,20 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             diagnostic,
         } => {
             view.update(cx, |shell, cx| {
+                let job_accepted = {
+                    let mut probes = live.probe_results.lock().unwrap();
+                    let ok = probes.accepts(job);
+                    probes.abandon(job);
+                    ok
+                };
                 if is_availability {
                     shell.state.availability_subs.remove(&sub_id);
                 } else {
                     shell.state.real_delay_subs.remove(&sub_id);
+                }
+                if !job_accepted {
+                    cx.notify();
+                    return;
                 }
                 let Some(sub_name) = shell
                     .state
@@ -2890,11 +3406,22 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
             });
         }
         UiEvent::ManualNodePinged {
+            job,
             target,
             revision,
             latency_ms,
         } => {
             view.update(cx, |shell, cx| {
+                let job_accepted = {
+                    let mut probes = live.probe_results.lock().unwrap();
+                    let ok = probes.accepts(job);
+                    probes.abandon(job);
+                    ok
+                };
+                if !job_accepted {
+                    cx.notify();
+                    return;
+                }
                 let Some(name) = shell
                     .state
                     .manual_nodes
@@ -2924,10 +3451,14 @@ fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::A
         }
         UiEvent::PrivilegesFinished {
             result,
+            message,
+            grant_visible,
             tun_ready,
             antidpi_ready,
         } => {
             view.update(cx, |shell, cx| {
+                shell.state.tun_capability_message = Some(message);
+                shell.state.tun_grant_visible = grant_visible;
                 shell.state.tun_net_admin_ready = tun_ready;
                 shell.state.antidpi_caps_ready = antidpi_ready;
                 match result {
@@ -3028,12 +3559,15 @@ mod tests {
             tun_lifecycle: TunLifecycle::default(),
             snapshot_tx,
             ui_tx,
+            tray_handle: Mutex::new(None),
             active_session: Mutex::new(None),
             geodata_service: Mutex::new(None),
             main_window: Arc::new(Mutex::new(None)),
             routing_completions: Mutex::new(HashMap::new()),
             latency_writes: Arc::new(Mutex::new(LatencyWriteState::default())),
-            subscriptions_save_revision: Arc::new(AtomicU64::new(0)),
+            probe_results: Arc::new(Mutex::new(ProbeResults::default())),
+            subscriptions_applied_revision: AtomicU64::new(0),
+            manual_nodes_applied_revision: AtomicU64::new(0),
             activation_token: Arc::new(Mutex::new(None)),
             activation_pending: Arc::new(AtomicBool::new(false)),
             app_id: "com.github.v2ray-rs.test".to_string(),
@@ -3365,6 +3899,7 @@ mod tests {
         let mut desktop = crate::desktop::Desktop::new(AppSettings::default());
         let rules = v2ray_rs_core::models::RoutingRuleSet::default();
         let RoutingEdit::Save(first) = desktop.stage_routing(RoutingDraft {
+            #[cfg(feature = "gtk-ui")]
             dialog_id: 0,
             revision: 1,
             rules: rules.clone(),
@@ -3376,6 +3911,7 @@ mod tests {
 
         assert!(matches!(
             desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 0,
                 revision: 2,
                 rules: rules.clone(),
@@ -3384,6 +3920,7 @@ mod tests {
         ));
         assert!(matches!(
             desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 0,
                 revision: 3,
                 rules: rules.clone(),
@@ -3400,6 +3937,7 @@ mod tests {
         assert!(desktop.take_ready_routing().is_none());
         assert!(matches!(
             desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 0,
                 revision: 4,
                 rules,
@@ -3422,6 +3960,7 @@ mod tests {
         let mut shell = ShellState::new(AppSettings::default());
         let rules = v2ray_rs_core::models::RoutingRuleSet::default();
         let first = shell.desktop.stage_routing(RoutingDraft {
+            #[cfg(feature = "gtk-ui")]
             dialog_id: 0,
             revision: 1,
             rules: rules.clone(),
@@ -3432,6 +3971,7 @@ mod tests {
         let seq1 = start_routing_write(&live, &mut shell.desktop, first);
         assert!(matches!(
             shell.desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 0,
                 revision: 2,
                 rules: rules.clone(),
@@ -3440,6 +3980,7 @@ mod tests {
         ));
         assert!(matches!(
             shell.desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 0,
                 revision: 3,
                 rules,
@@ -3513,6 +4054,7 @@ mod tests {
         let mut shell = ShellState::new(AppSettings::default());
         let rules = v2ray_rs_core::models::RoutingRuleSet::default();
         let first = shell.desktop.stage_routing(RoutingDraft {
+            #[cfg(feature = "gtk-ui")]
             dialog_id: 0,
             revision: 1,
             rules: rules.clone(),
@@ -3523,6 +4065,7 @@ mod tests {
         let seq1 = start_routing_write(&live, &mut shell.desktop, first);
         assert!(matches!(
             shell.desktop.stage_routing(RoutingDraft {
+                #[cfg(feature = "gtk-ui")]
                 dialog_id: 0,
                 revision: 2,
                 rules,
@@ -3706,5 +4249,456 @@ mod tests {
             on_workspace_flushed(&live, &mut shell, cx, PersistenceKind::Quit, None, None)
         });
         assert!(exit, "quit exits after the resumed barrier resolves");
+    }
+
+    #[test]
+    fn node_switch_stops_active_session_with_node_switch_reason_and_missing_target_fails() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let node_a = Uuid::from_u128(10);
+        let node_b = Uuid::from_u128(11);
+        let disabled_c = Uuid::from_u128(12);
+        let make_node = |id: Uuid, remark: &str| {
+            ProxyNode::Vless(VlessConfig {
+                address: "203.0.113.10".into(),
+                port: 443,
+                uuid: id.to_string(),
+                encryption: None,
+                flow: None,
+                transport: Default::default(),
+                tls: None,
+                remark: Some(remark.into()),
+            })
+        };
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.manual_nodes = vec![
+            ManualNode::with_id(node_a, make_node(node_a, "A"), true),
+            ManualNode::with_id(node_b, make_node(node_b, "B"), true),
+            ManualNode::with_id(disabled_c, make_node(disabled_c, "C"), false),
+        ];
+
+        live.request_connect(
+            &mut shell,
+            DeferredConnect::Node(
+                ConnectionNodeRef::Manual {
+                    node_id: disabled_c,
+                },
+                ConnectOrigin::User,
+            ),
+        );
+        assert!(
+            shell
+                .status_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unavailable or disabled"))
+        );
+
+        let generation = shell.desktop.begin_session();
+        shell.desktop.process_state = ProcessState::Running;
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let stop_reasons = Arc::clone(&reasons);
+        let _events = live
+            .runner
+            .session_events(&live.rt, generation, || {}, |_, _| {});
+        live.runner.set_stop_handler(generation, move |reason| {
+            stop_reasons.lock().unwrap().push(reason);
+            Ok(())
+        });
+        let (dummy_events, _dummy_rx) = v2ray_rs_process::session::EventSender::channel();
+        let dummy_handle = Arc::new(v2ray_rs_process::session::spawn(
+            SessionRequest {
+                binary_path: PathBuf::from("/nonexistent/xray"),
+                candidates: Vec::new(),
+                writer: ConfigWriter::new(&shell.desktop.settings, &live.paths),
+                paths: live.paths.clone(),
+                pid_path: live.paths.pid_file_path(),
+                geodata_dir: live.paths.geodata_dir(),
+                settings: shell.desktop.settings.clone(),
+                enabled_rules: Vec::new(),
+                subscriptions: Vec::new(),
+                manual_nodes: shell.manual_nodes.clone(),
+                lifecycle: live.tun_lifecycle.clone(),
+                generation,
+                host_has_ipv6: false,
+                health_timing: HealthTiming::default(),
+                last_good_pins: Vec::new(),
+            },
+            dummy_events,
+        ));
+        *live.active_session.lock().unwrap() = Some(dummy_handle);
+
+        live.request_connect(
+            &mut shell,
+            DeferredConnect::Node(
+                ConnectionNodeRef::Manual { node_id: node_b },
+                ConnectOrigin::User,
+            ),
+        );
+        assert_eq!(*reasons.lock().unwrap(), vec![StopReason::NodeSwitch]);
+        assert_eq!(shell.desktop.process_state, ProcessState::Stopping);
+        assert_eq!(
+            shell.desktop.pending_direct_target,
+            Some(ConnectionNodeRef::Manual { node_id: node_b })
+        );
+    }
+
+    #[test]
+    fn pre_connect_flush_waits_for_in_flight_settings_write() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let _seq = shell.desktop.begin_settings_write();
+        live.request_connect(&mut shell, DeferredConnect::Plan(ConnectOrigin::User));
+        assert!(shell.connect_after_flush);
+        assert_eq!(
+            shell.desktop.persistence_flush,
+            Some(PersistenceKind::Connect)
+        );
+        assert!(live.active_session.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn cleanup_pending_stop_never_transitions_to_stopping() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        let generation = shell.desktop.begin_session();
+        shell.desktop.process_state = ProcessState::Error("cleanup failed".into());
+        assert!(
+            shell
+                .desktop
+                .accept_cleanup_failure(generation, "cleanup failed", false)
+        );
+        live.stop_connection(&mut shell, StopReason::UserStop);
+        assert_ne!(shell.desktop.process_state, ProcessState::Stopping);
+        assert!(shell.desktop.cleanup_pending);
+    }
+
+    #[test]
+    fn tray_disconnect_ignores_stale_generation_and_desktop_dedups_pins_and_degradation() {
+        let mut shell = ShellState::new(AppSettings::default());
+        let gen1 = shell.desktop.begin_session();
+        assert!(!shell.desktop.accepts(gen1 + 1));
+        assert!(shell.desktop.accepts(gen1));
+
+        shell.desktop.node_pins(
+            gen1,
+            vec![v2ray_rs_core::models::HostOverride {
+                domain: "a.example".into(),
+                ip: "1.1.1.1".into(),
+            }],
+        );
+        shell.desktop.node_pins(
+            gen1,
+            vec![v2ray_rs_core::models::HostOverride {
+                domain: "b.example".into(),
+                ip: "2.2.2.2".into(),
+            }],
+        );
+        assert_eq!(shell.desktop.last_good_pins.len(), 2);
+
+        let first_running = shell.desktop.project(&ProcessState::Running);
+        assert!(first_running.notify);
+        let repeat_running = shell.desktop.project(&ProcessState::Running);
+        assert!(!repeat_running.notify);
+
+        assert!(shell.desktop.accept_degradation(gen1));
+        assert!(!shell.desktop.accept_degradation(gen1));
+    }
+
+    #[test]
+    fn probe_gate_blocks_tun_and_unsupported_backend_and_invalidates_on_backend_change() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.tun_marker_present = true;
+        assert!(shell.tun_active_for_probes());
+        let sub_id = Uuid::from_u128(42);
+        let mut sub = Subscription::new_from_file("Sub", "sub.txt");
+        sub.id = sub_id;
+        shell.subscriptions.push(sub);
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+        (callbacks.on_ping_subscription)(&mut shell, sub_id);
+        assert!(shell.pinging_subs.is_empty());
+
+        shell.tun_marker_present = false;
+        shell.desktop.settings.real_delay.enabled = false;
+        assert!(!shell.real_delay_available());
+        (callbacks.on_real_delay_subscription)(&mut shell, sub_id);
+        assert!(shell.real_delay_subs.is_empty());
+
+        shell.desktop.settings.real_delay.enabled = true;
+        for backend in [BackendType::V2ray, BackendType::Xray, BackendType::SingBox] {
+            shell.desktop.settings.backend.backend_type = backend;
+            assert!(
+                shell.real_delay_available(),
+                "expected real delay available for {backend:?}"
+            );
+        }
+
+        let tcp_job = live
+            .probe_results
+            .lock()
+            .unwrap()
+            .admit(sub_id, ProbeKind::Latency)
+            .expect("latency job admitted");
+        let real_job = live
+            .probe_results
+            .lock()
+            .unwrap()
+            .admit(sub_id, ProbeKind::RealDelay)
+            .expect("real delay job admitted");
+        live.probe_results.lock().unwrap().invalidate_backend_jobs();
+        assert!(live.probe_results.lock().unwrap().accepts(tcp_job));
+        assert!(!live.probe_results.lock().unwrap().accepts(real_job));
+    }
+
+    #[test]
+    fn preview_applies_imported_profile_rules_and_dns() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+
+        let sub_id = Uuid::from_u128(70);
+        let node_id = Uuid::from_u128(71);
+        let node = ProxyNode::Vless(VlessConfig {
+            address: "203.0.113.70".into(),
+            port: 443,
+            uuid: node_id.to_string(),
+            encryption: None,
+            flow: None,
+            transport: Default::default(),
+            tls: None,
+            remark: Some("Imported".into()),
+        });
+        let mut sub = Subscription::new_from_url("Provider", "https://example.com/sub");
+        sub.id = sub_id;
+        sub.nodes = vec![SubscriptionNode::with_id(node_id, node, true)];
+        sub.use_imported_profile = true;
+        sub.imported_profile = Some(v2ray_rs_core::models::ImportedProfile {
+            rules: vec![v2ray_rs_core::models::RoutingRule {
+                id: Uuid::from_u128(72),
+                match_condition: v2ray_rs_core::models::RuleMatch::Domain {
+                    pattern: "imported-only.example".into(),
+                },
+                action: v2ray_rs_core::models::RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            }],
+            dns: Some(v2ray_rs_core::models::DnsConfig {
+                enabled: true,
+                servers: vec![v2ray_rs_core::models::DnsServerConfig {
+                    tag: "imported-dns".into(),
+                    protocol: v2ray_rs_core::models::DnsProtocol::Udp,
+                    address: "1.0.0.1".into(),
+                    port: Some(53),
+                    detour: None,
+                }],
+                ..Default::default()
+            }),
+            skipped: Vec::new(),
+            imported_at: chrono::Utc::now(),
+        });
+
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.subscriptions = vec![sub];
+        live.refresh_config_preview(&mut shell);
+        assert!(
+            shell.config_preview_json.contains("imported-only.example"),
+            "preview must include imported profile rule: {}",
+            shell.config_preview_json
+        );
+        assert!(
+            shell.config_preview_json.contains("1.0.0.1"),
+            "preview must include imported profile DNS: {}",
+            shell.config_preview_json
+        );
+    }
+
+    #[gpui_kit::test]
+    fn corrupt_subscriptions_reset_preserves_backup_and_clears_error(cx: &mut TestAppContext) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        std::fs::create_dir_all(paths.subscriptions_path().parent().unwrap()).unwrap();
+        std::fs::write(paths.subscriptions_path(), "{not json").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (live, mut ui_rx) = test_live_with_ui(paths.clone(), rt.handle().clone());
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.subscriptions_repair_error = Some("parse error".into());
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+        {
+            let _guard = rt.enter();
+            (callbacks.on_reset_subscriptions)(&mut shell);
+        }
+        let event = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), ui_rx.recv()).await })
+            .expect("reset event arrives")
+            .expect("channel open");
+        let UiEvent::SubscriptionsResetFinished(res) = event else {
+            panic!("expected SubscriptionsResetFinished");
+        };
+        assert!(res.is_ok());
+        shell.confirm_subscriptions_repair();
+        assert!(shell.subscriptions_repair_error.is_none());
+        let backup = paths.subscriptions_path().with_extension("json.corrupt");
+        assert!(backup.exists(), "expected corrupt backup at {backup:?}");
+        let _ = cx;
+    }
+
+    #[test]
+    fn add_subscription_plus_fast_refresh_preserves_refreshed_nodes_and_unrelated_toggle() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (live, mut ui_rx) = test_live_with_ui(paths, rt.handle().clone());
+        let mut shell = ShellState::new(AppSettings::default());
+
+        let existing = Subscription::new_from_file("Existing", "existing.txt");
+        let existing_id = existing.id;
+        let added = Subscription::new_from_file("Added", "added.txt");
+        let added_id = added.id;
+        shell.subscriptions = vec![existing.clone()];
+        shell.sync_save_baselines();
+        rt.block_on(async {
+            let seeded = vec![existing.clone()];
+            live.store
+                .enqueue_update_subscriptions(move |target| {
+                    *target = seeded;
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        let callbacks = build_live_callbacks(Arc::clone(&live));
+        shell.subscriptions.push(added.clone());
+        shell
+            .pending_subscription_mutations
+            .push(shell::SubscriptionMutation::Add(Box::new(added.clone())));
+        {
+            let _guard = rt.enter();
+            (callbacks.on_save_subscriptions)(&mut shell);
+        }
+        let add_event = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), ui_rx.recv()).await })
+            .expect("add save receipt arrives")
+            .expect("channel open");
+        let UiEvent::SubscriptionsSaved {
+            revision: add_rev,
+            result: add_result,
+        } = add_event
+        else {
+            panic!("expected SubscriptionsSaved for add");
+        };
+        let add_committed = add_result.expect("add save succeeds");
+
+        let node_id = Uuid::from_u128(901);
+        let mut fetched = added.clone();
+        fetched.nodes.push(SubscriptionNode::with_id(
+            node_id,
+            ProxyNode::Vless(VlessConfig {
+                address: "203.0.113.90".into(),
+                port: 443,
+                uuid: node_id.to_string(),
+                encryption: None,
+                flow: None,
+                transport: Default::default(),
+                tls: None,
+                remark: Some("Fresh".into()),
+            }),
+            true,
+        ));
+        fetched.last_updated = Some(chrono::Utc::now());
+        let expected_source = fetched.source.clone();
+        let (_, refreshed_committed) = rt
+            .block_on(commit_refreshed_subscription(
+                &live.store,
+                fetched,
+                expected_source,
+            ))
+            .expect("fast refresh commits");
+
+        assert!(shell.merge_refreshed_subscription(added_id, &refreshed_committed));
+        shell.toggle_subscription_enabled(existing_id);
+        {
+            let _guard = rt.enter();
+            (callbacks.on_save_subscriptions)(&mut shell);
+        }
+        let toggle_event = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), ui_rx.recv()).await })
+            .expect("toggle save receipt arrives")
+            .expect("channel open");
+        let UiEvent::SubscriptionsSaved {
+            revision: toggle_rev,
+            result: toggle_result,
+        } = toggle_event
+        else {
+            panic!("expected SubscriptionsSaved for toggle");
+        };
+        let toggle_committed = toggle_result.expect("toggle save succeeds");
+
+        assert!(!shell.on_subscriptions_saved(add_rev, Ok(add_committed)));
+        assert!(!shell.on_subscriptions_saved(toggle_rev, Ok(toggle_committed.clone())));
+        let ui_added = shell
+            .subscriptions
+            .iter()
+            .find(|s| s.id == added_id)
+            .unwrap();
+        assert_eq!(ui_added.nodes.len(), 1);
+        let ui_existing = shell
+            .subscriptions
+            .iter()
+            .find(|s| s.id == existing_id)
+            .unwrap();
+        assert!(!ui_existing.enabled);
+
+        let disk_added = toggle_committed.iter().find(|s| s.id == added_id).unwrap();
+        assert_eq!(disk_added.nodes.len(), 1);
+        let disk_existing = toggle_committed
+            .iter()
+            .find(|s| s.id == existing_id)
+            .unwrap();
+        assert!(!disk_existing.enabled);
     }
 }

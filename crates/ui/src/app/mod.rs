@@ -6,16 +6,13 @@ use crate::desktop::*;
 use std::sync::{Arc, Mutex};
 
 use adw::prelude::*;
-use clap::Parser;
 use gtk::glib;
 use nix::sys::signal::Signal;
 use relm4::adw;
 use relm4::prelude::*;
 
-use crate::cli::CliArgs;
 use crate::desktop::runner::{ServiceRunner, TrayInput};
 use crate::i18n::tr;
-use v2ray_rs_core::cli::PathOverrides;
 use v2ray_rs_core::config::{ConfigWriter, ResolvedNodeSet};
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
@@ -26,11 +23,13 @@ use v2ray_rs_core::models::{
 use v2ray_rs_core::persistence::AppPaths;
 #[cfg(test)]
 use v2ray_rs_core::persistence::TunSession;
-use v2ray_rs_core::profile::{AppProfile, StdEnv};
+#[cfg(test)]
+use v2ray_rs_core::profile::AppProfile;
 use v2ray_rs_core::resolve::{ConnectionCandidate, ConnectionPlanner, LatencySnapshot};
-use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};
 use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
-use v2ray_rs_process::{PidFile, ProcessState, StopReason};
+#[cfg(test)]
+use v2ray_rs_process::PidFile;
+use v2ray_rs_process::{ProcessState, StopReason};
 use v2ray_rs_tray::{TrayHandle, TraySnapshot};
 
 static TRAY_HANDLE: Mutex<Option<TrayHandle>> = Mutex::new(None);
@@ -92,7 +91,7 @@ pub struct App {
     preferences_dialog: Option<crate::preferences::PreferencesHandle>,
     config_preview: Option<Controller<ConfigPreviewDialog>>,
     current_view: usize,
-    geodata_service: GeodataRefreshService,
+    geodata_service: Option<GeodataRefreshService>,
     settings_debounce: Option<tokio::task::JoinHandle<()>>,
     regen: RegenScheduler,
     regen_parked: bool,
@@ -223,6 +222,7 @@ pub enum AppMsg {
     EngineDegraded(u64, String),
     /// The user activated the offered retry for a failed cleanup.
     RetryCleanup,
+    CleanupBannerAction,
     NodePins(u64, Vec<HostOverride>),
     DownloadGeodata,
     /// A classified connect failure offers a refresh of the subscription that
@@ -304,7 +304,7 @@ impl App {
         if let Ok(guard) = TRAY_SNAPSHOT_TX.lock()
             && let Some(tx) = guard.as_ref()
         {
-            tx.send_replace(tray_snapshot_for(&self.desktop));
+            tx.send_replace(self.desktop.tray_snapshot());
         }
     }
 
@@ -579,10 +579,9 @@ impl App {
     /// clean stop. Takes the lifecycle lock like the startup pass so it cannot
     /// flush routes from under a connection that is starting.
     fn release_tun_session(&mut self, sender: &ComponentSender<Self>) {
-        if self.desktop.tun_release_in_flight {
+        if !self.desktop.begin_tun_release() {
             return;
         }
-        self.desktop.tun_release_in_flight = true;
         self.sync_tun_probe_gate();
         let paths = self.paths.clone();
         let lifecycle = self.tun_lifecycle.clone();
@@ -660,6 +659,10 @@ impl App {
                 self.report_unsaved_settings(&error);
                 return;
             }
+            QuitEffect::ReportUnsavedRouting(error) => {
+                self.report_unsaved_routing(&error);
+                return;
+            }
             QuitEffect::Proceed(plan) => plan,
         };
         log::info!("{}", quit_line(&plan));
@@ -678,7 +681,12 @@ impl App {
             }
             QuitPlan::AwaitStopped => {}
             QuitPlan::Release => self.release_tun_session(sender),
-            QuitPlan::Exit => self.window.destroy(),
+            QuitPlan::Exit => {
+                if let Some(service) = self.geodata_service.take() {
+                    tokio::spawn(service.shutdown());
+                }
+                self.window.destroy();
+            }
         }
     }
 
@@ -742,14 +750,15 @@ impl App {
             .subscriptions_snapshot()
             .map(|subscriptions| (*subscriptions).clone())
             .unwrap_or_default();
-        self.geodata_service
-            .update(GeodataRefreshConfig::from_settings(
+        if let Some(service) = &self.geodata_service {
+            service.update(GeodataRefreshConfig::from_settings(
                 &self.paths,
                 &self.desktop.settings,
                 rules,
                 &subscriptions,
                 crate::geodata_service::backend_available(&self.desktop.settings),
             ));
+        }
         self.desktop.restart_required = self.check_restart_required();
         if self.process_handle.is_none() && !self.desktop.pending_exit {
             self.regenerate_config_disconnected(sender);
@@ -792,6 +801,15 @@ impl App {
         log::error!("save settings: {error}");
         self.show_toast(&format!(
             "Failed to save settings: {error}. Your edits were not saved"
+        ));
+        self.window.set_visible(true);
+        self.window.present();
+    }
+
+    fn report_unsaved_routing(&mut self, error: &str) {
+        log::error!("save routing rules: {error}");
+        self.show_toast(&format!(
+            "Failed to save routing rules: {error}. Your edits were not saved"
         ));
         self.window.set_visible(true);
         self.window.present();
@@ -915,14 +933,15 @@ impl App {
 
     fn sync_settings_dependents(&mut self) {
         update_tray_notification_setting(self.desktop.settings.notifications_enabled);
-        self.geodata_service
-            .update(GeodataRefreshConfig::from_settings(
+        if let Some(service) = &self.geodata_service {
+            service.update(GeodataRefreshConfig::from_settings(
                 &self.paths,
                 &self.desktop.settings,
                 &self.store.load_routing_rules().unwrap_or_default(),
                 &self.store.load_subscriptions().unwrap_or_default(),
                 crate::geodata_service::backend_available(&self.desktop.settings),
             ));
+        }
         self.subscriptions_page
             .emit(SubscriptionsMsg::SyncSettings {
                 auto_update_enabled: self.desktop.settings.auto_update_subscriptions,
@@ -1009,14 +1028,15 @@ impl App {
 
         self.desktop.has_active_nodes = active_nodes_available(&subscriptions, &manual_nodes);
 
-        self.geodata_service
-            .update(GeodataRefreshConfig::from_settings(
+        if let Some(service) = &self.geodata_service {
+            service.update(GeodataRefreshConfig::from_settings(
                 &self.paths,
                 &self.desktop.settings,
                 &self.store.load_routing_rules().unwrap_or_default(),
                 &subscriptions,
                 crate::geodata_service::backend_available(&self.desktop.settings),
             ));
+        }
 
         if runtime_process_active(&self.desktop.process_state) {
             self.desktop.restart_required =
@@ -1482,12 +1502,19 @@ impl SimpleComponent for App {
                                         model.desktop.cleanup_recovery,
                                         model.desktop.cleanup_error.as_deref(),
                                     ),
-                                    set_button_label: Some(&tr("Retry cleanup")),
+                                    #[watch]
+                                    set_button_label: cleanup_banner_button_label(
+                                        model.desktop.cleanup_recovery,
+                                        model.desktop.cleanup_retry_in_flight,
+                                        model.desktop.tun_operator_in_flight,
+                                        model.desktop.foreign_tun_owner.is_some(),
+                                    )
+                                    .as_deref(),
                                     #[watch]
                                     set_revealed: model.desktop.cleanup_pending,
 
                                     connect_button_clicked[sender] => move |_| {
-                                        sender.input(AppMsg::RetryCleanup);
+                                        sender.input(AppMsg::CleanupBannerAction);
                                     },
                                 },
 
@@ -1807,7 +1834,7 @@ impl SimpleComponent for App {
             preferences_dialog: None,
             config_preview: None,
             current_view: 0,
-            geodata_service,
+            geodata_service: Some(geodata_service),
             settings_debounce: None,
             regen: RegenScheduler::default(),
             regen_parked: false,
@@ -1853,11 +1880,9 @@ impl SimpleComponent for App {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.runner.suspend_early_stop();
         self.handle_input(msg, sender);
-        self.runner.set_controller_gate(
-            self.desktop.may_stop_from_tray(),
-            self.desktop.cleanup_pending,
-            self.desktop.pending_exit || self.desktop.exit_issued,
-        );
+        let (may_stop, cleanup_blocked, shutting_down) = self.desktop.runner_gate();
+        self.runner
+            .set_controller_gate(may_stop, cleanup_blocked, shutting_down);
     }
 }
 
@@ -2398,6 +2423,13 @@ impl App {
             AppMsg::CleanupRecoveryRequired(generation, message) => {
                 self.apply_cleanup_failure(generation, message, true);
             }
+            AppMsg::CleanupBannerAction => {
+                if self.desktop.cleanup_recovery {
+                    sender.input(AppMsg::ConfirmRecoverTunOperator);
+                } else {
+                    sender.input(AppMsg::RetryCleanup);
+                }
+            }
             AppMsg::RetryCleanup => {
                 if !self
                     .desktop
@@ -2714,6 +2746,22 @@ fn status_texts(view: &StatusView) -> (String, String) {
 /// The cleanup banner's title. A retryable failure keeps the canonical
 /// warning with its Retry action; a non-retryable recovery names the manual
 /// action and appends the reason, because no retry will ever explain it.
+fn cleanup_banner_button_label(
+    cleanup_recovery: bool,
+    retry_in_flight: bool,
+    operator_in_flight: bool,
+    foreign_owner: bool,
+) -> Option<String> {
+    if foreign_owner || retry_in_flight || operator_in_flight {
+        return None;
+    }
+    if cleanup_recovery {
+        Some(tr("Operator recovery"))
+    } else {
+        Some(tr("Retry cleanup"))
+    }
+}
+
 fn cleanup_banner_title(cleanup_recovery: bool, detail: Option<&str>) -> String {
     if !cleanup_recovery {
         return tr("Cleanup failed; session rules may remain installed");
@@ -2901,6 +2949,21 @@ mod tests {
             cleanup_banner_title(true, None),
             tr("Manual recovery required")
         );
+    }
+
+    #[test]
+    fn cleanup_banner_button_label_tracks_recovery_and_inflight_state() {
+        assert_eq!(
+            cleanup_banner_button_label(false, false, false, false),
+            Some(tr("Retry cleanup"))
+        );
+        assert_eq!(
+            cleanup_banner_button_label(true, false, false, false),
+            Some(tr("Operator recovery"))
+        );
+        assert_eq!(cleanup_banner_button_label(false, true, false, false), None);
+        assert_eq!(cleanup_banner_button_label(true, false, true, false), None);
+        assert_eq!(cleanup_banner_button_label(true, false, false, true), None);
     }
 
     #[test]

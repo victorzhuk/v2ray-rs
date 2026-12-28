@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Window, tray, D-Bus activation, host-loss recovery, and signal/quit
 //! lifecycle state machine for the GPUI frontend.
 
@@ -353,6 +352,7 @@ impl BoundedLogView {
         self.lines.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
@@ -361,10 +361,12 @@ impl BoundedLogView {
         &self.lines
     }
 
+    #[cfg(test)]
     pub fn first(&self) -> Option<&str> {
         self.lines.front().map(String::as_str)
     }
 
+    #[cfg(test)]
     pub fn last(&self) -> Option<&str> {
         self.lines.back().map(String::as_str)
     }

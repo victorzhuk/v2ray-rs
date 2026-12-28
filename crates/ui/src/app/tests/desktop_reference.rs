@@ -276,11 +276,11 @@ fn foreign_owner_keeps_tray_connect_blocked_while_reconciling_journal_cleanup() 
     desktop.park_recovery("helper exited 1");
     desktop.confirm_foreign_owner(42);
     assert!(!desktop.cleanup_pending);
-    assert!(tray_snapshot_for(&desktop).cleanup_pending);
+    assert!(desktop.tray_snapshot().cleanup_pending);
     assert!(!desktop.admit_connect(&DeferredConnect::Plan(ConnectOrigin::User), false));
 
     desktop.foreign_tun_owner = None;
-    assert!(!tray_snapshot_for(&desktop).cleanup_pending);
+    assert!(!desktop.tray_snapshot().cleanup_pending);
 }
 
 #[test]

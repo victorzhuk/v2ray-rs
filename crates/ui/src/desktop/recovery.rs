@@ -11,6 +11,7 @@ pub(crate) enum QuitRequest {
 pub(crate) enum QuitEffect {
     PresentRecovery,
     ReportUnsavedSettings(String),
+    ReportUnsavedRouting(String),
     Proceed(QuitPlan),
 }
 
@@ -78,9 +79,25 @@ impl Desktop {
         if std::mem::take(&mut self.quit_flush_abandoned) || self.cleanup_pending {
             return QuitEffect::PresentRecovery;
         }
-        if let Some((_, error)) = self.settings_save_error.take() {
-            self.pending_exit = false;
-            return QuitEffect::ReportUnsavedSettings(error);
+        match (
+            self.settings_save_error.take(),
+            self.routing_save_error.take(),
+        ) {
+            (Some((_, settings)), Some(routing)) => {
+                self.pending_exit = false;
+                return QuitEffect::ReportUnsavedSettings(format!(
+                    "{settings}; routing rules: {routing}"
+                ));
+            }
+            (Some((_, error)), None) => {
+                self.pending_exit = false;
+                return QuitEffect::ReportUnsavedSettings(error);
+            }
+            (None, Some(error)) => {
+                self.pending_exit = false;
+                return QuitEffect::ReportUnsavedRouting(error);
+            }
+            (None, None) => {}
         }
         if self.quit_stop_in_flight {
             return QuitEffect::Proceed(QuitPlan::AwaitStopped);
@@ -206,10 +223,7 @@ impl Desktop {
     }
 
     pub(crate) fn runner_gate(&self) -> (bool, bool, bool) {
-        let may_stop = matches!(
-            self.process_state,
-            ProcessState::Starting | ProcessState::Running
-        ) && !self.pending_exit;
+        let may_stop = self.may_stop_from_tray();
         let cleanup_blocked = self.cleanup_pending || self.foreign_tun_owner.is_some();
         let shutting_down = self.pending_exit || self.exit_issued;
         (may_stop, cleanup_blocked, shutting_down)
@@ -381,7 +395,7 @@ mod tests {
 
         let generation = desktop.connection_generation;
         assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
-        assert_eq!(desktop.runner_gate(), (true, true, false));
+        assert_eq!(desktop.runner_gate(), (false, true, false));
 
         desktop.cleanup_pending = false;
         desktop.cleanup_recovery = false;
@@ -394,6 +408,25 @@ mod tests {
         assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", true));
         let _ = desktop.recovery_finished(RecoveryKind::Operator, true);
         assert_eq!(desktop.runner_gate(), (true, false, false));
+
+        desktop.persistence_flush = Some(PersistenceKind::Restart);
+        assert!(!desktop.runner_gate().0);
+        desktop.persistence_flush = None;
+        desktop.reconnect_pending = true;
+        assert!(!desktop.runner_gate().0);
+        desktop.reconnect_pending = false;
+        desktop.health_failover.reconnect_pending = true;
+        assert!(!desktop.runner_gate().0);
+        desktop.health_failover.reconnect_pending = false;
+        desktop.pending_direct_target = Some(ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::nil(),
+        });
+        assert!(!desktop.runner_gate().0);
+        desktop.pending_direct_target = None;
+        desktop.deferred_connect = Some(DeferredConnect::Plan(ConnectOrigin::User));
+        assert!(!desktop.runner_gate().0);
+        desktop.deferred_connect = None;
+        assert!(desktop.runner_gate().0);
 
         desktop.pending_exit = true;
         assert_eq!(desktop.runner_gate(), (false, false, true));
@@ -544,5 +577,28 @@ mod tests {
         desktop.persistence_flush = Some(PersistenceKind::Restart);
         assert_eq!(desktop.request_quit(true), QuitRequest::Await);
         assert_eq!(desktop.request_quit(true), QuitRequest::Force);
+    }
+
+    #[test]
+    fn finish_quit_reports_unsaved_routing_error() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+        desktop.routing_save_error = Some("routing write failed".into());
+        assert_eq!(
+            desktop.finish_quit(false, false),
+            QuitEffect::ReportUnsavedRouting("routing write failed".into())
+        );
+        assert!(!desktop.pending_exit);
+
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+        desktop.settings_save_error = Some((1, "settings failed".into()));
+        desktop.routing_save_error = Some("routing failed".into());
+        assert_eq!(
+            desktop.finish_quit(false, false),
+            QuitEffect::ReportUnsavedSettings(
+                "settings failed; routing rules: routing failed".into()
+            )
+        );
+        assert!(!desktop.pending_exit);
     }
 }

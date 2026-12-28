@@ -7,46 +7,10 @@ pub(super) fn tray_available() -> bool {
         .is_some()
 }
 
-/// Whether the session has a StatusNotifier host that will actually display a
-/// tray icon. Wayland compositors without an AppIndicator host accept the item
-/// registration but never render it, so hiding the window there would strand a
-/// running process with no way back.
-pub(super) fn status_notifier_host_registered() -> bool {
-    let Ok(connection) =
-        gtk::gio::bus_get_sync(gtk::gio::BusType::Session, None::<&gtk::gio::Cancellable>)
-    else {
-        return false;
-    };
-
-    for name in [
-        "org.kde.StatusNotifierWatcher",
-        "org.freedesktop.StatusNotifierWatcher",
-    ] {
-        let arguments = (
-            "org.kde.StatusNotifierWatcher",
-            "IsStatusNotifierHostRegistered",
-        );
-        let reply = connection.call_sync(
-            Some(name),
-            "/StatusNotifierWatcher",
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            Some(&arguments.to_variant()),
-            Some(glib::VariantTy::new("(v)").expect("valid variant type")),
-            gtk::gio::DBusCallFlags::NONE,
-            1_000,
-            None::<&gtk::gio::Cancellable>,
-        );
-        if let Ok(reply) = reply
-            && let Some((value,)) = reply.get::<(glib::Variant,)>()
-            && let Some(registered) = value.get::<bool>()
-        {
-            return registered;
-        }
-    }
-
-    false
-}
+pub(super) use crate::platform::{
+    record_unclean_previous_run,
+    status_notifier_host_registered_gtk as status_notifier_host_registered,
+};
 
 pub(super) fn update_tray_notification_setting(enabled: bool) {
     if let Ok(mut guard) = TRAY_HANDLE.lock()
@@ -64,109 +28,10 @@ pub(super) fn notify_tray(summary: &str, body: &str) {
     }
 }
 
-pub(super) fn cleanup_orphaned_backend(paths: &AppPaths) -> std::io::Result<bool> {
-    let pid_file = PidFile::new(paths.pid_file_path());
-    pid_file.check_and_kill_orphaned()
-}
-
-/// The PID file is removed on every clean stop and crash exit, so finding one
-/// at startup means the previous run ended without cleaning up.
-pub(super) fn record_unclean_previous_run(paths: &AppPaths) -> bool {
-    let pid_file = PidFile::new(paths.pid_file_path());
-    if !paths.pid_file_path().exists() {
-        return false;
-    }
-    let pid = match pid_file.read() {
-        Ok(Some(record)) => record.pid.to_string(),
-        _ => "unknown".to_string(),
-    };
-    let killed = cleanup_orphaned_backend(paths).unwrap_or_else(|err| {
-        log::warn!("failed to clean orphaned backend process: {err}");
-        false
-    });
-    match RotatingFileWriter::open(paths.logs_dir().join("backend.log"), DEFAULT_MAX_BYTES) {
-        Ok(log) => log.append_line(
-            "notice",
-            &format!("unclean previous run left backend pid={pid} killed={killed}"),
-        ),
-        Err(err) => log::warn!("open backend log: {err}"),
-    }
-    killed
-}
-
 pub(super) use crate::desktop::tun_recovery::{
     RecoveryFailure, finish_operator_recovery, recover_tun_session, recovery_hint,
     retire_stopped_tun_journal,
 };
-
-pub(super) fn install_icon_for_compositor(profile: &AppProfile) {
-    let data_dir = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-        });
-
-    let Some(data_dir) = data_dir else { return };
-    let app_id = profile.app_id();
-    let res_prefix = format!("/{}/icons/hicolor", app_id.replace('.', "/"));
-
-    let installed = install_resource_icon(
-        &data_dir,
-        &res_prefix,
-        "scalable/apps",
-        &format!("{app_id}.svg"),
-    ) | install_resource_icon(
-        &data_dir,
-        &res_prefix,
-        "symbolic/apps",
-        &format!("{app_id}-symbolic.svg"),
-    );
-
-    if installed {
-        let theme_dir = data_dir.join("icons/hicolor");
-        let _ = std::process::Command::new("gtk-update-icon-cache")
-            .arg("-f")
-            .arg("-t")
-            .arg(&theme_dir)
-            .spawn();
-    }
-}
-
-pub(super) fn install_resource_icon(
-    data_dir: &std::path::Path,
-    res_prefix: &str,
-    subdir: &str,
-    filename: &str,
-) -> bool {
-    let icon_dir = data_dir.join(format!("icons/hicolor/{subdir}"));
-    let icon_path = icon_dir.join(filename);
-
-    let Ok(svg) = gtk::gio::resources_lookup_data(
-        &format!("{res_prefix}/{subdir}/{filename}"),
-        gtk::gio::ResourceLookupFlags::NONE,
-    ) else {
-        return false;
-    };
-
-    // Refresh an already-installed copy that drifted from the resource: the
-    // user-local hicolor dir shadows the packaged icon, so a stale file here
-    // would keep overriding fixed icons from newer builds.
-    if let Ok(existing) = std::fs::read(&icon_path)
-        && existing == svg
-    {
-        return false;
-    }
-
-    if let Err(err) = std::fs::create_dir_all(&icon_dir) {
-        log::debug!("create icon dir {icon_dir:?}: {err}");
-        return false;
-    }
-    if let Err(err) = std::fs::write(&icon_path, &svg) {
-        log::debug!("write icon {icon_path:?}: {err}");
-        return false;
-    }
-    true
-}
 
 pub(super) fn onboarding_persist_error_message(err: &str) -> String {
     format!("Failed to save settings: {err}")
@@ -187,76 +52,14 @@ fn application_flags(has_directory_overrides: bool) -> gtk::gio::ApplicationFlag
     }
 }
 
-fn tray_id(
-    profile: &AppProfile,
-    has_directory_overrides: bool,
-    runtime_dir: &std::path::Path,
-) -> String {
-    // Frozen ids: Development and Custom("dev") must publish distinct SNI
-    // ids; the reverse-DNS app_id collides them on com.github.v2ray-rs.dev.
-    let base = match profile {
-        AppProfile::Production => "v2ray-rs".to_string(),
-        AppProfile::Development => "v2ray-rs-development".to_string(),
-        AppProfile::Test => "v2ray-rs-test".to_string(),
-        AppProfile::Custom(name) => format!("v2ray-rs-custom-{name}"),
-    };
-    if !has_directory_overrides {
-        return base;
-    }
-    // DefaultHasher's fixed keys keep the suffix stable across processes, so
-    // distinct overridden runtime dirs publish distinct SNI ids.
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    runtime_dir.hash(&mut hasher);
-    format!("{base}-{:016x}", hasher.finish())
-}
-
 pub(super) fn try_run() -> Result<(), String> {
-    // clap sends --help/--version to stdout with exit code 0 and real errors to
-    // stderr; `print` and `exit_code` already know which. Routing the stdout
-    // cases through the startup-failure path printed help text to stderr and
-    // exited 1.
-    let cli_args = CliArgs::try_parse().unwrap_or_else(|e: clap::error::Error| {
-        let _ = e.print();
-        std::process::exit(e.exit_code());
-    });
+    let ctx = crate::platform::init_early_context()?;
+    let reset_requested = ctx.cli_args.reset_instance;
+    let has_directory_overrides = ctx.overrides.has_directory_overrides();
+    let profile = ctx.profile.clone();
+    let paths = ctx.paths.clone();
+    let app_id = ctx.app_id.clone();
 
-    let profile = AppProfile::resolve(cli_args.profile.as_deref(), &StdEnv)
-        .map_err(|e| format!("invalid profile: {e}"))?;
-
-    let overrides = PathOverrides::resolve(&cli_args.paths(), &StdEnv);
-
-    let paths = AppPaths::with_overrides(profile.clone(), &overrides)
-        .map_err(|err| format!("failed to determine XDG directories: {err}"))?;
-
-    paths
-        .ensure_dirs()
-        .map_err(|err| format!("failed to create directories: {err}"))?;
-
-    // gettext's setlocale and env LANGUAGE are not thread-safe, so this runs
-    // before logging, WorkspaceStore, GTK, Tokio, or the tray service spawn
-    // threads. A language change needs a restart. This read is deliberately
-    // side-effect-free: a second launch that hands off to the running instance
-    // must not migrate or rewrite the settings file.
-    let language_result = v2ray_rs_core::persistence::load_settings_language(&paths);
-    let language = match &language_result {
-        Ok(language) => *language,
-        Err(_) => AppSettings::default().language,
-    };
-    crate::i18n::init_process_locale(language);
-
-    crate::logging::init_logging(&paths);
-    crate::logging::install_panic_hook();
-    log::info!(
-        "v2ray-rs {} starting, profile '{}'",
-        env!("CARGO_PKG_VERSION"),
-        profile.qualifier()
-    );
-    if let Err(err) = &language_result {
-        log::warn!("load settings language during startup: {err}");
-    }
-
-    let app_id = profile.app_id();
     let rt = tokio::runtime::Runtime::new()
         .map_err(|err| format!("failed to create tokio runtime: {err}"))?;
     let _rt_guard = rt.enter();
@@ -269,7 +72,7 @@ pub(super) fn try_run() -> Result<(), String> {
     // A reset or directory-override start owns its own paths and must never
     // activate another process. The default profile hands off only when the
     // lock holder also owns the application's unique bus name.
-    let _lock = if cli_args.reset_instance || overrides.has_directory_overrides() {
+    let _lock = if reset_requested || has_directory_overrides {
         crate::platform::acquire_lock_or_exit(&paths)?
     } else {
         match crate::platform::acquire_lock_or_activate(
@@ -283,10 +86,7 @@ pub(super) fn try_run() -> Result<(), String> {
         }
     };
 
-    if cli_args.reset_instance {
-        crate::platform::reset_instance_preserving_lock(&paths, &profile, cli_args.i_understand)
-            .map_err(|e| format!("failed to reset instance: {e}"))?;
-        println!("Instance reset successfully.");
+    if crate::platform::handle_reset_if_requested(&ctx)? {
         return Ok(());
     }
 
@@ -357,17 +157,13 @@ pub(super) fn try_run() -> Result<(), String> {
         *guard = Some(snapshot_tx);
     }
 
-    let should_install_icons =
-        profile == AppProfile::Production || overrides.install_icons.unwrap_or(false);
+    let should_install_icons = crate::platform::should_install_icons(&profile, &ctx.overrides);
     let runner = runner::ServiceRunner::default();
     if should_install_icons {
         let tray_runner = runner.clone();
         let notifier = v2ray_rs_tray::Notifier::new(startup_settings.notifications_enabled);
-        let tray_id = tray_id(
-            &profile,
-            overrides.has_directory_overrides(),
-            paths.runtime_dir(),
-        );
+        let tray_id =
+            crate::platform::tray_id(&profile, has_directory_overrides, paths.runtime_dir());
         match rt.block_on(async {
             v2ray_rs_tray::TrayService::spawn(
                 snapshot_rx,
@@ -396,7 +192,7 @@ pub(super) fn try_run() -> Result<(), String> {
 
     let app = adw::Application::builder()
         .application_id(&app_id)
-        .flags(application_flags(overrides.has_directory_overrides()))
+        .flags(application_flags(has_directory_overrides))
         .build();
 
     // Register our CLI options with GTK so it doesn't complain about "unknown options"
@@ -481,7 +277,7 @@ pub(super) fn try_run() -> Result<(), String> {
             theme.add_resource_path("/com/github/v2ray-rs/icons");
         }
         if should_install_icons {
-            install_icon_for_compositor(&profile_clone);
+            crate::platform::install_embedded_icons_for_compositor(&profile_clone);
         }
         gtk::Window::set_default_icon_name(&app_id_clone);
     });
@@ -535,11 +331,13 @@ mod tests {
         let run_a = std::path::Path::new("/tmp/run-a");
         let run_b = std::path::Path::new("/tmp/run-b");
 
-        let production = tray_id(&AppProfile::Production, false, run_a);
-        let development = tray_id(&AppProfile::Development, false, run_a);
-        let test = tray_id(&AppProfile::Test, false, run_a);
-        let custom_work = tray_id(&AppProfile::Custom("work".to_string()), false, run_a);
-        let custom_dev = tray_id(&AppProfile::Custom("dev".to_string()), false, run_a);
+        let production = crate::platform::tray_id(&AppProfile::Production, false, run_a);
+        let development = crate::platform::tray_id(&AppProfile::Development, false, run_a);
+        let test = crate::platform::tray_id(&AppProfile::Test, false, run_a);
+        let custom_work =
+            crate::platform::tray_id(&AppProfile::Custom("work".to_string()), false, run_a);
+        let custom_dev =
+            crate::platform::tray_id(&AppProfile::Custom("dev".to_string()), false, run_a);
         assert_eq!(production, "v2ray-rs");
         assert_eq!(development, "v2ray-rs-development");
         assert_eq!(test, "v2ray-rs-test");
@@ -553,11 +351,14 @@ mod tests {
             }
         }
 
-        let overridden_a = tray_id(&AppProfile::Production, true, run_a);
-        let overridden_b = tray_id(&AppProfile::Production, true, run_b);
+        let overridden_a = crate::platform::tray_id(&AppProfile::Production, true, run_a);
+        let overridden_b = crate::platform::tray_id(&AppProfile::Production, true, run_b);
         assert_ne!(overridden_a, production);
         assert_ne!(overridden_a, overridden_b);
-        assert_eq!(overridden_a, tray_id(&AppProfile::Production, true, run_a));
+        assert_eq!(
+            overridden_a,
+            crate::platform::tray_id(&AppProfile::Production, true, run_a)
+        );
     }
 
     #[test]

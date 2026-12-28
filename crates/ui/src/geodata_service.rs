@@ -1,7 +1,9 @@
 use crate::failure_streak::FailureStreak;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use v2ray_rs_core::backend::DetectedBackend;
 use v2ray_rs_core::geodata::canonical_rule_set_tag;
 use v2ray_rs_core::models::{
     AppSettings, BackendType, DnsConfig, DnsRuleMatch, RoutingRule, RoutingRuleSet, RuleMatch,
@@ -51,16 +53,27 @@ impl GeodataRefreshConfig {
     }
 }
 
-pub(crate) fn resolve_backend_binary(settings: &AppSettings) -> Option<PathBuf> {
-    if let Some(custom) = &settings.backend.binary_path
-        && custom.exists()
-    {
-        return Some(custom.clone());
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn resolve_backend_binary_with(
+    settings: &AppSettings,
+    detect: impl FnOnce() -> Vec<DetectedBackend>,
+) -> Option<PathBuf> {
+    if let Some(custom) = &settings.backend.binary_path {
+        return is_executable_file(custom).then(|| custom.clone());
     }
-    v2ray_rs_core::backend::detect_all()
+    detect()
         .into_iter()
-        .find(|b| b.backend_type == settings.backend.backend_type)
+        .find(|b| b.backend_type == settings.backend.backend_type && b.is_available())
         .map(|b| b.binary_path)
+}
+
+pub(crate) fn resolve_backend_binary(settings: &AppSettings) -> Option<PathBuf> {
+    resolve_backend_binary_with(settings, v2ray_rs_core::backend::detect_all)
 }
 
 #[cfg(feature = "gtk-ui")]
@@ -89,7 +102,7 @@ pub(crate) fn singbox_rule_set_tags(
     dns_geosite_tags(&settings.dns, &mut tags);
 
     for sub in subscriptions {
-        if !sub.use_imported_profile {
+        if !sub.enabled || !sub.use_imported_profile {
             continue;
         }
         let Some(profile) = &sub.imported_profile else {
@@ -130,11 +143,17 @@ fn rule_set_tag(rule: &RoutingRule) -> Option<String> {
         // No downloadable rule-set exists for this pseudo-category (see
         // singbox.rs's ip_is_private handling) - nothing to prefetch.
         RuleMatch::GeoIp { country_code } if country_code.eq_ignore_ascii_case("private") => None,
-        RuleMatch::GeoIp { country_code } => Some(format!("geoip-{}", country_code.to_lowercase())),
-        RuleMatch::GeoSite { category } => Some(format!("geosite-{}", category.to_lowercase())),
+        RuleMatch::GeoIp { country_code } => {
+            canonical_rule_set_tag(&format!("geoip-{}", country_code.to_lowercase()))
+        }
+        RuleMatch::GeoSite { category } => {
+            canonical_rule_set_tag(&format!("geosite-{}", category.to_lowercase()))
+        }
         _ => None,
     }
 }
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct GeodataRefreshService {
     config_tx: tokio::sync::watch::Sender<GeodataRefreshConfig>,
@@ -146,9 +165,17 @@ impl GeodataRefreshService {
         initial: GeodataRefreshConfig,
         toasts: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Self {
+        Self::spawn_with(initial, toasts, refresh_once)
+    }
+
+    fn spawn_with(
+        initial: GeodataRefreshConfig,
+        toasts: tokio::sync::mpsc::UnboundedSender<String>,
+        refresh: impl Fn(GeodataRefreshConfig, bool) -> Result<(), String> + Clone + Send + 'static,
+    ) -> Self {
         let (config_tx, config_rx) = tokio::sync::watch::channel(initial);
         let handle = tokio::spawn(async move {
-            run_loop(config_rx, toasts).await;
+            run_loop_with(config_rx, toasts, refresh).await;
         });
         Self { config_tx, handle }
     }
@@ -165,9 +192,17 @@ impl GeodataRefreshService {
     }
 
     pub async fn shutdown(self) {
+        self.shutdown_with_timeout(SHUTDOWN_TIMEOUT).await;
+    }
+
+    async fn shutdown_with_timeout(self, timeout: Duration) {
         let Self { config_tx, handle } = self;
         drop(config_tx);
-        let _ = handle.await;
+        let mut handle = handle;
+        if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 }
 
@@ -186,50 +221,81 @@ fn refresh_outcome_toast(
     }
 }
 
-async fn run_loop(
+async fn run_loop_with(
     mut config_rx: tokio::sync::watch::Receiver<GeodataRefreshConfig>,
     toasts: tokio::sync::mpsc::UnboundedSender<String>,
+    refresh: impl Fn(GeodataRefreshConfig, bool) -> Result<(), String> + Clone + Send + 'static,
 ) {
     let mut streak = FailureStreak::new();
-    let mut first_pass = true;
+    let mut force_all = false;
     loop {
         let config = config_rx.borrow().clone();
         if !config.enabled {
             if config_rx.changed().await.is_err() {
                 break;
             }
+            force_all = false;
             continue;
         }
 
         let refresh_config = config.clone();
-        let force_all = !first_pass;
-        first_pass = false;
-        let result =
-            tokio::task::spawn_blocking(move || refresh_once(refresh_config, force_all)).await;
-        let outcome: Result<(), String> = match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                log::warn!("geodata refresh failed: {err}");
-                Err(err)
-            }
+        let refresh_fn = refresh.clone();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("geodata-refresh".into())
+            .spawn(move || {
+                let _ = done_tx.send(refresh_fn(refresh_config, force_all));
+            });
+        let mut config_changed = false;
+        let outcome: Result<(), String> = match spawned {
             Err(err) => {
-                log::warn!("geodata refresh task failed: {err}");
+                log::warn!("spawn geodata refresh thread failed: {err}");
                 Err(err.to_string())
             }
+            Ok(_) => loop {
+                tokio::select! {
+                    result = &mut done_rx => {
+                        break match result {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(err)) => {
+                                log::warn!("geodata refresh failed: {err}");
+                                Err(err)
+                            }
+                            Err(_) => {
+                                log::warn!("geodata refresh thread exited without result");
+                                Err("geodata refresh thread exited".to_string())
+                            }
+                        };
+                    }
+                    changed = config_rx.changed() => {
+                        match changed {
+                            Err(_) => return,
+                            Ok(()) => config_changed = true,
+                        }
+                    }
+                }
+            },
         };
         if let Some(toast) = refresh_outcome_toast(&mut streak, &outcome) {
             let _ = toasts.send(toast);
+        }
+        if config_changed {
+            force_all = false;
+            continue;
         }
 
         let sleep = tokio::time::sleep(Duration::from_secs(config.interval_secs));
         tokio::pin!(sleep);
 
         tokio::select! {
-            _ = &mut sleep => {}
+            _ = &mut sleep => {
+                force_all = true;
+            }
             changed = config_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
+                force_all = false;
             }
         }
     }
@@ -567,5 +633,172 @@ mod tests {
             refresh_outcome_toast(&mut streak, &Err("boom".into())),
             Some("Geodata refresh failed: boom".to_string())
         );
+    }
+
+    #[test]
+    fn disabled_subscription_and_non_canonical_tags_are_filtered() {
+        let mut disabled = Subscription::new_from_url("Disabled", "https://example.com/sub");
+        disabled.enabled = false;
+        disabled.use_imported_profile = true;
+        disabled.imported_profile = Some(ImportedProfile {
+            rules: vec![geo_rule(
+                RuleMatch::GeoSite {
+                    category: "youtube".into(),
+                },
+                true,
+            )],
+            dns: None,
+            skipped: vec![],
+            imported_at: chrono::Utc::now(),
+        });
+
+        let mut rules = RoutingRuleSet::default();
+        rules
+            .add_at(
+                0,
+                geo_rule(
+                    RuleMatch::GeoIp {
+                        country_code: "US/../bad".into(),
+                    },
+                    true,
+                ),
+            )
+            .unwrap_err();
+        rules
+            .add_validated(geo_rule(
+                RuleMatch::GeoIp {
+                    country_code: "US".into(),
+                },
+                true,
+            ))
+            .unwrap();
+        rules.rules_mut()[0].match_condition = RuleMatch::GeoIp {
+            country_code: "../bad".into(),
+        };
+        rules
+            .add_validated(geo_rule(
+                RuleMatch::GeoSite {
+                    category: "google".into(),
+                },
+                true,
+            ))
+            .unwrap();
+        rules.rules_mut()[1].match_condition = RuleMatch::GeoSite {
+            category: "Google".into(),
+        };
+
+        let tags = singbox_rule_set_tags(&rules, &[disabled], &AppSettings::default());
+        assert_eq!(tags, vec!["geosite-google".to_string()]);
+    }
+
+    #[test]
+    fn resolve_backend_binary_rejects_broken_probes_and_invalid_custom_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_path = tmp.path().join("bin-dir");
+        std::fs::create_dir(&dir_path).unwrap();
+        let non_exec = tmp.path().join("xray-nonexec");
+        std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        let exec_file = tmp.path().join("xray-exec");
+        std::fs::write(&exec_file, b"#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&exec_file).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exec_file, perms).unwrap();
+
+        let broken_detected = || {
+            vec![DetectedBackend {
+                backend_type: BackendType::Xray,
+                binary_path: exec_file.clone(),
+                version: None,
+                version_error: Some("probe failed".into()),
+            }]
+        };
+        let mut settings = AppSettings::default();
+        settings.backend.backend_type = BackendType::Xray;
+        settings.backend.binary_path = None;
+        assert!(resolve_backend_binary_with(&settings, broken_detected).is_none());
+
+        settings.backend.binary_path = Some(dir_path);
+        assert!(resolve_backend_binary_with(&settings, broken_detected).is_none());
+
+        settings.backend.binary_path = Some(non_exec);
+        assert!(resolve_backend_binary_with(&settings, broken_detected).is_none());
+
+        settings.backend.binary_path = Some(exec_file.clone());
+        assert_eq!(
+            resolve_backend_binary_with(&settings, Vec::new),
+            Some(exec_file)
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_promptly_while_refresh_is_blocked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let started_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(started_tx)));
+            let release_slot = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+            let (toast_tx, _toast_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let svc =
+                GeodataRefreshService::spawn_with(refresh_config(true), toast_tx, move |_, _| {
+                    if let Some(tx) = started_slot.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_slot
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                });
+
+            started_rx.await.expect("refresh thread started");
+            let start = std::time::Instant::now();
+            svc.shutdown_with_timeout(Duration::from_millis(200)).await;
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "shutdown waited on blocked refresh"
+            );
+            let _ = release_tx.send(());
+        });
+    }
+
+    #[test]
+    fn config_change_sets_force_all_false_and_timer_sets_true() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async {
+            let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (toast_tx, _toast_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut initial = refresh_config(true);
+            initial.interval_secs = 3600;
+            let svc = GeodataRefreshService::spawn_with(initial.clone(), toast_tx, move |_, f| {
+                let _ = seen_tx.send(f);
+                Ok(())
+            });
+
+            assert_eq!(seen_rx.recv().await, Some(false));
+
+            let mut edited = initial;
+            edited.singbox_rule_set_tags = vec!["geosite-google".into()];
+            svc.update(edited.clone());
+            assert_eq!(seen_rx.recv().await, Some(false));
+
+            edited.interval_secs = 0;
+            svc.update(edited);
+            assert_eq!(seen_rx.recv().await, Some(false));
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
+                    .await
+                    .expect("timer pass fires"),
+                Some(true)
+            );
+            svc.shutdown().await;
+        });
     }
 }

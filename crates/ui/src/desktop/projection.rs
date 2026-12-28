@@ -3,6 +3,7 @@ use v2ray_rs_tray::TraySnapshot;
 
 pub(crate) struct Transition {
     pub(crate) notify: bool,
+    #[cfg(feature = "gtk-ui")]
     pub(crate) active: Option<ConnectionNodeRef>,
     pub(crate) error: Option<String>,
 }
@@ -115,8 +116,11 @@ impl Desktop {
             self.dns_failing = false;
             None
         };
+        #[cfg(not(feature = "gtk-ui"))]
+        let _ = active;
         Transition {
             notify: transition_notification_allowed(&self.status_prev, state, self.cleanup_pending),
+            #[cfg(feature = "gtk-ui")]
             active,
             error,
         }
@@ -126,7 +130,7 @@ impl Desktop {
         TraySnapshot {
             state: self.process_state.clone(),
             connection: self.connection_status.clone(),
-            cleanup_pending: self.cleanup_pending,
+            cleanup_pending: self.cleanup_pending || self.foreign_tun_owner.is_some(),
         }
     }
 
@@ -274,5 +278,13 @@ mod tests {
                 .unwrap();
             assert_eq!(effect.announce.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn tray_snapshot_marks_cleanup_pending_for_foreign_tun_owner() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        assert!(!desktop.tray_snapshot().cleanup_pending);
+        desktop.foreign_tun_owner = Some(42);
+        assert!(desktop.tray_snapshot().cleanup_pending);
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn origin_field(origin: ConnectOrigin, direct: bool) -> &'static str {
     match origin {
         ConnectOrigin::User if direct => "node",
@@ -8,6 +9,7 @@ pub(crate) fn origin_field(origin: ConnectOrigin, direct: bool) -> &'static str 
     }
 }
 
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn strategy_field(strategy: AutoResolveStrategy) -> &'static str {
     match strategy {
         AutoResolveStrategy::ListOrder => "list-order",
@@ -17,6 +19,7 @@ pub(crate) fn strategy_field(strategy: AutoResolveStrategy) -> &'static str {
     }
 }
 
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn connect_line(
     origin: ConnectOrigin,
     direct: bool,
@@ -31,6 +34,7 @@ pub(crate) fn connect_line(
     )
 }
 
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn auto_reconnect_line(attempt: u32, max: u32) -> String {
     format!(
         "auto-reconnect scheduled attempt={attempt}/{max} delay={}s",
@@ -42,6 +46,7 @@ pub(crate) fn auto_reconnect_exhausted_line() -> String {
     format!("auto-reconnect exhausted max={MAX_AUTO_RECONNECTS}")
 }
 
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn health_failover_line(node: &str, count: u32, max: u32) -> String {
     format!("health failover node={node} count={count}/{max}")
 }
@@ -247,6 +252,7 @@ pub(crate) fn records_last_success(
 
 /// A session that reached `Running` records which node last served traffic,
 /// seeding the `LastSuccessful` auto-resolve strategy.
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn last_success_settings(
     current: &AppSettings,
     meta: &ConnectionMetadata,
@@ -263,6 +269,7 @@ pub(crate) fn should_announce(prev: Option<&Health>, next: &Health) -> bool {
     matches!(next, Health::Unhealthy(_)) && !matches!(prev, Some(Health::Unhealthy(_)))
 }
 
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn active_nodes_available(
     subscriptions: &[Subscription],
     manual_nodes: &[ManualNode],
@@ -318,6 +325,7 @@ pub(crate) fn force_exit(pending_exit: bool, signal: bool) -> bool {
     pending_exit && signal
 }
 
+#[cfg(feature = "gtk-ui")]
 pub(crate) fn quit_line(plan: &QuitPlan) -> String {
     let plan = match plan {
         QuitPlan::Stop => "stop",

@@ -24,6 +24,7 @@ pub(crate) enum ConnectPreparation {
 pub(crate) struct ReconnectTimer {
     pub(crate) generation: u32,
     pub(crate) delay: Duration,
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) attempt: u32,
 }
 
@@ -97,6 +98,7 @@ impl Desktop {
             return false;
         }
         if self.process_state == ProcessState::Stopping {
+            self.pending_direct_target = None;
             self.deferred_connect = Some(request.clone());
             return false;
         }
@@ -200,6 +202,7 @@ impl Desktop {
         self.health_failover.cancel();
         if self.process_state == ProcessState::Stopping {
             self.pending_direct_target = None;
+            self.deferred_connect = None;
             return false;
         }
         true
@@ -207,6 +210,7 @@ impl Desktop {
 
     pub(crate) fn stop_effect(&mut self, has_handle: bool, marker_present: bool) -> StopEffect {
         let retry = self.reconnect_pending;
+        self.deferred_connect = None;
         self.session_target = session_target_after_stop(self.session_target, retry);
         self.restart_required = false;
         self.cancel_auto_reconnect();
@@ -249,6 +253,7 @@ impl Desktop {
         Some(ReconnectTimer {
             generation: self.reconnect_generation,
             delay: AUTO_RECONNECT_DELAY,
+            #[cfg(any(test, feature = "gtk-ui"))]
             attempt: self.auto_reconnect_attempts,
         })
     }
@@ -561,5 +566,49 @@ mod tests {
         assert!(matches!(desktop.stop_effect(false, true), StopEffect::Idle));
         assert!(desktop.toggle_effect().is_none());
         assert!(!desktop.begin_tun_release());
+    }
+
+    #[test]
+    fn queued_connect_during_stopping_clears_stale_target_and_cancels_on_stop() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let (_, target_a) = manual_target();
+        let target_b = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::from_u128(2),
+        };
+        desktop.process_state = ProcessState::Stopping;
+        desktop.pending_direct_target = Some(target_a);
+
+        let request_b = DeferredConnect::Node(target_b, ConnectOrigin::User);
+        assert!(!desktop.admit_connect(&request_b, true));
+        assert!(desktop.pending_direct_target.is_none());
+        assert!(matches!(
+            desktop.deferred_connect,
+            Some(DeferredConnect::Node(node, ConnectOrigin::User)) if node == target_b
+        ));
+
+        assert!(!desktop.stop_requested());
+        assert!(desktop.pending_direct_target.is_none());
+        assert!(desktop.deferred_connect.is_none());
+        let next = desktop.session_continuation(&ProcessState::Stopped, true);
+        assert!(next.follow_up.is_none());
+    }
+
+    #[test]
+    fn stop_effect_clears_deferred_connect_and_preserves_node_switch_reason() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let (_, target_a) = manual_target();
+        let target_b = ConnectionNodeRef::Manual {
+            node_id: uuid::Uuid::from_u128(3),
+        };
+        desktop.process_state = ProcessState::Running;
+        desktop.pending_direct_target = Some(target_a);
+        desktop.deferred_connect = Some(DeferredConnect::Node(target_b, ConnectOrigin::User));
+
+        assert!(matches!(
+            desktop.stop_effect(true, false),
+            StopEffect::Stop(StopReason::NodeSwitch)
+        ));
+        assert!(desktop.deferred_connect.is_none());
+        assert_eq!(desktop.pending_direct_target, Some(target_a));
     }
 }

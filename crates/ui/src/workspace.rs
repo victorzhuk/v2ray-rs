@@ -23,22 +23,43 @@ type ReplyFn<T> = dyn FnOnce(TransactionResult<T>) + Send;
 /// for example after a panic.
 pub type PersistenceReceipt<T> = oneshot::Receiver<TransactionResult<T>>;
 
+#[derive(Debug)]
+struct BaselineInner {
+    committed: AppSettings,
+    queued_expected: AppSettings,
+    epoch: u64,
+    failed_epoch: Option<u64>,
+}
+
 /// One dialog's committed settings. Only a successful write or a visible
-/// reconciliation advances this baseline. Never hold the lock over disk I/O.
+/// reconciliation advances `committed`; queued edits snapshot `queued_expected`
+/// at submission time so a conflict never mutates the shared baseline before
+/// the UI reconciles. Never hold the lock over disk I/O.
 #[derive(Clone, Debug)]
-pub struct SettingsBaseline(Arc<Mutex<AppSettings>>);
+pub struct SettingsBaseline(Arc<Mutex<BaselineInner>>);
 
 impl SettingsBaseline {
     pub(crate) fn new(settings: &AppSettings) -> Self {
-        Self(Arc::new(Mutex::new(settings.clone())))
+        Self(Arc::new(Mutex::new(BaselineInner {
+            committed: settings.clone(),
+            queued_expected: settings.clone(),
+            epoch: 0,
+            failed_epoch: None,
+        })))
     }
 
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn restore(&self, settings: &AppSettings) {
-        *self.0.lock().unwrap() = settings.clone();
+        let mut inner = self.0.lock().unwrap();
+        inner.committed = settings.clone();
+        inner.queued_expected = settings.clone();
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.failed_epoch = None;
     }
 
+    #[cfg(any(test, feature = "gpui-ui"))]
     pub(crate) fn current(&self) -> AppSettings {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().committed.clone()
     }
 }
 
@@ -168,6 +189,7 @@ impl WriterLatch {
         }
     }
 
+    #[cfg(all(test, feature = "gtk-ui"))]
     pub(crate) fn is_parked(&self) -> bool {
         self.lock().parked
     }
@@ -565,6 +587,7 @@ fn save_routing_rules_job(
 }
 
 #[cfg(test)]
+#[cfg(all(test, feature = "gtk-ui"))]
 fn save_latency_job(
     latency: LatencySnapshot,
 ) -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<LatencySnapshot>> + Send + 'static
@@ -618,7 +641,7 @@ fn reset_subscriptions_job()
 + Send
 + 'static {
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
-        remove_if_exists(paths.subscriptions_path()).map_err(PersistenceError::from)?;
+        move_aside(paths.subscriptions_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(Vec::new());
         publish(snapshot, |state| {
             state.subscriptions = Some(Cached::Loaded(committed.clone()))
@@ -631,7 +654,7 @@ fn reset_manual_nodes_job()
 -> impl FnOnce(&AppPaths, &RwLock<Snapshot>) -> TransactionResult<Arc<Vec<ManualNode>>> + Send + 'static
 {
     |paths: &AppPaths, snapshot: &RwLock<Snapshot>| {
-        remove_if_exists(paths.custom_nodes_path()).map_err(PersistenceError::from)?;
+        move_aside(paths.custom_nodes_path()).map_err(PersistenceError::from)?;
         let committed = Arc::new(Vec::new());
         publish(snapshot, |state| {
             state.manual_nodes = Some(Cached::Loaded(committed.clone()))
@@ -801,6 +824,7 @@ impl WorkspaceStore {
     }
 
     /// Enqueues a whole save transaction and returns its receipt.
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn enqueue_save_settings(
         &self,
         settings: AppSettings,
@@ -813,19 +837,42 @@ impl WorkspaceStore {
         baseline: SettingsBaseline,
         settings: AppSettings,
     ) -> PersistenceReceipt<Arc<AppSettings>> {
+        let (expected, enqueue_epoch) = {
+            let mut inner = baseline.0.lock().unwrap();
+            let snapshot = (inner.queued_expected.clone(), inner.epoch);
+            inner.queued_expected = settings.clone();
+            snapshot
+        };
         self.writer.enqueue(move |paths, snapshot| {
             let current = committed_settings(snapshot, paths)?;
-            let expected = baseline.0.lock().unwrap().clone();
-            if keep_last_success(expected, &current) != *current {
-                baseline.restore(&current);
+            let prior_failed = baseline.0.lock().unwrap().failed_epoch == Some(enqueue_epoch);
+            if prior_failed || keep_last_success(expected, &current) != *current {
+                let mut inner = baseline.0.lock().unwrap();
+                if inner.epoch == enqueue_epoch {
+                    inner.failed_epoch = Some(enqueue_epoch);
+                    inner.queued_expected = inner.committed.clone();
+                }
                 return Err(PersistenceError::InvalidSettings(
                     "Settings changed in another dialog. Review the saved values and retry.".into(),
                 ));
             }
-            let committed =
-                save_settings_job(keep_last_success(settings, &current))(paths, snapshot)?;
-            baseline.restore(&committed);
-            Ok(committed)
+            match save_settings_job(keep_last_success(settings, &current))(paths, snapshot) {
+                Ok(committed) => {
+                    let mut inner = baseline.0.lock().unwrap();
+                    if inner.epoch == enqueue_epoch {
+                        inner.committed = (*committed).clone();
+                    }
+                    Ok(committed)
+                }
+                Err(err) => {
+                    let mut inner = baseline.0.lock().unwrap();
+                    if inner.epoch == enqueue_epoch {
+                        inner.failed_epoch = Some(enqueue_epoch);
+                        inner.queued_expected = inner.committed.clone();
+                    }
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -865,6 +912,7 @@ impl WorkspaceStore {
             })
     }
 
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn enqueue_refresh_subscriptions<F, R>(
         &self,
         mutate: F,
@@ -919,6 +967,7 @@ impl WorkspaceStore {
     }
 
     #[cfg(test)]
+    #[cfg(all(test, feature = "gtk-ui"))]
     pub(crate) fn enqueue_save_latency_snapshot(
         &self,
         latency: LatencySnapshot,
@@ -1007,6 +1056,7 @@ impl WorkspaceStore {
     /// Test-only fixture seeds used by suites that build the workspace before
     /// launching the GTK app. They block on the same receipts the production
     /// enqueue path returns.
+    #[cfg(all(test, feature = "gtk-ui"))]
     pub(crate) fn save_subscriptions(
         &self,
         subscriptions: &[Subscription],
@@ -1015,25 +1065,19 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    #[cfg(all(test, feature = "gtk-ui"))]
     pub(crate) fn save_manual_nodes(&self, nodes: &[ManualNode]) -> Result<(), PersistenceError> {
         wait_for_receipt(self.enqueue_save_manual_nodes(nodes.to_vec()))?;
         Ok(())
     }
 
+    #[cfg(all(test, feature = "gtk-ui"))]
     pub(crate) fn save_latency_snapshot(
         &self,
         snapshot: &LatencySnapshot,
     ) -> Result<(), PersistenceError> {
         wait_for_receipt(self.enqueue_save_latency_snapshot(snapshot.clone()))?;
         Ok(())
-    }
-}
-
-fn remove_if_exists(path: std::path::PathBuf) -> Result<(), std::io::Error> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
     }
 }
 
@@ -1177,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_conflict_receipt_updates_the_shared_baseline() {
+    fn baseline_conflict_preserves_shared_baseline_until_ui_reconciles() {
         let (_tmp, store) = store();
         let original = store.load_settings().unwrap();
         let mut external = original.clone();
@@ -1185,18 +1229,33 @@ mod tests {
         commit(store.enqueue_save_settings(external.clone()));
 
         let baseline = crate::workspace::SettingsBaseline::new(&original);
-        let mut edited = original.clone();
-        edited.antidpi.queue = 1234;
-        let receipt = store.enqueue_preferences(baseline.clone(), edited.clone());
-        let error = wait_for_receipt(receipt).unwrap_err().to_string();
-        assert!(
-            error.contains("Settings changed in another dialog"),
-            "{error}"
-        );
-        assert_eq!(baseline.current(), external);
+        let mut first = original.clone();
+        first.antidpi.queue = 1234;
+        let mut second = first.clone();
+        second.socks_port = original.socks_port.wrapping_add(5);
+        store.test_writer_latch().arm();
+        let receipt_1 = store.enqueue_preferences(baseline.clone(), first);
+        store.test_writer_latch().wait_until_parked();
+        let receipt_2 = store.enqueue_preferences(baseline.clone(), second);
+        store.test_writer_latch().release();
 
-        edited.antidpi.queue = 1235;
-        commit(store.enqueue_preferences(baseline, edited));
+        let error_1 = wait_for_receipt(receipt_1).unwrap_err().to_string();
+        let error_2 = wait_for_receipt(receipt_2).unwrap_err().to_string();
+        assert!(
+            error_1.contains("Settings changed in another dialog"),
+            "{error_1}"
+        );
+        assert!(
+            error_2.contains("Settings changed in another dialog"),
+            "{error_2}"
+        );
+        assert_eq!(baseline.current(), original);
+        assert_eq!(store.load_settings().unwrap().http_port, external.http_port);
+
+        baseline.restore(&external);
+        let mut retried = external;
+        retried.antidpi.queue = 1235;
+        commit(store.enqueue_preferences(baseline, retried));
         assert_eq!(store.load_settings().unwrap().antidpi.queue, 1235);
     }
 
@@ -1526,13 +1585,21 @@ mod tests {
         let paths = store.paths();
         let settings_path = paths.settings_path();
         let routing_path = paths.routing_rules_path();
+        let subscriptions_path = paths.subscriptions_path();
+        let custom_nodes_path = paths.custom_nodes_path();
         std::fs::write(&settings_path, b"{broken").unwrap();
         std::fs::write(&routing_path, b"{corrupt json").unwrap();
+        std::fs::write(&subscriptions_path, b"{bad subs").unwrap();
+        std::fs::write(&custom_nodes_path, b"{bad nodes").unwrap();
 
         commit(store.enqueue_reset_settings());
         commit(store.enqueue_reset_routing_rules());
+        commit(store.enqueue_reset_subscriptions());
+        commit(store.enqueue_reset_manual_nodes());
 
         assert!(!settings_path.exists());
+        assert!(!subscriptions_path.exists());
+        assert!(!custom_nodes_path.exists());
         assert!(
             persistence::load_routing_rules(paths)
                 .unwrap()
@@ -1547,12 +1614,32 @@ mod tests {
             std::fs::read(paths.data_dir().join("routing_rules.json.corrupt")).unwrap(),
             b"{corrupt json"
         );
+        assert_eq!(
+            std::fs::read(paths.data_dir().join("subscriptions.json.corrupt")).unwrap(),
+            b"{bad subs"
+        );
+        assert_eq!(
+            std::fs::read(paths.data_dir().join("custom_nodes.json.corrupt")).unwrap(),
+            b"{bad nodes"
+        );
 
         std::fs::write(&settings_path, b"{second broken").unwrap();
+        std::fs::write(&subscriptions_path, b"{second bad subs").unwrap();
+        std::fs::write(&custom_nodes_path, b"{second bad nodes").unwrap();
         commit(store.enqueue_reset_settings());
+        commit(store.enqueue_reset_subscriptions());
+        commit(store.enqueue_reset_manual_nodes());
         assert_eq!(
             std::fs::read(paths.config_dir().join("settings.toml.corrupt")).unwrap(),
             b"{broken"
+        );
+        assert_eq!(
+            std::fs::read(paths.data_dir().join("subscriptions.json.corrupt.1")).unwrap(),
+            b"{second bad subs"
+        );
+        assert_eq!(
+            std::fs::read(paths.data_dir().join("custom_nodes.json.corrupt.1")).unwrap(),
+            b"{second bad nodes"
         );
         let backups: Vec<Vec<u8>> = std::fs::read_dir(paths.config_dir())
             .unwrap()

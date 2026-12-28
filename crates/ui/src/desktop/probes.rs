@@ -1,10 +1,10 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
-use v2ray_rs_core::models::{
-    ConnectionNodeRef, EgressSample, ManualNode, ProxyNode, Subscription, SubscriptionNode,
-    VerdictRecord,
-};
+#[cfg(feature = "gpui-ui")]
+use v2ray_rs_core::models::{ConnectionNodeRef, EgressSample, ManualNode, VerdictRecord};
+use v2ray_rs_core::models::{ProxyNode, Subscription, SubscriptionNode};
 use v2ray_rs_subscription::same_connection;
 
 const MAX_PROBE_JOBS: usize = 32;
@@ -24,6 +24,7 @@ pub(crate) struct ProbeJob {
 }
 
 impl ProbeJob {
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn generation(self) -> u64 {
         self.generation
     }
@@ -40,12 +41,14 @@ impl ProbeTarget {
         self.node_id == node.id && same_connection(&self.connection, &node.node)
     }
 
+    #[cfg(feature = "gpui-ui")]
     pub(crate) fn matches_manual(&self, node: &ManualNode) -> bool {
         self.node_id == node.id && same_connection(&self.connection, &node.node)
     }
 }
 
 /// An accepted probe result to persist in one snapshot transaction.
+#[cfg(feature = "gpui-ui")]
 #[derive(Clone, Debug)]
 pub(crate) enum ProbeSample {
     Tcp(Option<u64>),
@@ -58,12 +61,14 @@ pub(crate) enum ProbeSample {
 
 /// Orders monotonic probe revisions so a late completion cannot overwrite a
 /// newer sample for the same node.
+#[cfg(feature = "gpui-ui")]
 #[derive(Default)]
 pub(crate) struct LatencyWriteState {
     revision: u64,
     applied: HashMap<ConnectionNodeRef, u64>,
 }
 
+#[cfg(feature = "gpui-ui")]
 impl LatencyWriteState {
     pub(crate) fn next_revision(&mut self) -> u64 {
         self.revision = self.revision.wrapping_add(1);
@@ -110,8 +115,12 @@ pub(crate) fn current_probe_targets<'a>(
 pub(crate) struct ProbeResults<T> {
     generation: u64,
     jobs: HashMap<ProbeJob, bool>,
+    #[cfg(any(test, feature = "gtk-ui"))]
     ready: Vec<(ProbeJob, T)>,
+    #[cfg(any(test, feature = "gtk-ui"))]
     wake_pending: bool,
+    #[cfg(not(any(test, feature = "gtk-ui")))]
+    _marker: std::marker::PhantomData<T>,
 }
 
 impl<T> Default for ProbeResults<T> {
@@ -119,8 +128,12 @@ impl<T> Default for ProbeResults<T> {
         Self {
             generation: 0,
             jobs: HashMap::new(),
+            #[cfg(any(test, feature = "gtk-ui"))]
             ready: Vec::new(),
+            #[cfg(any(test, feature = "gtk-ui"))]
             wake_pending: false,
+            #[cfg(not(any(test, feature = "gtk-ui")))]
+            _marker: std::marker::PhantomData,
         }
     }
 }
@@ -159,6 +172,7 @@ impl<T> ProbeResults<T> {
                 *current = false;
             }
         }
+        #[cfg(any(test, feature = "gtk-ui"))]
         self.ready.retain(|(job, _)| {
             let current = job.kind == ProbeKind::Latency;
             if !current {
@@ -170,6 +184,7 @@ impl<T> ProbeResults<T> {
 
     /// True only when the view needs a wake. Admission holds the slot until
     /// the view takes the completion, even if the worker has finished.
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn finish(&mut self, job: ProbeJob, result: T) -> bool {
         match self.jobs.get(&job) {
             Some(false) => {
@@ -186,6 +201,15 @@ impl<T> ProbeResults<T> {
         !std::mem::replace(&mut self.wake_pending, true)
     }
 
+    pub(crate) fn abandon(&mut self, job: ProbeJob) {
+        #[cfg(any(test, feature = "gtk-ui"))]
+        if self.ready.iter().any(|(ready, _)| *ready == job) {
+            return;
+        }
+        self.jobs.remove(&job);
+    }
+
+    #[cfg(any(test, feature = "gtk-ui"))]
     pub(crate) fn take_ready(&mut self) -> Vec<(ProbeJob, T)> {
         self.wake_pending = false;
         let ready = std::mem::take(&mut self.ready);
@@ -193,6 +217,35 @@ impl<T> ProbeResults<T> {
             self.jobs.remove(job);
         }
         ready
+    }
+}
+
+pub(crate) struct ProbeGuard<T> {
+    mailbox: Arc<Mutex<ProbeResults<T>>>,
+    job: Option<ProbeJob>,
+}
+
+impl<T> ProbeGuard<T> {
+    pub(crate) fn new(mailbox: Arc<Mutex<ProbeResults<T>>>, job: ProbeJob) -> Self {
+        Self {
+            mailbox,
+            job: Some(job),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) -> Option<ProbeJob> {
+        self.job.take()
+    }
+}
+
+impl<T> Drop for ProbeGuard<T> {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            self.mailbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .abandon(job);
+        }
     }
 }
 
@@ -276,5 +329,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(2, Uuid::from_u128(3))],
         );
+    }
+
+    #[test]
+    fn dropped_or_panicked_probe_guard_releases_slot() {
+        let mailbox = Arc::new(Mutex::new(ProbeResults::<u64>::default()));
+        let source = Uuid::from_u128(99);
+        let job = mailbox
+            .lock()
+            .unwrap()
+            .admit(source, ProbeKind::RealDelay)
+            .unwrap();
+        assert!(
+            mailbox
+                .lock()
+                .unwrap()
+                .admit(source, ProbeKind::RealDelay)
+                .is_none()
+        );
+
+        let guard_mailbox = Arc::clone(&mailbox);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ProbeGuard::new(guard_mailbox, job);
+            panic!("simulated probe abort");
+        }));
+        assert!(panicked.is_err());
+
+        let next = mailbox
+            .lock()
+            .unwrap()
+            .admit(source, ProbeKind::RealDelay)
+            .expect("slot released after panic drop");
+        assert!(mailbox.lock().unwrap().accepts(next));
+
+        let mut guard = ProbeGuard::new(Arc::clone(&mailbox), next);
+        {
+            let mut pending = mailbox.lock().unwrap();
+            assert_eq!(guard.disarm(), Some(next));
+            assert!(pending.finish(next, 42));
+        }
+        drop(guard);
+        assert_eq!(mailbox.lock().unwrap().take_ready(), vec![(next, 42)]);
     }
 }

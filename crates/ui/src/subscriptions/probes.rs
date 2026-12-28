@@ -36,6 +36,7 @@ pub(super) fn start_probe(
     sender.command(move |output, shutdown| {
         shutdown
             .register(async move {
+                let mut guard = crate::desktop::ProbeGuard::new(mailbox.clone(), job);
                 let batch = Arc::new(work.await);
                 let (receipt, wake) = {
                     let mut pending = mailbox.lock().unwrap();
@@ -54,6 +55,7 @@ pub(super) fn start_probe(
                             persist_probe_samples(snapshot, subscription, job, &batch);
                         })
                     });
+                    guard.disarm();
                     let wake = pending.finish(job, batch);
                     (receipt, wake)
                 };

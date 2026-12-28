@@ -400,7 +400,7 @@ pub(super) fn build_network_page(
     // invalidates an in-flight result so it can no longer overwrite
     // `settings.backend`.
     let validation_generation = Rc::new(Cell::new(0_u64));
-    let custom_type_suppress = Rc::new(Cell::new(false));
+    let suppress = Rc::new(Cell::new(false));
     let tracked_backend = Rc::new(RefCell::new(backend_selection(&state.borrow())));
     let invalidate_validation = {
         let validation_generation = validation_generation.clone();
@@ -417,13 +417,17 @@ pub(super) fn build_network_page(
     };
     {
         let invalidate = invalidate_validation.clone();
+        let suppress = suppress.clone();
         custom_path_row.connect_changed(move |_| {
+            if suppress.get() {
+                return;
+            }
             invalidate();
         });
     }
     {
         let invalidate = invalidate_validation.clone();
-        let suppress = custom_type_suppress.clone();
+        let suppress = suppress.clone();
         custom_type_row.connect_selected_notify(move |_| {
             if suppress.get() {
                 return;
@@ -544,7 +548,11 @@ pub(super) fn build_network_page(
         let cb = cb.clone();
         let http_row = http_row.clone();
         let ports_error = ports_error.clone();
+        let suppress = suppress.clone();
         socks_row.connect_changed(move |row| {
+            if suppress.get() {
+                return;
+            }
             let socks = row.value() as u16;
             let http = http_row.value() as u16;
             if let Some(message) = proxy_ports_error(socks, http) {
@@ -562,7 +570,11 @@ pub(super) fn build_network_page(
         let cb = cb.clone();
         let socks_row = socks_row.clone();
         let ports_error = ports_error.clone();
+        let suppress = suppress.clone();
         http_row.connect_changed(move |row| {
+            if suppress.get() {
+                return;
+            }
             let socks = socks_row.value() as u16;
             let http = row.value() as u16;
             if let Some(message) = proxy_ports_error(socks, http) {
@@ -578,7 +590,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         idle_timeout_row.connect_changed(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().idle_timeout_secs = row.value() as u32;
             emit(&st, &cb);
         });
@@ -586,7 +602,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         ws_heartbeat_row.connect_changed(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().ws_heartbeat_secs = row.value() as u32;
             emit(&st, &cb);
         });
@@ -596,7 +616,11 @@ pub(super) fn build_network_page(
         let cb = cb.clone();
         let status_row = listen_address_status.clone();
         let toast_cb = toast_cb.clone();
+        let suppress = suppress.clone();
         listen_address_row.connect_apply(move |row| {
+            if suppress.get() {
+                return;
+            }
             let value = row.text().trim().to_string();
             match AppSettings::validate_listen_address(&value) {
                 Ok(()) => {
@@ -623,7 +647,11 @@ pub(super) fn build_network_page(
         let st = state.clone();
         let cb = cb.clone();
         let interval = interval_row.clone();
+        let suppress = suppress.clone();
         auto_update_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().auto_update_subscriptions = row.is_active();
             interval.set_sensitive(row.is_active());
             emit(&st, &cb);
@@ -632,7 +660,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         interval_row.connect_changed(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().subscription_update_interval_secs = row.value() as u64 * 3600;
             emit(&st, &cb);
         });
@@ -640,7 +672,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         resolve_row.connect_selected_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().auto_resolve_strategy = match row.selected() {
                 1 => AutoResolveStrategy::LowestLatency,
                 2 => AutoResolveStrategy::Random,
@@ -653,7 +689,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         real_delay_enabled_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().real_delay.enabled = row.is_active();
             emit(&st, &cb);
         });
@@ -662,7 +702,11 @@ pub(super) fn build_network_page(
         let st = state.clone();
         let cb = cb.clone();
         let toast_cb = toast_cb.clone();
+        let suppress = suppress.clone();
         real_delay_url_row.connect_apply(move |row| {
+            if suppress.get() {
+                return;
+            }
             let value = row.text().trim().to_string();
             match AppSettings::validate_real_delay_url(&value) {
                 Ok(()) => {
@@ -682,7 +726,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         real_delay_timeout_row.connect_changed(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().real_delay.timeout_ms = row.value() as u32;
             emit(&st, &cb);
         });
@@ -690,7 +738,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         real_delay_use_for_lowest_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().real_delay.use_for_lowest_latency = row.is_active();
             emit(&st, &cb);
         });
@@ -698,7 +750,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         health_check_enabled_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().health_check.enabled = row.is_active();
             emit(&st, &cb);
         });
@@ -706,7 +762,11 @@ pub(super) fn build_network_page(
     {
         let st = state.clone();
         let cb = cb.clone();
+        let suppress = suppress.clone();
         health_check_failover_row.connect_active_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             st.borrow_mut().health_check.failover = row.is_active();
             emit(&st, &cb);
         });
@@ -715,7 +775,11 @@ pub(super) fn build_network_page(
         let st = state.clone();
         let cb = cb.clone();
         let real_delay_url_row = real_delay_url_row.clone();
+        let suppress = suppress.clone();
         real_delay_preset_row.connect_selected_notify(move |row| {
+            if suppress.get() {
+                return;
+            }
             let Some(url) = real_delay_preset_url(row.selected()) else {
                 return;
             };
@@ -727,33 +791,80 @@ pub(super) fn build_network_page(
     }
     {
         let custom_type_row = custom_type_row.clone();
+        let custom_path_row = custom_path_row.clone();
         let custom_status_row = custom_status_row.clone();
         let geodata_row = geodata_row.clone();
         let detected_state = detected_state.clone();
         let paths = paths.clone();
+        let socks_row = socks_row.clone();
+        let http_row = http_row.clone();
+        let ports_error = ports_error.clone();
+        let idle_timeout_row = idle_timeout_row.clone();
         let ws_heartbeat_row = ws_heartbeat_row.clone();
+        let listen_address_row = listen_address_row.clone();
+        let listen_address_status = listen_address_status.clone();
+        let auto_update_row = auto_update_row.clone();
+        let interval_row = interval_row.clone();
+        let resolve_row = resolve_row.clone();
+        let real_delay_enabled_row = real_delay_enabled_row.clone();
+        let real_delay_url_row = real_delay_url_row.clone();
+        let real_delay_timeout_row = real_delay_timeout_row.clone();
+        let real_delay_use_for_lowest_row = real_delay_use_for_lowest_row.clone();
+        let real_delay_preset_row = real_delay_preset_row.clone();
+        let health_check_enabled_row = health_check_enabled_row.clone();
+        let health_check_failover_row = health_check_failover_row.clone();
         let invalidate = invalidate_validation.clone();
         let tracked_backend = tracked_backend.clone();
-        let custom_type_suppress = custom_type_suppress.clone();
-        let real_delay_url_row = real_delay_url_row.clone();
-        let real_delay_preset_row = real_delay_preset_row.clone();
+        let suppress = suppress.clone();
         subscribe_settings(settings_observers, move |settings| {
             let selection = backend_selection(settings);
             if *tracked_backend.borrow() != selection {
                 *tracked_backend.borrow_mut() = selection;
                 invalidate();
             }
-            custom_type_suppress.set(true);
+            suppress.set(true);
             custom_type_row.set_selected(settings.backend.backend_type.to_index());
-            custom_type_suppress.set(false);
+            custom_path_row.set_text(
+                &settings
+                    .backend
+                    .binary_path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            socks_row.set_value(f64::from(settings.socks_port));
+            http_row.set_value(f64::from(settings.http_port));
+            ports_error.set_visible(false);
+            idle_timeout_row.set_value(f64::from(settings.idle_timeout_secs));
             ws_heartbeat_row.set_sensitive(settings.backend.backend_type == BackendType::Xray);
+            ws_heartbeat_row.set_value(f64::from(settings.ws_heartbeat_secs));
+            listen_address_row.remove_css_class("error");
+            listen_address_row.set_text(&settings.listen_address);
+            listen_address_status
+                .set_subtitle(&listen_address_status_text(&settings.listen_address));
+            auto_update_row.set_active(settings.auto_update_subscriptions);
+            interval_row.set_sensitive(settings.auto_update_subscriptions);
+            interval_row.set_value((settings.subscription_update_interval_secs / 3600) as f64);
+            resolve_row.set_selected(match settings.auto_resolve_strategy {
+                AutoResolveStrategy::ListOrder => 0,
+                AutoResolveStrategy::LowestLatency => 1,
+                AutoResolveStrategy::Random => 2,
+                AutoResolveStrategy::LastSuccessful => 3,
+            });
+            real_delay_enabled_row.set_active(settings.real_delay.enabled);
             real_delay_url_row.remove_css_class("error");
+            real_delay_url_row.set_text(&settings.real_delay.test_url);
+            real_delay_timeout_row.set_value(f64::from(settings.real_delay.timeout_ms));
+            real_delay_use_for_lowest_row.set_active(settings.real_delay.use_for_lowest_latency);
             if let Some(index) = (0..3).find(|index| {
                 real_delay_preset_url(*index) == Some(settings.real_delay.test_url.as_str())
             }) && real_delay_preset_row.selected() != index
             {
                 real_delay_preset_row.set_selected(index);
             }
+            health_check_enabled_row.set_active(settings.health_check.enabled);
+            health_check_failover_row.set_active(settings.health_check.failover);
+            suppress.set(false);
 
             let detected = detected_state.borrow();
             set_current_backend_status(&custom_status_row, settings, &detected);
@@ -1054,5 +1165,35 @@ mod tests {
             invalidate_validation(&generation);
         }
         assert_ne!(generation.get(), request);
+    }
+
+    #[test]
+    fn settings_observer_syncs_network_controls_without_emitting_callbacks() {
+        crate::gtk_test::run(|| {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let paths =
+                AppPaths::for_profile_in(v2ray_rs_core::profile::AppProfile::Test, tmp.path());
+            let state = Rc::new(RefCell::new(AppSettings::default()));
+            let calls = Rc::new(Cell::new(0_usize));
+            let calls_cb = calls.clone();
+            let cb: SettingsCallback = Rc::new(move |_| calls_cb.set(calls_cb.get() + 1));
+            let observers: SettingsObservers = Rc::new(RefCell::new(Vec::new()));
+            let toast_cb: ToastCallback = Rc::new(|_| {});
+
+            let _page = build_network_page(&state, &cb, &observers, &paths, &toast_cb);
+            let mut next = state.borrow().clone();
+            next.socks_port = 1090;
+            next.http_port = 1091;
+            next.real_delay.test_url = real_delay_preset_url(1).unwrap().to_string();
+            next.real_delay.timeout_ms = 9000;
+            next.auto_resolve_strategy = AutoResolveStrategy::LowestLatency;
+            next.health_check.enabled = !next.health_check.enabled;
+
+            let list: Vec<_> = observers.borrow().iter().cloned().collect();
+            for observer in list {
+                observer(&next);
+            }
+            assert_eq!(calls.get(), 0);
+        });
     }
 }
