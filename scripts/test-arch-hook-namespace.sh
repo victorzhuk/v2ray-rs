@@ -60,7 +60,7 @@ post_install
 [ "$(stat -c %U:%G "$antidpi")" = root:v2ray-rs ]
 [ "$(stat -c %a "$antidpi")" = 750 ]
 getcap "$netctl" | grep -q cap_net_admin
-getcap "$antidpi" | grep -q 'cap_net_admin,cap_net_raw'
+getcap "$antidpi" | grep -q cap_net_admin,cap_net_raw
 pre_remove
 if getcap "$netctl" | grep -q cap_net_admin; then
     echo "capability survived removal" >&2
@@ -75,7 +75,7 @@ post_install
 [ "$(stat -c %a "$run")" = 4750 ]
 [ "$(stat -c %a "$antidpi")" = 750 ]
 getcap "$netctl" | grep -q cap_net_admin
-getcap "$antidpi" | grep -q 'cap_net_admin,cap_net_raw'
+getcap "$antidpi" | grep -q cap_net_admin,cap_net_raw
 ' _ "$root"; then
     note "real metadata and reinstall checks passed"
 else

@@ -282,7 +282,6 @@ desktop_launch_check() {
     local desktop=$1 prefix=$2 name=$3
     local logger="$prefix/bin/v2ray-rs.AppImage"
     local log="$work/$name.launch"
-    local url='https://example.invalid/launch?x=1&y=2'
     local expected
 
     if ! desktop-file-validate "$desktop" >"$work/$name.validate" 2>&1; then
@@ -302,11 +301,11 @@ EOF
     : >"$log"
 
     if ! env -i HOME="$work/home" TMPDIR="$work" PATH=/usr/bin:/bin LC_ALL=C \
-        timeout 30 gio launch "$desktop" "$url" >"$work/$name.gio" 2>&1; then
+        timeout 30 gio launch "$desktop" >"$work/$name.gio" 2>&1; then
         fail "$name: GLib launch failed: $(tr '\n' ' ' <"$work/$name.gio")"
         return
     fi
-    expected=$(printf 'program=%s\nargc=1\narg=%s\n' "$logger" "$url")
+    expected=$(printf 'program=%s\nargc=0\n' "$logger")
     for _ in {1..100}; do
         [ "$(cat "$log" 2>/dev/null)" = "$expected" ] && break
         sleep 0.05
@@ -752,7 +751,7 @@ expect_success "appimage-sidecar-install" "$appimage_installer" "$work/p-app-sid
     "file://$fixtures/v2ray-rs-x86_64.AppImage"
 [ -x "$work/p-app-sidecar/bin/v2ray-rs.AppImage" ] ||
     fail "appimage-sidecar-install: AppImage missing"
-grep -Fxq "Exec=\"$work/p-app-sidecar/bin/v2ray-rs.AppImage\" %U" \
+grep -Fxq "Exec=\"$work/p-app-sidecar/bin/v2ray-rs.AppImage\"" \
     "$work/p-app-sidecar/share/applications/com.github.v2ray-rs.desktop" ||
     fail "appimage-sidecar-install: desktop Exec was not rewritten"
 desktop_launch_check "$work/p-app-sidecar/share/applications/com.github.v2ray-rs.desktop" \
@@ -761,7 +760,7 @@ desktop_launch_check "$work/p-app-sidecar/share/applications/com.github.v2ray-rs
 # A prefix with spaces and sed metacharacters must survive launcher encoding.
 if run_installer "$appimage_installer" "$work/pre fix&|co" \
     "file://$fixtures/v2ray-rs-x86_64.AppImage" >"$work/app-special-prefix.log" 2>&1; then
-    grep -Fxq "Exec=\"$work/pre fix&|co/bin/v2ray-rs.AppImage\" %U" \
+    grep -Fxq "Exec=\"$work/pre fix&|co/bin/v2ray-rs.AppImage\"" \
         "$work/pre fix&|co/share/applications/com.github.v2ray-rs.desktop" ||
         fail "appimage-launcher-special-prefix: desktop Exec was not quoted"
     pass "appimage-launcher-special-prefix"
@@ -1554,6 +1553,329 @@ if [ -f "$ci_workflow" ]; then
     fi
 else
     fail "ci-geodata: .github/workflows/ci.yml is missing"
+fi
+
+# --- installer escaping, prefix validation, traps, and piped LICENSE -------
+
+note "installer escaping, prefix validation, traps, and piped LICENSE"
+
+check_setup_path_escape() {
+    local label=$1 script=$2 url=$3 extra_path=$4 prefix=$5 test_home=$6 pwn=$7
+    local log="$work/$label.log"
+    mkdir -p "$test_home/.config/fish"
+    rm -f "$pwn"
+    if ! env HOME="$test_home" ZDOTDIR="$test_home" \
+        XDG_CONFIG_HOME="$test_home/.config" XDG_DATA_HOME="$test_home/.local/share" \
+        V2RAY_RS_INSTALL_DIR="$prefix" V2RAY_RS_DOWNLOAD_URL="$url" \
+        V2RAY_RS_NO_MODIFY_PATH=0 PATH="$extra_path" \
+        sh "$script" >"$log" 2>&1; then
+        fail "$label: installer failed: $(tail -n 3 "$log" | tr '\n' ' ')"
+        return
+    fi
+    [ ! -e "$pwn" ] || fail "$label: command substitution ran during install"
+    local rc_lines
+    rc_lines=$(wc -l <"$test_home/.profile")
+    # Re-run to verify add_source_line idempotency.
+    if ! env HOME="$test_home" ZDOTDIR="$test_home" \
+        XDG_CONFIG_HOME="$test_home/.config" XDG_DATA_HOME="$test_home/.local/share" \
+        V2RAY_RS_INSTALL_DIR="$prefix" V2RAY_RS_DOWNLOAD_URL="$url" \
+        V2RAY_RS_NO_MODIFY_PATH=0 PATH="$extra_path" \
+        sh "$script" >>"$log" 2>&1; then
+        fail "$label: repeat install failed"
+        return
+    fi
+    [ "$(wc -l <"$test_home/.profile")" -eq "$rc_lines" ] ||
+        fail "$label: repeat install duplicated .profile line"
+    [ ! -e "$pwn" ] || fail "$label: command substitution ran on repeat install"
+
+    local sh_out
+    sh_out=$(env -i HOME="$test_home" PATH=/usr/bin:/bin \
+        sh -c '. "$1/.profile"; . "$1/.profile"; printf "%s" "$PATH"' _ "$test_home") || {
+        fail "$label: sourcing .profile in sh failed"
+        return
+    }
+    [ ! -e "$pwn" ] || fail "$label: command substitution ran when sourcing .profile in sh"
+    [ "$sh_out" = "$prefix/bin:/usr/bin:/bin" ] ||
+        fail "$label: sh PATH was '$sh_out', expected '$prefix/bin:/usr/bin:/bin'"
+
+    local bash_out
+    bash_out=$(env -i HOME="$test_home" PATH=/usr/bin:/bin \
+        bash -c '. "$1/.profile"; printf "%s" "$PATH"' _ "$test_home") || {
+        fail "$label: sourcing .profile in bash failed"
+        return
+    }
+    [ ! -e "$pwn" ] || fail "$label: command substitution ran when sourcing .profile in bash"
+    [ "$bash_out" = "$prefix/bin:/usr/bin:/bin" ] ||
+        fail "$label: bash PATH was '$bash_out', expected '$prefix/bin:/usr/bin:/bin'"
+
+    if command -v fish >/dev/null 2>&1; then
+        local fish_out
+        fish_out=$(env -i HOME="$test_home" \
+            XDG_CONFIG_HOME="$test_home/.config" XDG_DATA_HOME="$test_home/.local/share" \
+            PATH=/usr/bin:/bin \
+            fish -c 'source "$argv[1]"; source "$argv[1]"; test "$PATH[1]" = "$argv[2]"; and test "$PATH[2]" = "/usr/bin"; and printf ok' \
+            -- "$test_home/.config/fish/conf.d/v2ray-rs.fish" "$prefix/bin") || {
+            fail "$label: sourcing conf.d/v2ray-rs.fish in fish failed or mismatched PATH"
+            return
+        }
+        [ ! -e "$pwn" ] || fail "$label: command substitution ran when sourcing fish config"
+        [ "$fish_out" = "ok" ] || fail "$label: fish PATH check returned '$fish_out'"
+    fi
+    pass "$label"
+}
+
+pwn_marker="$work/pwned"
+esc_home_tar="$work/home-esc-tar"
+esc_home_app="$work/home-esc-app"
+esc_ext_home_tar="$work/home-ext-tar"
+esc_ext_home_app="$work/home-ext-app"
+esc_suffix="sub \"q\" \$novar \$(touch $pwn_marker) \`touch $pwn_marker\` \\end"
+check_setup_path_escape "tar-setup-path-escape-home" "$tar_installer" \
+    "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" "$rt_gpui_ok:$PATH" \
+    "$esc_home_tar/$esc_suffix" "$esc_home_tar" "$pwn_marker"
+check_setup_path_escape "tar-setup-path-escape-abs" "$tar_installer" \
+    "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" "$rt_gpui_ok:$PATH" \
+    "$work/ext-tar-$esc_suffix" "$esc_ext_home_tar" "$pwn_marker"
+check_setup_path_escape "appimage-setup-path-escape-home" "$appimage_installer" \
+    "file://$fixtures/v2ray-rs-x86_64.AppImage" "$PATH" \
+    "$esc_home_app/$esc_suffix" "$esc_home_app" "$pwn_marker"
+check_setup_path_escape "appimage-setup-path-escape-abs" "$appimage_installer" \
+    "file://$fixtures/v2ray-rs-x86_64.AppImage" "$PATH" \
+    "$work/ext-app-$esc_suffix" "$esc_ext_home_app" "$pwn_marker"
+
+# Relative V2RAY_RS_INSTALL_DIR must be refused by both installers.
+for pair in "tar:$tar_installer:file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+            "appimage:$appimage_installer:file://$fixtures/v2ray-rs-x86_64.AppImage"; do
+    kind=${pair%%:*}
+    rest=${pair#*:}
+    script=${rest%%:*}
+    url=${rest#*:}
+    rel_cwd="$work/rel-$kind"
+    mkdir -p "$rel_cwd"
+    if (cd "$rel_cwd" && env HOME="$work/home" V2RAY_RS_INSTALL_DIR="rel-prefix" \
+        V2RAY_RS_DOWNLOAD_URL="$url" V2RAY_RS_NO_MODIFY_PATH=1 \
+        sh "$script" >"$work/rel-$kind.log" 2>&1); then
+        fail "$kind-relative-prefix: relative prefix was accepted"
+    else
+        grep -q "absolute path" "$work/rel-$kind.log" ||
+            fail "$kind-relative-prefix: error did not require absolute path"
+        [ ! -e "$rel_cwd/rel-prefix" ] ||
+            fail "$kind-relative-prefix: relative prefix directory was created"
+        pass "$kind-relative-prefix"
+    fi
+done
+
+# Signal traps must clean up temp dir and exit with 130 (INT) / 143 (TERM).
+slowbin="$work/slowbin"
+mkdir -p "$slowbin"
+cat >"$slowbin/curl" <<'EOF'
+#!/bin/sh
+sleep 30
+EOF
+chmod 0755 "$slowbin/curl"
+
+check_signal_trap() {
+    local label=$1 script=$2 url=$3 extra_path=$4 sig_name=$5 want_rc=$6
+    local sigtmp="$work/sigtmp-$label"
+    mkdir -p "$sigtmp"
+    if python3 - "$script" "$url" "$extra_path" "$work/home" "$work/p-$label" "$sigtmp" "$sig_name" "$want_rc" <<'PY'; then
+import os, signal, subprocess, sys, time
+script, url, path, home, prefix, sigtmp, sig_name, want_rc = sys.argv[1:]
+want_rc = int(want_rc)
+sig = getattr(signal, sig_name)
+env = dict(os.environ, HOME=home, V2RAY_RS_INSTALL_DIR=prefix,
+           V2RAY_RS_DOWNLOAD_URL=url, V2RAY_RS_NO_MODIFY_PATH="1",
+           PATH=path, TMPDIR=sigtmp)
+proc = subprocess.Popen(["sh", script], env=env,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True)
+try:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not os.listdir(sigtmp):
+        if proc.poll() is not None:
+            raise SystemExit(f"exited early with {proc.returncode}")
+        time.sleep(0.05)
+    if not os.listdir(sigtmp):
+        raise SystemExit("temp dir never appeared")
+    os.killpg(proc.pid, sig)
+    rc = proc.wait(timeout=10)
+    if rc != want_rc:
+        raise SystemExit(f"got exit {rc}, want {want_rc}")
+    leftover = os.listdir(sigtmp)
+    if leftover:
+        raise SystemExit(f"temp dirs leaked: {leftover}")
+finally:
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+PY
+        pass "$label"
+    else
+        fail "$label: signal trap check failed"
+    fi
+}
+
+check_signal_trap "tar-trap-term" "$tar_installer" \
+    "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" "$slowbin:$rt_gpui_ok:$PATH" SIGTERM 143
+check_signal_trap "tar-trap-int" "$tar_installer" \
+    "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" "$slowbin:$rt_gpui_ok:$PATH" SIGINT 130
+check_signal_trap "appimage-trap-term" "$appimage_installer" \
+    "file://$fixtures/v2ray-rs-x86_64.AppImage" "$slowbin:$PATH" SIGTERM 143
+check_signal_trap "appimage-trap-int" "$appimage_installer" \
+    "file://$fixtures/v2ray-rs-x86_64.AppImage" "$slowbin:$PATH" SIGINT 130
+
+# Piped install-appimage.sh must not copy an unrelated CWD LICENSE.
+decoy_dir="$work/decoy-cwd/sub"
+mkdir -p "$decoy_dir"
+printf 'other project license\n' >"$work/decoy-cwd/LICENSE"
+printf 'other subdir license\n' >"$decoy_dir/LICENSE"
+p_piped="$work/p-app-piped"
+if (cd "$decoy_dir" && env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$p_piped" \
+    V2RAY_RS_DOWNLOAD_URL="file://$fixtures/v2ray-rs-x86_64.AppImage" \
+    V2RAY_RS_NO_MODIFY_PATH=1 sh <"$appimage_installer" >"$work/app-piped.log" 2>&1); then
+    if [ -e "$p_piped/share/licenses/v2ray-rs/LICENSE" ]; then
+        fail "appimage-piped-license-guard: copied unrelated CWD LICENSE"
+    else
+        pass "appimage-piped-license-guard"
+    fi
+else
+    fail "appimage-piped-license-guard: piped install failed: $(tail -n 3 "$work/app-piped.log" | tr '\n' ' ')"
+fi
+
+# --- stamp-release-pkgbuilds.sh failure, atomicity, and space paths --------
+
+note "stamp-release-pkgbuilds.sh hardening"
+stamp_sha_fail="$work/stamp-sha-fail"
+mkdir -p "$stamp_sha_fail"
+cp "$repo/pkg/archlinux/PKGBUILD" "$stamp_sha_fail/PKGBUILD"
+cp "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_sha_fail/PKGBUILD-bin"
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$tarball_sha" \
+    >"$stamp_sha_fail/v2ray-rs-x86_64-linux.tar.gz.sha256"
+cp "$tarball" "$stamp_sha_fail/v2ray-rs-x86_64-linux.tar.gz"
+if env GITHUB_REPOSITORY=victorzhuk/v2ray-rs GITHUB_REF_NAME=v1.2.3 \
+    PATH="$failbin:$stampbin:$PATH" TMPDIR="$work" \
+    sh "$repo/scripts/stamp-release-pkgbuilds.sh" "$stamp_sha_fail" \
+    >"$work/stamp-sha-fail.log" 2>&1; then
+    fail "pkgbuild-stamp-sha256sum-fails: failed sha256sum was accepted"
+else
+    grep -q "sha256sum failed" "$work/stamp-sha-fail.log" ||
+        fail "pkgbuild-stamp-sha256sum-fails: missing sha256sum failure diagnostic"
+    cmp -s "$repo/pkg/archlinux/PKGBUILD" "$stamp_sha_fail/PKGBUILD" ||
+        fail "pkgbuild-stamp-sha256sum-fails: PKGBUILD modified"
+    cmp -s "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_sha_fail/PKGBUILD-bin" ||
+        fail "pkgbuild-stamp-sha256sum-fails: PKGBUILD-bin modified"
+    pass "pkgbuild-stamp-sha256sum-fails"
+fi
+
+stamp_second_fail="$work/stamp-second-fail"
+mkdir -p "$stamp_second_fail"
+{
+    cat "$repo/pkg/archlinux/PKGBUILD"
+    printf '\n# stray SKIP marker\n'
+} >"$stamp_second_fail/PKGBUILD"
+cp "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_second_fail/PKGBUILD-bin"
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$tarball_sha" \
+    >"$stamp_second_fail/v2ray-rs-x86_64-linux.tar.gz.sha256"
+cp "$tarball" "$stamp_second_fail/v2ray-rs-x86_64-linux.tar.gz"
+if env GITHUB_REPOSITORY=victorzhuk/v2ray-rs GITHUB_REF_NAME=v1.2.3 \
+    PATH="$stampbin:$PATH" TMPDIR="$work" \
+    sh "$repo/scripts/stamp-release-pkgbuilds.sh" "$stamp_second_fail" \
+    >"$work/stamp-second-fail.log" 2>&1; then
+    fail "pkgbuild-stamp-second-fail: stray SKIP in PKGBUILD was accepted"
+else
+    cmp -s "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_second_fail/PKGBUILD-bin" ||
+        fail "pkgbuild-stamp-second-fail: PKGBUILD-bin was mutated before PKGBUILD passed"
+    if find "$stamp_second_fail" -maxdepth 1 -name '.PKGBUILD*' | grep -q .; then
+        fail "pkgbuild-stamp-second-fail: staged temp file left behind"
+    fi
+    pass "pkgbuild-stamp-second-fail"
+fi
+
+stamp_spaces="$work/stamp assets"
+mkdir -p "$stamp_spaces"
+cp "$repo/pkg/archlinux/PKGBUILD" "$stamp_spaces/PKGBUILD"
+cp "$repo/pkg/archlinux/bin/PKGBUILD" "$stamp_spaces/PKGBUILD-bin"
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$tarball_sha" \
+    >"$stamp_spaces/v2ray-rs-x86_64-linux.tar.gz.sha256"
+cp "$tarball" "$stamp_spaces/v2ray-rs-x86_64-linux.tar.gz"
+if env GITHUB_REPOSITORY=victorzhuk/v2ray-rs GITHUB_REF_NAME=v1.2.3 \
+    PATH="$stampbin:$PATH" TMPDIR="$work" \
+    sh "$repo/scripts/stamp-release-pkgbuilds.sh" "$stamp_spaces" \
+    >"$work/stamp-spaces.log" 2>&1; then
+    [ "$(stat -c %a "$stamp_spaces/PKGBUILD")" = 644 ] ||
+        fail "pkgbuild-stamp-spaces: PKGBUILD mode is not 644"
+    [ "$(stat -c %a "$stamp_spaces/PKGBUILD-bin")" = 644 ] ||
+        fail "pkgbuild-stamp-spaces: PKGBUILD-bin mode is not 644"
+    if find "$stamp_spaces" -maxdepth 1 -name '.PKGBUILD*' | grep -q .; then
+        fail "pkgbuild-stamp-spaces: staged temp file left behind"
+    fi
+    pass "pkgbuild-stamp-spaces"
+else
+    fail "pkgbuild-stamp-spaces: stamping failed: $(tail -n 3 "$work/stamp-spaces.log" | tr '\n' ' ')"
+fi
+
+# --- smoke-gpui-package.sh no-display exit codes ---------------------------
+
+note "smoke-gpui-package.sh no-display exit codes"
+for code in 0 124 139; do
+    stub_app="$work/smoke-stub-$code"
+    cat >"$stub_app" <<EOF
+#!/bin/sh
+[ "\$1" = "--help" ] && exit 0
+exit $code
+EOF
+    chmod 0755 "$stub_app"
+    if bash "$repo/scripts/smoke-gpui-package.sh" --bin "$stub_app" --backend x11 \
+        >"$work/smoke-stub-$code.log" 2>&1; then
+        fail "smoke-no-display-$code: smoke script passed on exit $code"
+    else
+        case "$code" in
+            0) grep -q "unexpectedly succeeded" "$work/smoke-stub-$code.log" ||
+                fail "smoke-no-display-0: missing diagnostic" ;;
+            124) grep -q "timed out (exit 124)" "$work/smoke-stub-$code.log" ||
+                fail "smoke-no-display-124: missing diagnostic" ;;
+            139) grep -q "unexpected exit 139" "$work/smoke-stub-$code.log" ||
+                fail "smoke-no-display-139: missing diagnostic" ;;
+        esac
+        pass "smoke-no-display-$code"
+    fi
+done
+
+# --- workflow permissions and SHA pinning ----------------------------------
+
+note "workflow permissions and SHA pinning"
+if python3 - "$repo/.github/workflows" <<'PY'; then
+import re, sys, yaml
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+for name in ("ci.yml", "release.yml", "aur-publish.yml"):
+    data = yaml.safe_load((root / name).read_text())
+    if data.get("permissions") != {"contents": "read"}:
+        raise SystemExit(f"{name}: top-level permissions={data.get('permissions')!r}")
+    for job_name, job in (data.get("jobs") or {}).items():
+        perms = job.get("permissions")
+        if name == "release.yml" and job_name == "release":
+            if perms != {"contents": "write"}:
+                raise SystemExit(f"{name}:{job_name}: expected contents: write, got {perms!r}")
+        elif perms is not None and any(v == "write" for v in perms.values()):
+            raise SystemExit(f"{name}:{job_name}: unexpected write permissions {perms!r}")
+        uses = job.get("uses")
+        if uses and not uses.startswith("./") and not sha_re.match(uses):
+            raise SystemExit(f"{name}:{job_name}: unpinned job uses {uses}")
+        for step in job.get("steps") or []:
+            s_uses = step.get("uses")
+            if s_uses and not s_uses.startswith("./") and not sha_re.match(s_uses):
+                raise SystemExit(f"{name}:{job_name}: unpinned step uses {s_uses}")
+        if name == "release.yml" and job_name == "tarball-smoke":
+            for step in job.get("steps") or []:
+                if "gen-installer.sh" in (step.get("run") or ""):
+                    raise SystemExit("release.yml: tarball-smoke still runs gen-installer.sh")
+PY
+    pass "workflow-security-audit"
+else
+    fail "workflow-security-audit: workflow permissions or SHA-pinning check failed"
 fi
 
 # --- result ----------------------------------------------------------------

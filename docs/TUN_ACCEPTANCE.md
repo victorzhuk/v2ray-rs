@@ -93,8 +93,9 @@ The package recipes are `pkg/archlinux/PKGBUILD` and the `PKGBUILD-bin` produced
 by the release job. Their shared install hook is
 `pkg/archlinux/v2ray-rs.install`, which creates the system group `v2ray-rs` and
 the system user `v2ray-rs-bypass`, then applies `0750 root:v2ray-rs` and
-`cap_net_admin+ep` to `v2ray-rs-netctl` and `4750 root:v2ray-rs` to
-`v2ray-rs-run`.
+`cap_net_admin+ep` to `v2ray-rs-netctl`, `0750 root:v2ray-rs` and
+`cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`, and `4750 root:v2ray-rs`
+to `v2ray-rs-run`.
 
 ## Guest fixture layout
 
@@ -524,7 +525,7 @@ GUI entry points:
 
 - Preferences, Network, `Binary path` selects the backend under test.
 - Preferences, TUN, Privileges, `Grant TUN privileges` runs
-  `v2ray_rs_process::grant(&backend, &helper)` on a blocking worker thread while
+  `v2ray_rs_process::grant(&backend, &helper, antidpi)` on a blocking worker thread while
   the polkit dialog is open.
 
 Adversarial copies run as:
@@ -633,8 +634,8 @@ RUN.
 
 Required result: a controlled proxy endpoint, actual xray TUN device creation, the
 device address and routes, a request and reply, and a clean teardown. Route
-programming uses the real helper CLI, whose subcommands are `xray-up`, `xray-down`,
-and `recover`; `--version` comes from clap.
+programming uses the real helper CLI, whose subcommands are `reserve`, `xray-up`,
+`xray-down`, and `recover`; `--version` comes from clap.
 
 Do not use the management network or external proxy credentials as decisive
 fixtures. They make a failure ambiguous.

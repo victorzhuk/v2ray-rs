@@ -27,7 +27,7 @@ Rust workspace crates:
 
 ### `crates/core` (`v2ray-rs-core`)
 
-Workspace dep: `v2ray-rs-tun-session`. `build.rs` compiles `proto/v2ray_geoip.proto` and `proto/v2ray_geosite.proto` via `prost-build` (requires `protoc`). Features: `default = ["geodata-fetch"]` (`dep:reqwest`), `test-utils = []`.
+Workspace dep: `v2ray-rs-tun-session`. `build.rs` compiles `proto/v2ray_geoip.proto` and `proto/v2ray_geosite.proto` via `prost-build` (requires `protoc`). Feature: `default = ["geodata-fetch"]` (`dep:reqwest`).
 
 Production modules (`src/lib.rs`):
 
@@ -70,6 +70,7 @@ Normal deps: `v2ray-rs-core`, `v2ray-rs-process` (`ProbeError`, `ProbeRunner` us
 Production modules (`src/lib.rs`):
 
 - `fetch.rs` — HTTP fetching (reqwest with rustls-tls, 30s connect / 60s total timeout, redirect cap 10, public-target SSRF policy via `PublicTargetsResolver`) and local file reading (`decode_subscription_content()`).
+- `health_probe.rs` — `HttpHealthProber` implementing `v2ray-rs-process::session::HealthProber` for end-to-end `https://` health probes over the local proxy (`reqwest` + `rustls`, no redirects, `.no_proxy()`).
 - `json_import.rs` — Parses full v2ray/xray/sing-box JSON config bundles as subscriptions, extracting `ProxyNode`s and `ImportedProfile` routing/DNS settings.
 - `manager.rs` — `SubscriptionService` driving refreshes with a 4-request concurrency cap and shared public-target DNS/connect client.
 - `observatory.rs` — Queries running backends for Real Delay / availability probes: v2ray/xray via gRPC `ObservatoryService` protobufs, sing-box via its Clash API (`/proxies/{name}/delay`).
@@ -82,7 +83,7 @@ Integration tests (`tests/`): `e2e.rs`, `json_import.rs`, `node_cap.rs`, `observ
 
 ### `crates/process` (`v2ray-rs-process`)
 
-Normal deps: `v2ray-rs-core`, `tokio`, `nix`, `thiserror`, `log`, `libc`. Dev-deps: `tokio` (`test-util`), `v2ray-rs-core` (`test-utils`). Features: `test-utils = []`, `privileged-tests = []`.
+Normal deps: `v2ray-rs-core`, `tokio`, `nix`, `thiserror`, `log`, `libc`. Dev-deps: `tokio` (`test-util`, `rt-multi-thread`). Features: `test-utils = []`, `privileged-tests = []`.
 
 Production modules (`src/`):
 
@@ -91,7 +92,7 @@ Production modules (`src/`):
 - `pid.rs` — `PidFile`, `PinnedProcess`, `confirm_exit_by_pidfd`, and `check_and_kill_orphaned()`.
 - `privilege/` — Production: `mod.rs`, `grant.rs`, `probes.rs`, `verify.rs` (capability probes via `getcap`, single `pkexec` elevation, safety/identity/ACL verification, `nosuid` detection). Test-only (`#[cfg(test)]`): `tests.rs`.
 - `probe.rs` — `ProbeRunner` spawning temporary backend instances for Real Delay and availability probes.
-- `session/` — Headless connection supervisor. Production: `mod.rs` (`spawn`, `SessionRequest`, `SessionHandle`, `SessionEvent`, reliable control lane + bounded lossy log lane `LOG_LANE_CAPACITY = 32`), `backend_warning.rs` (warning/fatal pattern matching), `builders.rs` (TUN/anti-DPI runtime builders, hostname DNS pinning), `cleanup.rs` (`stop_or_park`, `finish_or_retry_cleanup`), `health.rs` (proxy reachability + DNS failure window), `probe.rs` (plain HTTP health probes), `supervisor.rs` (coalesced host-tools lookup + candidate failover loop). Test-only (`#[cfg(test)]`): `tests.rs`.
+- `session/` — Headless connection supervisor. Production: `mod.rs` (`spawn`, `SessionRequest`, `SessionHandle`, `SessionEvent`, reliable control lane + bounded lossy log lane `LOG_LANE_CAPACITY = 32`), `backend_warning.rs` (warning/fatal pattern matching), `builders.rs` (TUN/anti-DPI runtime builders, hostname DNS pinning), `cleanup.rs` (`stop_or_park`, `finish_or_retry_cleanup`), `health.rs` (proxy reachability + DNS failure window), `probe.rs` (injectable `HealthProber` seam and plain HTTP fallback), `supervisor.rs` (coalesced host-tools lookup + candidate failover loop). Test-only (`#[cfg(test)]`): `tests.rs`.
 - `spawn.rs` — `spawn_with_etxtbsy_retry` (overlayfs/Docker race) and `read_bounded_line`.
 - `state.rs` — `StateManager` wrapping core state types with a `tokio::broadcast` channel for `ProcessEvent`; re-exports `ProcessState`, `ProcessEvent`, `TransitionError`, and `LogBuffer`/`LogLine`.
 - `tun.rs` — `TunRuntime`, `helper_access()`, `connected_subnets()`, `wait_for_device()`, `xray_up`/`xray_down`/`reserve`/`recover`, binary resolution (`pick_bin()`, `RELOCATE_DIR = /usr/local/lib/v2ray-rs`, `BYPASS_USER = v2ray-rs-bypass`).
@@ -104,7 +105,7 @@ No workspace deps (`libc` only). Production binary: `src/main.rs`. Minimal setui
 
 ### `crates/netctl` (`v2ray-rs-netctl`)
 
-Normal deps: `v2ray-rs-tun-session`, `rtnetlink`, `tokio`, `clap`, `futures`, `libc`, `serde`, `serde_json`, `uuid`, `thiserror`, `log`, `env_logger`. Dev-dep: `v2ray-rs-core` (test-only). Feature: `privileged-tests = []`.
+Normal deps: `v2ray-rs-tun-session`, `rtnetlink`, `tokio` (`rt`, `macros`, `net`), `clap`, `futures`, `libc`. Dev-deps: `tempfile`, `v2ray-rs-core` (test-only). Feature: `privileged-tests = []`.
 
 Production modules (`src/`): `main.rs`, `net.rs`, `ownership.rs`, `validate.rs`. Integration tests (`tests/`): `privileged.rs`.
 
@@ -134,11 +135,11 @@ Normal dep: `v2ray-rs-core`. Dev-deps: `chrono`, `uuid`, `zbus`.
 Production modules (`src/`):
 - `tray.rs` — `AppTray` implements `ksni::Tray` (StatusNotifierItem). `icon_name()` returns an empty string, and `icon_pixmap()` supplies state-specific ARGB32 icons. Menu items: Connect/Disconnect toggle, status label, Open Main Window, Quit. `TrayService::spawn()` takes `watch::Receiver<TraySnapshot>`, `Notifier`, `on_action`, and `tray_id` (does not listen to process events directly or set up an icon theme); `TrayHandle::notify_state_change()` emits transition notifications.
 - `icons.rs` — Embeds symbolic SVGs for disconnected/connected/error states. `render_svg()` replaces `currentColor` with `#DEDDDA` and renders ARGB32 pixmaps. Startup does not install icons or update an icon cache.
-- `notification.rs` — Desktop notifications via `notify-rust` for state transitions.
+- `notification.rs` — Desktop notifications via `notify-rust` on a dedicated `v2ray-rs-notify` worker thread (bounded queue cap 8, 5s D-Bus timeout) for state transitions.
 
 ### `crates/ui` (`v2ray-rs-ui`)
 
-Normal deps: `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, `v2ray-rs-tray`. Optional deps: `relm4` + `glib-build-tools` (`gtk-ui`), `gpui-kit` + `zbus` (`gpui-ui`). `build.rs` compiles `icons.gresource` under `gtk-ui`.
+Normal deps: `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, `v2ray-rs-tray`. Optional deps: `relm4` + `glib-build-tools` + `ipnet` (`gtk-ui`), `gpui-kit` + `zbus` (`gpui-ui`), and `gpui-test-support = ["gpui-kit?/test-support"]` (dev-only). `build.rs` compiles `icons.gresource` under `gtk-ui`.
 Features: `default = ["gpui-ui", "geodata-fetch"]`; `run()` starts GPUI. Use `--no-default-features --features gtk-ui,geodata-fetch` to select the optional GTK frontend. Without either UI feature, headless/shared modules compile but the binary cannot open a window.
 
 Always-compiled shared / headless-capable production modules (`src/lib.rs`, plus `qual_workload.rs` when `gtk-ui` or `gpui-ui` is enabled):
@@ -156,6 +157,7 @@ Always-compiled shared / headless-capable production modules (`src/lib.rs`, plus
   - `runner.rs` — `ServiceRunner`, `LogDelivery` (10,000-line tail behind coalesced paint wake), tray admission, runtime shutdown order.
   - `session.rs` — Connect-origin/strategy logging and session spawn adapter.
   - `tun_recovery.rs` — Startup/release/operator TUN journal recovery helpers.
+  - `privileges.rs` (`#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]`) — Shared TUN/Anti-DPI privilege grant coordination.
 - `failure_streak.rs` — `FailureStreak` consecutive failure counter for background services.
 - `geodata_service.rs` — `GeodataRefreshService` (interval >= 60s), `resolve_backend_binary()`, `update_geodata()`, and sing-box rule-set tag collection.
 - `i18n.rs` — Shared `gettextrs` (`LC_MESSAGES` + `locale/{en_US,ru_RU}`) initialization and `tr()` used by both GPUI and GTK.

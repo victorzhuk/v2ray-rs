@@ -56,8 +56,8 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
 Domain models, persistence, and config generation. Its single normal in-workspace
 dependency is `v2ray-rs-tun-session` (shared journal types and owner-only atomic
 file I/O). `build.rs` compiles `proto/v2ray_geoip.proto` and
-`proto/v2ray_geosite.proto` via `prost-build`. Features: `default = ["geodata-fetch"]`
-(`dep:reqwest`), `test-utils = []`.
+`proto/v2ray_geosite.proto` via `prost-build`. Feature: `default = ["geodata-fetch"]`
+(`dep:reqwest`).
 
 Production modules (`src/lib.rs`): `ansi`, `backend`, `cli`, `config`,
 `fs`, `geo_probe`, `geodata`, `geodata_index`, `instance`, `log_buffer`,
@@ -109,7 +109,7 @@ for cross-version compatibility checks.
 Depends on `core` and `process` (the latter for `ProbeError` and `ProbeRunner`,
 used by `real_delay.rs`). Feature: `test-utils = []`.
 
-Production modules (`src/lib.rs`): `fetch.rs`, `json_import.rs`, `manager.rs`,
+Production modules (`src/lib.rs`): `fetch.rs`, `health_probe.rs`, `json_import.rs`, `manager.rs`,
 `observatory.rs`, `parser.rs`, `ping.rs`, `real_delay.rs`, `update.rs`.
 Integration tests (`tests/`): `e2e.rs`, `json_import.rs`, `node_cap.rs`,
 `observatory_interop.rs`, `ssrf_public_targets.rs`. Examples (`examples/`):
@@ -131,7 +131,7 @@ API (`/proxies/{name}/delay`).
 ### `process` (`v2ray-rs-process`)
 
 Depends on `core`, `tokio`, `nix`, `thiserror`, `log`, `libc`. Dev-deps:
-`tokio` (`test-util`), `core` (`test-utils`). Features: `test-utils = []`,
+`tokio` (`test-util`, `rt-multi-thread`). Features: `test-utils = []`,
 `privileged-tests = []`.
 
 Production modules (`src/`):
@@ -140,7 +140,7 @@ Production modules (`src/`):
 - `pid.rs` — `PidFile`, `PinnedProcess`, `confirm_exit_by_pidfd`, `check_and_kill_orphaned()`.
 - `privilege/` — Production: `mod.rs`, `grant.rs`, `probes.rs`, `verify.rs`. Test-only (`#[cfg(test)]`): `tests.rs`. Capability inspection, `pkexec` grant elevation, safety/ACL/identity verification.
 - `probe.rs` — `ProbeRunner` spawning ephemeral backends for Real Delay and availability probing.
-- `session/` — Production: `mod.rs`, `backend_warning.rs`, `builders.rs`, `cleanup.rs`, `health.rs`, `probe.rs`, `supervisor.rs`. Test-only (`#[cfg(test)]`): `tests.rs`. Headless GTK-free connection supervisor.
+- `session/` — Production: `mod.rs`, `backend_warning.rs`, `builders.rs`, `cleanup.rs`, `health.rs`, `probe.rs`, `supervisor.rs`. Test-only (`#[cfg(test)]`): `tests.rs`. Headless GTK-free connection supervisor with injectable `HealthProber` seam (implemented by `v2ray-rs-subscription::HttpHealthProber`).
 - `spawn.rs` — `spawn_with_etxtbsy_retry` and `read_bounded_line`.
 - `state.rs` — `StateManager` wrapping core state types with a `tokio::broadcast` channel for `ProcessEvent`; re-exports `ProcessState`, `ProcessEvent`, `TransitionError`, and `LogBuffer`/`LogLine`.
 - `tun.rs` — `TunRuntime`, `helper_access()`, `connected_subnets()`, `wait_for_device()`, `xray_up`/`xray_down`/`reserve`/`recover`, `pick_bin()`.
@@ -214,8 +214,9 @@ supervisor: `mod.rs` (`supervisor.rs`) drives candidate failover, connect-time
 hostname DNS pinning (`builders.rs`), log batching, and `SessionEvent` emission
 (control lane + bounded lossy log lane); `cleanup.rs` parks failed managers whose
 teardown failed (`stop_or_park`, `finish_or_retry_cleanup`); `health.rs` monitors
-proxy reachability and DNS failure windows; `probe.rs` executes plain HTTP health
-probes; `backend_warning.rs` classifies startup warnings and fatal failures.
+proxy reachability and DNS failure windows; `probe.rs` executes health probes
+via the injectable `HealthProber` seam (`HttpHealthProber` in
+`v2ray-rs-subscription`); `backend_warning.rs` classifies startup warnings and fatal failures.
 
 When a replacement reaches `Running`, the supervisor shuts down the parked failed
 manager with `NodeSwitch`. If both managers have the same TUN identity
@@ -227,9 +228,9 @@ the full teardown path.
 ### `netctl` (`v2ray-rs-netctl`)
 
 Standalone binary with `CAP_NET_ADMIN` set via `setcap`. Normal Cargo
-dependency: `tun-session` (plus `rtnetlink`, `tokio`, `clap`, `futures`, `libc`,
-`serde`, `serde_json`, `uuid`, `thiserror`, `log`, `env_logger`). `core` is a
-dev-dependency (test-only). Feature: `privileged-tests = []`. Production modules
+dependency: `tun-session` (plus `rtnetlink`, `tokio` with `rt`/`macros`/`net`,
+`futures`, `clap`, `libc`). Dev-deps: `tempfile` and `core` (test-only).
+Feature: `privileged-tests = []`. Production modules
 (`src/`): `main.rs`, `net.rs`, `ownership.rs`, `validate.rs`. Integration tests
 (`tests/`): `privileged.rs`.
 
@@ -318,18 +319,21 @@ with `root:v2ray-rs` ownership and mode `0750`.
 
 Depends on `core` (no `process` dependency). Production modules (`src/`):
 `icons.rs`, `notification.rs`, `tray.rs`. Implements the StatusNotifierItem
-protocol via `ksni`. Uses FreeDesktop theme-aware symbolic SVG icons (embedded:
-disconnected/connected/error), with ARGB32 pixmap fallback.
+protocol via `ksni`. `icon_name()` returns an empty string, and `icon_pixmap()`
+renders embedded symbolic SVGs (disconnected/connected/error) via `resvg` into
+straight ARGB32 pixmaps without creating temporary icon theme directories.
 `TrayService::spawn()` receives `watch::Receiver<TraySnapshot>`, `Notifier`,
 `on_action`, and `tray_id`. The menu and icon converge on the latest state,
 connection metadata, and cleanup flag. `TrayHandle::notify_state_change()`
-sends notifications from accepted state transitions, separately from the
-coalescing snapshot.
+sends notifications on a dedicated `v2ray-rs-notify` worker thread (bounded
+queue cap 8, 5s D-Bus timeout) from accepted state transitions, separately from
+the coalescing snapshot.
 
 ### `ui` (`v2ray-rs-ui`)
 
 Depends directly on `core`, `process`, `subscription`, and `tray`. Optional
-deps: `relm4` + `glib-build-tools` (`gtk-ui`), `gpui-kit` + `zbus` (`gpui-ui`).
+deps: `relm4` + `glib-build-tools` + `ipnet` (`gtk-ui`), `gpui-kit` + `zbus`
+(`gpui-ui`), and `gpui-test-support = ["gpui-kit?/test-support"]` (dev-only).
 `build.rs` compiles `icons.gresource` under `gtk-ui`. Default features:
 `["gpui-ui", "geodata-fetch"]`. `run()` starts GPUI, which uses `gpui-kit` and
 `zbus` for session-bus activation. The `gpui_shell` example
@@ -342,7 +346,8 @@ Module map (production vs test-only):
 - **Always compiled (shared / headless-capable, `src/lib.rs`)**: `cli.rs`,
   `desktop/` (`mod.rs`, `import_link.rs`, `intents.rs`, `persistence.rs`,
   `preflight.rs`, `probes.rs`, `projection.rs`, `recovery.rs`, `runner.rs`,
-  `session.rs`, `tun_recovery.rs`), `failure_streak.rs`, `geodata_service.rs`,
+  `session.rs`, `tun_recovery.rs`, plus `privileges.rs` under
+  `#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]`), `failure_streak.rs`, `geodata_service.rs`,
   `i18n.rs`, `logging.rs`, `platform.rs` (`dbus_activation` under `gpui-ui`,
   `gtk_activation` under `gtk-ui && !gpui-ui`), `workspace.rs`; plus
   `qual_workload.rs` (`#[cfg(any(feature = "gtk-ui", feature = "gpui-ui"))]`).
@@ -618,10 +623,11 @@ The xray start sequence in `ProcessManager`:
 1. `helper_access(stored helper_path)` — refuse a missing, unenrolled, mis-owned,
    `noexec`, or unprobeable helper, and `has_net_admin(binary)` — fail early if
    the capability is missing.
-2. Spawn backend process.
-3. `wait_for_device(iface, 10s)` — poll `/sys/class/net/<iface>`; the device's
+2. `netctl reserve --iface <iface>` — establish kernel ownership reservation before spawn.
+3. Spawn backend process.
+4. `wait_for_device(iface, 10s)` — poll `/sys/class/net/<iface>`; the device's
    kernel ifindex is captured and pinned onto `TunRuntime`.
-4. `netctl xray-up --ifindex N` — program addresses, table-2023 default routes, and policy rules.
+5. `netctl xray-up --ifindex N` — program addresses, table-2023 default routes, and policy rules.
 
 Stop: SIGTERM lets xray close its TUN fd (kernel drops device-scoped routes),
 then `netctl xray-down --ifindex N` removes the policy rules and the strict

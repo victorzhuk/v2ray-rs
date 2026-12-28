@@ -1,5 +1,3 @@
-#![cfg(feature = "test-utils")]
-
 use chrono::Utc;
 use v2ray_rs_core::models::{
     DnsConfig, DnsProtocol, DnsRule, DnsRuleMatch, DnsServerConfig, ImportedProfile, Subscription,

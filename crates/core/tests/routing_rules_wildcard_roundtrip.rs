@@ -1,5 +1,3 @@
-#![cfg(feature = "test-utils")]
-
 use v2ray_rs_core::models::{RoutingRuleSet, RuleMatch, ValidationError};
 use v2ray_rs_core::persistence::{AppPaths, load_routing_rules, save_routing_rules};
 use v2ray_rs_core::profile::AppProfile;

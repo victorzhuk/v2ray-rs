@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,11 +31,11 @@ jobs:
     name: Static helpers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-musl \
@@ -59,7 +59,7 @@ jobs:
               exit 1
             fi
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: helpers
           path: |
@@ -81,10 +81,10 @@ jobs:
             build-essential pkgconf libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig1-dev gettext protobuf-compiler \
             binutils ca-certificates curl file git
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: helpers
           path: helpers
@@ -146,7 +146,7 @@ jobs:
         run: |
           scripts/gen-installer.sh "${{ steps.meta.outputs.version }}" \
             v2ray-rs-x86_64-linux.tar.gz install.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tarball
           path: |
@@ -160,10 +160,10 @@ jobs:
     needs: tarball
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
       - name: Rehearse rejected reports
@@ -184,7 +184,7 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install GPUI runtime and display smoke tools (no GTK)
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -198,18 +198,15 @@ jobs:
           sed -i 's/^# *ru_RU.UTF-8/ru_RU.UTF-8/' /etc/locale.gen
           sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
           locale-gen
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
       - name: Install tarball via generated install.sh and run X11 + Wayland smoke
         run: |
           set -euo pipefail
           sha256sum -c v2ray-rs-x86_64-linux.tar.gz.sha256
-          version=$(scripts/check-pkgbuild-version.sh --print-version)
-          bash scripts/gen-installer.sh "$version" \
-            v2ray-rs-x86_64-linux.tar.gz install.sh
           prefix="$PWD/installed-prefix"
-          # No V2RAY_RS_VERSION override: the generated installer must resolve
+          # No V2RAY_RS_VERSION override: the uploaded installer must resolve
           # the GPUI runtime itself and verify the download against the sidecar.
           V2RAY_RS_INSTALL_DIR="$prefix" \
             V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-x86_64-linux.tar.gz" \
@@ -226,7 +223,7 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install AppImage build tools (no GTK)
         run: |
           apt-get update
@@ -234,7 +231,7 @@ jobs:
             pkgconf libxcb1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 \
             desktop-file-utils ca-certificates curl file binutils \
             fuse3 libfuse2t64 dpkg-dev
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
       - name: Fetch pinned linuxdeploy and AppImage runtime (no GTK plugin)
@@ -331,7 +328,7 @@ jobs:
             share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo; do
             test -f "AppDir/usr/$rel"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: appimage
           path: |
@@ -346,7 +343,7 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install GPUI runtime and display smoke tools (no GTK)
         timeout-minutes: 20
         env:
@@ -364,7 +361,7 @@ jobs:
             libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri \
             libfuse2t64 fuse3 xvfb xauth x11-utils xdotool imagemagick weston python3 curl
           locale-gen ru_RU.UTF-8 en_US.UTF-8
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: appimage
       - name: Verify payload and run X11 + Wayland smoke
@@ -392,7 +389,7 @@ jobs:
           prefix="$PWD/installed-prefix"
           V2RAY_RS_INSTALL_DIR="$prefix" V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-x86_64.AppImage" V2RAY_RS_NO_MODIFY_PATH=1 sh install-appimage.sh
           test -x "$prefix/bin/v2ray-rs.AppImage"
-          grep -Fxq "Exec=\"$prefix/bin/v2ray-rs.AppImage\" %U" "$prefix/share/applications/com.github.v2ray-rs.desktop"
+          grep -Fxq "Exec=\"$prefix/bin/v2ray-rs.AppImage\"" "$prefix/share/applications/com.github.v2ray-rs.desktop"
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
             --bin "$prefix/bin/v2ray-rs.AppImage" --backend x11 --locale ru_RU.UTF-8
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
@@ -411,10 +408,10 @@ jobs:
             xorg-server-xvfb xorg-xauth xorg-xwininfo xdotool imagemagick mesa vulkan-swrast
           pacman -S --noconfirm glibc-locales
           locale -a | grep -qi '^ru_RU.utf8$' || { echo '::error::ru_RU.UTF-8 locale is unavailable'; locale -a; exit 1; }
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
       - name: Build and install source and binary Arch packages separately
@@ -502,13 +499,15 @@ jobs:
     needs: [quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
           path: release-assets
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: appimage
           path: release-assets
@@ -520,7 +519,7 @@ jobs:
           # downloaded PKGBUILD cannot be built.
           cp pkg/archlinux/v2ray-rs.install release-assets/v2ray-rs.install
           scripts/stamp-release-pkgbuilds.sh release-assets
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: release-assets/*

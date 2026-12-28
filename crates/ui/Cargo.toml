@@ -12,12 +12,12 @@ v2ray-rs-tray.workspace = true
 relm4 = { workspace = true, optional = true }
 gpui-kit = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal", "fs", "process"] }
 log.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 gettext-rs.workspace = true
-ipnet.workspace = true
+ipnet = { workspace = true, optional = true }
 rustls.workspace = true
 clap.workspace = true
 nix.workspace = true
@@ -25,16 +25,17 @@ base64.workspace = true
 percent-encoding.workspace = true
 
 [dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 v2ray-rs-process = { workspace = true, features = ["test-utils"] }
+v2ray-rs-ui = { path = ".", default-features = false, features = ["gpui-test-support"] }
 
 [features]
 default = ["gpui-ui", "geodata-fetch"]
-gtk-ui = ["dep:relm4", "dep:glib-build-tools"]
+gtk-ui = ["dep:relm4", "dep:glib-build-tools", "dep:ipnet"]
 gpui-ui = ["dep:gpui-kit", "dep:zbus"]
+gpui-test-support = ["gpui-kit?/test-support"]
 geodata-fetch = ["v2ray-rs-core/geodata-fetch"]
 
 [build-dependencies]

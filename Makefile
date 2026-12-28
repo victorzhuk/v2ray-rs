@@ -110,7 +110,13 @@ check-all:
 
 clippy:
 	@printf "$(BLUE)Running clippy...$(RESET)\n"
-	$(CARGO) clippy --workspace --all-targets --all-features $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked --workspace --all-targets --all-features $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked -p $(UI) --all-targets $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked -p $(UI) --all-targets --no-default-features --features gtk-ui,geodata-fetch $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked -p $(UI) --all-targets --no-default-features --features gpui-ui $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked -p $(UI) --all-targets --no-default-features --features gtk-ui $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked -p $(UI) --all-targets --no-default-features $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) clippy --locked -p $(CORE) --all-targets --no-default-features $(CARGO_FLAGS) -- -D warnings
 
 fmt:
 	@printf "$(BLUE)Checking formatting...$(RESET)\n"
@@ -306,7 +312,7 @@ help:
 	@printf "$(BLUE)Check:$(RESET)\n"
 	@echo "  make check          Run cargo check"
 	@echo "  make check-all      Check all targets including tests"
-	@echo "  make clippy         Run clippy with all features"
+	@echo "  make clippy         Run locked clippy across all feature combinations"
 	@echo "  make fmt            Check formatting"
 	@echo "  make fmt-fix        Auto-fix formatting"
 	@echo ""
@@ -322,6 +328,7 @@ help:
 	@echo "  make test-tun-session Test tun-session crate"
 	@echo "  make test-antidpi   Test antidpi crate"
 	@echo "  make test-installers Test release installers"
+	@echo "  make test-qualification Test release qualification gate"
 	@echo "  make test-watch     Run tests in watch mode"
 	@echo ""
 	@printf "$(BLUE)Run:$(RESET)\n"
@@ -347,3 +354,5 @@ help:
 	@printf "$(YELLOW)Environment Variables:$(RESET)\n"
 	@echo "  CARGO_FLAGS         Additional flags for cargo"
 	@echo "  RUSTFLAGS           Additional flags for rustc"
+	@echo "  TEST_TIMEOUT        Timeout per cargo test invocation (default: 5m)"
+	@echo "  TEST_THREADS        Test thread cap (default: 4)"

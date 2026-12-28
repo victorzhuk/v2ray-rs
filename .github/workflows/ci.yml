@@ -19,11 +19,11 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check --all
 
   clippy:
@@ -35,19 +35,23 @@ jobs:
         run: |
           pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf \
             libxcb libxkbcommon libxkbcommon-x11 fontconfig glibc-locales
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Check UI frontend feature matrix
         run: |
-          # Default features now build the GPUI frontend; the matrix proves the
-          # optional GTK and headless builds stay green alongside it.
-          cargo check --locked -p v2ray-rs-ui --all-targets
-          cargo check --locked -p v2ray-rs-ui --all-targets --no-default-features --features gtk-ui,geodata-fetch
+          # Default features build GPUI; prove default, GTK, headless, and
+          # no-geodata-fetch combinations stay warning-free.
+          cargo clippy --locked -p v2ray-rs-ui --all-targets -- -D warnings
+          cargo clippy --locked -p v2ray-rs-ui --all-targets --no-default-features --features gtk-ui,geodata-fetch -- -D warnings
+          cargo clippy --locked -p v2ray-rs-ui --all-targets --no-default-features --features gpui-ui -- -D warnings
+          cargo clippy --locked -p v2ray-rs-ui --all-targets --no-default-features --features gtk-ui -- -D warnings
+          cargo clippy --locked -p v2ray-rs-ui --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked -p v2ray-rs-core --all-targets --no-default-features -- -D warnings
           cargo test --locked -p v2ray-rs-ui --lib --no-default-features -- --test-threads=2
       - name: Compile gated privileged tests
-        run: cargo check --workspace --all-targets --features v2ray-rs-process/privileged-tests,v2ray-rs-netctl/privileged-tests,v2ray-rs-antidpi/privileged-tests
+        run: cargo check --locked --workspace --all-targets --features v2ray-rs-process/privileged-tests,v2ray-rs-netctl/privileged-tests,v2ray-rs-antidpi/privileged-tests
 
   test:
     name: Test
@@ -114,9 +118,9 @@ jobs:
           sing-box version
           xray version
           v2ray version
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test release installers
         run: make test-installers
       - name: Create non-root builder user
@@ -151,9 +155,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Prepare routing prerequisites
         env:
           GH_TOKEN: ${{ github.token }}
@@ -236,7 +240,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install cargo-audit
         env:
           CARGO_AUDIT_VERSION: v0.22.2

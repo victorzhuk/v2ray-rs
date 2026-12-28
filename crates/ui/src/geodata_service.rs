@@ -351,7 +351,7 @@ fn refresh_once(config: GeodataRefreshConfig, force_all: bool) -> Result<(), Str
 
     #[cfg(not(feature = "geodata-fetch"))]
     {
-        let _ = config;
+        let _ = (config, force_all);
         Ok(())
     }
 }

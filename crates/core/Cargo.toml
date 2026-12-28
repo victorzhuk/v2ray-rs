@@ -28,4 +28,3 @@ prost-build.workspace = true
 [features]
 default = ["geodata-fetch"]
 geodata-fetch = ["dep:reqwest"]
-test-utils = []

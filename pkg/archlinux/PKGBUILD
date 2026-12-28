@@ -41,7 +41,7 @@ package() {
     # Modes here are the pre-hook defaults.
     install -Dm755 "target/release/v2ray-rs-netctl" "$pkgdir/usr/bin/v2ray-rs-netctl"
     # Archives never carry the setuid bit: the install hook applies root:v2ray-rs
-    # and 4750 after systemd-sysusers has created the group and bypass user.
+    # and 4750 after groupadd and useradd have created the group and bypass user.
     install -Dm755 "target/release/v2ray-rs-run" "$pkgdir/usr/bin/v2ray-rs-run"
     # Anti-DPI engine (NFQUEUE desync strategies): the hook applies the
     # cap_net_admin,cap_net_raw file capabilities.

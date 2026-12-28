@@ -45,6 +45,7 @@ NO_MODIFY_PATH="${V2RAY_RS_NO_MODIFY_PATH:-0}"
 PRINT_QUIET=0
 PRINT_VERBOSE=0
 DO_UNINSTALL=0
+_tmp_dir=""
 
 BINS="v2ray-rs v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi"
 SHARE_FILES="applications/com.github.v2ray-rs.desktop
@@ -113,6 +114,7 @@ ensure() { "$@" || err "command failed: $*"; }
 
 main() {
     parse_args "$@"
+    validate_prefix
     V2RAY_RS_VERSION=${V2RAY_RS_VERSION:-}
     V2RAY_RS_VERSION=${V2RAY_RS_VERSION#v}
 
@@ -133,8 +135,11 @@ main() {
 
     local _dir _file _url
     # `ensure` cannot abort from inside $( ): err's exit only kills the subshell.
-    _dir=$(mktemp -d) || err "could not create a temporary directory"
-    trap 'rm -rf "${_dir:-}"' EXIT INT TERM
+    _tmp_dir=$(mktemp -d) || err "could not create a temporary directory"
+    _dir="$_tmp_dir"
+    trap 'rm -rf "${_tmp_dir:-}"' EXIT
+    trap 'trap - INT TERM; rm -rf "${_tmp_dir:-}"; exit 130' INT
+    trap 'trap - INT TERM; rm -rf "${_tmp_dir:-}"; exit 143' TERM
     _file="$_dir/$ARTIFACT"
     _url="$(artifact_url)"
 
@@ -144,11 +149,30 @@ main() {
 
     ensure tar xf "$_file" --no-same-owner --strip-components 1 -C "$_dir"
     install_tree "$_dir"
-    rm -rf "$_dir"
+    rm -rf "$_tmp_dir"
+    _tmp_dir=""
 
     refresh_desktop_caches
     [ "$NO_MODIFY_PATH" = 1 ] || setup_path
     print_tun_instructions
+}
+
+validate_prefix() {
+    case "$PREFIX" in
+        "") err "V2RAY_RS_INSTALL_DIR must not be empty" ;;
+        /*) ;;
+        *) err "V2RAY_RS_INSTALL_DIR must be an absolute path: $PREFIX" ;;
+    esac
+    case "$PREFIX" in
+        *'
+'*) err "V2RAY_RS_INSTALL_DIR must not contain newlines" ;;
+    esac
+    case "/$PREFIX/" in
+        */../*) err "V2RAY_RS_INSTALL_DIR must not contain '..' path segments: $PREFIX" ;;
+    esac
+    while [ "$PREFIX" != "/" ] && [ "${PREFIX%/}" != "$PREFIX" ]; do
+        PREFIX=${PREFIX%/}
+    done
 }
 
 parse_args() {
@@ -621,26 +645,25 @@ setup_path() {
         *":$PREFIX/bin:"*) say_verbose "$PREFIX/bin already on PATH"; return 0 ;;
     esac
 
-    local _expr _env _env_expr _fish_env _fish_env_expr
-    _expr=$(replace_home "$PREFIX/bin")
+    local _env _sh_env_expr _fish_env _fish_env_expr
     _env="$PREFIX/env"
-    _env_expr=$(replace_home "$_env")
+    _sh_env_expr=$(replace_home_sh "$_env")
     _fish_env="$_env.fish"
-    _fish_env_expr="$_env_expr.fish"
+    _fish_env_expr=$(replace_home_fish "$_fish_env")
 
-    write_env_sh "$_expr" "$_env"
-    write_env_fish "$_expr" "$_fish_env"
+    write_env_sh "$PREFIX/bin" "$_env"
+    write_env_fish "$PREFIX/bin" "$_fish_env"
 
     local _touched=0 _zdot
     _zdot="${ZDOTDIR:-$HOME}"
     for _rc in "$HOME/.profile" "$HOME/.bashrc" "$_zdot/.zshrc"; do
-        add_source_line "$_rc" "[ -f \"$_env_expr\" ] && . \"$_env_expr\"" "$_rc" && _touched=1
+        add_source_line "$_rc" "[ -f \"$_sh_env_expr\" ] && . \"$_sh_env_expr\"" "$_rc" && _touched=1
     done
     # Only ever appended to, never created: bash reads ~/.bash_profile *instead
     # of* ~/.profile, so creating one would silently orphan the user's existing
     # login configuration.
     if [ -f "$HOME/.bash_profile" ]; then
-        add_source_line "$HOME/.bash_profile" "[ -f \"$_env_expr\" ] && . \"$_env_expr\"" ".bash_profile" && _touched=1
+        add_source_line "$HOME/.bash_profile" "[ -f \"$_sh_env_expr\" ] && . \"$_sh_env_expr\"" ".bash_profile" && _touched=1
     fi
     if [ -d "$HOME/.config/fish" ]; then
         mkdir -p "$HOME/.config/fish/conf.d"
@@ -651,8 +674,8 @@ setup_path() {
     if [ "$_touched" = 1 ]; then
         say ""
         say "To use $APP_NAME now, restart your shell or run:"
-        say "    source $_env_expr        (sh, bash, zsh)"
-        say "    source $_fish_env_expr   (fish)"
+        say "    source \"$_sh_env_expr\"        (sh, bash, zsh)"
+        say "    source \"$_fish_env_expr\"   (fish)"
     fi
 }
 
@@ -670,8 +693,41 @@ add_source_line() {
     return 0
 }
 
+escape_sh_dquote() {
+    printf '%s\n' "$1" | awk '
+        BEGIN { bs = "\\" }
+        {
+            if (NR > 1) printf "\n"
+            out = ""
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == bs || c == "\"" || c == "$" || c == "`") out = out bs c
+                else out = out c
+            }
+            printf "%s", out
+        }'
+}
+
+escape_fish_dquote() {
+    # Backticks are literal inside fish double quotes; escaping them would keep
+    # a stray backslash in the path.
+    printf '%s\n' "$1" | awk '
+        BEGIN { bs = "\\" }
+        {
+            if (NR > 1) printf "\n"
+            out = ""
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == bs || c == "\"" || c == "$") out = out bs c
+                else out = out c
+            }
+            printf "%s", out
+        }'
+}
+
 write_env_sh() {
-    local _dir_expr="$1" _path="$2"
+    local _dir_expr _path="$2"
+    _dir_expr=$(replace_home_sh "$1")
     cat >"$_path" <<EOF || err "cannot write $_path"
 #!/bin/sh
 case ":\${PATH}:" in
@@ -682,7 +738,8 @@ EOF
 }
 
 write_env_fish() {
-    local _dir_expr="$1" _path="$2"
+    local _dir_expr _path="$2"
+    _dir_expr=$(replace_home_fish "$1")
     cat >"$_path" <<EOF || err "cannot write $_path"
 if not contains "$_dir_expr" \$PATH
     set -x PATH "$_dir_expr" \$PATH
@@ -694,11 +751,29 @@ EOF
 # Done with a prefix strip rather than sed: a comma or a regex metacharacter in
 # $HOME would break an s,,, expression, and an empty result would produce an
 # empty PATH element, which means the current directory.
-replace_home() {
+replace_home_sh() {
+    local _rest _escaped
     if [ -n "${HOME:-}" ] && [ "${1#"$HOME"/}" != "$1" ]; then
-        printf '$HOME/%s\n' "${1#"$HOME"/}"
+        _rest=${1#"$HOME"/}
+        _escaped=$(escape_sh_dquote "$_rest")
+        # shellcheck disable=SC2016  # single quotes keep $HOME literal for late binding
+        printf '$HOME/%s\n' "$_escaped"
     else
-        printf '%s\n' "$1"
+        _escaped=$(escape_sh_dquote "$1")
+        printf '%s\n' "$_escaped"
+    fi
+}
+
+replace_home_fish() {
+    local _rest _escaped
+    if [ -n "${HOME:-}" ] && [ "${1#"$HOME"/}" != "$1" ]; then
+        _rest=${1#"$HOME"/}
+        _escaped=$(escape_fish_dquote "$_rest")
+        # shellcheck disable=SC2016  # single quotes keep $HOME literal for late binding
+        printf '$HOME/%s\n' "$_escaped"
+    else
+        _escaped=$(escape_fish_dquote "$1")
+        printf '%s\n' "$_escaped"
     fi
 }
 
@@ -773,9 +848,23 @@ EOF
 # Longest matching mount point in /proc/self/mounts wins, mirroring how the app
 # itself decides whether a prefix can hold file capabilities.
 is_nosuid() {
-    local _path="$1" _best="" _best_opts="" _mp _opts
+    local _path="$1" _cur _suffix="" _resolved _parent _best="" _best_opts="" _mp _opts
 
     [ -r /proc/self/mounts ] || return 1
+    _cur="$_path"
+    while [ ! -d "$_cur" ] && [ "$_cur" != "/" ]; do
+        _suffix="/${_cur##*/}$_suffix"
+        _parent=${_cur%/*}
+        [ -n "$_parent" ] || _parent=/
+        _cur="$_parent"
+    done
+    if _resolved=$(cd -P "$_cur" 2>/dev/null && pwd -P); then
+        if [ "$_resolved" = "/" ]; then
+            _path="${_suffix:-/}"
+        else
+            _path="$_resolved$_suffix"
+        fi
+    fi
     # Mount points are escaped in /proc/self/mounts; a space is \040. Without
     # un-escaping, a path under such a mount silently falls back to / and the
     # nosuid warning is never printed.

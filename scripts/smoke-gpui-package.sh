@@ -115,10 +115,20 @@ frame_other="$work/frame-other.png"
 # 1. No-display CLI link check.
 env -u DISPLAY -u WAYLAND_DISPLAY "$bin" --help >/dev/null
 
-# 2. Missing display must fail closed (never silently pass).
-if env -u DISPLAY -u WAYLAND_DISPLAY timeout 10s "$bin" --profile development \
-    >"$work/no-display.log" 2>&1; then
-    echo "smoke-gpui-package: launching without DISPLAY/WAYLAND_DISPLAY unexpectedly succeeded" >&2
+# 2. Missing display must fail closed with error exit 1 (never pass, hang, or crash).
+set +e
+env -u DISPLAY -u WAYLAND_DISPLAY timeout 10s "$bin" --profile development \
+    >"$work/no-display.log" 2>&1
+no_display_rc=$?
+set -e
+if [[ $no_display_rc -ne 1 ]]; then
+    if [[ $no_display_rc -eq 0 ]]; then
+        echo "smoke-gpui-package: launching without DISPLAY/WAYLAND_DISPLAY unexpectedly succeeded" >&2
+    elif [[ $no_display_rc -eq 124 ]]; then
+        echo "smoke-gpui-package: launching without DISPLAY/WAYLAND_DISPLAY timed out (exit 124)" >&2
+    else
+        echo "smoke-gpui-package: launching without DISPLAY/WAYLAND_DISPLAY failed with unexpected exit $no_display_rc (expected 1)" >&2
+    fi
     cat "$work/no-display.log" >&2 || true
     exit 1
 fi

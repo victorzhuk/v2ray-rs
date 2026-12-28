@@ -7,7 +7,7 @@ This means:
 - The test URL host sees a request originating from the proxy server's IP.
 - This is the intended behavior — it verifies the full proxy chain works end-to-end.
 
-You can change the test URL in **Preferences → Real Delay**. Common alternatives:
+You can change the test URL in **Preferences → Network** (Real Delay section). Common alternatives:
 - `https://cp.cloudflare.com/generate_204`
 - `https://www.apple.com/library/test/success.html`
 

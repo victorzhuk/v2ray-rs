@@ -134,7 +134,7 @@ pub(crate) fn init_early_context_from_args(cli_args: CliArgs) -> Result<EarlyCon
     })
 }
 
-#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+#[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 pub(crate) enum LockOutcome {
     Acquired(InstanceLock),
     Activated,

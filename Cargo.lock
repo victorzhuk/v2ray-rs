@@ -8181,7 +8181,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -8793,7 +8792,6 @@ dependencies = [
  "prost",
  "reqwest",
  "rustls",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -8856,6 +8854,7 @@ dependencies = [
  "v2ray-rs-process",
  "v2ray-rs-subscription",
  "v2ray-rs-tray",
+ "v2ray-rs-ui",
  "zbus 5.19.0",
 ]
 

@@ -1060,7 +1060,7 @@ mod tests {
                 .namespace_inode
         );
         tokio::runtime::Builder::new_current_thread()
-            .enable_all()
+            .enable_io()
             .build()
             .unwrap()
             .block_on(async {

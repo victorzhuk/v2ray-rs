@@ -12,7 +12,6 @@ test-utils = []
 libc.workspace = true
 v2ray-rs-core.workspace = true
 v2ray-rs-process.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 ipnet.workspace = true
@@ -20,7 +19,7 @@ url.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
 thiserror.workspace = true
 chrono.workspace = true
 uuid.workspace = true
@@ -32,9 +31,7 @@ tonic.workspace = true
 http.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
-tokio.workspace = true
-v2ray-rs-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "process"] }
 # Self reference so integration tests and examples can reach the
 # `test-utils`-gated loopback constructors.
 v2ray-rs-subscription = { path = ".", features = ["test-utils"] }

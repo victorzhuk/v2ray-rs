@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(any(feature = "gpui-ui", feature = "gtk-ui")),
+    allow(dead_code, unused_imports)
+)]
+
 #[cfg(feature = "gtk-ui")]
 pub(crate) mod app;
 mod cli;

@@ -54,7 +54,7 @@ Behavior and requirements:
 - **Digest verification**: verifies the downloaded archive against the SHA-256 digest baked into the generated installer, falling back to the `.sha256` beside the tarball when pinning a different version or overriding `V2RAY_RS_DOWNLOAD_URL`. If the digest is missing, malformed, or mismatched, the installer exits before unpacking and leaves any existing installation untouched.
 - **Pre-write payload validation**: normalizes explicit versions (accepting an optional leading `v` in `V2RAY_RS_VERSION`), validates every required binary (including `v2ray-rs-antidpi` for releases newer than `0.21.0`), desktop entry, icon, message catalog, and `LICENSE` file, and rejects symlinks, empty files, or unreadable files before writing to the prefix.
 - **Payload-specific runtime checks**: checks `libxcb.so.1`, `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0` for GPUI releases newer than `0.22.1` without requiring development packages. Explicit pins at or below `0.22.1` run the historical GTK4 (`>= 4.18`) / libadwaita (`>= 1.7`) runtime check instead.
-- **PATH handling**: adds `bin/` to `PATH` only when missing, appending to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without creating a `~/.bash_profile` that would shadow `~/.profile`.
+- **PATH handling**: rejects relative `V2RAY_RS_INSTALL_DIR` values, shell-escapes special characters in `env`, `env.fish`, and shell rc source lines, exits non-zero on `SIGINT`/`SIGTERM` after temp cleanup, and adds `bin/` to `PATH` only when missing (appending to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without creating a `~/.bash_profile` that would shadow `~/.profile`).
 - **Privileges**: never runs `sudo`. Non-root installs skip `v2ray-rs-run` because setuid requires root ownership, so *Run Command with Bypass* (xray TUN) needs the Arch package or a root install. TUN and Anti-DPI require **Grant TUN Privileges** (or a distribution package).
 - **Uninstall**: `--uninstall` removes installed binaries (including `v2ray-rs-run` if installed) and desktop assets, and leaves any root-owned `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` or `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` (created by a privilege grant) and backend binary capabilities untouched, printing manual cleanup instructions.
 
@@ -103,14 +103,14 @@ Installs under `$HOME/.local` by default:
 | `bin/v2ray-rs.AppImage` | the image itself, suffix kept so its runtime detects itself |
 | `share/applications/` | desktop entry, `Exec=` rewritten to the installed path as one argument |
 | `share/icons/hicolor/` | app and symbolic icons |
-| `share/licenses/v2ray-rs/LICENSE` | Apache-2.0 license text (when bundled) |
+| `share/licenses/v2ray-rs/LICENSE` | Apache-2.0 license text (local checkout only; skipped on piped `curl \| sh`) |
 | `env`, `env.fish` | shell snippets adding `bin/` to `PATH` |
 
 Behavior and requirements:
 
 - **Self-check before prefix writes**: verifies the SHA-256 digest of the AppImage, extracts the desktop entry and icons via `--appimage-extract`, validates the payload, and runs a self-check (`--help`, falling back to `APPIMAGE_EXTRACT_AND_RUN=1`) before modifying the install prefix. A failed check cleans up only the staging download and leaves any existing installation untouched.
 - **Runtime library warning**: `install-appimage.sh` warns if `ldconfig` is available and cannot find `libxcb.so.1`.
-- **Safe desktop `Exec=` encoding**: rewrites `Exec=v2ray-rs` to the quoted absolute installed path as a single argument without `sed` interpolation, using `/bin/sh -c "exec \"$@\"" sh <quoted>` when the prefix contains `%`.
+- **Safe desktop `Exec=` encoding**: rejects relative `V2RAY_RS_INSTALL_DIR` values, shell-escapes special characters in `setup_path`, exits non-zero on `SIGINT`/`SIGTERM` after temp cleanup, and rewrites `Exec=v2ray-rs` to the quoted absolute installed path as a single argument (without `%U` or `sed` interpolation), using `/bin/sh -c "exec \"$@\"" sh <quoted>` when the prefix contains `%`.
 - **Catalogs**: `$PREFIX/share/locale` is intentionally left empty because the AppImage bundles its own gettext catalogs.
 - **TUN and Anti-DPI privileges**: `install-appimage.sh` never runs `sudo` and does not create the `v2ray-rs` group or `v2ray-rs-bypass` user. An AppImage is mounted `nosuid`, so running **Grant TUN Privileges** in **Preferences -> TUN** relocates both `v2ray-rs-netctl` and `v2ray-rs-antidpi` to `/usr/local/lib/v2ray-rs/` during the same `pkexec` prompt and grants capabilities there. Re-run the grant after updating the AppImage; the app prompts when it detects a stale helper.
 - **Run Command with Bypass**: unavailable from an AppImage because `v2ray-rs-run` and the `v2ray-rs-bypass` system user are not bundled.
@@ -211,7 +211,7 @@ TUN requires `CAP_NET_ADMIN` on the backend binary (`sing-box` or `xray`) and on
 
 `v2ray-rs-antidpi` runs as an external helper binary (not a Cargo dependency of the UI) using Linux NFQUEUE. Open **Preferences -> Anti-DPI** (`Ctrl+,`):
 
-1. Grant helper capabilities with **Grant Privileges** (also covered by **Grant TUN Privileges** on the **TUN** page) and ensure your user is in the `v2ray-rs` group.
+1. Grant helper capabilities with **Grant TUN Privileges** on **Preferences -> TUN** (covers `v2ray-rs-netctl` and `v2ray-rs-antidpi` in one elevation; **Preferences -> Anti-DPI** shows a capability hint with no inline grant button) and ensure your user is in the `v2ray-rs` group.
 2. Enable **Enable Anti-DPI** and set the **NFQUEUE Number** (default `200`).
 3. Add individual domains, choose a hostlist file (one domain per line), or use both. A match in either list includes the domain and its subdomains.
 
@@ -342,7 +342,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check                                      # verify formatting
 ```
 
-Makefile targets: `make build`, `make check-all`, `make test`, `make test-<crate>`, `make test-installers`, `make test-qualification`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
+Makefile targets: `make build`, `make check-all`, `make clippy` (locked full feature matrix), `make test`, `make test-<crate>`, `make test-installers`, `make test-qualification`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
 
 ## Documentation
 

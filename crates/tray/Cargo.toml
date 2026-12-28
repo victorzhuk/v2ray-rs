@@ -9,10 +9,11 @@ v2ray-rs-core.workspace = true
 ksni.workspace = true
 notify-rust.workspace = true
 resvg.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
 log.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process"] }
 uuid.workspace = true
 zbus.workspace = true
