@@ -221,10 +221,10 @@ and `exclude_domains` and reject blank or control-containing `exclude_processes`
   NOT log an error
 
 #### Scenario: Round-trip anti-DPI settings
-- **WHEN** the user sets a strategy list and hostlist path, the settings are saved,
+- **WHEN** the user sets a strategy list, hostlist path, and inline domains, the settings are saved,
   and the app restarts
-- **THEN** the reloaded `AppSettings.antidpi` SHALL contain the same strategies and
-  hostlist path alongside the same `enabled` and `queue`
+- **THEN** the reloaded `AppSettings.antidpi` SHALL contain the same strategies,
+  hostlist path, and `domains` alongside the same `enabled` and `queue`
 
 #### Scenario: Forward-compatible deserialization
 - **WHEN** a `settings.toml` written by a newer build contains anti-DPI fields an

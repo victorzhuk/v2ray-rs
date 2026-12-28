@@ -7,7 +7,7 @@ Defines crate dependency boundaries, headless session supervision ownership, sha
 
 ### Requirement: Nine-crate workspace DAG and pure core state types
 The workspace SHALL maintain nine crates: `core`, `tun-session`, `netctl`, `run`, `antidpi`, `subscription`, `process`, `tray`, and `ui`. Direct normal Cargo dependencies SHALL match the workspace graph below. Executing a helper SHALL NOT imply a Cargo dependency on its crate.
-`netctl` SHALL depend on `core` only for tests. The `subscription` dependency on `process` supports real-delay probing.
+`netctl` SHALL depend on `core` only for tests. The `subscription` dependency on `process` supports real-delay probing. Root `Cargo.toml` SHALL NOT force `tokio` `full` onto privileged or minimal crates (`netctl`, `tray`); `subscription` and `process` SHALL omit unused/duplicate manifest entries; `ipnet` in `ui` SHALL be gated under `gtk-ui`; `gpui-kit` dev-dependencies SHALL NOT build on GTK-only or headless tests; `v2ray-rs-core` integration tests SHALL run under `cargo test -p v2ray-rs-core` without requiring `test-utils`; and CI SHALL run `--locked` per-feature Clippy and `--all-targets` checks across default, `gtk-ui`, and `--no-default-features` combinations.
 
 #### Scenario: Direct workspace dependencies match the graph
 - **WHEN** the workspace Cargo dependencies are inspected
@@ -20,6 +20,14 @@ The workspace SHALL maintain nine crates: `core`, `tun-session`, `netctl`, `run`
 | `process`, `tray` | `core` |
 | `core`, `netctl`, `antidpi` | `tun-session` |
 | `run`, `tun-session` | none |
+
+#### Scenario: Core integration tests execute without test-utils
+- **WHEN** `cargo test -p v2ray-rs-core` runs
+- **THEN** `dns_suffix_heal` and `routing_rules_wildcard_roundtrip` SHALL compile and execute their tests instead of reporting 0 tests
+
+#### Scenario: Privileged netctl avoids tokio full features
+- **WHEN** Cargo resolves features for `v2ray-rs-netctl`
+- **THEN** only required `tokio` features (`rt`, `macros`, `net`) SHALL be enabled, excluding `rt-multi-thread`, `fs`, `process`, and `signal`
 
 #### Scenario: Tray crate compiles without process crate dependency
 - **WHEN** the workspace dependency graph is inspected via `cargo metadata --no-deps`

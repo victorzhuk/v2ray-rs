@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change add-antidpi-integration. Update Purpose after archive.
+Defines the Anti-DPI Preferences page controls, shape-only strategy validation, inline domain editing and repair, capability hint linking to the shared TUN grant, and restart-deferred editing behavior.
 
 ## Requirements
 

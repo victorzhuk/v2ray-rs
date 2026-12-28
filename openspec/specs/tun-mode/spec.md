@@ -179,12 +179,12 @@ The system SHALL include a minimal privileged helper binary that programs and re
 - **THEN** the helper SHALL succeed and the resulting routes and rules SHALL match a single fresh `xray-up`
 
 #### Scenario: Tear xray TUN routes down
-- **WHEN** the helper `xray-down` is invoked for an interface
-- **THEN** the helper SHALL remove the policy rules it owns (matching its reserved preferences, including pref 8997) for both address families, remove the table-2023 fallback routes, delete the device only if it is a TUN device — removing its addresses and device-scoped routes — and SHALL succeed as a no-op when all are already absent
+- **WHEN** the helper `xray-down` is invoked with a versioned journal and matching session ID
+- **THEN** the helper SHALL remove only the exact journaled rules and routes, then delete the verified TUN device and reservation, succeeding as a no-op when the journal is already complete
 
 #### Scenario: Recover leftovers after an unclean kill
-- **WHEN** a previous TUN connection ended via SIGKILL and the helper `recover` is invoked for the relevant backend
-- **THEN** the helper SHALL remove any leftover TUN device and its policy rules, flush its dedicated routing table (2023 for xray) including the fallback routes, and for sing-box additionally flush the routing rules and table its `auto_route` uses, leaving system networking clean
+- **WHEN** a previous xray TUN connection ended via SIGKILL and automatic `recover --xray` is invoked with its verified journal
+- **THEN** the helper SHALL remove the verified TUN device and exact journaled routes/rules, while automatic `recover --singbox` SHALL refuse destructive cleanup without ownership evidence (requiring root `--force-legacy` for explicit operator cleanup)
 
 ### Requirement: Proxy hostname resolution is bootstrapped
 For TUN connections only, the system SHALL resolve hostname-addressed proxy nodes (comparing normalized ASCII-lowercase domains without trailing dots) through the OS resolver on isolated threads off Tokio's blocking pool before tunnel routes block unmarked lookups, carrying both address families into static host overrides while connections without TUN never pin node hostnames. When no fail-closed TUN routing state is installed (`sing-box` TUN or non-strict `xray` TUN), hostnames SHALL be resolved lazily per candidate; before strict `xray` TUN installs routes, pre-pinning SHALL be bounded to at most 8 planned candidates (and their `via_node`s). When dead fail-closed routes from `Error` remain installed, reconnect SHALL skip live OS lookups and TCP pin probes in favor of `last_good_pins`, and `Stop` SHALL cancel in-flight lookups and probes immediately. Kernel DNS capture SHALL be armed only when every hostname-addressed node of the candidate has a usable override, notifying and logging once per attempt when capture stays off, with the TUN runtime built from the same effective settings as the config.

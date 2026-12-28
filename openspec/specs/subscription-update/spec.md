@@ -236,7 +236,7 @@ URI parsers SHALL accept case-insensitive schemes across all protocols, percent-
 ### Requirement: Xray JSON DNS server schemes and pseudo-servers import accurately
 Xray JSON import SHALL reject DNS URLs using `+local` schemes. It SHALL reject loopback, unspecified, and link-local resolver literals. It SHALL skip `localhost`, `fakedns`, and DoH or H3 URLs with unsupported custom paths, with a surfaced warning. It SHALL NOT coerce those entries to UDP on port 53.
 
-#### Scenario: Local-mode Xray DNS URLs preserve transport and direct detour
+#### Scenario: Local-mode Xray DNS URLs are rejected with a warning
 - **WHEN** a DNS entry uses `https+local://`, `quic+local://`, or `tcp+local://`
 - **THEN** import SHALL reject that entry with a warning instead of preserving its transport and direct detour
 

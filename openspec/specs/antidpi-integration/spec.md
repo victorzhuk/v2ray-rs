@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change add-antidpi-integration. Update Purpose after archive.
+Defines the session-scoped lifecycle, write-ahead rule ownership journal, helper resolution and `pkexec` elevation, restart relevance, and combined inline/file domain filtering for the external `v2ray-rs-antidpi` NFQUEUE helper.
 
 ## Requirements
 

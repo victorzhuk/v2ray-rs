@@ -56,11 +56,11 @@ Stop SHALL work in every process state and take precedence over respawn and fina
 - **THEN** exit SHALL wait for successful cleanup or keep recovery available on failure
 
 ### Requirement: Restart backend process
-The system SHALL support restarting the backend process (stop then start) when config is regenerated or the user requests it.
+The system SHALL support restarting the backend process (stop then start) on explicit user request (`Apply & Restart`). Configuration edits while a session is running SHALL preserve the active launch config and raise the restart-required banner rather than restarting automatically.
 
 #### Scenario: Config-triggered restart
-- **WHEN** the config file is regenerated
-- **THEN** the system SHALL stop the current process and start a new one with the updated config
+- **WHEN** the user edits configuration while connected and activates Apply & Restart
+- **THEN** the system SHALL drain edits, stop the current process, and start a new one with the updated config (never auto-restarting without explicit Apply & Restart)
 
 #### Scenario: Manual restart
 - **WHEN** the user requests a restart
@@ -117,7 +117,7 @@ The system SHALL expose current process state and active connection metadata to 
 - **THEN** the system SHALL emit an event that includes connection metadata for the UI and tray to update their display
 
 ### Requirement: Cleanup on app exit
-The system SHALL ensure the backend process is terminated when the application exits, using a profile-scoped PID file. When an orphaned process does not exit after SIGTERM, the system SHALL escalate to SIGKILL. When the prior run used TUN mode, the system SHALL additionally run a route-recovery pass so that no TUN device or stale routes remain.
+The system SHALL ensure the backend process is terminated when the application exits, using a profile-scoped PID file. When an orphaned process does not exit after SIGTERM, the system SHALL escalate to SIGKILL. When the prior run used xray TUN mode with verified ownership evidence, the system SHALL run automatic journaled recovery; for sing-box or unverified/legacy state, the system SHALL retain the journal and require explicit operator recovery rather than flushing routes automatically.
 
 #### Scenario: Normal app exit
 - **WHEN** the user quits the application
@@ -132,8 +132,8 @@ The system SHALL ensure the backend process is terminated when the application e
 - **THEN** the system SHALL only inspect the PID file under the active profile's `runtime_dir` and SHALL NOT touch other profiles' processes
 
 #### Scenario: TUN route recovery after unclean shutdown
-- **WHEN** the app starts and the persisted connection state shows the previous run was connected in TUN mode but exited uncleanly
-- **THEN** the system SHALL run a route-recovery pass for the relevant backend that removes any leftover TUN device and flushes stale routing rules and tables
+- **WHEN** the app starts and the versioned journal shows a dead prior xray TUN session with verified ownership
+- **THEN** the system SHALL run automatic journaled recovery for xray, while refusing automatic destructive cleanup for unverified sing-box or legacy markers
 
 ### Requirement: Capture launched runtime snapshot
 The system SHALL capture an immutable snapshot of the restart-relevant settings and routing rules that were actually used for the current connection attempt. Restart-relevant settings SHALL include every setting that changes the generated backend config or the session's helper processes, including the TUN settings, the anti-DPI settings, and the connection idle-timeout and WebSocket-heartbeat settings. While connected, UI state derived from those settings SHALL follow the snapshot rather than the edited settings.

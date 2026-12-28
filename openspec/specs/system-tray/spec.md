@@ -1,4 +1,4 @@
-# Spec: System Tray (delta)
+# Spec: System Tray
 
 ## Purpose
 
