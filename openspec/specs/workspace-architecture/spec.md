@@ -69,7 +69,7 @@ Headless connection session supervision -- candidate failover, TUN hostname pin 
 - **THEN** `v2ray`/`xray`, `sing-box`, and `effective_dns` SHALL all derive their emitted servers and scoping from the same `ResolvedDnsPlan` value, and `ConfigGenerator::generate` SHALL reject empty node sets at the type level
 
 ### Requirement: Authoritative WorkspaceStore owns state snapshots and async persistence
-`WorkspaceStore` SHALL own `Arc`-shared committed settings, subscriptions, manual nodes, routing, and latency. It SHALL serialize writes and corrupt-store resets off the UI thread. The writer SHALL bound queued work and preserve receipt and barrier order when consolidating routing writes. Collection mutations SHALL submit in UI order. Successful receipts SHALL contain committed snapshots. Superseded receipts SHALL NOT regress the rollback baseline.
+`WorkspaceStore` SHALL own `Arc`-shared committed settings, subscriptions, manual nodes, routing, and latency. It SHALL serialize writes and corrupt-store resets off the UI thread. The writer SHALL bound queued work and preserve receipt and barrier order when consolidating routing writes. Collection mutations SHALL submit in UI order. Successful receipts SHALL contain committed snapshots. Superseded receipts SHALL NOT regress the rollback baseline. `enqueue_preferences` SHALL snapshot the caller's expected baseline by value at submission time so a conflicting earlier edit cannot mutate a shared baseline before a queued sibling edit runs.
 
 #### Scenario: Concurrent UI mutations serialize through WorkspaceStore without clobbering
 - **WHEN** Preferences edits overlap a subscription refresh or onboarding write
@@ -81,9 +81,18 @@ Headless connection session supervision -- candidate failover, TUN hostname pin 
 - **AND** a confirmed reset SHALL preserve the original bytes and publish replacement state only after commit
 - **AND** only a committed reset SHALL clear the error and publish settings defaults or an empty routing set
 
+#### Scenario: Corrupt subscriptions or manual nodes reset preserves original bytes
+- **WHEN** the user confirms resetting unreadable `subscriptions.json` or `custom_nodes.json`
+- **THEN** the writer SHALL move the original file aside to a non-overwriting `.corrupt` backup before publishing an empty collection
+
 #### Scenario: Older receipt arrives after a newer result
 - **WHEN** the UI receives a superseded collection receipt
 - **THEN** the rollback baseline SHALL stay at the latest committed revision
+
+#### Scenario: Queued sibling preference edit sees conflict after external save
+- **WHEN** two edits from the same dialog queue behind an external settings commit
+- **THEN** the first edit SHALL fail without mutating the shared baseline seen by the second edit
+- **AND** the second edit SHALL also fail conflict detection instead of overwriting the external change
 
 #### Scenario: Routing writes are superseded
 - **WHEN** pending routing snapshots can be consolidated without crossing a barrier
@@ -105,11 +114,30 @@ Monolithic modules in `crates/process/src/` (`session/mod.rs`, `manager.rs`, `pr
 - **THEN** all existing public types and functions SHALL remain re-exported at their current crate paths and all process tests SHALL pass
 
 ### Requirement: One desktop decision owner per running instance
-One ordered desktop decision layer SHALL own window, tray, signal, timer, writer, and session inputs, including when views are hidden. It SHALL reject superseded session, grant, and timer events before side effects. Snapshot refresh SHALL NOT repeat actions or notifications. Startup recovery SHALL gate every session start. Both frontends SHALL use shared prerequisites and import decoding. Logs and queued activation SHALL stay bounded.
+One ordered desktop decision layer SHALL own window, tray, signal, timer, writer, and session inputs across both GPUI and GTK frontends, including when views are hidden. It SHALL reject superseded session, grant, and timer events before side effects. Snapshot refresh SHALL NOT repeat actions or notifications. Startup recovery SHALL gate every session start. Both frontends SHALL use shared prerequisites, import decoding, bootstrap helpers, and helper-access checks. Logs, probes, and queued activation SHALL stay bounded, and aborted or panicked probe jobs SHALL release their slot.
+
+#### Scenario: GPUI node switch stops the running session before spawning a replacement
+- **WHEN** the user clicks Connect on another node while a GPUI session is active
+- **THEN** the controller SHALL stop the active session first via `prepare_connect` and spawn the replacement only after the active session reports a terminal state
+- **AND** dropping a `SessionHandle` without sending `Stop` SHALL NOT occur
+
+#### Scenario: Queued connect during Stopping clears stale targets and cancels on Disconnect
+- **WHEN** a user switches to node A (entering `Stopping`), queues node B, and then clicks Disconnect
+- **THEN** storing node B SHALL clear the stale pending target for node A
+- **AND** Disconnect SHALL clear the queued node B connect so no reconnect occurs on `Stopped`
 
 #### Scenario: Superseded session reports a late failure
 - **WHEN** an older session reports a late failure, reconnect timeout, or terminal event
 - **THEN** the current target and budget SHALL remain unchanged and no side effect SHALL run
+
+#### Scenario: Tray stop obeys the same gate as desktop stop
+- **WHEN** a tray Disconnect arrives during a restart flush, pending cleanup, or pending target switch
+- **THEN** `runner_gate()` SHALL match `may_stop_from_tray()` and refuse premature stop
+- **AND** `Desktop::tray_snapshot()` SHALL mark `cleanup_pending` whenever a foreign TUN owner blocks start
+
+#### Scenario: Panicked or aborted probe releases its slot
+- **WHEN** a probe job admitted under `ProbeResults` panics or is cancelled before calling `finish`
+- **THEN** its slot and `(source, kind)` lock SHALL be released so future probes are not wedged
 
 #### Scenario: Recovery is pending before the first input
 - **WHEN** a window, tray, deferred, or direct start arrives during startup recovery
@@ -137,20 +165,28 @@ One ordered desktop decision layer SHALL own window, tray, signal, timer, writer
 - **WHEN** desktop shutdown begins
 - **THEN** the controller SHALL stop the subscription ticker
 
+#### Scenario: Shared platform bootstrap covers icon installation and SNW lookup
+- **WHEN** GTK or GPUI installs icons for a non-production profile or probes `StatusNotifierWatcher`
+- **THEN** both SHALL call `platform.rs` helpers using the queried bus name as the D-Bus interface and reaping spawned `gtk-update-icon-cache` children
+
 ### Requirement: Durable edits precede restart and ordinary exit
-Connect and restart SHALL await earlier accepted edits and receipts asynchronously. Connect SHALL replan from committed inputs. Restart SHALL verify teardown before relaunch. Ordinary exit SHALL use one controller action after draining accepted writes and verifying stop or journal release. Failed edits SHALL stay visible. Stale completions SHALL NOT replace newer state or reopened editors.
+Connect and restart SHALL await earlier accepted edits and receipts asynchronously. Connect SHALL replan from committed inputs. Restart SHALL verify teardown before relaunch. Ordinary exit SHALL use one controller action after draining accepted writes and verifying stop or journal release. Failed settings and routing edits SHALL stay visible. Stale completions SHALL NOT replace newer state or reopened editors.
 
 #### Scenario: Ordinary exit uses the controller action
 - **WHEN** the user requests ordinary exit or the first termination signal arrives
 - **THEN** the same controller action SHALL drain accepted writes and await verified stop or journal release before exiting
 - **AND** the controller SHALL process every quit and recovery outcome
 
+#### Scenario: Quit preserves an unsaved routing error
+- **WHEN** `finish_quit()` runs while `routing_save_error` is recorded
+- **THEN** exit SHALL report the unsaved routing failure instead of silently discarding it
+
 #### Scenario: A barrier completes before a failed receipt
 - **WHEN** a quit barrier completes before the controller handles an earlier save failure
 - **THEN** the client SHALL report the failure and stay responsive with editing and retry available
 
 #### Scenario: Connect follows an accepted edit
-- **WHEN** GTK Connect arrives while an accepted edit is pending
+- **WHEN** GTK or GPUI Connect arrives while an accepted edit is pending
 - **THEN** it SHALL wait for the edit and plan again from committed inputs before launch
 
 #### Scenario: Preferences is closed and reopened
