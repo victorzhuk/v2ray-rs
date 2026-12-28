@@ -3,6 +3,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,7 @@ const BACKUP_DIR: &str = "import-backup.v1";
 const LOCK_FILE: &str = "v2ray-rs.lock";
 
 const SOURCE_LOCK_MARKER: &[u8] = b"source-lock-fixture\n";
-const SETTINGS_BYTES: &[u8] = b"[general]\nlanguage = \"en\"\n";
+const SETTINGS_BYTES: &[u8] = b"version = 1\nsocks_port = 2080\nhttp_port = 2081\nauto_update_subscriptions = false\nsubscription_update_interval_secs = 86400\nauto_update_geodata = false\ngeodata_update_interval_secs = 604800\nlanguage = \"english\"\nminimize_to_tray = true\nnotifications_enabled = true\nonboarding_complete = false\n[backend]\nbackend_type = \"xray\"\n[dns]\nenabled = false\n";
 const SUBSCRIPTIONS_BYTES: &[u8] = b"[]\n";
 const CUSTOM_NODES_BYTES: &[u8] = b"[]\n";
 const ROUTING_RULES_BYTES: &[u8] = b"{\"rules\":[]}\n";
@@ -333,6 +334,254 @@ fn run_command(
                 panic!("wait for v2ray-rsd {label}: {err}");
             }
         }
+    }
+}
+
+struct TracedChild {
+    pid: libc::pid_t,
+    reaped: bool,
+}
+
+impl TracedChild {
+    fn new(pid: libc::pid_t) -> Self {
+        Self { pid, reaped: false }
+    }
+
+    fn wait_stop(&mut self, deadline: Instant, label: &str) -> libc::c_int {
+        loop {
+            let mut status = 0;
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if rc == self.pid {
+                if libc::WIFSTOPPED(status) {
+                    return libc::WSTOPSIG(status);
+                }
+                self.reaped = true;
+                if libc::WIFSIGNALED(status) {
+                    panic!(
+                        "traced {label} child was killed by signal {} before checkpoint",
+                        libc::WTERMSIG(status)
+                    );
+                }
+                let code = if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                };
+                panic!("traced {label} child exited with {code} before checkpoint");
+            }
+            if rc == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.reaped = true;
+                panic!("waitpid for traced {label} child failed: {err}");
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out tracing {label} child before checkpoint");
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    fn kill_and_reap(&mut self, label: &str) {
+        let rc = unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ESRCH),
+                "kill({}, SIGKILL) failed: {err}",
+                self.pid
+            );
+        }
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        loop {
+            let mut status = 0;
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if rc == self.pid {
+                self.reaped = true;
+                assert!(
+                    libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+                    "traced {label} child did not die from SIGKILL (status {status:#x})"
+                );
+                return;
+            }
+            if rc == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.reaped = true;
+                panic!("waitpid after SIGKILL for traced {label} child failed: {err}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out reaping traced {label} child after SIGKILL"
+            );
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+}
+
+impl Drop for TracedChild {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut status = 0;
+            let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if rc == self.pid {
+                self.reaped = true;
+                return;
+            }
+            if rc == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.reaped = true;
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn settings_replacement_pending_checkpoint(
+    settings_path: &Path,
+    source_settings: &[u8],
+    journal_path: &Path,
+    settings_target: &str,
+) -> bool {
+    match fs::read(settings_path) {
+        Ok(bytes) if bytes == source_settings => {}
+        _ => return false,
+    }
+    let Ok(journal_bytes) = fs::read(journal_path) else {
+        return false;
+    };
+    let Ok(document) = serde_json::from_slice::<Value>(&journal_bytes) else {
+        return false;
+    };
+    let Some(entries) = document.get("entries").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.get("target").and_then(Value::as_str) == Some(settings_target))
+    else {
+        return false;
+    };
+    entry.get("replaced").and_then(Value::as_bool) == Some(false)
+}
+
+fn run_import_traced_until_settings_replaced(
+    mut command: Command,
+    logs_dir: &Path,
+    label: &str,
+    settings_path: &Path,
+    source_settings: &[u8],
+    journal_path: &Path,
+    timeout: Duration,
+) {
+    let serial = NEXT_LOG.fetch_add(1, Ordering::Relaxed);
+    let stderr_path = logs_dir.join(format!("{label}-{serial}.stderr"));
+    let stderr_file = File::create(&stderr_path)
+        .unwrap_or_else(|err| panic!("create stderr log {}: {err}", stderr_path.display()));
+    stderr_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|err| panic!("chmod stderr log {}: {err}", stderr_path.display()));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    unsafe {
+        command.pre_exec(|| {
+            let rc = libc::ptrace(
+                libc::PTRACE_TRACEME,
+                0 as libc::pid_t,
+                std::ptr::null_mut::<libc::c_void>(),
+                std::ptr::null_mut::<libc::c_void>(),
+            );
+            if rc == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[allow(clippy::zombie_processes)]
+    let child = command
+        .spawn()
+        .unwrap_or_else(|err| panic!("spawn traced v2ray-rsd for {label}: {err}"));
+    let pid = child.id() as libc::pid_t;
+    let mut traced = TracedChild::new(pid);
+    let deadline = Instant::now() + timeout;
+    let initial_signal = traced.wait_stop(deadline, label);
+    assert_eq!(
+        initial_signal,
+        libc::SIGTRAP,
+        "expected initial exec trap for traced {label} child, got signal {initial_signal}"
+    );
+    let options =
+        (libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL) as usize as *mut libc::c_void;
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETOPTIONS,
+            pid,
+            std::ptr::null_mut::<libc::c_void>(),
+            options,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "ptrace(PTRACE_SETOPTIONS) failed for traced {label} child: {}",
+        std::io::Error::last_os_error()
+    );
+    let settings_target = path_string(settings_path);
+    let mut deliver: libc::c_int = 0;
+    loop {
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SYSCALL,
+                pid,
+                std::ptr::null_mut::<libc::c_void>(),
+                deliver as usize as *mut libc::c_void,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "ptrace(PTRACE_SYSCALL) failed for traced {label} child: {}",
+            std::io::Error::last_os_error()
+        );
+        deliver = 0;
+        let signal = traced.wait_stop(deadline, label);
+        if signal == (libc::SIGTRAP | 0x80) {
+            if settings_replacement_pending_checkpoint(
+                settings_path,
+                source_settings,
+                journal_path,
+                &settings_target,
+            ) {
+                traced.kill_and_reap(label);
+                return;
+            }
+            continue;
+        }
+        if signal == libc::SIGTRAP || signal == libc::SIGSTOP {
+            continue;
+        }
+        deliver = signal;
     }
 }
 
@@ -1246,6 +1495,209 @@ fn interrupted_import_blocks_startup_until_recovery_restores_and_removes() {
     );
     assert_absent(&target.socket);
     assert_absent(&target.pid_file);
+}
+
+#[test]
+#[ignore = "requires isolated Linux guest with ptrace"]
+fn forced_import_sigkill_recovers_before_reopen() {
+    let sandbox = Sandbox::new();
+    let source = SourceFixture::new(sandbox.root.join("source"));
+    source.create_dirs();
+    source.write_lock();
+    write_private_file(&source.config_dir.join("settings.toml"), SETTINGS_BYTES);
+    write_private_file(
+        &source.data_dir.join("subscriptions.json"),
+        SUBSCRIPTIONS_BYTES,
+    );
+    let target = SystemWorkspace::new(sandbox.root.join("target"));
+    target.create_workspace_dirs();
+    let settings_path = target.config_dir.join("settings.toml");
+    let subscriptions_path = target.data_dir.join("subscriptions.json");
+    write_private_file(&settings_path, ORIGINAL_SETTINGS_BYTES);
+    assert_absent(&subscriptions_path);
+    let journal_path = target.state_dir.join(JOURNAL_FILE);
+    let backup_dir = target.state_dir.join(BACKUP_DIR);
+
+    let source_before = snapshot_tree(&source.root);
+    run_import_traced_until_settings_replaced(
+        target.import_command(&source, Some(&source.runtime_dir), true),
+        &sandbox.logs,
+        "forced-import-traced",
+        &settings_path,
+        SETTINGS_BYTES,
+        &journal_path,
+        COMMAND_TIMEOUT,
+    );
+
+    assert_eq!(
+        snapshot_tree(&source.root),
+        source_before,
+        "interrupted forced import must leave source unchanged"
+    );
+    assert_file_bytes(&settings_path, SETTINGS_BYTES);
+    assert_absent(&subscriptions_path);
+
+    let journal_before = fs::read(&journal_path).expect("read killed import journal");
+    let journal: Value = serde_json::from_slice(&journal_before).expect("parse import journal");
+    let entries = journal["entries"]
+        .as_array()
+        .expect("journal entries array");
+    let settings_target = path_string(&settings_path);
+    let settings_entry = entries
+        .iter()
+        .find(|entry| entry["target"].as_str() == Some(settings_target.as_str()))
+        .expect("journal entry for pinned settings");
+    assert_eq!(settings_entry["replaced"], Value::Bool(false));
+    let backup_path = PathBuf::from(
+        settings_entry["backup_path"]
+            .as_str()
+            .expect("pinned settings backup path"),
+    );
+    assert_file_bytes(&backup_path, ORIGINAL_SETTINGS_BYTES);
+    assert_mode(&backup_path, 0o600);
+    let subscriptions_target = path_string(&subscriptions_path);
+    let subscriptions_entry = entries
+        .iter()
+        .find(|entry| entry["target"].as_str() == Some(subscriptions_target.as_str()))
+        .expect("journal entry for absent subscriptions");
+    assert_eq!(subscriptions_entry["replaced"], Value::Bool(false));
+    assert_eq!(subscriptions_entry["backup_path"], Value::Null);
+    assert_file_bytes(&journal_path, &journal_before);
+
+    let notify_path = sandbox.logs.join("notify-forced-pending.sock");
+    let notify = UnixDatagram::bind(&notify_path).expect("bind pending import notify socket");
+    notify
+        .set_nonblocking(true)
+        .expect("set notify socket nonblocking");
+    let mut command = target.daemon_command();
+    command.env("NOTIFY_SOCKET", &notify_path);
+    let startup = run_command(
+        command,
+        &sandbox.logs,
+        "daemon-forced-import-pending",
+        DAEMON_STARTUP_TIMEOUT,
+    );
+    assert_exit(&startup, 1, "daemon startup with killed import record");
+    assert!(
+        startup.stderr.contains("import recovery is pending"),
+        "expected import recovery gate diagnostic, got: {}",
+        startup.stderr
+    );
+    assert!(
+        !startup.stderr.contains("load settings"),
+        "daemon must not open or warm the workspace before gating: {}",
+        startup.stderr
+    );
+    assert_absent(&target.socket);
+    assert_absent(&target.pid_file);
+    assert_absent(&target.state_dir.join("logs"));
+    let mut datagram = [0u8; 64];
+    match notify.recv(&mut datagram) {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("daemon reported readiness while import recovery was pending: {other:?}"),
+    }
+    assert_file_bytes(&settings_path, SETTINGS_BYTES);
+    assert_absent(&subscriptions_path);
+    assert_file_bytes(&backup_path, ORIGINAL_SETTINGS_BYTES);
+    assert_file_bytes(&journal_path, &journal_before);
+
+    let recover = run_command(
+        target.recover_command(),
+        &sandbox.logs,
+        "recover-forced-kill",
+        COMMAND_TIMEOUT,
+    );
+    assert_exit(&recover, 0, "forced import recovery");
+    assert_file_bytes(&settings_path, ORIGINAL_SETTINGS_BYTES);
+    assert_mode(&settings_path, 0o600);
+    assert_absent(&subscriptions_path);
+    assert_absent(&journal_path);
+    assert_absent(&backup_path);
+    assert_absent(&backup_dir);
+    assert_eq!(
+        snapshot_tree(&source.root),
+        source_before,
+        "recovery must leave source unchanged"
+    );
+
+    let live_notify_path = sandbox.logs.join("notify-forced-live.sock");
+    let live_notify = UnixDatagram::bind(&live_notify_path).expect("bind live notify socket");
+    let live_command = target.daemon_command();
+    let mut daemon = spawn_live_daemon(
+        live_command,
+        &sandbox.logs,
+        "daemon-forced-live",
+        &live_notify_path,
+    );
+    wait_for_ready(&live_notify, &mut daemon, DAEMON_STARTUP_TIMEOUT);
+    let socket_meta =
+        fs::symlink_metadata(&target.socket).expect("read live daemon socket metadata");
+    assert!(
+        socket_meta.file_type().is_socket(),
+        "expected unix socket at {}",
+        target.socket.display()
+    );
+    let pid_text = fs::read_to_string(&target.pid_file)
+        .unwrap_or_else(|err| panic!("read pid file {}: {err}", target.pid_file.display()));
+    assert_eq!(
+        pid_text,
+        format!("{}\n", daemon.pid()),
+        "unexpected pid file content in {}",
+        target.pid_file.display()
+    );
+    assert_mode(&target.pid_file, 0o600);
+    let status = daemon.terminate();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "live daemon SIGTERM exit; stderr:\n{}",
+        daemon.stderr()
+    );
+    assert_absent(&target.socket);
+    assert_absent(&target.pid_file);
+
+    let source_cache = sandbox.root.join("source-cache");
+    private_dir(&source_cache);
+    let source_run = sandbox.root.join("source-run");
+    private_dir(&source_run);
+    let source_socket = source_run.join("v2ray-rsd.sock");
+    let source_notify_path = sandbox.logs.join("notify-source-live.sock");
+    let source_notify =
+        UnixDatagram::bind(&source_notify_path).expect("bind source live notify socket");
+    let mut source_command = Command::new(BIN);
+    source_command
+        .arg("--profile")
+        .arg("test")
+        .arg("--config-dir")
+        .arg(&source.config_dir)
+        .arg("--data-dir")
+        .arg(&source.data_dir)
+        .arg("--cache-dir")
+        .arg(&source_cache)
+        .arg("--runtime-dir")
+        .arg(&source.runtime_dir)
+        .arg("--state-dir")
+        .arg(&source.state_dir)
+        .arg("--socket")
+        .arg(&source_socket)
+        .arg("--log-level")
+        .arg("error");
+    let mut source_daemon = spawn_live_daemon(
+        source_command,
+        &sandbox.logs,
+        "daemon-source-live",
+        &source_notify_path,
+    );
+    wait_for_ready(&source_notify, &mut source_daemon, DAEMON_STARTUP_TIMEOUT);
+    let status = source_daemon.terminate();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "source daemon SIGTERM exit; stderr:\n{}",
+        source_daemon.stderr()
+    );
+    assert_absent(&source_socket);
+    assert_absent(&source.runtime_dir.join("v2ray-rsd.pid"));
 }
 
 #[test]

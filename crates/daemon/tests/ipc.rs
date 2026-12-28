@@ -1,3 +1,5 @@
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -7,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixDatagram, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Barrier, Notify};
@@ -15,17 +17,20 @@ use tokio::time::timeout;
 use v2ray_rs_core::models::{
     AppSettings, Language, Preset, Subscription, SubscriptionNode, SubscriptionSource,
 };
-use v2ray_rs_core::persistence::{AppPaths, load_settings, save_settings, save_subscriptions};
+use v2ray_rs_core::persistence::{
+    AppPaths, load_settings, load_subscriptions, save_settings, save_subscriptions,
+};
 use v2ray_rs_core::profile::AppProfile;
 use v2ray_rs_protocol::{
-    ClientConnection, DaemonStatus, DirectoryIdentity, ErrorCode, Event, ExpectedIdentity,
+    ClientConnection, DaemonStatus, DirectoryIdentity, ErrorCode, Event, ExpectedIdentity, Frame,
     HelloRequest, MAX_FRAME_BYTES, Method, MutationResult, PROTOCOL_VERSION, ProtocolError,
     RawFrame, Request, RuntimeMode, SettingsUpdateResult, SnapshotAssembler, SubscribeResult,
-    WorkspaceSnapshot, WorkspaceSnapshotResult, connect, hello, verify_identity,
+    WorkspaceSnapshot, WorkspaceSnapshotResult, connect, encode_frame, hello, verify_identity,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_COUNT: usize = 700;
+const NODE_PADDING_BYTES: usize = 6144;
 const STALL_MUTATIONS: u64 = 500;
 
 fn make_node(index: usize, remark: String) -> SubscriptionNode {
@@ -57,9 +62,32 @@ fn preload_large_subscription(paths: &AppPaths) {
     let mut subscription =
         Subscription::new_from_file("large-local", blob_path.to_string_lossy().into_owned());
     subscription.nodes = (0..NODE_COUNT)
-        .map(|index| make_node(index, format!("node-{index}-{}", "x".repeat(4096))))
+        .map(|index| {
+            make_node(
+                index,
+                format!("node-{index}-{}", "x".repeat(NODE_PADDING_BYTES)),
+            )
+        })
         .collect();
     save_subscriptions(paths, &[subscription]).expect("save large local subscription");
+}
+
+fn assert_large_subscription_nodes(subscription: &Subscription) {
+    assert_eq!(subscription.name, "large-local");
+    assert_eq!(subscription.nodes.len(), NODE_COUNT);
+    let padding = "x".repeat(NODE_PADDING_BYTES);
+    for (index, entry) in subscription.nodes.iter().enumerate() {
+        let expected_remark = format!("node-{index}-{padding}");
+        assert_eq!(
+            entry.node.remark(),
+            Some(expected_remark.as_str()),
+            "node {index} identity mismatch"
+        );
+        assert_eq!(entry.node.address(), "127.0.0.1", "node {index} address");
+        assert_eq!(entry.node.port(), 443, "node {index} port");
+        assert_eq!(entry.node.protocol_name(), "vless", "node {index} protocol");
+        assert!(entry.enabled, "node {index} enabled");
+    }
 }
 
 struct Harness {
@@ -654,9 +682,18 @@ async fn concurrent_writes_conflict_and_snapshots_stay_monotonic_and_complete() 
 #[tokio::test]
 async fn multi_frame_initial_snapshot_overlaps_commit_without_loss() {
     let h = Harness::start(preload_large_subscription).await;
+    let fixture = load_subscriptions(&h.paths).expect("reload large subscription fixture");
+    let fixture_bytes = serde_json::to_vec(&fixture)
+        .expect("serialize large subscription fixture")
+        .len();
+    assert!(
+        fixture_bytes > MAX_FRAME_BYTES,
+        "large fixture must exceed MAX_FRAME_BYTES ({MAX_FRAME_BYTES}), got {fixture_bytes}"
+    );
 
     let mut subscriber = connect_hello(&h.socket).await;
-    let mut writer = connect_hello(&h.socket).await;
+    let mut writer_a = connect_hello(&h.socket).await;
+    let mut writer_b = connect_hello(&h.socket).await;
     let subscribe_id = 77;
     let request = Request::new(
         subscribe_id,
@@ -703,13 +740,44 @@ async fn multi_frame_initial_snapshot_overlaps_commit_without_loss() {
             .is_none()
     );
 
-    let preset = Preset::from_rules("overlap-preset", "created during initial snapshot", &[]);
-    let response = timeout(TIMEOUT, writer.call(Method::PresetSave { preset }))
-        .await
-        .expect("preset save timed out")
-        .expect("preset save succeeded");
-    let mutation: MutationResult = response.decode("preset_save").expect("decode preset save");
-    assert!(mutation.revision > initial_revision);
+    let preset_a = Preset::from_rules("overlap-preset-a", "created during initial snapshot a", &[]);
+    let preset_b = Preset::from_rules("overlap-preset-b", "created during initial snapshot b", &[]);
+    let barrier = Arc::new(Barrier::new(2));
+    let barrier_a = Arc::clone(&barrier);
+    let barrier_b = Arc::clone(&barrier);
+    let (result_a, result_b) = tokio::join!(
+        async move {
+            barrier_a.wait().await;
+            let response = timeout(
+                TIMEOUT,
+                writer_a.call(Method::PresetSave { preset: preset_a }),
+            )
+            .await
+            .expect("preset save a timed out")
+            .expect("preset save a succeeded");
+            response.decode::<MutationResult>("preset_save")
+        },
+        async move {
+            barrier_b.wait().await;
+            let response = timeout(
+                TIMEOUT,
+                writer_b.call(Method::PresetSave { preset: preset_b }),
+            )
+            .await
+            .expect("preset save b timed out")
+            .expect("preset save b succeeded");
+            response.decode::<MutationResult>("preset_save")
+        }
+    );
+    let mutation_a = result_a.expect("decode preset save a");
+    let mutation_b = result_b.expect("decode preset save b");
+    let (earlier, later, earlier_preset) = if mutation_a.revision < mutation_b.revision {
+        (mutation_a, mutation_b, "overlap-preset-a")
+    } else {
+        (mutation_b, mutation_a, "overlap-preset-b")
+    };
+    assert_eq!(earlier.revision, initial_revision + 1);
+    assert_eq!(later.revision, earlier.revision + 1);
 
     let mut initial_snapshot = None;
     let subscribe_result;
@@ -745,21 +813,33 @@ async fn multi_frame_initial_snapshot_overlaps_commit_without_loss() {
     let initial_snapshot = initial_snapshot.expect("initial snapshot commit received");
     assert!(subscribe_result.events);
     assert!(!subscribe_result.logs);
-    assert_eq!(initial_snapshot.revision, initial_revision);
-    assert_eq!(initial_snapshot.subscriptions.len(), 1);
-    assert_eq!(initial_snapshot.subscriptions[0].name, "large-local");
-    assert_eq!(initial_snapshot.subscriptions[0].nodes.len(), NODE_COUNT);
-    assert!(initial_snapshot.presets.is_empty());
     assert!(part_count > 1);
 
-    let next = next_snapshot(&mut subscriber, &mut assembler).await;
-    assert_eq!(next.revision, mutation.revision);
-    assert!(next.revision > initial_snapshot.revision);
-    assert_eq!(next.presets.len(), 1);
-    assert_eq!(next.presets[0].name, "overlap-preset");
-    assert_eq!(next.subscriptions.len(), 1);
-    assert_eq!(next.subscriptions[0].nodes.len(), NODE_COUNT);
-    assert_eq!(next.settings, h.settings);
+    let expected_settings = h.settings.clone();
+    let assert_snapshot = move |snapshot: &WorkspaceSnapshot, revision: u64, presets: &[&str]| {
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(snapshot.settings, expected_settings);
+        assert_eq!(snapshot.subscriptions.len(), 1);
+        assert_large_subscription_nodes(&snapshot.subscriptions[0]);
+        assert!(snapshot.manual_nodes.is_empty());
+        let names: Vec<&str> = snapshot
+            .presets
+            .iter()
+            .map(|preset| preset.name.as_str())
+            .collect();
+        assert_eq!(names, presets);
+    };
+    assert_snapshot(&initial_snapshot, initial_revision, &[]);
+
+    let after_first = next_snapshot(&mut subscriber, &mut assembler).await;
+    assert_snapshot(&after_first, earlier.revision, &[earlier_preset]);
+
+    let after_second = next_snapshot(&mut subscriber, &mut assembler).await;
+    assert_snapshot(
+        &after_second,
+        later.revision,
+        &["overlap-preset-a", "overlap-preset-b"],
+    );
 
     h.shutdown().await;
 }
@@ -799,10 +879,16 @@ async fn stalled_subscriber_closes_while_healthy_peer_continues_and_fresh_resync
                 }
             };
             if let Some(previous) = last {
-                assert!(
-                    snapshot.revision > previous,
+                assert_eq!(
+                    snapshot.revision,
+                    previous + 1,
                     "healthy subscriber saw revision {} after {previous}",
                     snapshot.revision
+                );
+            } else {
+                assert_eq!(
+                    snapshot.revision, 0,
+                    "healthy subscriber first snapshot must be revision 0"
                 );
             }
             last = Some(snapshot.revision);
@@ -862,6 +948,11 @@ async fn stalled_subscriber_closes_while_healthy_peer_continues_and_fresh_resync
     assert!(
         drained_frames > 0,
         "stalled subscriber should have received buffered stream frames"
+    );
+    let diagnostics = h.diagnostics();
+    assert!(
+        diagnostics.contains("closing stalled event subscription"),
+        "stalled subscriber must close on lagged broadcast, not write timeout: {diagnostics}"
     );
 
     let status_response = timeout(TIMEOUT, mutator.call(Method::DaemonStatus))
@@ -937,4 +1028,354 @@ async fn readiness_stopping_datagrams_and_shutdown_cleanup() {
         !h.pid_file.exists(),
         "pid file must be removed after SIGTERM"
     );
+}
+
+const FOREIGN_UID: u32 = 65534;
+const FOREIGN_GID: u32 = 65534;
+
+fn unix_socket_address(socket: &Path) -> (libc::sockaddr_un, libc::socklen_t) {
+    let bytes = socket.as_os_str().as_bytes();
+    assert!(!bytes.contains(&0), "socket path contains NUL");
+    // SAFETY: sockaddr_un is a plain C socket address struct; all-zero bytes are valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert!(
+        bytes.len() < addr.sun_path.len(),
+        "socket path does not fit sockaddr_un: {socket:?}"
+    );
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    (addr, len as libc::socklen_t)
+}
+
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn write_all_fd(fd: libc::c_int, bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let written = unsafe {
+            libc::write(
+                fd,
+                bytes[offset..].as_ptr().cast::<libc::c_void>(),
+                bytes.len() - offset,
+            )
+        };
+        if written > 0 {
+            offset += written as usize;
+        } else if written < 0 && last_errno() == libc::EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn child_fail(report_fd: libc::c_int, kind: u8, errno: i32) -> ! {
+    let mut report = [0u8; 9];
+    report[0] = kind;
+    report[1..5].copy_from_slice(&(errno as u32).to_le_bytes());
+    let _ = write_all_fd(report_fd, &report);
+    unsafe { libc::_exit(1) }
+}
+
+fn guest_connect_child(
+    report_fd: libc::c_int,
+    addr: &libc::sockaddr_un,
+    addr_len: libc::socklen_t,
+    uid: u32,
+    gid: u32,
+    request: &[u8],
+) -> ! {
+    let flags = unsafe { libc::fcntl(report_fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(report_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    }
+    if unsafe { libc::setgroups(0, std::ptr::null::<libc::gid_t>()) } != 0 {
+        child_fail(report_fd, b'D', last_errno());
+    }
+    if unsafe { libc::setgid(gid) } != 0 {
+        child_fail(report_fd, b'G', last_errno());
+    }
+    if unsafe { libc::setuid(uid) } != 0 {
+        child_fail(report_fd, b'U', last_errno());
+    }
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    if euid != uid || egid != gid {
+        child_fail(report_fd, b'I', 0);
+    }
+
+    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if socket < 0 {
+        child_fail(report_fd, b'S', last_errno());
+    }
+    let rc = unsafe {
+        libc::connect(
+            socket,
+            addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        let errno = last_errno();
+        unsafe { libc::close(socket) };
+        child_fail(report_fd, b'E', errno);
+    }
+
+    let mut witness = [0u8; 9];
+    witness[0] = b'C';
+    witness[1..5].copy_from_slice(&euid.to_le_bytes());
+    witness[5..9].copy_from_slice(&egid.to_le_bytes());
+    if !write_all_fd(report_fd, &witness) {
+        unsafe { libc::_exit(1) };
+    }
+
+    let _ = write_all_fd(socket, request);
+
+    let timeout = libc::timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &timeout as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut total = 0u64;
+    let (kind, errno) = loop {
+        let read = unsafe {
+            libc::recv(
+                socket,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if read > 0 {
+            total += read as u64;
+            continue;
+        }
+        if read == 0 {
+            break (b'E', 0);
+        }
+        let errno = last_errno();
+        if errno == libc::EINTR {
+            continue;
+        }
+        let kind = if errno == libc::ECONNRESET || errno == libc::EPIPE {
+            b'R'
+        } else if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+            b'T'
+        } else {
+            b'X'
+        };
+        break (kind, errno);
+    };
+
+    let mut result = [0u8; 13];
+    result[0] = kind;
+    result[1..9].copy_from_slice(&total.to_le_bytes());
+    result[9..13].copy_from_slice(&errno.to_le_bytes());
+    let _ = write_all_fd(report_fd, &result);
+    unsafe {
+        libc::close(socket);
+        libc::close(report_fd);
+        libc::_exit(0);
+    }
+}
+
+struct GuestAttempt {
+    kind: u8,
+    uid: u32,
+    gid: u32,
+    errno: i32,
+    outcome: Option<(u8, u64, i32)>,
+}
+
+async fn read_guest_attempt(stream: &mut UnixStream) -> std::io::Result<GuestAttempt> {
+    let mut witness = [0u8; 9];
+    stream.read_exact(&mut witness).await?;
+    let kind = witness[0];
+    let first = u32::from_le_bytes(witness[1..5].try_into().unwrap());
+    let second = u32::from_le_bytes(witness[5..9].try_into().unwrap());
+    if kind != b'C' {
+        return Ok(GuestAttempt {
+            kind,
+            uid: 0,
+            gid: 0,
+            errno: first as i32,
+            outcome: None,
+        });
+    }
+    let mut result = [0u8; 13];
+    stream.read_exact(&mut result).await?;
+    let outcome_kind = result[0];
+    let bytes = u64::from_le_bytes(result[1..9].try_into().unwrap());
+    let errno = i32::from_le_bytes(result[9..13].try_into().unwrap());
+    Ok(GuestAttempt {
+        kind,
+        uid: first,
+        gid: second,
+        errno: 0,
+        outcome: Some((outcome_kind, bytes, errno)),
+    })
+}
+
+fn wait_child(pid: libc::pid_t) -> i32 {
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(
+        rc,
+        pid,
+        "waitpid {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    status
+}
+
+fn kill_and_reap(pid: libc::pid_t) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    wait_child(pid);
+}
+
+#[tokio::test]
+#[ignore = "requires root with V2RAY_RS_ISOLATED_GUEST=1"]
+async fn foreign_uid_is_rejected_after_socket_connect() {
+    assert_eq!(
+        std::env::var("V2RAY_RS_ISOLATED_GUEST").as_deref(),
+        Ok("1"),
+        "requires root with V2RAY_RS_ISOLATED_GUEST=1"
+    );
+    let owner_uid = unsafe { libc::geteuid() };
+    assert_eq!(owner_uid, 0, "root EUID required, got {owner_uid}");
+
+    let h = Harness::start(|_| {}).await;
+    let initial_mode = std::fs::metadata(&h.socket)
+        .expect("socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        initial_mode, 0o600,
+        "user daemon socket must start private to its owner"
+    );
+
+    let mut control = connect_hello(&h.socket).await;
+    let response = timeout(TIMEOUT, control.call(Method::DaemonStatus))
+        .await
+        .expect("positive control status timed out")
+        .expect("positive control status succeeded");
+    let control_status: DaemonStatus = response
+        .decode("daemon_status")
+        .expect("decode positive control status");
+    assert_eq!(control_status.daemon_uid, owner_uid);
+    drop(control);
+
+    std::fs::set_permissions(&h.root, std::fs::Permissions::from_mode(0o711))
+        .expect("make fixture parent traversable");
+    std::fs::set_permissions(&h.socket, std::fs::Permissions::from_mode(0o666))
+        .expect("make fixture socket connectable by guest uid");
+
+    let (addr, addr_len) = unix_socket_address(&h.socket);
+    let request = Request::new(
+        1,
+        Method::Hello(HelloRequest::new("foreign-uid-guest", Vec::new())),
+    );
+    let request_bytes = encode_frame(&Frame::Request(request)).expect("encode valid hello frame");
+    let (mut report_parent, child_end) = UnixStream::pair().expect("socket pair for guest report");
+    let child_fd = child_end.as_raw_fd();
+    let pid = unsafe { libc::fork() };
+    assert!(
+        pid >= 0,
+        "fork guest witness: {}",
+        std::io::Error::last_os_error()
+    );
+    if pid == 0 {
+        guest_connect_child(
+            child_fd,
+            &addr,
+            addr_len,
+            FOREIGN_UID,
+            FOREIGN_GID,
+            &request_bytes,
+        );
+    }
+    drop(child_end);
+
+    let attempt = match timeout(TIMEOUT, read_guest_attempt(&mut report_parent)).await {
+        Ok(Ok(attempt)) => attempt,
+        Ok(Err(err)) => {
+            kill_and_reap(pid);
+            panic!("guest report failed: {err}");
+        }
+        Err(_) => {
+            kill_and_reap(pid);
+            panic!("guest child did not report within timeout");
+        }
+    };
+    let status = wait_child(pid);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "guest child status {status}"
+    );
+    assert_eq!(
+        attempt.kind, b'C',
+        "guest failed before connect: kind={} errno={}",
+        attempt.kind as char, attempt.errno
+    );
+    assert_eq!(attempt.uid, FOREIGN_UID, "guest witness uid mismatch");
+    assert_eq!(attempt.gid, FOREIGN_GID, "guest witness gid mismatch");
+    let (outcome, response_bytes, outcome_errno) =
+        attempt.outcome.expect("connected guest outcome report");
+    assert_eq!(
+        response_bytes, 0,
+        "unauthorized peer received response bytes (outcome={}, errno={outcome_errno})",
+        outcome as char
+    );
+    assert!(
+        outcome == b'E' || outcome == b'R',
+        "unauthorized peer did not observe EOF or reset: outcome={} errno={outcome_errno}",
+        outcome as char
+    );
+
+    let expected_rejection = format!(
+        "reject peer pid {pid} uid {FOREIGN_UID}: peer uid {FOREIGN_UID} is not the socket owner uid {owner_uid}"
+    );
+    let mut logs = String::new();
+    for _ in 0..100 {
+        logs = h.diagnostics();
+        if logs.contains(&expected_rejection) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        logs.contains(&expected_rejection),
+        "missing daemon rejection log {expected_rejection:?}: {logs}"
+    );
+
+    let mut same_uid = connect_hello(&h.socket).await;
+    let response = timeout(TIMEOUT, same_uid.call(Method::DaemonStatus))
+        .await
+        .expect("same-uid status timed out")
+        .expect("same-uid status succeeded");
+    let same_status: DaemonStatus = response
+        .decode("daemon_status")
+        .expect("decode same-uid status");
+    assert_eq!(same_status.daemon_uid, owner_uid);
+    assert_eq!(same_status.pid, h.pid());
+    drop(same_uid);
+
+    h.shutdown().await;
 }

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -14,16 +14,27 @@ use v2ray_rs_core::models::{
     AppSettings, BackendConfig, BackendType, HealthCheckSettings, ManualNode, Preset, ProxyNode,
     RealDelaySettings, TransportSettings, TunConfig, VlessConfig,
 };
-use v2ray_rs_core::persistence::{AppPaths, save_manual_nodes, save_settings};
+use v2ray_rs_core::persistence::{AppPaths, SINGBOX_ROUTE_TABLE, save_manual_nodes, save_settings};
 use v2ray_rs_core::profile::AppProfile;
 use v2ray_rs_protocol::{
     ClientConnection, DaemonStatus, ErrorCode, Event, ExpectedIdentity, HelloRequest, Method,
-    PROTOCOL_VERSION, ProcessState, ProtocolError, RecoveryKind, RecoveryState, SessionStatus,
-    SubscribeResult, call, connect, hello, read_event, read_log, verify_identity,
+    PROTOCOL_VERSION, PrivilegesReport, ProcessState, ProtocolError, RecoveryKind, RecoveryState,
+    SessionStatus, SubscribeResult, call, connect, hello, read_event, read_log, verify_identity,
 };
 
 const MALFORMED_TUN_JOURNAL: &[u8] = b"{ not a valid tun session journal";
 const BURST_LINES: u32 = 60_000;
+const ISOLATED_GUEST_ENV: &str = "V2RAY_RS_ISOLATED_GUEST";
+const ISOLATED_HOST_NETNS_ENV: &str = "V2RAY_RS_ISOLATED_HOST_NETNS_INODE";
+const GUEST_TEST_NAME: &str = "guest_real_recovery_clears_failed_shutdown_gate";
+const REAL_IP: &str = "/usr/bin/ip";
+const REAL_PKEXEC: &str = "/usr/bin/pkexec";
+const REAL_UNSHARE: &str = "/usr/bin/unshare";
+const MANAGED_NETCTL: &str = "/usr/local/lib/v2ray-rs/v2ray-rs-netctl";
+const GUEST_CHILD_TIMEOUT: Duration = Duration::from_secs(180);
+const GUEST_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const WITNESS_RULE_PREF: u32 = 4242;
+const WITNESS_ROUTE: &str = "198.51.100.0/24";
 
 const FAKE_BACKEND: &str = r#"#!/bin/sh
 case "${1:-}" in
@@ -821,4 +832,452 @@ async fn malformed_tun_journal_fails_shutdown_and_gates_recovery() {
         MALFORMED_TUN_JOURNAL
     );
     assert_no_helper_calls(&fixture);
+}
+
+fn isolated_guest_child() -> bool {
+    std::env::var(ISOLATED_GUEST_ENV).as_deref() == Ok("1")
+}
+
+fn namespaced_guest_child() -> bool {
+    isolated_guest_child() && std::env::var_os(ISOLATED_HOST_NETNS_ENV).is_some()
+}
+
+fn prerequisite_missing(message: &str) -> ! {
+    panic!("missing prerequisite: {message}");
+}
+
+fn run_bounded(mut command: Command, label: &str, timeout: Duration) -> std::process::Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| prerequisite_missing(&format!("{label} could not spawn: {error}")));
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .unwrap_or_else(|error| panic!("{label} wait failed: {error}"))
+        {
+            Some(_) => {
+                return child
+                    .wait_with_output()
+                    .unwrap_or_else(|error| panic!("{label} output collection failed: {error}"));
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} exceeded {timeout:?}");
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+fn require_root_executable(path: &str, label: &str) {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|error| {
+        prerequisite_missing(&format!("{label} {path} is unavailable: {error}"))
+    });
+    let meta = fs::metadata(&resolved).unwrap_or_else(|error| {
+        prerequisite_missing(&format!("{label} {path} metadata unavailable: {error}"))
+    });
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o111 == 0 {
+        prerequisite_missing(&format!(
+            "{label} {path} is not a root-owned executable regular file"
+        ));
+    }
+}
+
+fn check_managed_netctl() {
+    let path = Path::new(MANAGED_NETCTL);
+    let meta = fs::symlink_metadata(path).unwrap_or_else(|error| {
+        prerequisite_missing(&format!(
+            "managed helper {MANAGED_NETCTL} is unavailable: {error}"
+        ))
+    });
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != 0
+        || meta.mode() & 0o022 != 0
+        || meta.mode() & 0o111 == 0
+    {
+        prerequisite_missing(&format!(
+            "managed helper {MANAGED_NETCTL} is not a root-owned non-symlink executable regular file without non-root write bits"
+        ));
+    }
+    for parent in path.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        let parent_meta = fs::symlink_metadata(parent).unwrap_or_else(|error| {
+            prerequisite_missing(&format!(
+                "managed helper parent {} metadata unavailable: {error}",
+                parent.display()
+            ))
+        });
+        if parent_meta.file_type().is_symlink()
+            || !parent_meta.is_dir()
+            || parent_meta.uid() != 0
+            || parent_meta.mode() & 0o022 != 0
+        {
+            prerequisite_missing(&format!(
+                "managed helper parent {} is not a protected root-owned directory",
+                parent.display()
+            ));
+        }
+    }
+}
+
+fn absolute_path_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        })
+}
+
+fn check_pkexec_resolution() {
+    let expected = fs::canonicalize(REAL_PKEXEC).unwrap_or_else(|error| {
+        prerequisite_missing(&format!(
+            "real pkexec {REAL_PKEXEC} is unresolvable: {error}"
+        ))
+    });
+    let resolved = absolute_path_program("pkexec")
+        .unwrap_or_else(|| prerequisite_missing("real pkexec is not on an absolute PATH entry"));
+    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|error| {
+        prerequisite_missing(&format!(
+            "resolved pkexec {} is unresolvable: {error}",
+            resolved.display()
+        ))
+    });
+    if canonical != expected {
+        prerequisite_missing(&format!(
+            "PATH resolves pkexec to {}, not real {REAL_PKEXEC}",
+            canonical.display()
+        ));
+    }
+}
+
+fn check_guest_prerequisites() {
+    if unsafe { libc::geteuid() } != 0 {
+        prerequisite_missing("guest root (effective uid 0) is required");
+    }
+    require_root_executable(REAL_IP, "real ip");
+    require_root_executable(REAL_PKEXEC, "real pkexec");
+    check_pkexec_resolution();
+    check_managed_netctl();
+}
+
+fn check_parent_prerequisites() {
+    check_guest_prerequisites();
+    require_root_executable(REAL_UNSHARE, "real unshare");
+}
+
+fn network_namespace_inode() -> u64 {
+    fs::metadata("/proc/self/ns/net")
+        .unwrap_or_else(|error| {
+            prerequisite_missing(&format!("/proc/self/ns/net is unavailable: {error}"))
+        })
+        .ino()
+}
+
+fn ip(args: &[&str]) -> String {
+    let label = format!("ip {}", args.join(" "));
+    let mut command = Command::new(REAL_IP);
+    command.args(args);
+    let output = run_bounded(command, &label, GUEST_COMMAND_TIMEOUT);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{label} failed: {stderr}");
+    stdout
+}
+
+fn singbox_rule_witness_present() -> bool {
+    let table = SINGBOX_ROUTE_TABLE.to_string();
+    let prefix = format!("{WITNESS_RULE_PREF}:");
+    let lookup = format!("lookup {table}");
+    ip(&["-4", "rule", "show"])
+        .lines()
+        .any(|line| line.trim_start().starts_with(&prefix) && line.contains(&lookup))
+}
+
+fn singbox_route_witness_present() -> bool {
+    let table = SINGBOX_ROUTE_TABLE.to_string();
+    ip(&["-4", "route", "show", "table", "all"])
+        .lines()
+        .any(|line| {
+            let mut tokens = line.split_whitespace();
+            tokens.next() == Some(WITNESS_ROUTE)
+                && tokens
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|pair| pair == ["table", table.as_str()])
+        })
+}
+
+fn install_singbox_witness() {
+    let table = SINGBOX_ROUTE_TABLE.to_string();
+    let pref = WITNESS_RULE_PREF.to_string();
+    ip(&["-4", "rule", "add", "pref", &pref, "lookup", &table]);
+    ip(&[
+        "-4",
+        "route",
+        "add",
+        WITNESS_ROUTE,
+        "dev",
+        "lo",
+        "table",
+        &table,
+    ]);
+}
+
+fn run_namespaced_guest_recovery() {
+    assert!(
+        !namespaced_guest_child(),
+        "namespace child must never recurse into namespace re-exec"
+    );
+    check_parent_prerequisites();
+    let host_inode = network_namespace_inode();
+    let exe = std::env::current_exe().unwrap_or_else(|error| {
+        prerequisite_missing(&format!("current test binary is unavailable: {error}"))
+    });
+    // real guest polkitd treats a nested PID namespace as a replaced peer and
+    // rejects pkexec, so share the guest PID and user namespaces with PolicyKit
+    // and isolate only the network namespace. The disposable VM stays the
+    // descendant cleanup boundary.
+    let mut command = Command::new(REAL_UNSHARE);
+    command
+        .arg("--net")
+        .arg("--")
+        .arg(&exe)
+        .arg("--ignored")
+        .arg("--exact")
+        .arg(GUEST_TEST_NAME)
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env(ISOLATED_GUEST_ENV, "1")
+        .env(ISOLATED_HOST_NETNS_ENV, host_inode.to_string());
+    let output = run_bounded(
+        command,
+        "isolated guest recovery namespace child",
+        GUEST_CHILD_TIMEOUT,
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "isolated guest child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    assert!(
+        stdout.contains("EVIDENCE guest_real_recovery=clean"),
+        "isolated guest child did not run the recovery scenario\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    println!(
+        "== guest_real_recovery_clears_failed_shutdown_gate: namespace child output ==\n{stdout}"
+    );
+}
+
+async fn run_guest_recovery_scenario() {
+    if !isolated_guest_child() {
+        prerequisite_missing(&format!("{ISOLATED_GUEST_ENV}=1 is required"));
+    }
+    check_guest_prerequisites();
+    let host_inode = std::env::var(ISOLATED_HOST_NETNS_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            prerequisite_missing(&format!(
+                "{ISOLATED_HOST_NETNS_ENV} must carry the parent network namespace inode"
+            ))
+        });
+    let current_inode = network_namespace_inode();
+    if current_inode == host_inode {
+        prerequisite_missing(
+            "isolated guest child is not in a fresh network namespace before route mutation",
+        );
+    }
+    ip(&["link", "set", "lo", "up"]);
+
+    let mut fixture = Fixture::new(false);
+    fixture.start_daemon(0);
+    fixture.expect_notify("READY=1").await;
+
+    let (mut client, _) = fixture.connect_client().await;
+    let subscribed: SubscribeResult = rpc(
+        &mut client,
+        Method::Subscribe {
+            events: true,
+            logs: false,
+        },
+    )
+    .await
+    .expect("subscribe events");
+    assert!(subscribed.events);
+
+    let connected: SessionStatus = rpc(&mut client, Method::Connect { target: None })
+        .await
+        .expect("connect");
+    assert_eq!(connected.generation, 1);
+    wait_for_session_state(&mut client, 1, ProcessState::Running).await;
+    let backend_pid = wait_for_backend_pid(&fixture.backend_pid_file).await;
+    assert!(
+        process_alive(backend_pid),
+        "fake backend is running after Running"
+    );
+
+    assert!(!singbox_rule_witness_present());
+    assert!(!singbox_route_witness_present());
+    install_singbox_witness();
+    assert!(singbox_rule_witness_present());
+    assert!(singbox_route_witness_present());
+
+    fs::write(fixture.paths.tun_session_path(), MALFORMED_TUN_JOURNAL)
+        .expect("inject malformed TUN journal during active session");
+
+    fixture.signal_daemon(libc::SIGTERM);
+    fixture.expect_notify("STOPPING=1").await;
+    let failed_exit = fixture.wait_exit(Duration::from_secs(15)).await;
+    assert_eq!(
+        failed_exit.code(),
+        Some(1),
+        "failed teardown exits 1\n{}",
+        fixture.output()
+    );
+    assert_path_gone(&fixture.socket);
+    assert_path_gone(&fixture.pid_file);
+    wait_until_backend_dead(backend_pid).await;
+    assert_eq!(
+        fs::read(fixture.paths.tun_session_path()).expect("injected TUN journal remains"),
+        MALFORMED_TUN_JOURNAL,
+        "failed teardown keeps the injected TUN journal untouched"
+    );
+    assert!(
+        singbox_rule_witness_present(),
+        "failed teardown keeps the table 2022 rule witness"
+    );
+    assert!(
+        singbox_route_witness_present(),
+        "failed teardown keeps the table 2022 route witness"
+    );
+    assert_no_helper_calls(&fixture);
+    drop(client);
+    fs::remove_file(&fixture.backend_pid_file).expect("clear stale backend pid record");
+
+    fixture.start_daemon(0);
+    fixture.expect_notify("READY=1").await;
+
+    let (mut client, _) = fixture.connect_client().await;
+    let _: SubscribeResult = rpc(
+        &mut client,
+        Method::Subscribe {
+            events: true,
+            logs: false,
+        },
+    )
+    .await
+    .expect("subscribe events after restart");
+    let recovery: RecoveryState = rpc(&mut client, Method::RecoveryStatus)
+        .await
+        .expect("recovery status after restart");
+    let RecoveryState::Pending {
+        kind,
+        detail,
+        operator_action,
+    } = &recovery
+    else {
+        panic!("expected pending recovery after restart, got {recovery:?}");
+    };
+    assert_eq!(kind, &RecoveryKind::Tun);
+    assert!(
+        detail.contains("TUN recovery failed"),
+        "unexpected recovery detail: {detail}"
+    );
+    assert!(
+        operator_action.contains("v2ray-rs-netctl")
+            && operator_action.contains("--iface tun0")
+            && operator_action.contains("--singbox"),
+        "unexpected operator action: {operator_action}"
+    );
+
+    let connect_error = rpc::<SessionStatus>(&mut client, Method::Connect { target: None })
+        .await
+        .expect_err("connect refused while recovery pending");
+    assert_eq!(remote_error(connect_error).code, ErrorCode::RecoveryPending);
+    assert!(
+        !fixture.backend_pid_file.exists(),
+        "gated connect must not start the backend"
+    );
+
+    let privileges: PrivilegesReport = rpc(&mut client, Method::ProbePrivileges)
+        .await
+        .expect("probe privileges");
+    assert_eq!(
+        privileges.helper_path,
+        PathBuf::from(MANAGED_NETCTL),
+        "helper resolution must select the installed managed netctl, not fixture PATH stubs"
+    );
+
+    let recovered: RecoveryState = rpc(
+        &mut client,
+        Method::Recover {
+            iface: "tun0".into(),
+            backend: BackendType::SingBox,
+        },
+    )
+    .await
+    .expect("real operator recovery");
+    assert_eq!(recovered, RecoveryState::Clean);
+    assert_path_gone(&fixture.paths.tun_session_path());
+    assert!(
+        !singbox_rule_witness_present(),
+        "recovery must remove the table 2022 rule witness"
+    );
+    assert!(
+        !singbox_route_witness_present(),
+        "recovery must remove the table 2022 route witness"
+    );
+    assert_no_helper_calls(&fixture);
+
+    let connected: SessionStatus = rpc(&mut client, Method::Connect { target: None })
+        .await
+        .expect("connect after recovery");
+    assert_eq!(connected.generation, 1);
+    wait_for_session_state(&mut client, 1, ProcessState::Running).await;
+    let second_backend_pid = wait_for_backend_pid(&fixture.backend_pid_file).await;
+    assert!(process_alive(second_backend_pid));
+
+    fixture.signal_daemon(libc::SIGTERM);
+    fixture.expect_notify("STOPPING=1").await;
+    let exit = fixture.wait_exit(Duration::from_secs(15)).await;
+    assert_eq!(
+        exit.code(),
+        Some(0),
+        "orderly shutdown exits 0\n{}",
+        fixture.output()
+    );
+    assert_path_gone(&fixture.socket);
+    assert_path_gone(&fixture.pid_file);
+    wait_until_backend_dead(second_backend_pid).await;
+    assert!(!singbox_rule_witness_present());
+    assert!(!singbox_route_witness_present());
+    assert_no_helper_calls(&fixture);
+    println!("EVIDENCE guest_real_recovery=clean");
+}
+
+#[tokio::test]
+#[ignore = "requires guest root with V2RAY_RS_ISOLATED_GUEST=1, real ip/pkexec, and trusted managed netctl"]
+async fn guest_real_recovery_clears_failed_shutdown_gate() {
+    if !isolated_guest_child() {
+        prerequisite_missing(&format!("{ISOLATED_GUEST_ENV}=1 is required"));
+    }
+    if namespaced_guest_child() {
+        run_guest_recovery_scenario().await;
+    } else {
+        run_namespaced_guest_recovery();
+    }
 }
