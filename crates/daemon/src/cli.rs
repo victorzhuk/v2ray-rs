@@ -45,11 +45,13 @@ pub enum Command {
     /// Copy an existing user profile into the system workspace.
     ImportUserData {
         #[arg(long)]
-        source_config: PathBuf,
+        source_config: Option<PathBuf>,
         #[arg(long)]
-        source_data: PathBuf,
+        source_data: Option<PathBuf>,
         #[arg(long)]
-        source_state: PathBuf,
+        source_state: Option<PathBuf>,
+        #[arg(long)]
+        source_runtime: Option<PathBuf>,
         #[arg(long)]
         force: bool,
         #[arg(long)]

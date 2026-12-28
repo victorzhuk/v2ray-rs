@@ -46,31 +46,37 @@ pub fn resolve(args: &Args) -> Result<ResolvedPaths, String> {
         .parent()
         .ok_or_else(|| "daemon socket path has no parent directory".to_string())?;
 
+    validate_workspace_roots(&paths, system, true)?;
     if system {
-        validate_workspace_roots(&paths, system, true)?;
         verify_runtime_mode(&paths)?;
         verify_socket_parent_present(socket_parent, system, false)?;
         ensure_system_runtime(&paths)?;
-        paths
-            .ensure_dirs()
-            .map_err(|err| format!("create workspace directories: {err}"))?;
-        validate_workspace_roots(&paths, system, false)?;
-        verify_runtime_mode(&paths)?;
-        verify_socket_parent(socket_parent, system)?;
     } else {
-        validate_workspace_roots(&paths, system, true)?;
         verify_socket_parent_present(socket_parent, system, true)?;
-        paths
-            .ensure_dirs()
-            .map_err(|err| format!("create workspace directories: {err}"))?;
-        validate_workspace_roots(&paths, system, false)?;
-        verify_socket_parent(socket_parent, system)?;
+        ensure_user_runtime(&paths)?;
     }
 
     Ok(ResolvedPaths {
         paths,
         listener_socket,
     })
+}
+
+/// Verifies the workspace roots and socket parent after workspace
+/// initialization created the required directories.
+pub fn verify_prepared_workspace(
+    paths: &AppPaths,
+    system: bool,
+    listener_socket: &Path,
+) -> Result<(), String> {
+    let socket_parent = listener_socket
+        .parent()
+        .ok_or_else(|| "daemon socket path has no parent directory".to_string())?;
+    validate_workspace_roots(paths, system, false)?;
+    if system {
+        verify_runtime_mode(paths)?;
+    }
+    verify_socket_parent(socket_parent, system)
 }
 
 fn validate_workspace_roots(
@@ -134,6 +140,29 @@ fn ensure_system_runtime(paths: &AppPaths) -> Result<(), String> {
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(false)
+                .create(runtime)
+                .map_err(|err| format!("create runtime directory {}: {err}", runtime.display()))?;
+            std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| format!("set runtime directory mode {}: {err}", runtime.display()),
+            )?;
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "inspect runtime directory {}: {err}",
+            runtime.display()
+        )),
+    }
+}
+
+fn ensure_user_runtime(paths: &AppPaths) -> Result<(), String> {
+    let runtime = paths.runtime_dir();
+    validate_directory_chain(runtime, false, true)?;
+    match std::fs::symlink_metadata(runtime) {
+        Ok(meta) => verify_directory_component(runtime, &meta, false, true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
                 .create(runtime)
                 .map_err(|err| format!("create runtime directory {}: {err}", runtime.display()))?;
             std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700)).map_err(

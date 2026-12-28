@@ -14,11 +14,18 @@ use v2ray_rs_protocol::{
     RecoveryState, SessionStatus, ShutdownReason, split_snapshot,
 };
 
+#[path = "scheduler.rs"]
+mod scheduler;
+
 pub const MAX_CONTROL_SUBSCRIBERS: usize = 256;
 pub const MAX_PROBE_JOBS: usize = 32;
 pub const LOG_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "control events are queued per subscriber; boxing would allocate per event"
+)]
 pub enum ControlMessage {
     Event(Event),
     Snapshot(Vec<Event>),
@@ -30,6 +37,7 @@ pub struct CapturedSnapshot {
     pub events: Vec<Event>,
 }
 
+#[derive(Default)]
 pub struct SessionSlot {
     pub generation: u64,
     pub status: SessionStatus,
@@ -38,20 +46,6 @@ pub struct SessionSlot {
     pub stop_requested: bool,
     pub reconnect_attempts: u32,
     pub last_target: Option<ConnectionNodeRef>,
-}
-
-impl Default for SessionSlot {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            status: SessionStatus::default(),
-            handle: None,
-            lifecycle: TunLifecycle::default(),
-            stop_requested: false,
-            reconnect_attempts: 0,
-            last_target: None,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -83,11 +77,6 @@ impl LogQueue {
             dropped,
         })
     }
-
-    fn clear(&mut self) {
-        self.batches.clear();
-        self.dropped = 0;
-    }
 }
 
 pub struct LogSubscription {
@@ -114,12 +103,6 @@ impl LogSubscription {
         match self.queue.lock() {
             Ok(mut queue) => queue.pop(),
             Err(_) => None,
-        }
-    }
-
-    pub fn clear(&self) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.clear();
         }
     }
 
@@ -178,7 +161,9 @@ impl Controller {
         }
     }
 
-    pub fn spawn_background(&self) {}
+    pub fn spawn_background(&self) -> tokio::task::JoinHandle<()> {
+        scheduler::spawn_background(self)
+    }
 
     pub async fn lock_mutations(&self) -> OwnedMutexGuard<()> {
         Arc::clone(&self.mutation).lock_owned().await
@@ -262,7 +247,7 @@ impl Controller {
     }
 
     pub fn after_commit(&self, revision: u64) {
-        let _ = self.revision.send(revision);
+        self.revision.send_replace(revision);
         self.publish_snapshot();
     }
 
@@ -286,6 +271,21 @@ impl Controller {
     pub fn refresh_geodata_status(&self) -> GeodataStatus {
         let status = self.current_geodata();
         self.geodata.send_replace(status.clone());
+        status
+    }
+
+    pub fn publish_geodata_status(&self) -> GeodataStatus {
+        let status = self.current_geodata();
+        let unchanged = {
+            let current = self.geodata.borrow();
+            geodata_status_matches(&current, &status)
+        };
+        if !unchanged {
+            self.geodata.send_replace(status.clone());
+            self.publish_event(Event::Geodata {
+                status: status.clone(),
+            });
+        }
         status
     }
 
@@ -431,6 +431,21 @@ pub fn current_geodata(paths: &AppPaths, updating: bool) -> GeodataStatus {
     }
 }
 
+fn geodata_status_matches(left: &GeodataStatus, right: &GeodataStatus) -> bool {
+    left.geoip_present == right.geoip_present
+        && left.geosite_present == right.geosite_present
+        && left.updating == right.updating
+        && match (&left.metadata, &right.metadata) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.last_check == right.last_check
+                    && left.geoip_version == right.geoip_version
+                    && left.geosite_version == right.geosite_version
+            }
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,7 +481,7 @@ mod tests {
         assert_eq!(popped.lines.len(), 4);
         assert_eq!(popped.dropped, expected_dropped);
 
-        queue.clear();
+        let mut queue = LogQueue::default();
         queue.push(LogBatch::new(1, vec!["a".into(), "b".into()], 0));
         queue.push(LogBatch::new(1, Vec::new(), 5));
         queue.push(LogBatch::new(1, vec!["c".into()], 1));

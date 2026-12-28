@@ -1,5 +1,6 @@
 mod cli;
 mod controller;
+mod import;
 mod logging;
 mod paths;
 mod peer_auth;
@@ -39,8 +40,8 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<i32, String> {
-    if let Some(Command::ImportUserData { .. }) = args.command {
-        return Err("import-user-data is not available yet".to_string());
+    if let Some(Command::ImportUserData { .. }) = &args.command {
+        return import::run(&args);
     }
 
     let resolved = paths::resolve(&args)?;
@@ -54,14 +55,24 @@ fn run(args: Args) -> Result<i32, String> {
         std::env::set_var("V2RAYRS_ANTIDPI_STATE", &antidpi_state);
     }
 
-    logging::init(&paths, args.log_level.as_deref())?;
-
     let _lock = InstanceLock::acquire(&paths).map_err(|err| match err {
         InstanceError::LockHeld { .. } => {
             format!("another instance holds {}", paths.runtime_dir().display())
         }
         other => format!("acquire instance lock: {other}"),
     })?;
+
+    import::startup_gate(&paths)?;
+
+    paths
+        .ensure_dirs()
+        .map_err(|err| format!("create workspace directories: {err}"))?;
+    paths::verify_prepared_workspace(&paths, args.system, &socket)?;
+
+    logging::init(&paths, args.log_level.as_deref())?;
+    if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
+        log::debug!("rustls crypto provider already installed or unavailable: {err:?}");
+    }
 
     let store = Arc::new(WorkspaceStore::new(paths.clone()));
     let warm = store
@@ -141,7 +152,7 @@ async fn run_daemon(
         paths.profile().qualifier()
     );
 
-    controller.spawn_background();
+    let background = controller.spawn_background();
 
     server::serve(listener, controller.clone(), auth).await;
 
@@ -151,12 +162,18 @@ async fn run_daemon(
         log::warn!("{err}");
     }
     let session_result = stop_active_session(&controller).await;
+    let background_result = background
+        .await
+        .map_err(|err| format!("background tasks join failed: {err}"));
     let barrier_result = flush_workspace(&store).await;
     let cleanup_result = recovery::shutdown_clean(&paths);
     pid_file.remove();
 
     let mut failures = Vec::new();
     if let Err(err) = session_result {
+        failures.push(err);
+    }
+    if let Err(err) = background_result {
         failures.push(err);
     }
     if let Err(err) = barrier_result {

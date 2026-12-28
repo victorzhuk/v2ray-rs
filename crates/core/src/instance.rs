@@ -254,6 +254,172 @@ impl InstanceLock {
 
         Ok(Self { _guard: guard })
     }
+
+    /// Locks an existing workspace lock file without creating or modifying
+    /// anything in the source workspace.
+    pub fn acquire_existing_readonly(runtime_dir: &std::path::Path) -> Result<Self, InstanceError> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let dir = open_pinned_dir(runtime_dir)?;
+        let dir_meta = dir.metadata()?;
+        let euid = nix::unistd::geteuid().as_raw();
+        let dir_ok = dir_meta.file_type().is_dir()
+            && dir_meta.mode() & 0o022 == 0
+            && (euid == 0 || dir_meta.uid() == euid);
+        if !dir_ok {
+            return Err(InstanceError::UnsafeRuntimeDir(runtime_dir.to_path_buf()));
+        }
+
+        let path = runtime_dir.join("v2ray-rs.lock");
+        let lock_path =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/v2ray-rs.lock", dir.as_raw_fd()));
+        let file = match std_fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC
+                    | nix::fcntl::OFlag::O_NONBLOCK)
+                    .bits(),
+            )
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) => {
+                return Err(InstanceError::UnsafeLockFile(path));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let meta = file.metadata()?;
+        let owner_ok = meta.uid() == dir_meta.uid();
+        if !meta.file_type().is_file() || !owner_ok || meta.nlink() != 1 || meta.mode() & 0o077 != 0
+        {
+            return Err(InstanceError::UnsafeLockFile(path));
+        }
+
+        let guard = LockGuard::acquire(file)?;
+        Ok(Self { _guard: guard })
+    }
+
+    /// Acquires a target workspace lock for import. The runtime directory must
+    /// already exist and be owned by the expected account. Running as uid 0,
+    /// new lock files take `owner`; an existing lock file must already belong
+    /// to `owner` and ownership is never changed.
+    pub fn acquire_preserving_owner(
+        paths: &AppPaths,
+        owner: Option<(u32, u32)>,
+    ) -> Result<Self, InstanceError> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+
+        let euid = nix::unistd::geteuid().as_raw();
+        let path = paths.instance_lock_path();
+        let parent = path
+            .parent()
+            .ok_or_else(|| InstanceError::UnsafeRuntimeDir(path.clone()))?;
+        let expected_uid = if euid == 0 {
+            owner.map(|(uid, _)| uid).unwrap_or(0)
+        } else {
+            euid
+        };
+        let dir = open_pinned_dir(parent)?;
+        let dir_meta = dir.metadata()?;
+        let dir_meta_ok = dir_meta.file_type().is_dir()
+            && dir_meta.uid() == expected_uid
+            && dir_meta.mode() & 0o022 == 0;
+        if !dir_meta_ok {
+            return Err(InstanceError::UnsafeRuntimeDir(parent.to_path_buf()));
+        }
+
+        let lock_path =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/v2ray-rs.lock", dir.as_raw_fd()));
+        let flags = (nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC
+            | nix::fcntl::OFlag::O_NONBLOCK)
+            .bits();
+        let open_existing = || -> std::io::Result<std_fs::File> {
+            std_fs::OpenOptions::new()
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .custom_flags(flags)
+                .open(&lock_path)
+        };
+        let (file, created) = match open_existing() {
+            Ok(file) => (file, false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std_fs::OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(flags)
+                    .open(&lock_path)
+                {
+                    Ok(file) => (file, true),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        (open_existing()?, false)
+                    }
+                    Err(err) if err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) => {
+                        return Err(InstanceError::UnsafeLockFile(path));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) => {
+                return Err(InstanceError::UnsafeLockFile(path));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        if created
+            && euid == 0
+            && let Some((uid, gid)) = owner
+        {
+            fchown(&file, Some(uid), Some(gid))?;
+        }
+        let meta = file.metadata()?;
+        let owner_ok = meta.uid() == expected_uid;
+        if !meta.file_type().is_file() || !owner_ok || meta.nlink() != 1 {
+            return Err(InstanceError::UnsafeLockFile(path));
+        }
+
+        let guard = LockGuard::acquire(file).map_err(|e| {
+            if let InstanceError::LockHeld { .. } = e {
+                let holder_pid = read_holder_pid(paths);
+                InstanceError::LockHeld {
+                    pid: holder_pid,
+                    profile: paths.profile().qualifier().to_string(),
+                }
+            } else {
+                e
+            }
+        })?;
+
+        let meta = guard._flock.metadata()?;
+        if meta.mode() & 0o077 != 0 {
+            guard
+                ._flock
+                .set_permissions(std_fs::Permissions::from_mode(0o600))?;
+        }
+
+        Ok(Self { _guard: guard })
+    }
+}
+
+fn open_pinned_dir(path: &std::path::Path) -> Result<std_fs::File, InstanceError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    Ok(std_fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_CLOEXEC)
+                .bits(),
+        )
+        .open(path)?)
 }
 
 /// Companion beside the lock file carrying the holder's pid.
