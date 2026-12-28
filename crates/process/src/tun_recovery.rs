@@ -2,9 +2,18 @@
 
 use std::path::Path;
 
-use v2ray_rs_core::models::BackendType;
+use v2ray_rs_core::models::{BackendType, ValidationError, validate_tun_interface_name};
 use v2ray_rs_core::persistence::{AppPaths, PersistenceError, TunPhase, TunSession};
 use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};
+
+/// Validates an interface name before it becomes a helper argument. Leading
+/// hyphens are rejected so a value can never be parsed as an option.
+pub fn validate_recovery_interface_name(iface: &str) -> Result<(), ValidationError> {
+    if iface.starts_with('-') {
+        return Err(ValidationError::InvalidTunInterface(iface.to_string()));
+    }
+    validate_tun_interface_name(iface)
+}
 
 #[derive(Debug)]
 pub struct RecoveryFailure {
@@ -108,6 +117,17 @@ pub async fn recover_tun_session(
                     journal_file: None,
                 })
             });
+    }
+    if validate_recovery_interface_name(&session.iface).is_err() {
+        log::warn!(
+            "TUN journal interface name `{}` is invalid. Explicit operator recovery is required",
+            session.iface
+        );
+        return Err(Box::new(RecoveryFailure {
+            session: Some(session),
+            timed_out: false,
+            journal_file: None,
+        }));
     }
     if ownership.is_none_or(|ownership| ownership.verify_epoch().is_err()) {
         let journal_file = unverifiable_journal_file(paths);
@@ -221,7 +241,7 @@ fn operator_recovery_target_with(
         }
         None => (fallback_iface.to_owned(), fallback_backend),
     };
-    if v2ray_rs_core::models::validate_tun_interface_name(&iface).is_err() {
+    if validate_recovery_interface_name(&iface).is_err() {
         return Err(OperatorRecoveryTargetError::InvalidInterface { iface });
     }
     Ok((iface, backend))
@@ -344,6 +364,49 @@ mod tests {
         assert_eq!(
             operator_recovery_target_with(&paths, "tun0", BackendType::SingBox, |_, _| true),
             Ok(("tun0".into(), BackendType::SingBox))
+        );
+    }
+
+    #[test]
+    fn recovery_interface_validation_rejects_option_like_names() {
+        assert!(validate_recovery_interface_name("-tun0").is_err());
+        assert!(validate_recovery_interface_name("--force-legacy").is_err());
+        assert!(validate_recovery_interface_name("tun-0").is_ok());
+        assert!(validate_recovery_interface_name("tun0").is_ok());
+    }
+
+    #[test]
+    fn operator_recovery_target_rejects_option_like_journal_interface() {
+        let ownership = TunOwnership::new().expect("ownership");
+        let (_tmp, paths) = journal_paths("-tun9", Some(ownership));
+        assert_eq!(
+            operator_recovery_target_with(&paths, "tun0", BackendType::Xray, |_, _| false),
+            Err(OperatorRecoveryTargetError::InvalidInterface {
+                iface: "-tun9".into()
+            })
+        );
+        assert!(paths.tun_session_path().exists());
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_rejects_option_like_journal_interface_without_helper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ownership = TunOwnership::new().expect("ownership");
+        let (tmp, paths) = journal_paths("-tun9", Some(ownership));
+        let called = tmp.path().join("called");
+        let helper = tmp.path().join("netctl");
+        std::fs::write(&helper, format!("#!/bin/sh\ntouch {}\n", called.display()))
+            .expect("write helper");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+
+        let failure = recover_tun_session(&paths, &helper).await.unwrap_err();
+        assert!(!called.exists());
+        assert!(paths.tun_session_path().exists());
+        assert_eq!(
+            failure.session.as_ref().map(|s| s.iface.as_str()),
+            Some("-tun9")
         );
     }
 }

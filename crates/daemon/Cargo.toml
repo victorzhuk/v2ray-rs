@@ -1,0 +1,27 @@
+[package]
+name = "v2ray-rs-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "v2ray-rsd"
+path = "src/main.rs"
+
+[dependencies]
+v2ray-rs-core = { workspace = true, features = ["workspace", "geodata-fetch"] }
+v2ray-rs-process.workspace = true
+v2ray-rs-subscription.workspace = true
+v2ray-rs-protocol.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+libc.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+v2ray-rs-process = { workspace = true, features = ["test-utils"] }

@@ -8739,6 +8739,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "v2ray-rs-daemon"
+version = "0.23.1"
+dependencies = [
+ "clap",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "v2ray-rs-core",
+ "v2ray-rs-process",
+ "v2ray-rs-protocol",
+ "v2ray-rs-subscription",
+]
+
+[[package]]
 name = "v2ray-rs-netctl"
 version = "0.23.1"
 dependencies = [

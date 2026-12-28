@@ -66,11 +66,7 @@ fn geodata_needed<'a>(
         || subscriptions.any(subscription_needs_geodata)
 }
 
-pub fn tun_ipv6_unavailable(
-    tun: &TunConfig,
-    backend: BackendType,
-    host_has_ipv6: bool,
-) -> bool {
+pub fn tun_ipv6_unavailable(tun: &TunConfig, backend: BackendType, host_has_ipv6: bool) -> bool {
     tun.enabled
         && matches!(backend, BackendType::SingBox | BackendType::Xray)
         && tun.address_v6.is_some()
