@@ -1,9 +1,11 @@
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::path::PathBuf;
 use std::task::{Context, Poll, Waker};
 
-use serde_json::json;
-use tokio::io::{AsyncWriteExt, duplex};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
 use v2ray_rs_core::models::{AppSettings, RoutingRuleSet, Subscription, SubscriptionNode};
 use v2ray_rs_core::persistence::RuntimeMode;
 use v2ray_rs_protocol::{
@@ -22,6 +24,75 @@ fn block_on<F: Future>(future: F) -> F::Output {
     match future.as_mut().poll(&mut cx) {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("test future unexpectedly pending"),
+    }
+}
+
+struct EndlessStream;
+
+impl AsyncRead for EndlessStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let unfilled = buf.initialize_unfilled();
+        unfilled.fill(b'x');
+        let len = unfilled.len();
+        buf.advance(len);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for EndlessStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn assert_oversize_is_terminal(
+    trigger: impl FnOnce(&mut ClientConnection<EndlessStream>) -> Result<(), ProtocolError>,
+) {
+    let mut client = ClientConnection::new(EndlessStream);
+    let first = trigger(&mut client).unwrap_err();
+    assert!(matches!(
+        first,
+        ProtocolError::PayloadTooLarge {
+            limit: MAX_FRAME_BYTES
+        }
+    ));
+    let errors = [
+        block_on(client.read_raw()).map(|_| ()).unwrap_err(),
+        block_on(client.read_event()).map(|_| ()).unwrap_err(),
+        block_on(client.read_log()).map(|_| ()).unwrap_err(),
+        block_on(client.call(Method::DaemonStatus))
+            .map(|_| ())
+            .unwrap_err(),
+        block_on(client.hello(HelloRequest::new("client", Vec::new())))
+            .map(|_| ())
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(
+                error,
+                ProtocolError::PayloadTooLarge {
+                    limit: MAX_FRAME_BYTES
+                }
+            ),
+            "unexpected error after oversize: {error}"
+        );
     }
 }
 
@@ -346,6 +417,40 @@ fn snapshots_split_into_bounded_parts_and_require_complete_same_revision() {
 }
 
 #[test]
+fn response_preserves_explicit_null_result_and_rejects_missing_result() {
+    let explicit = decode_raw_frame(
+        br#"{"type":"response","id":7,"method":"unsubscribe","result":null}"#,
+    )
+    .unwrap();
+    let response = match explicit {
+        RawFrame::Response(response) => response,
+        _ => panic!("expected response frame"),
+    };
+    assert_eq!(response.result, Some(Value::Null));
+    response.decode::<()>("unsubscribe").unwrap();
+
+    let encoded = encode_frame(&Frame::Response(response)).unwrap();
+    let round_trip = match decode_raw_frame(&encoded).unwrap() {
+        RawFrame::Response(response) => response,
+        _ => panic!("expected response frame"),
+    };
+    assert_eq!(round_trip.result, Some(Value::Null));
+    round_trip.decode::<()>("unsubscribe").unwrap();
+
+    let missing =
+        decode_raw_frame(br#"{"type":"response","id":7,"method":"unsubscribe"}"#).unwrap();
+    let response = match missing {
+        RawFrame::Response(response) => response,
+        _ => panic!("expected response frame"),
+    };
+    assert_eq!(response.result, None);
+    assert!(matches!(
+        response.decode::<()>("unsubscribe"),
+        Err(ProtocolError::MalformedResponse(_))
+    ));
+}
+
+#[test]
 fn discovery_prefers_explicit_then_env_then_active_system_socket() {
     let dir = std::env::temp_dir().join(format!(
         "v2ray-rs-protocol-discovery-{}",
@@ -374,6 +479,8 @@ fn discovery_prefers_explicit_then_env_then_active_system_socket() {
     with_env.env = Some("/tmp/env.sock".into());
     assert_eq!(resolve_socket(&with_env), PathBuf::from("/tmp/env.sock"));
 
+    assert_eq!(resolve_socket(&base), system);
+
     let mut empty_env = base.clone();
     empty_env.env = Some("".into());
     assert_eq!(resolve_socket(&empty_env), system);
@@ -390,6 +497,33 @@ fn discovery_prefers_explicit_then_env_then_active_system_socket() {
     missing.system_socket = dir.join("absent.sock");
     assert_eq!(resolve_socket(&missing), user);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discovery_retains_system_socket_when_presence_check_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "v2ray-rs-protocol-discovery-denied-{}",
+        std::process::id()
+    ));
+    let locked = dir.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let system = locked.join("system.sock");
+    std::fs::write(&system, b"").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let user = PathBuf::from("/tmp/user-runtime/v2ray-rsd.sock");
+    let result = resolve_socket(&SocketDiscovery {
+        explicit: None,
+        env: None,
+        system_socket: system.clone(),
+        production_profile: true,
+        directory_overrides: false,
+        user_socket: user,
+    });
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result, system);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -437,6 +571,16 @@ fn hello_version_and_identity_checks_and_client_event_demux() {
     assert!(matches!(
         verify_identity(&hello, &mode),
         Err(ProtocolError::IdentityMismatch(_))
+    ));
+    let mut other_directories = directories.clone();
+    other_directories.state_dir = PathBuf::from("/tmp/other-state");
+    let changed = HelloResponse {
+        directories: Some(other_directories),
+        ..hello.clone()
+    };
+    assert!(matches!(
+        verify_identity(&changed, &expected),
+        Err(ProtocolError::IdentityMismatch(message)) if message.contains("directory")
     ));
 
     let (mut server, client_stream) = duplex(1024 * 1024);
@@ -486,6 +630,47 @@ fn hello_version_and_identity_checks_and_client_event_demux() {
     let negotiated = block_on(client.hello(request)).unwrap();
     assert_eq!(negotiated.runtime_mode, RuntimeMode::User);
     assert_eq!(negotiated.profile, "default");
+}
+
+#[test]
+fn hello_rejects_versions_inconsistent_with_offered_or_supported() {
+    for (offered, returned) in [(1u32, 2u32), (2, 2), (2, 1)] {
+        let mut request = HelloRequest::new("client", vec!["logs".into()]);
+        request.protocol_version = offered;
+        let response = HelloResponse {
+            server_version: "0.23.1".into(),
+            protocol_version: returned,
+            capabilities: vec!["logs".into()],
+            runtime_mode: RuntimeMode::User,
+            profile: "default".into(),
+            directories: None,
+            daemon_uid: 1000,
+        };
+        let (mut server, client_stream) = duplex(1024 * 1024);
+        let frame = Response::success(1, Success::Hello(response)).unwrap();
+        let bytes = encode_frame(&Frame::Response(frame)).unwrap();
+        block_on(server.write_all(&bytes)).unwrap();
+        let mut client = ClientConnection::new(client_stream);
+        let error = block_on(client.hello(request)).unwrap_err();
+        match error {
+            ProtocolError::Remote(body) => {
+                assert_eq!(body.code, ErrorCode::VersionMismatch);
+                assert_eq!(body.details["supported"], json!([1]));
+            }
+            other => panic!("unexpected error for {offered}->{returned}: {other}"),
+        }
+    }
+}
+
+#[test]
+fn oversize_frame_is_terminal_across_read_paths() {
+    assert_oversize_is_terminal(|client| block_on(client.read_raw()).map(|_| ()));
+    assert_oversize_is_terminal(|client| block_on(client.read_event()).map(|_| ()));
+    assert_oversize_is_terminal(|client| block_on(client.read_log()).map(|_| ()));
+    assert_oversize_is_terminal(|client| block_on(client.call(Method::DaemonStatus)).map(|_| ()));
+    assert_oversize_is_terminal(|client| {
+        block_on(client.hello(HelloRequest::new("client", Vec::new()))).map(|_| ())
+    });
 }
 
 #[test]
@@ -549,12 +734,11 @@ fn opposite_lane_event_flood_fails_terminally_without_dropping_control() {
     block_on(server.write_all(&preload)).unwrap();
 
     let mut client = ClientConnection::new(client_stream);
-    assert!(matches!(
-        block_on(client.read_log()),
-        Err(ProtocolError::MalformedFrame(_))
-    ));
-    assert!(matches!(
-        block_on(client.read_event()),
-        Err(ProtocolError::MalformedFrame(_))
-    ));
+    let first = block_on(client.read_log()).unwrap_err();
+    assert!(
+        matches!(&first, ProtocolError::MalformedFrame(message) if message.contains("event buffer overflowed"))
+    );
+    let second = block_on(client.read_event()).unwrap_err();
+    assert!(matches!(second, ProtocolError::MalformedFrame(_)));
+    assert_eq!(second.to_string(), first.to_string());
 }

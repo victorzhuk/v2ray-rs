@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use v2ray_rs_core::models::{AppSettings, ManualNode, Preset, RoutingRuleSet, Subscription};
+use v2ray_rs_core::models::{
+    AppSettings, ManualNode, Preset, RoutingRuleSet, Subscription, SubscriptionNode,
+};
 use v2ray_rs_core::resolve::LatencySnapshot;
 
 use crate::error::ProtocolError;
-use crate::frame::{Frame, frame_encoded_len, serialized_len};
+use crate::frame::serialized_len;
 use crate::types::Event;
 use crate::{MAX_FRAME_BYTES, MAX_SNAPSHOT_NODES_PER_PART};
 
@@ -24,11 +26,9 @@ pub struct WorkspaceSnapshot {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SnapshotBody {
     Core {
-        settings: AppSettings,
-        routing_rules: RoutingRuleSet,
-        presets: Vec<Preset>,
-        manual_nodes: Vec<ManualNode>,
-        latency: LatencySnapshot,
+        offset: usize,
+        total_len: usize,
+        chunk: String,
     },
     Subscription {
         subscription: Subscription,
@@ -45,64 +45,260 @@ pub struct SnapshotPart {
     pub body: SnapshotBody,
 }
 
-fn event_for_part(revision: u64, part_index: u32, part_count: u32, body: SnapshotBody) -> Event {
-    Event::SnapshotPart {
+#[derive(Serialize)]
+struct CorePayloadRef<'a> {
+    settings: &'a AppSettings,
+    routing_rules: &'a RoutingRuleSet,
+    presets: &'a [Preset],
+    manual_nodes: &'a [ManualNode],
+    latency: &'a LatencySnapshot,
+}
+
+#[derive(Deserialize)]
+struct CorePayload {
+    settings: AppSettings,
+    routing_rules: RoutingRuleSet,
+    presets: Vec<Preset>,
+    manual_nodes: Vec<ManualNode>,
+    latency: LatencySnapshot,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum MeasuredBody<'a> {
+    Core {
+        offset: usize,
+        total_len: usize,
+        chunk: &'a str,
+    },
+    Subscription {
+        subscription: &'a Subscription,
+        offset: usize,
+        total_nodes: usize,
+    },
+}
+
+#[derive(Serialize)]
+struct MeasuredEvent<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'static str,
+    revision: u64,
+    part_index: u32,
+    part_count: u32,
+    body: MeasuredBody<'a>,
+}
+
+fn measured_event_len(
+    revision: u64,
+    part_index: u32,
+    part_count: u32,
+    body: MeasuredBody<'_>,
+) -> Result<usize, ProtocolError> {
+    let event = MeasuredEvent {
+        frame_type: "event",
+        event: "snapshot_part",
         revision,
         part_index,
         part_count,
         body,
+    };
+    Ok(serialized_len(&event)? + 1)
+}
+
+fn core_chunk_frame_len(
+    revision: u64,
+    part_index: u32,
+    part_count: u32,
+    offset: usize,
+    total_len: usize,
+    chunk: &str,
+) -> Result<usize, ProtocolError> {
+    measured_event_len(
+        revision,
+        part_index,
+        part_count,
+        MeasuredBody::Core {
+            offset,
+            total_len,
+            chunk,
+        },
+    )
+}
+
+fn core_empty_frame_len(
+    revision: u64,
+    offset: usize,
+    total_len: usize,
+) -> Result<usize, ProtocolError> {
+    let len = measured_event_len(
+        revision,
+        u32::MAX,
+        u32::MAX,
+        MeasuredBody::Core {
+            offset,
+            total_len,
+            chunk: "",
+        },
+    )?;
+    Ok(len - 2)
+}
+
+fn escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{08}' | '\u{09}' | '\u{0a}' | '\u{0c}' | '\u{0d}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
     }
 }
 
-fn placeholder_part_len(revision: u64, body: &SnapshotBody) -> Result<usize, ProtocolError> {
-    let event = event_for_part(revision, u32::MAX, u32::MAX, body.clone());
-    frame_encoded_len(&Frame::Event(event))
+fn split_core(snapshot: &WorkspaceSnapshot) -> Result<Vec<SnapshotBody>, ProtocolError> {
+    let json = serde_json::to_string(&CorePayloadRef {
+        settings: &snapshot.settings,
+        routing_rules: &snapshot.routing_rules,
+        presets: &snapshot.presets,
+        manual_nodes: &snapshot.manual_nodes,
+        latency: &snapshot.latency,
+    })?;
+    let total_len = json.len();
+    let mut bodies = Vec::new();
+    let mut offset = 0usize;
+    while offset < total_len {
+        let fixed_len = core_empty_frame_len(snapshot.revision, offset, total_len)?;
+        if fixed_len > MAX_FRAME_BYTES {
+            return Err(ProtocolError::PayloadTooLarge {
+                limit: MAX_FRAME_BYTES,
+            });
+        }
+        let budget = MAX_FRAME_BYTES - fixed_len;
+        let mut escaped = 0usize;
+        let mut end = offset;
+        for (rel, ch) in json[offset..].char_indices() {
+            let char_len = escaped_char_len(ch);
+            if escaped + char_len > budget {
+                break;
+            }
+            escaped += char_len;
+            end = offset + rel + ch.len_utf8();
+        }
+        if end == offset {
+            return Err(ProtocolError::PayloadTooLarge {
+                limit: MAX_FRAME_BYTES,
+            });
+        }
+        bodies.push(SnapshotBody::Core {
+            offset,
+            total_len,
+            chunk: json[offset..end].to_string(),
+        });
+        offset = end;
+    }
+    Ok(bodies)
+}
+
+fn subscription_header(subscription: &Subscription) -> Subscription {
+    Subscription {
+        id: subscription.id,
+        name: subscription.name.clone(),
+        source: subscription.source.clone(),
+        nodes: Vec::new(),
+        last_updated: subscription.last_updated.clone(),
+        auto_update_interval_secs: subscription.auto_update_interval_secs,
+        enabled: subscription.enabled,
+        imported_profile: subscription.imported_profile.clone(),
+        use_imported_profile: subscription.use_imported_profile,
+    }
+}
+
+fn subscription_frame_len(
+    revision: u64,
+    part_index: u32,
+    part_count: u32,
+    header: &Subscription,
+    nodes: &[SubscriptionNode],
+    offset: usize,
+    total_nodes: usize,
+) -> Result<usize, ProtocolError> {
+    let mut len = measured_event_len(
+        revision,
+        part_index,
+        part_count,
+        MeasuredBody::Subscription {
+            subscription: header,
+            offset,
+            total_nodes,
+        },
+    )?;
+    for (idx, node) in nodes.iter().enumerate() {
+        len += serialized_len(node)? + usize::from(idx > 0);
+    }
+    Ok(len)
+}
+
+fn body_frame_len(
+    revision: u64,
+    part_index: u32,
+    part_count: u32,
+    body: &SnapshotBody,
+) -> Result<usize, ProtocolError> {
+    match body {
+        SnapshotBody::Core {
+            offset,
+            total_len,
+            chunk,
+        } => core_chunk_frame_len(revision, part_index, part_count, *offset, *total_len, chunk),
+        SnapshotBody::Subscription {
+            subscription,
+            offset,
+            total_nodes,
+        } => {
+            let header = subscription_header(subscription);
+            subscription_frame_len(
+                revision,
+                part_index,
+                part_count,
+                &header,
+                &subscription.nodes,
+                *offset,
+                *total_nodes,
+            )
+        }
+    }
 }
 
 pub fn split_snapshot(snapshot: &WorkspaceSnapshot) -> Result<Vec<SnapshotPart>, ProtocolError> {
-    let mut bodies = Vec::new();
-
-    let core = SnapshotBody::Core {
-        settings: snapshot.settings.clone(),
-        routing_rules: snapshot.routing_rules.clone(),
-        presets: snapshot.presets.clone(),
-        manual_nodes: snapshot.manual_nodes.clone(),
-        latency: snapshot.latency.clone(),
-    };
-    if placeholder_part_len(snapshot.revision, &core)? > MAX_FRAME_BYTES {
-        return Err(ProtocolError::PayloadTooLarge {
-            limit: MAX_FRAME_BYTES,
-        });
-    }
-    bodies.push(core);
+    let mut bodies = split_core(snapshot)?;
 
     for subscription in &snapshot.subscriptions {
         let total_nodes = subscription.nodes.len();
+        let header = subscription_header(subscription);
         if total_nodes == 0 {
-            let body = SnapshotBody::Subscription {
-                subscription: subscription.clone(),
-                offset: 0,
-                total_nodes: 0,
-            };
-            if placeholder_part_len(snapshot.revision, &body)? > MAX_FRAME_BYTES {
+            let base_len =
+                subscription_frame_len(snapshot.revision, u32::MAX, u32::MAX, &header, &[], 0, 0)?;
+            if base_len > MAX_FRAME_BYTES {
                 return Err(ProtocolError::PayloadTooLarge {
                     limit: MAX_FRAME_BYTES,
                 });
             }
-            bodies.push(body);
+            bodies.push(SnapshotBody::Subscription {
+                subscription: header,
+                offset: 0,
+                total_nodes: 0,
+            });
             continue;
         }
 
         let mut start = 0;
         while start < total_nodes {
-            let mut header = subscription.clone();
-            header.nodes.clear();
-            let base_body = SnapshotBody::Subscription {
-                subscription: header,
-                offset: start,
+            let base_len = subscription_frame_len(
+                snapshot.revision,
+                u32::MAX,
+                u32::MAX,
+                &header,
+                &[],
+                start,
                 total_nodes,
-            };
-            let base_len = placeholder_part_len(snapshot.revision, &base_body)?;
+            )?;
             if base_len > MAX_FRAME_BYTES {
                 return Err(ProtocolError::PayloadTooLarge {
                     limit: MAX_FRAME_BYTES,
@@ -126,7 +322,7 @@ pub fn split_snapshot(snapshot: &WorkspaceSnapshot) -> Result<Vec<SnapshotPart>,
                 });
             }
 
-            let mut chunk = subscription.clone();
+            let mut chunk = header.clone();
             chunk.nodes = subscription.nodes[start..end].to_vec();
             bodies.push(SnapshotBody::Subscription {
                 subscription: chunk,
@@ -145,8 +341,7 @@ pub fn split_snapshot(snapshot: &WorkspaceSnapshot) -> Result<Vec<SnapshotPart>,
         let part_index = u32::try_from(idx).map_err(|_| ProtocolError::PayloadTooLarge {
             limit: MAX_FRAME_BYTES,
         })?;
-        let event = event_for_part(snapshot.revision, part_index, part_count, body.clone());
-        if frame_encoded_len(&Frame::Event(event))? > MAX_FRAME_BYTES {
+        if body_frame_len(snapshot.revision, part_index, part_count, &body)? > MAX_FRAME_BYTES {
             return Err(ProtocolError::PayloadTooLarge {
                 limit: MAX_FRAME_BYTES,
             });
@@ -270,39 +465,53 @@ fn assemble(
     revision: u64,
     bodies: BTreeMap<u32, SnapshotBody>,
 ) -> Result<WorkspaceSnapshot, ProtocolError> {
-    struct CoreFields {
-        settings: AppSettings,
-        routing_rules: RoutingRuleSet,
-        presets: Vec<Preset>,
-        manual_nodes: Vec<ManualNode>,
-        latency: LatencySnapshot,
-    }
-
-    let mut core: Option<CoreFields> = None;
+    let mut core_chunks: Option<(usize, String)> = None;
     let mut subscriptions: Vec<Subscription> = Vec::new();
     let mut current: Option<(Subscription, usize, usize)> = None;
 
     for (_, body) in bodies {
         match body {
             SnapshotBody::Core {
-                settings,
-                routing_rules,
-                presets,
-                manual_nodes,
-                latency,
+                offset,
+                total_len,
+                chunk,
             } => {
-                if core.is_some() {
-                    return Err(ProtocolError::InvalidSnapshotPart(
-                        "snapshot contains more than one core part".into(),
-                    ));
+                if let Some((expected_total, json)) = core_chunks.as_mut() {
+                    if *expected_total != total_len {
+                        return Err(ProtocolError::InvalidSnapshotPart(
+                            "core total length changed between parts".into(),
+                        ));
+                    }
+                    if offset != json.len() {
+                        return Err(ProtocolError::InvalidSnapshotPart(format!(
+                            "core chunk starts at {offset}, expected {}",
+                            json.len()
+                        )));
+                    }
+                    offset
+                        .checked_add(chunk.len())
+                        .filter(|end| *end <= *expected_total)
+                        .ok_or_else(|| {
+                            ProtocolError::InvalidSnapshotPart(
+                                "core chunk exceeds total length".into(),
+                            )
+                        })?;
+                    json.push_str(&chunk);
+                } else {
+                    if offset != 0 {
+                        return Err(ProtocolError::InvalidSnapshotPart(format!(
+                            "core chunk starts at {offset}, expected 0"
+                        )));
+                    }
+                    if chunk.len() > total_len {
+                        return Err(ProtocolError::InvalidSnapshotPart(
+                            "core chunk exceeds total length".into(),
+                        ));
+                    }
+                    let mut json = String::new();
+                    json.push_str(&chunk);
+                    core_chunks = Some((total_len, json));
                 }
-                core = Some(CoreFields {
-                    settings,
-                    routing_rules,
-                    presets,
-                    manual_nodes,
-                    latency,
-                });
             }
             SnapshotBody::Subscription {
                 subscription,
@@ -374,11 +583,20 @@ fn assemble(
         subscriptions.push(sub);
     }
 
-    let Some(core) = core else {
+    let Some((total_len, json)) = core_chunks else {
         return Err(ProtocolError::InvalidSnapshotPart(
             "snapshot is missing its core part".into(),
         ));
     };
+    if json.len() != total_len {
+        return Err(ProtocolError::InvalidSnapshotPart(format!(
+            "core payload ended after {} of {total_len} bytes",
+            json.len()
+        )));
+    }
+    let core: CorePayload = serde_json::from_str(&json).map_err(|err| {
+        ProtocolError::InvalidSnapshotPart(format!("invalid core payload: {err}"))
+    })?;
     Ok(WorkspaceSnapshot {
         revision,
         settings: core.settings,

@@ -20,8 +20,11 @@ pub fn resolve_socket(input: &SocketDiscovery) -> PathBuf {
             return PathBuf::from(env);
         }
     }
-    if input.production_profile && !input.directory_overrides && input.system_socket.exists() {
-        return input.system_socket.clone();
+    if input.production_profile && !input.directory_overrides {
+        match std::fs::metadata(&input.system_socket) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return input.system_socket.clone(),
+        }
     }
     input.user_socket.clone()
 }

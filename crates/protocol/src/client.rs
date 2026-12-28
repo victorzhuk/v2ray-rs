@@ -4,7 +4,7 @@ use std::path::Path;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use crate::error::ProtocolError;
+use crate::error::{ErrorBody, ProtocolError};
 use crate::frame::{Frame, FrameReader, LogBatch, Method, RawFrame, Request, Response};
 use crate::types::{Event, HelloRequest, HelloResponse};
 
@@ -42,12 +42,27 @@ pub async fn read_log<S: AsyncRead + AsyncWrite + Unpin>(
 const MAX_BUFFERED_EVENTS: usize = 256;
 const MAX_BUFFERED_LOGS: usize = 64;
 
+#[derive(Clone)]
+enum TerminalError {
+    MalformedFrame(String),
+    PayloadTooLarge { limit: usize },
+}
+
+impl TerminalError {
+    fn to_protocol_error(&self) -> ProtocolError {
+        match self {
+            Self::MalformedFrame(reason) => ProtocolError::MalformedFrame(reason.clone()),
+            Self::PayloadTooLarge { limit } => ProtocolError::PayloadTooLarge { limit: *limit },
+        }
+    }
+}
+
 pub struct ClientConnection<S = UnixStream> {
     reader: FrameReader<S>,
     events: VecDeque<Event>,
     logs: VecDeque<LogBatch>,
     pending_log_dropped: u64,
-    desync: Option<String>,
+    desync: Option<TerminalError>,
     next_id: u64,
 }
 
@@ -101,17 +116,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
 
     fn check_desync(&self) -> Result<(), ProtocolError> {
         match &self.desync {
-            Some(reason) => Err(ProtocolError::MalformedFrame(reason.clone())),
+            Some(error) => Err(error.to_protocol_error()),
             None => Ok(()),
         }
     }
 
-    fn desync(&mut self, reason: impl Into<String>) -> ProtocolError {
-        let reason = reason.into();
+    fn record_terminal(&mut self, error: TerminalError) -> ProtocolError {
         if self.desync.is_none() {
-            self.desync = Some(reason.clone());
+            self.desync = Some(error);
         }
-        ProtocolError::MalformedFrame(reason)
+        self.desync
+            .as_ref()
+            .expect("terminal error is recorded")
+            .to_protocol_error()
+    }
+
+    fn desync(&mut self, reason: impl Into<String>) -> ProtocolError {
+        self.record_terminal(TerminalError::MalformedFrame(reason.into()))
+    }
+
+    fn record_read_error(&mut self, error: ProtocolError) -> ProtocolError {
+        match error {
+            ProtocolError::PayloadTooLarge { limit } => {
+                self.record_terminal(TerminalError::PayloadTooLarge { limit })
+            }
+            other => other,
+        }
+    }
+
+    async fn read_raw_terminal(&mut self) -> Result<Option<RawFrame>, ProtocolError> {
+        self.check_desync()?;
+        match self.reader.read_raw().await {
+            Ok(raw) => Ok(raw),
+            Err(error) => Err(self.record_read_error(error)),
+        }
     }
 
     fn queue_event(&mut self, event: Event) -> Result<(), ProtocolError> {
@@ -162,9 +200,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
     }
 
     async fn read_until_response(&mut self, id: u64) -> Result<Response, ProtocolError> {
-        self.check_desync()?;
         loop {
-            let Some(raw) = self.reader.read_raw().await? else {
+            let Some(raw) = self.read_raw_terminal().await? else {
                 return Err(ProtocolError::UnexpectedEof);
             };
             if let Some(response) = self.stash(raw)? {
@@ -180,12 +217,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
     }
 
     pub async fn hello(&mut self, request: HelloRequest) -> Result<HelloResponse, ProtocolError> {
+        let offered_version = request.protocol_version;
         let id = self.next_id;
         self.next_id += 1;
         let request = Request::new(id, Method::Hello(request));
         self.send_request(request).await?;
         let response = self.read_until_response(id).await?;
-        response.decode::<HelloResponse>("hello")
+        let hello = response.decode::<HelloResponse>("hello")?;
+        if hello.protocol_version != offered_version
+            || hello.protocol_version != crate::PROTOCOL_VERSION
+        {
+            return Err(ProtocolError::Remote(ErrorBody::version_mismatch()));
+        }
+        Ok(hello)
     }
 
     pub async fn call(&mut self, method: Method) -> Result<Response, ProtocolError> {
@@ -212,7 +256,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
             return Ok(event);
         }
         loop {
-            let Some(raw) = self.reader.read_raw().await? else {
+            let Some(raw) = self.read_raw_terminal().await? else {
                 return Err(ProtocolError::UnexpectedEof);
             };
             match raw {
@@ -238,7 +282,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
             return Ok(self.take_log_batch(batch));
         }
         loop {
-            let Some(raw) = self.reader.read_raw().await? else {
+            let Some(raw) = self.read_raw_terminal().await? else {
                 return Err(ProtocolError::UnexpectedEof);
             };
             match raw {
@@ -259,6 +303,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
     }
 
     pub async fn read_raw(&mut self) -> Result<Option<RawFrame>, ProtocolError> {
-        self.reader.read_raw().await
+        self.read_raw_terminal().await
     }
 }
