@@ -12,6 +12,9 @@ Direct workspace Cargo dependencies:
 
 ```text
 ui           -> core, process, subscription, tray
+cli          -> core, protocol
+protocol     -> core
+daemon       -> core, process, protocol, subscription
 subscription -> core, process
 process      -> core
 tray         -> core
@@ -50,6 +53,19 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
 ```
 
 ## Crates
+
+### Headless daemon and CLI
+
+`v2ray-rsctl` connects to `v2ray-rsd` over an authorized Unix socket. It checks
+the daemon's protocol version and workspace identity before sending requests.
+The daemon owns the headless workspace, subscription fetches, proxy URI
+parsing, and backend lifecycle. The desktop frontends keep their independent
+controllers.
+
+The CLI uses versioned JSON requests and typed replies. Live backend logs use
+a separate bounded stream that reports dropped lines. `logs --tail` reads the
+local daemon log file instead. Settings imports include the daemon's current
+settings as a baseline so a concurrent edit is not overwritten by default.
 
 ### `core` (`v2ray-rs-core`)
 

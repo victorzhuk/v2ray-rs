@@ -7,7 +7,7 @@ This file provides guidance to coding agents working in this repository.
 A Linux desktop GUI and a headless daemon for v2ray/xray/sing-box CLI proxy tools. They manage subscriptions, generate config files, and coordinate backend lifecycle. The system-installed CLI binaries implement the proxy protocols.
 
 UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend. Both run their own desktop controller and do not connect to `v2ray-rsd`.
-Crates: core, subscription, process, protocol, daemon, netctl, tray, ui, run, tun-session, antidpi.
+Crates: core, subscription, process, protocol, daemon, cli, netctl, tray, ui, run, tun-session, antidpi.
 
 ## Commands
 
@@ -18,6 +18,7 @@ cargo test --workspace                   # run all tests
 cargo test -p v2ray-rs-core              # test only the core crate
 cargo test -p v2ray-rs-subscription      # test only the subscription crate
 cargo test -p v2ray-rs-process           # test only the process crate
+cargo test -p v2ray-rs-cli                # test only the CLI crate
 cargo test -p v2ray-rs-core -- test_name # run a single test by name
 cargo check -p v2ray-rs-protocol -p v2ray-rs-daemon
 timeout 5m cargo test -j 4 -p v2ray-rs-protocol -- --test-threads=4
@@ -107,11 +108,30 @@ Test-only exports (`#[cfg(any(test, feature = "test-utils"))]`): `manager::HostP
 
 ### `crates/protocol` (`v2ray-rs-protocol`)
 
-Owns the versioned daemon IPC contract: JSON frames, requests, responses, events, log batches, and workspace snapshot assembly. It also provides socket discovery, identity checks, and client helpers.
+Owns the versioned daemon IPC contract: JSON frames, requests, responses, events, log batches, and workspace snapshot assembly. It also provides socket discovery, identity checks, and client helpers. `client.rs` hosts `DaemonClient`: `connect()` runs the `hello` handshake (`HELLO_TIMEOUT`, 10 s), verifies the daemon identity, and binds the `SO_PEERCRED` peer UID to the hello (user mode: the effective UID; system mode: root, or a non-root owner of `/run/v2ray-rs/v2ray-rsd.sock` whose `/run`, `/run/v2ray-rs`, and socket ownership and mode are safe). Typed calls run under `DEFAULT_RPC_TIMEOUT` (10 s) or an explicit timeout. `subscribe_snapshot()`, `next_event()`, `next_log()`, and `take_dropped_logs()` serve the event and log lanes. `boundary_error()` marks the connection unusable after any non-remote failure, so a later call fails before writing. Integration tests (`tests/`): `client.rs`, `protocol.rs`, `snapshot.rs`.
 
 ### `crates/daemon` (`v2ray-rs-daemon`)
 
-`v2ray-rsd` serves authorized IPC clients over a Unix socket in user or system mode. The daemon owns workspace mutations, backend sessions, and background refreshes for its workspace. It uses core for persistence and process for backend supervision.
+`v2ray-rsd` serves authorized IPC clients over a Unix socket in user or system mode. The daemon owns workspace mutations, backend sessions, and background refreshes for its workspace. It uses core for persistence and process for backend supervision. `rpc.rs` also serves the CLI-only requests: `subscription_refresh` (fetch outside the mutation lock, commit under it), `manual_node_import` (daemon-side `parse_uri`; errors never echo URI text), and `recover_pending` (`recovery.rs`: the journaled TUN target wins over changed settings, TUN needs `operator_release`, `Import` is refused). `session.rs` publishes `SessionStatus.health` with every status.
+
+### `crates/cli` (`v2ray-rs-cli`)
+
+Binary `v2ray-rsctl`: headless control of `v2ray-rsd` with human-readable tables or `--json`. Exit codes: `0` success, `1` operation failure, timeout, or conflict, `2` usage or daemon validation, `3` daemon unreachable, `4` unauthorized or version mismatch. Normal deps: `v2ray-rs-core`, `v2ray-rs-protocol`, `clap`, `serde_json`, `toml`, `libc`, `tokio` (`rt`, `macros`, `signal`, `net`, `io-util`, `sync`). Dev-deps: `tempfile`, `tokio` (`rt-multi-thread`, `time`, `process`, `io-util`, `macros`, `sync`).
+
+Production modules (`src/`):
+
+- `main.rs` — `Args` (global `--socket`, `--profile`, `--*-dir`, `--json`), `Command` enum, clap failure handling, process exit.
+- `paths.rs` — `resolve()` maps the flags to the socket path and the expected daemon identity.
+- `client.rs` — `connect()` and `snapshot()` over `DaemonClient`.
+- `cmd.rs` — `connect [--node]`, `disconnect`, `status`, `daemon status|stop`.
+- `logs.rs` — `logs --tail N` reads `<state_dir>/logs/v2ray-rsd.log` (regular file owned by the effective UID, group/other write bits rejected, 5 MiB + 64 KiB size cap, 64 KiB per line); `--follow` streams log batches, prints dropped-line notices, and exits `0` on `SIGINT`/`SIGTERM`.
+- `manage.rs` — `node list|add|rm|enable|disable|ping|real-delay`, `sub list|add|refresh|rm`. A refresh of all subscriptions reconnects after a timeout or a non-remote protocol error and never retries the failed target.
+- `select.rs` — node selectors: UUID, `sub/name`, or unique name; an ambiguous selector lists candidates and exits `2`.
+- `utilities.rs` — `geodata status|update`, `tun recover [--operator-release]`, `config preview --node`, `settings export|import [--force]` (`force_baseline`).
+- `input.rs` — `open_regular()` (`O_NOFOLLOW | O_NONBLOCK`, regular file only) and `read_utf8_bounded()` (1 MiB cap) for the `logs --tail` and `settings import` reads.
+- `output.rs` — `CliError`, `exit_code_for()`, `emit()`, `status_human()`, `redact_text()`.
+
+Integration tests (`tests/cli.rs`): runs the built `v2ray-rsctl` against an isolated `v2ray-rsd` (`V2RAY_RSD_PATH`, else `target/debug/v2ray-rsd`; build it first with `cargo build -p v2ray-rs-daemon`).
 
 ### `crates/run` (`v2ray-rs-run`)
 
@@ -216,6 +236,8 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
       └─ stdout/stderr → strip_ansi + credential mask → LogBuffer + RotatingFileWriter + EventSender
       ↓
     SessionEvent (reliable control lane + bounded lossy log lane) → desktop::runner → Desktop + UI + TraySnapshot/notify_state_change
+
+v2ray-rsctl (crates/cli) → DaemonClient → Unix socket → v2ray-rsd rpc.rs → controller / WorkspaceStore / session
 ```
 
 ## Key Patterns
