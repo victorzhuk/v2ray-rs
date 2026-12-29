@@ -709,6 +709,454 @@ async fn subscribe_snapshot_reuse_discards_stale_queued_snapshot_events() {
     server.await.unwrap();
 }
 
+fn raw_frame_label(raw: v2ray_rs_protocol::RawFrame) -> String {
+    match raw {
+        v2ray_rs_protocol::RawFrame::Event(Event::Advisory { message, .. }) => {
+            format!("event:{message}")
+        }
+        v2ray_rs_protocol::RawFrame::Log(batch) => format!("log:{}", batch.lines.join(",")),
+        other => panic!("unexpected raw frame: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mixed_event_and_log_queue_preserves_order_across_lanes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+
+        let subscribe_request = read_request(&mut reader).await;
+        assert_eq!(subscribe_request.method_name(), "subscribe");
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["log-1".into()], 0)))
+            .await
+            .unwrap();
+        writer
+            .write_frame(&Frame::Event(Event::Advisory {
+                message: "event-1".into(),
+                subscription_id: None,
+            }))
+            .await
+            .unwrap();
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["log-2".into()], 0)))
+            .await
+            .unwrap();
+        let response = v2ray_rs_protocol::Response::success(
+            subscribe_request.id,
+            Success::Subscribe(SubscribeResult {
+                events: true,
+                logs: true,
+            }),
+        )
+        .unwrap();
+        write_response(&mut writer, response).await;
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["log-3".into()], 0)))
+            .await
+            .unwrap();
+        writer
+            .write_frame(&Frame::Event(Event::Advisory {
+                message: "event-2".into(),
+                subscription_id: None,
+            }))
+            .await
+            .unwrap();
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["log-4".into()], 0)))
+            .await
+            .unwrap();
+
+        let unsubscribe_request = read_request(&mut reader).await;
+        assert_eq!(unsubscribe_request.method_name(), "unsubscribe");
+        let response =
+            v2ray_rs_protocol::Response::success(unsubscribe_request.id, Success::Unsubscribe(()))
+                .unwrap();
+        write_response(&mut writer, response).await;
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    client.subscribe(true, true).await.unwrap();
+
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        let raw = client
+            .read_raw()
+            .await
+            .unwrap()
+            .expect("frame before unsubscribe");
+        order.push(raw_frame_label(raw));
+    }
+    assert_eq!(
+        order,
+        vec![
+            "log:log-1",
+            "event:event-1",
+            "log:log-2",
+            "log:log-3",
+            "event:event-2",
+            "log:log-4",
+        ]
+    );
+
+    client.call::<()>(Method::Unsubscribe).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn read_raw_folds_dropped_log_counts_from_queue_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+
+        let subscribe_request = read_request(&mut reader).await;
+        assert_eq!(subscribe_request.method_name(), "subscribe");
+        for index in 0u64..66 {
+            let batch = LogBatch::new(5, vec![format!("line-{index}")], 0);
+            writer.write_frame(&Frame::Log(batch)).await.unwrap();
+        }
+        let response = v2ray_rs_protocol::Response::success(
+            subscribe_request.id,
+            Success::Subscribe(SubscribeResult {
+                events: true,
+                logs: true,
+            }),
+        )
+        .unwrap();
+        write_response(&mut writer, response).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    client.subscribe(true, true).await.unwrap();
+    let Some(v2ray_rs_protocol::RawFrame::Log(batch)) = client.read_raw().await.unwrap() else {
+        panic!("expected queued log batch");
+    };
+    assert_eq!(batch.lines, vec!["line-2".to_string()]);
+    assert_eq!(batch.dropped, 2);
+    assert_eq!(client.take_dropped_logs(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn event_overflow_while_draining_logs_reports_and_sticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+
+        let subscribe_request = read_request(&mut reader).await;
+        let response = v2ray_rs_protocol::Response::success(
+            subscribe_request.id,
+            Success::Subscribe(SubscribeResult {
+                events: true,
+                logs: true,
+            }),
+        )
+        .unwrap();
+        write_response(&mut writer, response).await;
+
+        for index in 0..257 {
+            writer
+                .write_frame(&Frame::Event(Event::Advisory {
+                    message: format!("event-{index}"),
+                    subscription_id: None,
+                }))
+                .await
+                .unwrap();
+        }
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["tail".into()], 0)))
+            .await
+            .unwrap();
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    client.subscribe(true, true).await.unwrap();
+    let error = client
+        .next_log()
+        .await
+        .expect_err("257 queued events must overflow the event cap");
+    match error {
+        ClientError::Protocol(ProtocolError::MalformedFrame(reason)) => {
+            assert!(reason.contains("overflowed"), "unexpected reason: {reason}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    let reused = client
+        .next_event()
+        .await
+        .expect_err("overflowed connection must stay unusable");
+    match reused {
+        ClientError::Protocol(ProtocolError::MalformedFrame(reason)) => {
+            assert!(reason.contains("overflowed"), "unexpected reason: {reason}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn subscribe_workspace_assembles_large_snapshot_and_queues_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let snapshot = snapshot_with_empty_subscriptions(260, 77);
+    let part_count = split_snapshot(&snapshot).unwrap().len();
+    assert!(
+        part_count > 256,
+        "fixture must exceed the 256-event buffer cap"
+    );
+    let server_snapshot = snapshot.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+
+        let subscribe_request = read_request(&mut reader).await;
+        match subscribe_request.method {
+            Method::Subscribe { events, logs } => {
+                assert!(events, "snapshot subscription must request events");
+                assert!(logs, "snapshot subscription must request logs");
+            }
+            other => panic!("unexpected method: {other:?}"),
+        }
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["during".into()], 0)))
+            .await
+            .unwrap();
+        let response = v2ray_rs_protocol::Response::success(
+            subscribe_request.id,
+            Success::Subscribe(SubscribeResult {
+                events: true,
+                logs: true,
+            }),
+        )
+        .unwrap();
+        write_snapshot_events(&mut writer, &server_snapshot).await;
+        write_response(&mut writer, response).await;
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(5, vec!["tail".into()], 0)))
+            .await
+            .unwrap();
+        writer
+            .write_frame(&Frame::Event(Event::Advisory {
+                message: "after".into(),
+                subscription_id: None,
+            }))
+            .await
+            .unwrap();
+
+        let plain_request = read_request(&mut reader).await;
+        match plain_request.method {
+            Method::Subscribe { events, logs } => {
+                assert!(!events);
+                assert!(logs);
+            }
+            other => panic!("unexpected method: {other:?}"),
+        }
+        let response = v2ray_rs_protocol::Response::success(
+            plain_request.id,
+            Success::Subscribe(SubscribeResult {
+                events: false,
+                logs: true,
+            }),
+        )
+        .unwrap();
+        write_response(&mut writer, response).await;
+        writer
+            .write_frame(&Frame::Log(LogBatch::new(6, vec!["direct".into()], 0)))
+            .await
+            .unwrap();
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    let assembled = client
+        .subscribe_workspace(true, true, Duration::from_secs(5))
+        .await
+        .expect("assembled snapshot")
+        .expect("events subscription returns a snapshot");
+    assert_eq!(assembled.revision, snapshot.revision);
+    assert_eq!(assembled.subscriptions.len(), snapshot.subscriptions.len());
+    assert_eq!(
+        assembled.subscriptions[0].name,
+        snapshot.subscriptions[0].name
+    );
+    assert_eq!(client.next_log().await.unwrap().lines, vec!["during"]);
+    assert_eq!(client.next_log().await.unwrap().lines, vec!["tail"]);
+    let Event::Advisory { message, .. } = client.next_event().await.unwrap() else {
+        panic!("expected advisory");
+    };
+    assert_eq!(message, "after");
+
+    let snapshot = client
+        .subscribe_workspace(false, true, Duration::from_secs(5))
+        .await
+        .expect("plain subscription");
+    assert!(snapshot.is_none());
+    assert_eq!(client.next_log().await.unwrap().lines, vec!["direct"]);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_eof_is_reported_and_marks_connection_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    server.await.unwrap();
+    assert!(
+        client.read_raw().await.unwrap().is_none(),
+        "clean stream end is reported as None"
+    );
+    let error = client
+        .next_event()
+        .await
+        .expect_err("EOF while waiting for an event must fail");
+    assert!(matches!(
+        error,
+        ClientError::Protocol(ProtocolError::UnexpectedEof)
+    ));
+    let reused = client
+        .next_event()
+        .await
+        .expect_err("closed connection must stay unusable");
+    match reused {
+        ClientError::Protocol(ProtocolError::MalformedFrame(reason)) => {
+            assert!(reason.contains("unusable"), "unexpected reason: {reason}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn stream_request_frame_is_reported_and_marks_connection_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+        writer
+            .write_frame(&Frame::Request(v2ray_rs_protocol::Request::new(
+                1,
+                Method::Unsubscribe,
+            )))
+            .await
+            .unwrap();
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    let error = client
+        .next_event()
+        .await
+        .expect_err("server request frame must fail the event lane");
+    match error {
+        ClientError::Protocol(ProtocolError::MalformedFrame(reason)) => {
+            assert!(
+                reason.contains("server sent a request frame"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    let reused = client
+        .next_log()
+        .await
+        .expect_err("desynchronized connection must stay unusable");
+    match reused {
+        ClientError::Protocol(ProtocolError::MalformedFrame(reason)) => {
+            assert!(
+                reason.contains("unusable") && reason.contains("server sent a request frame"),
+                "first error must be preserved: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn subscribe_workspace_eof_reports_stream_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, socket) = bind_socket(&dir);
+    let expected = expected_identity();
+    let hello = hello_for(&expected);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = split_stream(stream);
+        let hello_request = read_request(&mut reader).await;
+        let response =
+            v2ray_rs_protocol::Response::success(hello_request.id, Success::Hello(hello)).unwrap();
+        write_response(&mut writer, response).await;
+        let request = read_request(&mut reader).await;
+        assert_eq!(request.method_name(), "subscribe");
+    });
+
+    let mut client = DaemonClient::connect(&socket, &expected).await.unwrap();
+    let error = client
+        .subscribe_workspace(true, false, Duration::from_secs(5))
+        .await
+        .expect_err("EOF before snapshot must fail");
+    assert!(matches!(
+        error,
+        ClientError::Protocol(ProtocolError::UnexpectedEof)
+    ));
+    let reused = client
+        .call::<()>(Method::Unsubscribe)
+        .await
+        .expect_err("connection closed during snapshot must stay unusable");
+    match reused {
+        ClientError::Protocol(ProtocolError::MalformedFrame(reason)) => {
+            assert!(reason.contains("unusable"), "unexpected reason: {reason}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn hello_request_advertises_client_capabilities() {
     let dir = tempfile::tempdir().unwrap();

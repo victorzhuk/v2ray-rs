@@ -49,6 +49,15 @@ pub async fn read_log<S: AsyncRead + AsyncWrite + Unpin>(
 const MAX_BUFFERED_EVENTS: usize = 256;
 const MAX_BUFFERED_LOGS: usize = 64;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "buffered wire values stay inline to avoid an allocation per queued frame"
+)]
+enum QueuedFrame {
+    Event(Event),
+    Log(LogBatch),
+}
+
 #[derive(Clone)]
 enum TerminalError {
     MalformedFrame(String),
@@ -66,8 +75,7 @@ impl TerminalError {
 
 pub struct ClientConnection<S = UnixStream> {
     reader: FrameReader<S>,
-    events: VecDeque<Event>,
-    logs: VecDeque<LogBatch>,
+    queued: VecDeque<QueuedFrame>,
     pending_log_dropped: u64,
     desync: Option<TerminalError>,
     next_id: u64,
@@ -77,8 +85,7 @@ impl<S> ClientConnection<S> {
     pub fn new(stream: S) -> Self {
         Self {
             reader: FrameReader::new(stream),
-            events: VecDeque::new(),
-            logs: VecDeque::new(),
+            queued: VecDeque::new(),
             pending_log_dropped: 0,
             desync: None,
             next_id: 1,
@@ -88,8 +95,7 @@ impl<S> ClientConnection<S> {
     pub fn from_parts(reader: FrameReader<S>) -> Self {
         Self {
             reader,
-            events: VecDeque::new(),
-            logs: VecDeque::new(),
+            queued: VecDeque::new(),
             pending_log_dropped: 0,
             desync: None,
             next_id: 1,
@@ -168,26 +174,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
         }
     }
 
+    fn queued_events(&self) -> usize {
+        self.queued
+            .iter()
+            .filter(|frame| matches!(frame, QueuedFrame::Event(_)))
+            .count()
+    }
+
+    fn queued_logs(&self) -> usize {
+        self.queued
+            .iter()
+            .filter(|frame| matches!(frame, QueuedFrame::Log(_)))
+            .count()
+    }
+
     fn queue_event(&mut self, event: Event) -> Result<(), ProtocolError> {
-        if self.events.len() >= MAX_BUFFERED_EVENTS {
+        if self.queued_events() >= MAX_BUFFERED_EVENTS {
             return Err(self.desync(format!(
                 "event buffer overflowed {MAX_BUFFERED_EVENTS} pending events while draining another lane"
             )));
         }
-        self.events.push_back(event);
+        self.queued.push_back(QueuedFrame::Event(event));
         Ok(())
     }
 
     fn queue_log(&mut self, batch: LogBatch) {
-        while self.logs.len() >= MAX_BUFFERED_LOGS {
-            if let Some(evicted) = self.logs.pop_front() {
+        while self.queued_logs() >= MAX_BUFFERED_LOGS {
+            let Some(index) = self
+                .queued
+                .iter()
+                .position(|frame| matches!(frame, QueuedFrame::Log(_)))
+            else {
+                break;
+            };
+            if let Some(QueuedFrame::Log(evicted)) = self.queued.remove(index) {
                 self.pending_log_dropped = self
                     .pending_log_dropped
                     .saturating_add(evicted.lines.len() as u64);
                 self.pending_log_dropped = self.pending_log_dropped.saturating_add(evicted.dropped);
             }
         }
-        self.logs.push_back(batch);
+        self.queued.push_back(QueuedFrame::Log(batch));
     }
 
     fn take_log_batch(&mut self, mut batch: LogBatch) -> LogBatch {
@@ -196,6 +223,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
             self.pending_log_dropped = 0;
         }
         batch
+    }
+
+    fn take_queued_event(&mut self) -> Option<Event> {
+        let index = self
+            .queued
+            .iter()
+            .position(|frame| matches!(frame, QueuedFrame::Event(_)))?;
+        match self.queued.remove(index) {
+            Some(QueuedFrame::Event(event)) => Some(event),
+            _ => None,
+        }
+    }
+
+    fn take_queued_log(&mut self) -> Option<LogBatch> {
+        let index = self
+            .queued
+            .iter()
+            .position(|frame| matches!(frame, QueuedFrame::Log(_)))?;
+        match self.queued.remove(index) {
+            Some(QueuedFrame::Log(batch)) => Some(self.take_log_batch(batch)),
+            _ => None,
+        }
     }
 
     fn stash(&mut self, raw: RawFrame) -> Result<Option<Response>, ProtocolError> {
@@ -268,7 +317,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
 
     pub async fn read_event(&mut self) -> Result<Event, ProtocolError> {
         self.check_desync()?;
-        if let Some(event) = self.events.pop_front() {
+        if let Some(event) = self.take_queued_event() {
             return Ok(event);
         }
         loop {
@@ -294,8 +343,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
 
     pub async fn read_log(&mut self) -> Result<LogBatch, ProtocolError> {
         self.check_desync()?;
-        if let Some(batch) = self.logs.pop_front() {
-            return Ok(self.take_log_batch(batch));
+        if let Some(batch) = self.take_queued_log() {
+            return Ok(batch);
         }
         loop {
             let Some(raw) = self.read_raw_terminal().await? else {
@@ -319,24 +368,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
     }
 
     pub async fn read_raw(&mut self) -> Result<Option<RawFrame>, ProtocolError> {
-        self.read_raw_terminal().await
+        self.check_desync()?;
+        match self.queued.pop_front() {
+            Some(QueuedFrame::Event(event)) => Ok(Some(RawFrame::Event(event))),
+            Some(QueuedFrame::Log(batch)) => Ok(Some(RawFrame::Log(self.take_log_batch(batch)))),
+            None => self.read_raw_terminal().await,
+        }
     }
 
     fn discard_stale_snapshot_events(&mut self) {
-        self.events.retain(|event| {
+        self.queued.retain(|frame| {
             !matches!(
-                event,
-                Event::SnapshotPart { .. } | Event::SnapshotCommit { .. }
+                frame,
+                QueuedFrame::Event(Event::SnapshotPart { .. })
+                    | QueuedFrame::Event(Event::SnapshotCommit { .. })
             )
         });
     }
 
-    async fn subscribe_snapshot_once(&mut self) -> Result<WorkspaceSnapshot, ProtocolError> {
+    async fn subscribe_snapshot_once(
+        &mut self,
+        logs: bool,
+    ) -> Result<WorkspaceSnapshot, ProtocolError> {
         self.discard_stale_snapshot_events();
-        let method = Method::Subscribe {
-            events: true,
-            logs: false,
-        };
+        let method = Method::Subscribe { events: true, logs };
         let method_name = method.name();
         let id = self.next_id;
         self.next_id += 1;
@@ -539,15 +594,35 @@ impl DaemonClient {
         &mut self,
         timeout_duration: Duration,
     ) -> Result<WorkspaceSnapshot, ClientError> {
-        let method_name = Method::Subscribe {
-            events: true,
-            logs: false,
-        }
-        .name();
-        match tokio::time::timeout(timeout_duration, self.connection.subscribe_snapshot_once())
+        self.subscribe_workspace(true, false, timeout_duration)
             .await
+            .map(|snapshot| snapshot.expect("event subscription assembles a snapshot"))
+    }
+
+    pub async fn subscribe_workspace(
+        &mut self,
+        events: bool,
+        logs: bool,
+        timeout_duration: Duration,
+    ) -> Result<Option<WorkspaceSnapshot>, ClientError> {
+        if !events {
+            self.call_with_timeout::<SubscribeResult>(
+                Method::Subscribe { events, logs },
+                timeout_duration,
+            )
+            .await?;
+            return Ok(None);
+        }
+        let method_name = Method::Subscribe { events, logs }.name();
+        match tokio::time::timeout(
+            timeout_duration,
+            self.connection.subscribe_snapshot_once(logs),
+        )
+        .await
         {
-            Ok(result) => result.map_err(|error| self.boundary_error(method_name, error)),
+            Ok(result) => result
+                .map(Some)
+                .map_err(|error| self.boundary_error(method_name, error)),
             Err(_) => {
                 self.connection.mark_unusable(format!(
                     "connection is unusable after `{method_name}` timed out after {}s",
@@ -559,6 +634,11 @@ impl DaemonClient {
                 })
             }
         }
+    }
+
+    pub async fn read_raw(&mut self) -> Result<Option<RawFrame>, ClientError> {
+        let result = self.connection.read_raw().await;
+        result.map_err(|error| self.boundary_error("read_raw", error))
     }
 
     pub async fn next_event(&mut self) -> Result<Event, ClientError> {
