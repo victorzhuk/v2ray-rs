@@ -8715,6 +8715,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "v2ray-rs-cli"
+version = "0.23.1"
+dependencies = [
+ "clap",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
+ "v2ray-rs-core",
+ "v2ray-rs-protocol",
+]
+
+[[package]]
 name = "v2ray-rs-core"
 version = "0.23.1"
 dependencies = [
@@ -8796,8 +8810,10 @@ dependencies = [
 name = "v2ray-rs-protocol"
 version = "0.23.1"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "v2ray-rs-core",
