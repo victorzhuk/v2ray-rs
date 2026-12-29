@@ -201,12 +201,20 @@ pub struct GeodataStatus {
     pub updating: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthView {
+    pub healthy: bool,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStatus {
     pub generation: u64,
     pub state: ProcessState,
     #[serde(default)]
     pub metadata: Option<ConnectionMetadata>,
+    #[serde(default)]
+    pub health: Option<HealthView>,
 }
 
 impl Default for SessionStatus {
@@ -215,6 +223,7 @@ impl Default for SessionStatus {
             generation: 0,
             state: ProcessState::Stopped,
             metadata: None,
+            health: None,
         }
     }
 }
@@ -275,6 +284,21 @@ pub struct RoutingRulesUpdateResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationResult {
     pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddResult {
+    pub revision: u64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionRefreshResult {
+    pub revision: u64,
+    pub node_count: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub unchanged: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

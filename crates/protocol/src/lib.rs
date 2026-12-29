@@ -5,7 +5,10 @@ pub mod frame;
 pub mod snapshot;
 pub mod types;
 
-pub use client::{ClientConnection, call, connect, hello, read_event, read_log};
+pub use client::{
+    ClientConnection, ClientError, DEFAULT_RPC_TIMEOUT, DaemonClient, HELLO_TIMEOUT, call, connect,
+    hello, read_event, read_log,
+};
 pub use discovery::{SocketDiscovery, resolve_socket};
 pub use error::{ErrorBody, ErrorCode, ProtocolError, RequestDecodeError};
 pub use frame::{
@@ -16,12 +19,12 @@ pub use snapshot::{
     SnapshotAssembler, SnapshotBody, SnapshotPart, WorkspaceSnapshot, split_snapshot,
 };
 pub use types::{
-    ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, DirectoryIdentity, Event,
-    ExpectedIdentity, GeodataStatus, HelloRequest, HelloResponse, HelperAccess, MutationResult,
-    ObservatoryReport, ObservatoryStatus, PingReport, PrivilegesReport, ProcessState,
-    RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult,
-    SessionStatus, SettingsUpdate, SettingsUpdateResult, ShutdownReason, SubscribeResult,
-    WorkspaceSnapshotResult, verify_identity,
+    AddResult, ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, DirectoryIdentity, Event,
+    ExpectedIdentity, GeodataStatus, HealthView, HelloRequest, HelloResponse, HelperAccess,
+    MutationResult, ObservatoryReport, ObservatoryStatus, PingReport, PrivilegesReport,
+    ProcessState, RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate,
+    RoutingRulesUpdateResult, SessionStatus, SettingsUpdate, SettingsUpdateResult, ShutdownReason,
+    SubscribeResult, SubscriptionRefreshResult, WorkspaceSnapshotResult, verify_identity,
 };
 pub use v2ray_rs_core::persistence::RuntimeMode;
 

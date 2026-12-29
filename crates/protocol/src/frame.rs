@@ -11,10 +11,11 @@ use v2ray_rs_core::models::{
 
 use crate::error::{ErrorBody, ProtocolError, RequestDecodeError};
 use crate::types::{
-    ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, Event, GeodataStatus, HelloRequest,
-    HelloResponse, MutationResult, ObservatoryReport, PingReport, PrivilegesReport,
-    RealDelayReport, RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus,
-    SettingsUpdate, SettingsUpdateResult, SubscribeResult, WorkspaceSnapshotResult,
+    AddResult, ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, Event, GeodataStatus,
+    HelloRequest, HelloResponse, MutationResult, ObservatoryReport, PingReport, PrivilegesReport,
+    RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult,
+    SessionStatus, SettingsUpdate, SettingsUpdateResult, SubscribeResult,
+    SubscriptionRefreshResult, WorkspaceSnapshotResult,
 };
 use crate::{MAX_FRAME_BYTES, MAX_LOG_BATCH_BYTES};
 
@@ -58,8 +59,15 @@ pub enum Method {
     SubscriptionRemove {
         id: String,
     },
+    SubscriptionRefresh {
+        id: String,
+    },
     ManualNodeAdd {
         node: ManualNode,
+    },
+    ManualNodeImport {
+        uri: String,
+        remark: Option<String>,
     },
     ManualNodeUpdate {
         node: ManualNode,
@@ -105,6 +113,10 @@ pub enum Method {
         iface: String,
         backend: BackendType,
     },
+    RecoverPending {
+        expected_kind: RecoveryKind,
+        operator_release: bool,
+    },
     DaemonStatus,
     DaemonShutdown,
 }
@@ -121,7 +133,9 @@ pub const METHOD_NAMES: &[&str] = &[
     "subscription_add",
     "subscription_update",
     "subscription_remove",
+    "subscription_refresh",
     "manual_node_add",
+    "manual_node_import",
     "manual_node_update",
     "manual_node_remove",
     "geodata_status",
@@ -138,6 +152,7 @@ pub const METHOD_NAMES: &[&str] = &[
     "disconnect",
     "recovery_status",
     "recover",
+    "recover_pending",
     "daemon_status",
     "daemon_shutdown",
 ];
@@ -160,7 +175,9 @@ impl Method {
             Self::SubscriptionAdd { .. } => "subscription_add",
             Self::SubscriptionUpdate { .. } => "subscription_update",
             Self::SubscriptionRemove { .. } => "subscription_remove",
+            Self::SubscriptionRefresh { .. } => "subscription_refresh",
             Self::ManualNodeAdd { .. } => "manual_node_add",
+            Self::ManualNodeImport { .. } => "manual_node_import",
             Self::ManualNodeUpdate { .. } => "manual_node_update",
             Self::ManualNodeRemove { .. } => "manual_node_remove",
             Self::GeodataStatus => "geodata_status",
@@ -177,6 +194,7 @@ impl Method {
             Self::Disconnect => "disconnect",
             Self::RecoveryStatus => "recovery_status",
             Self::Recover { .. } => "recover",
+            Self::RecoverPending { .. } => "recover_pending",
             Self::DaemonStatus => "daemon_status",
             Self::DaemonShutdown => "daemon_shutdown",
         }
@@ -255,10 +273,12 @@ pub enum Success {
     RoutingRulesUpdate(RoutingRulesUpdateResult),
     PresetSave(MutationResult),
     PresetDelete(MutationResult),
-    SubscriptionAdd(MutationResult),
+    SubscriptionAdd(AddResult),
     SubscriptionUpdate(MutationResult),
     SubscriptionRemove(MutationResult),
+    SubscriptionRefresh(SubscriptionRefreshResult),
     ManualNodeAdd(MutationResult),
+    ManualNodeImport(AddResult),
     ManualNodeUpdate(MutationResult),
     ManualNodeRemove(MutationResult),
     GeodataStatus(GeodataStatus),
@@ -275,6 +295,7 @@ pub enum Success {
     ApplyAndRestart(SessionStatus),
     RecoveryStatus(RecoveryState),
     Recover(RecoveryState),
+    RecoverPending(RecoveryState),
     DaemonStatus(DaemonStatus),
     DaemonShutdown(DaemonShutdownResult),
 }
@@ -293,7 +314,9 @@ impl Success {
             Self::SubscriptionAdd(_) => "subscription_add",
             Self::SubscriptionUpdate(_) => "subscription_update",
             Self::SubscriptionRemove(_) => "subscription_remove",
+            Self::SubscriptionRefresh(_) => "subscription_refresh",
             Self::ManualNodeAdd(_) => "manual_node_add",
+            Self::ManualNodeImport(_) => "manual_node_import",
             Self::ManualNodeUpdate(_) => "manual_node_update",
             Self::ManualNodeRemove(_) => "manual_node_remove",
             Self::GeodataStatus(_) => "geodata_status",
@@ -310,6 +333,7 @@ impl Success {
             Self::ApplyAndRestart(_) => "apply_and_restart",
             Self::RecoveryStatus(_) => "recovery_status",
             Self::Recover(_) => "recover",
+            Self::RecoverPending(_) => "recover_pending",
             Self::DaemonStatus(_) => "daemon_status",
             Self::DaemonShutdown(_) => "daemon_shutdown",
         }
@@ -362,6 +386,50 @@ impl Response {
             .as_ref()
             .ok_or_else(|| ProtocolError::MalformedResponse("missing result".into()))?;
         Ok(serde_json::from_value(result.clone())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_results_round_trip_and_decode_as_mutation_result() {
+        for (method, name) in [
+            (
+                Method::SubscriptionAdd {
+                    name: "sub".into(),
+                    source: SubscriptionSource::Url {
+                        url: "https://example.com/sub".into(),
+                    },
+                },
+                "subscription_add",
+            ),
+            (
+                Method::ManualNodeImport {
+                    uri: "vless://uuid@example.com:443".into(),
+                    remark: None,
+                },
+                "manual_node_import",
+            ),
+        ] {
+            let result = AddResult {
+                revision: 7,
+                id: "0b6e4f0e-8d3a-4d4e-9f6e-1a2b3c4d5e6f".into(),
+            };
+            let success = match name {
+                "subscription_add" => Success::SubscriptionAdd(result.clone()),
+                _ => Success::ManualNodeImport(result.clone()),
+            };
+            let response = Response::success(1, success).expect("build add response");
+            assert_eq!(response.method.as_deref(), Some(name));
+            let decoded: AddResult = response.decode(name).expect("decode AddResult");
+            assert_eq!(decoded, result);
+            let legacy: MutationResult =
+                response.decode(name).expect("decode legacy MutationResult");
+            assert_eq!(legacy.revision, result.revision);
+            assert_eq!(method.name(), name);
+        }
     }
 }
 

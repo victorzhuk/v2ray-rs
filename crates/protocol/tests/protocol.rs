@@ -10,11 +10,11 @@ use v2ray_rs_core::models::{AppSettings, RoutingRuleSet, Subscription, Subscript
 use v2ray_rs_core::persistence::RuntimeMode;
 use v2ray_rs_protocol::{
     ClientConnection, DirectoryIdentity, ErrorBody, ErrorCode, Event, ExpectedIdentity, Frame,
-    FrameReader, FrameWriter, HelloRequest, HelloResponse, LogBatch, MAX_FRAME_BYTES,
-    MAX_LOG_BATCH_BYTES, Method, ProtocolError, RawFrame, Request, RequestDecodeError, Response,
-    SnapshotAssembler, SnapshotBody, SocketDiscovery, SubscribeResult, Success, WorkspaceSnapshot,
-    decode_raw_frame, encode_frame, resolve_socket, split_log_batch, split_snapshot,
-    verify_identity,
+    FrameReader, FrameWriter, HealthView, HelloRequest, HelloResponse, LogBatch, MAX_FRAME_BYTES,
+    MAX_LOG_BATCH_BYTES, Method, ProcessState, ProtocolError, RawFrame, Request,
+    RequestDecodeError, Response, SessionStatus, SnapshotAssembler, SnapshotBody, SocketDiscovery,
+    SubscribeResult, Success, WorkspaceSnapshot, decode_raw_frame, encode_frame, resolve_socket,
+    split_log_batch, split_snapshot, verify_identity,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -140,6 +140,13 @@ fn requests_and_responses_round_trip_and_decode_in_two_phases() {
             logs: false,
         },
         Method::Unsubscribe,
+        Method::SubscriptionRefresh {
+            id: "sub-id".into(),
+        },
+        Method::ManualNodeImport {
+            uri: "vless://uuid@example.com:443".into(),
+            remark: Some("imported".into()),
+        },
         Method::Connect { target: None },
         Method::DaemonStatus,
     ];
@@ -740,4 +747,35 @@ fn opposite_lane_event_flood_fails_terminally_without_dropping_control() {
     let second = block_on(client.read_event()).unwrap_err();
     assert!(matches!(second, ProtocolError::MalformedFrame(_)));
     assert_eq!(second.to_string(), first.to_string());
+}
+
+#[test]
+fn session_status_health_is_optional_on_the_wire() {
+    let legacy: SessionStatus = serde_json::from_value(json!({
+        "generation": 0,
+        "state": {"state": "stopped"},
+        "metadata": null
+    }))
+    .unwrap();
+    assert_eq!(legacy.health, None);
+    assert_eq!(legacy, SessionStatus::default());
+
+    let with_health: SessionStatus = serde_json::from_value(json!({
+        "generation": 4,
+        "state": {"state": "running"},
+        "metadata": null,
+        "health": {"healthy": false, "detail": "probe timed out"}
+    }))
+    .unwrap();
+    assert_eq!(
+        with_health.health,
+        Some(HealthView {
+            healthy: false,
+            detail: Some("probe timed out".into()),
+        })
+    );
+    let encoded = serde_json::to_value(&with_health).unwrap();
+    let decoded: SessionStatus = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, with_health);
+    assert_eq!(decoded.state, ProcessState::Running);
 }

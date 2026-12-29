@@ -1,12 +1,19 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
+use v2ray_rs_core::persistence::{DAEMON_SOCKET_FILE, RuntimeMode, SYSTEM_SOCKET_PARENT_DIR};
 
-use crate::error::{ErrorBody, ProtocolError};
+use crate::error::{ErrorBody, ErrorCode, ProtocolError};
 use crate::frame::{Frame, FrameReader, LogBatch, Method, RawFrame, Request, Response};
-use crate::types::{Event, HelloRequest, HelloResponse};
+use crate::snapshot::{SnapshotAssembler, SnapshotPart, WorkspaceSnapshot};
+use crate::types::{
+    Event, ExpectedIdentity, HelloRequest, HelloResponse, SubscribeResult, verify_identity,
+};
 
 pub async fn connect(socket: &Path) -> Result<ClientConnection<UnixStream>, ProtocolError> {
     let stream = UnixStream::connect(socket).await?;
@@ -100,10 +107,15 @@ impl<S> ClientConnection<S> {
     pub fn into_inner(self) -> S {
         self.reader.into_inner()
     }
+
+    pub fn take_dropped_logs(&mut self) -> u64 {
+        std::mem::take(&mut self.pending_log_dropped)
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
     async fn send_frame(&mut self, frame: &Frame) -> Result<(), ProtocolError> {
+        self.check_desync()?;
         let bytes = crate::frame::encode_frame(frame)?;
         self.reader.get_mut().write_all(&bytes).await?;
         self.reader.get_mut().flush().await?;
@@ -133,6 +145,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
 
     fn desync(&mut self, reason: impl Into<String>) -> ProtocolError {
         self.record_terminal(TerminalError::MalformedFrame(reason.into()))
+    }
+
+    fn mark_unusable(&mut self, reason: impl Into<String>) {
+        let _ = self.desync(reason);
     }
 
     fn record_read_error(&mut self, error: ProtocolError) -> ProtocolError {
@@ -304,5 +320,431 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientConnection<S> {
 
     pub async fn read_raw(&mut self) -> Result<Option<RawFrame>, ProtocolError> {
         self.read_raw_terminal().await
+    }
+
+    fn discard_stale_snapshot_events(&mut self) {
+        self.events.retain(|event| {
+            !matches!(
+                event,
+                Event::SnapshotPart { .. } | Event::SnapshotCommit { .. }
+            )
+        });
+    }
+
+    async fn subscribe_snapshot_once(&mut self) -> Result<WorkspaceSnapshot, ProtocolError> {
+        self.discard_stale_snapshot_events();
+        let method = Method::Subscribe {
+            events: true,
+            logs: false,
+        };
+        let method_name = method.name();
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request::new(id, method);
+        self.send_request(request).await?;
+        let mut assembler = SnapshotAssembler::new();
+        let mut response_received = false;
+        let mut snapshot: Option<WorkspaceSnapshot> = None;
+        while !(response_received && snapshot.is_some()) {
+            let Some(raw) = self.read_raw_terminal().await? else {
+                return Err(ProtocolError::UnexpectedEof);
+            };
+            match raw {
+                RawFrame::Response(response) => {
+                    if response_received {
+                        return Err(ProtocolError::MalformedFrame(
+                            "unexpected response while waiting for a snapshot".into(),
+                        ));
+                    }
+                    if response.id != id {
+                        return Err(ProtocolError::MalformedResponse(format!(
+                            "response id {} does not match request id {id}",
+                            response.id
+                        )));
+                    }
+                    response.decode::<SubscribeResult>(method_name)?;
+                    response_received = true;
+                }
+                RawFrame::Event(Event::SnapshotPart {
+                    revision,
+                    part_index,
+                    part_count,
+                    body,
+                }) => {
+                    assembler.push_part(SnapshotPart {
+                        revision,
+                        part_index,
+                        part_count,
+                        body,
+                    })?;
+                }
+                RawFrame::Event(Event::SnapshotCommit { revision }) => {
+                    if let Some(completed) = assembler.commit(revision)? {
+                        snapshot = Some(completed);
+                    }
+                }
+                RawFrame::Event(event) => self.queue_event(event)?,
+                RawFrame::Log(batch) => self.queue_log(batch),
+                RawFrame::Request(_) => {
+                    return Err(ProtocolError::MalformedFrame(
+                        "server sent a request frame".into(),
+                    ));
+                }
+            }
+        }
+        Ok(snapshot.expect("snapshot is assembled"))
+    }
+}
+
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub enum ClientError {
+    Unreachable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Unauthorized {
+        path: PathBuf,
+        reason: String,
+    },
+    Protocol(ProtocolError),
+    Timeout {
+        method: String,
+        secs: u64,
+    },
+}
+
+impl From<ProtocolError> for ClientError {
+    fn from(error: ProtocolError) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable { path, source } => {
+                write!(
+                    f,
+                    "cannot reach daemon socket `{}`: {source}",
+                    path.display()
+                )
+            }
+            Self::Unauthorized { path, reason } => {
+                write!(
+                    f,
+                    "daemon rejected authorization at `{}`: {reason}",
+                    path.display()
+                )
+            }
+            Self::Protocol(error) => write!(f, "{error}"),
+            Self::Timeout { method, secs } => write!(f, "{method} timed out after {secs}s"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreachable { source, .. } => Some(source),
+            Self::Protocol(error) => Some(error),
+            Self::Unauthorized { .. } | Self::Timeout { .. } => None,
+        }
+    }
+}
+
+pub struct DaemonClient {
+    connection: ClientConnection<UnixStream>,
+    socket: PathBuf,
+}
+
+impl DaemonClient {
+    pub async fn connect(socket: &Path, expected: &ExpectedIdentity) -> Result<Self, ClientError> {
+        let attempt = async {
+            let stream =
+                UnixStream::connect(socket)
+                    .await
+                    .map_err(|source| ClientError::Unreachable {
+                        path: socket.to_path_buf(),
+                        source,
+                    })?;
+            let mut connection = ClientConnection::new(stream);
+            let request =
+                HelloRequest::new("v2ray-rs-client", vec!["events".into(), "logs".into()]);
+            let hello = connection
+                .hello(request)
+                .await
+                .map_err(|error| hello_failure(socket, error))?;
+            verify_peer_uid(socket, connection.get_ref(), &hello, expected)?;
+            verify_identity(&hello, expected)?;
+            Ok(Self {
+                connection,
+                socket: socket.to_path_buf(),
+            })
+        };
+        match tokio::time::timeout(HELLO_TIMEOUT, attempt).await {
+            Ok(result) => result,
+            Err(_) => Err(ClientError::Timeout {
+                method: "hello".into(),
+                secs: HELLO_TIMEOUT.as_secs(),
+            }),
+        }
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub async fn call<T: DeserializeOwned>(&mut self, method: Method) -> Result<T, ClientError> {
+        self.call_with_timeout(method, DEFAULT_RPC_TIMEOUT).await
+    }
+
+    pub async fn call_with_timeout<T: DeserializeOwned>(
+        &mut self,
+        method: Method,
+        timeout_duration: Duration,
+    ) -> Result<T, ClientError> {
+        let method_name = method.name();
+        let response =
+            match tokio::time::timeout(timeout_duration, self.connection.call(method)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(self.boundary_error(method_name, error)),
+                Err(_) => {
+                    self.connection.mark_unusable(format!(
+                        "connection is unusable after `{method_name}` timed out after {}s",
+                        timeout_duration.as_secs()
+                    ));
+                    return Err(ClientError::Timeout {
+                        method: method_name.to_string(),
+                        secs: timeout_duration.as_secs(),
+                    });
+                }
+            };
+        response
+            .decode::<T>(method_name)
+            .map_err(|error| self.boundary_error(method_name, error))
+    }
+
+    pub async fn subscribe(
+        &mut self,
+        events: bool,
+        logs: bool,
+    ) -> Result<SubscribeResult, ClientError> {
+        self.call(Method::Subscribe { events, logs }).await
+    }
+
+    pub async fn subscribe_snapshot(
+        &mut self,
+        timeout_duration: Duration,
+    ) -> Result<WorkspaceSnapshot, ClientError> {
+        let method_name = Method::Subscribe {
+            events: true,
+            logs: false,
+        }
+        .name();
+        match tokio::time::timeout(timeout_duration, self.connection.subscribe_snapshot_once())
+            .await
+        {
+            Ok(result) => result.map_err(|error| self.boundary_error(method_name, error)),
+            Err(_) => {
+                self.connection.mark_unusable(format!(
+                    "connection is unusable after `{method_name}` timed out after {}s",
+                    timeout_duration.as_secs()
+                ));
+                Err(ClientError::Timeout {
+                    method: method_name.to_string(),
+                    secs: timeout_duration.as_secs(),
+                })
+            }
+        }
+    }
+
+    pub async fn next_event(&mut self) -> Result<Event, ClientError> {
+        let result = self.connection.read_event().await;
+        result.map_err(|error| self.boundary_error("read_event", error))
+    }
+
+    pub async fn next_log(&mut self) -> Result<LogBatch, ClientError> {
+        let result = self.connection.read_log().await;
+        result.map_err(|error| self.boundary_error("read_log", error))
+    }
+
+    pub fn take_dropped_logs(&mut self) -> u64 {
+        self.connection.take_dropped_logs()
+    }
+
+    fn boundary_error(&mut self, method_name: &str, error: ProtocolError) -> ClientError {
+        if !matches!(error, ProtocolError::Remote(_)) {
+            self.connection.mark_unusable(format!(
+                "connection is unusable after `{method_name}` failed: {error}"
+            ));
+        }
+        ClientError::Protocol(error)
+    }
+}
+
+fn unauthorized(socket: &Path, reason: impl Into<String>) -> ClientError {
+    ClientError::Unauthorized {
+        path: socket.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
+fn verify_peer_uid(
+    socket: &Path,
+    stream: &UnixStream,
+    hello: &HelloResponse,
+    expected: &ExpectedIdentity,
+) -> Result<(), ClientError> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|error| unauthorized(socket, format!("cannot read peer credentials: {error}")))?;
+    let peer_uid = cred.uid();
+    if peer_uid != hello.daemon_uid {
+        return Err(unauthorized(
+            socket,
+            format!(
+                "daemon declared uid {} but socket peer uid is {peer_uid}",
+                hello.daemon_uid
+            ),
+        ));
+    }
+    match expected.runtime_mode {
+        RuntimeMode::User => {
+            // SAFETY: geteuid has no preconditions and leaves caller credentials unchanged.
+            let caller_uid = unsafe { libc::geteuid() };
+            if peer_uid != caller_uid {
+                return Err(unauthorized(
+                    socket,
+                    format!(
+                        "daemon uid {peer_uid} does not match effective caller uid {caller_uid}"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        RuntimeMode::System => {
+            if peer_uid == 0 {
+                return Ok(());
+            }
+            verify_nonroot_system_socket(socket, peer_uid)
+                .map_err(|reason| unauthorized(socket, reason))
+        }
+    }
+}
+
+fn verify_nonroot_system_socket(socket: &Path, peer_uid: u32) -> Result<(), String> {
+    let standard = Path::new(SYSTEM_SOCKET_PARENT_DIR).join(DAEMON_SOCKET_FILE);
+    if socket != standard {
+        return Err(format!(
+            "non-root system daemon is only trusted at `{}`",
+            standard.display()
+        ));
+    }
+    let socket_meta = std::fs::symlink_metadata(socket)
+        .map_err(|error| format!("cannot stat daemon socket `{}`: {error}", socket.display()))?;
+    if !socket_meta.file_type().is_socket() {
+        return Err(format!("`{}` is not a Unix socket", socket.display()));
+    }
+    if socket_meta.uid() != peer_uid {
+        return Err(format!(
+            "daemon socket `{}` is owned by uid {} but peer uid is {peer_uid}",
+            socket.display(),
+            socket_meta.uid()
+        ));
+    }
+    let run = Path::new("/run");
+    let run_meta = std::fs::symlink_metadata(run)
+        .map_err(|error| format!("cannot stat `{}`: {error}", run.display()))?;
+    if !run_meta.file_type().is_dir() {
+        return Err(format!("`{}` is not a real directory", run.display()));
+    }
+    if run_meta.uid() != 0 {
+        return Err(format!("`{}` is not owned by root", run.display()));
+    }
+    if run_meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "`{}` is writable by group or others",
+            run.display()
+        ));
+    }
+    let service_dir = Path::new(SYSTEM_SOCKET_PARENT_DIR);
+    let dir_meta = std::fs::symlink_metadata(service_dir)
+        .map_err(|error| format!("cannot stat `{}`: {error}", service_dir.display()))?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "`{}` is not a real directory",
+            service_dir.display()
+        ));
+    }
+    if dir_meta.uid() != 0 && dir_meta.uid() != peer_uid {
+        return Err(format!(
+            "`{}` is owned by uid {} but must be owned by root or peer uid {peer_uid}",
+            service_dir.display(),
+            dir_meta.uid()
+        ));
+    }
+    if dir_meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "`{}` is writable by group or others",
+            service_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn hello_failure(socket: &Path, error: ProtocolError) -> ClientError {
+    match error {
+        ProtocolError::Remote(body)
+            if matches!(
+                body.code,
+                ErrorCode::VersionMismatch | ErrorCode::Unauthorized
+            ) =>
+        {
+            ClientError::Unauthorized {
+                path: socket.to_path_buf(),
+                reason: body.message,
+            }
+        }
+        ProtocolError::UnexpectedEof => ClientError::Unauthorized {
+            path: socket.to_path_buf(),
+            reason: "daemon closed the connection before the hello response".into(),
+        },
+        ProtocolError::Io(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            ClientError::Unauthorized {
+                path: socket.to_path_buf(),
+                reason: "daemon closed the connection before the hello response".into(),
+            }
+        }
+        other => ClientError::Protocol(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn hello_failure_maps_early_peer_close_io_errors_to_unauthorized() {
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset] {
+            let error = hello_failure(
+                Path::new("/tmp/test.sock"),
+                ProtocolError::Io(std::io::Error::from(kind)),
+            );
+            assert!(matches!(error, ClientError::Unauthorized { .. }));
+        }
+        let other = hello_failure(
+            Path::new("/tmp/test.sock"),
+            ProtocolError::Io(std::io::Error::from(ErrorKind::PermissionDenied)),
+        );
+        assert!(matches!(other, ClientError::Protocol(ProtocolError::Io(_))));
     }
 }
