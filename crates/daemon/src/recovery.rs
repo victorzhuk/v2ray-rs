@@ -185,13 +185,68 @@ fn plan_recovery(
     }
 }
 
+fn plan_pending_recovery(
+    paths: &AppPaths,
+    pending: &RecoveryState,
+    expected_kind: &RecoveryKind,
+    operator_release: bool,
+) -> Result<RecoveryPlan, ErrorBody> {
+    let RecoveryState::Pending { kind, .. } = pending else {
+        return Err(ErrorBody::validation_failed("no recovery is pending"));
+    };
+    if kind != expected_kind {
+        return Err(ErrorBody::validation_failed(
+            "pending recovery kind changed; refresh status and retry",
+        ));
+    }
+    match kind {
+        RecoveryKind::AntiDpi => Ok(RecoveryPlan::AntiDpi),
+        RecoveryKind::Tun => {
+            if !operator_release {
+                return Err(ErrorBody::validation_failed(
+                    "TUN cleanup requires explicit operator release confirmation",
+                ));
+            }
+            let settings = load_settings_or_default(paths);
+            let (iface, backend) = operator_recovery_target(
+                paths,
+                &settings.tun.interface_name,
+                settings.backend.backend_type,
+            )
+            .map_err(target_error)?;
+            Ok(RecoveryPlan::Tun { iface, backend })
+        }
+        RecoveryKind::Import => Err(ErrorBody::validation_failed(
+            "import recovery is not available",
+        )),
+    }
+}
+
+pub async fn recover_pending(
+    paths: &AppPaths,
+    pending: &RecoveryState,
+    expected_kind: &RecoveryKind,
+    operator_release: bool,
+) -> Result<RecoveryState, ErrorBody> {
+    let plan = plan_pending_recovery(paths, pending, expected_kind, operator_release)?;
+    execute_recovery_plan(paths, plan).await
+}
+
 pub async fn recover(
     paths: &AppPaths,
     pending: &RecoveryState,
     iface: &str,
     backend: BackendType,
 ) -> Result<RecoveryState, ErrorBody> {
-    match plan_recovery(paths, pending, iface, backend)? {
+    let plan = plan_recovery(paths, pending, iface, backend)?;
+    execute_recovery_plan(paths, plan).await
+}
+
+async fn execute_recovery_plan(
+    paths: &AppPaths,
+    plan: RecoveryPlan,
+) -> Result<RecoveryState, ErrorBody> {
+    match plan {
         RecoveryPlan::AntiDpi => {
             if let Some(state) = attempt_antidpi(paths).await {
                 return Ok(state);
@@ -361,6 +416,108 @@ mod tests {
         unsafe_settings.tun.interface_name = "-tun7".into();
         save_settings(&paths, &unsafe_settings).expect("save unsafe settings");
         assert!(plan_recovery(&paths, &pending, "tun7", BackendType::Xray).is_err());
+    }
+
+    #[test]
+    fn pending_recovery_rejects_changed_kind() {
+        let tmp = TempDir::new().expect("temp dir");
+        let paths = profile_paths(&tmp);
+
+        let changed = plan_pending_recovery(
+            &paths,
+            &pending(RecoveryKind::Tun),
+            &RecoveryKind::AntiDpi,
+            true,
+        )
+        .expect_err("changed kind must be rejected");
+        assert!(
+            changed.message.contains("kind changed"),
+            "{}",
+            changed.message
+        );
+
+        assert!(
+            plan_pending_recovery(
+                &paths,
+                &pending(RecoveryKind::AntiDpi),
+                &RecoveryKind::Tun,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_pending_recovery(&paths, &RecoveryState::Clean, &RecoveryKind::Tun, true,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pending_tun_recovery_requires_operator_release() {
+        let tmp = TempDir::new().expect("temp dir");
+        let paths = profile_paths(&tmp);
+        write_journal(&paths, "tun9", BackendType::Xray);
+
+        let unconfirmed = plan_pending_recovery(
+            &paths,
+            &pending(RecoveryKind::Tun),
+            &RecoveryKind::Tun,
+            false,
+        )
+        .expect_err("unconfirmed TUN cleanup must be rejected");
+        assert!(
+            unconfirmed.message.contains("operator release"),
+            "{}",
+            unconfirmed.message
+        );
+        assert_eq!(
+            plan_pending_recovery(
+                &paths,
+                &pending(RecoveryKind::Tun),
+                &RecoveryKind::Tun,
+                true,
+            )
+            .expect("confirmed TUN plan"),
+            RecoveryPlan::Tun {
+                iface: "tun9".into(),
+                backend: BackendType::Xray
+            }
+        );
+
+        assert_eq!(
+            plan_pending_recovery(
+                &paths,
+                &pending(RecoveryKind::AntiDpi),
+                &RecoveryKind::AntiDpi,
+                false,
+            )
+            .expect("anti-DPI plan"),
+            RecoveryPlan::AntiDpi
+        );
+    }
+
+    #[test]
+    fn pending_tun_recovery_prefers_journal_over_changed_settings() {
+        let tmp = TempDir::new().expect("temp dir");
+        let paths = profile_paths(&tmp);
+        let mut settings = AppSettings::default();
+        settings.tun.interface_name = "tun7".into();
+        settings.backend.backend_type = BackendType::Xray;
+        save_settings(&paths, &settings).expect("save settings");
+        write_journal(&paths, "tun9", BackendType::SingBox);
+
+        assert_eq!(
+            plan_pending_recovery(
+                &paths,
+                &pending(RecoveryKind::Tun),
+                &RecoveryKind::Tun,
+                true,
+            )
+            .expect("journal target wins over settings"),
+            RecoveryPlan::Tun {
+                iface: "tun9".into(),
+                backend: BackendType::SingBox
+            }
+        );
     }
 
     #[test]

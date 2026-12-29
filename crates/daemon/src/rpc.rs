@@ -1,13 +1,16 @@
 use v2ray_rs_core::config::{ResolvedNodeSet, generator_for, redact_json, validate_runtime_inputs};
 use v2ray_rs_core::models::{
-    AppSettings, ConnectionNodeRef, ManualNode, Preset, RoutingRuleSet, Subscription,
+    AppSettings, ConnectionNodeRef, ManualNode, Preset, ProxyNode, RoutingRuleSet, Subscription,
     SubscriptionSource,
 };
 use v2ray_rs_protocol::frame::is_known_method;
 use v2ray_rs_protocol::{
-    ConfigPreviewResult, ErrorBody, Method, MutationResult, PrivilegesReport, RawRequest,
-    RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus, SettingsUpdate,
-    SettingsUpdateResult, Success, WorkspaceSnapshotResult,
+    AddResult, ConfigPreviewResult, ErrorBody, Method, MutationResult, PrivilegesReport,
+    RawRequest, RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus, SettingsUpdate,
+    SettingsUpdateResult, SubscriptionRefreshResult, Success, WorkspaceSnapshotResult,
+};
+use v2ray_rs_subscription::{
+    ParseError, SubscriptionError, SubscriptionService, commit_refreshed_subscription,
 };
 
 use crate::controller::Controller;
@@ -181,6 +184,7 @@ pub async fn dispatch(
             subscription.source = source;
             subscription.use_imported_profile =
                 matches!(subscription.source, SubscriptionSource::File { .. });
+            let id = subscription.id.to_string();
             controller
                 .store
                 .enqueue_update_subscriptions(move |subs| {
@@ -194,7 +198,7 @@ pub async fn dispatch(
                 .map_err(validation_error)?;
             let revision = controller.store.revisioned().0;
             controller.after_commit(revision);
-            Ok(Success::SubscriptionAdd(MutationResult { revision }))
+            Ok(Success::SubscriptionAdd(AddResult { revision, id }))
         }
         Method::SubscriptionUpdate { subscription } => {
             let _guard = controller.lock_mutations().await;
@@ -228,6 +232,39 @@ pub async fn dispatch(
             let revision = controller.store.revisioned().0;
             controller.after_commit(revision);
             Ok(Success::SubscriptionUpdate(MutationResult { revision }))
+        }
+        Method::SubscriptionRefresh { id } => {
+            let id = uuid::Uuid::parse_str(&id)
+                .map_err(|_| ErrorBody::validation_failed("invalid subscription id"))?;
+            let current = controller
+                .store
+                .subscriptions_snapshot()
+                .map_err(|e| ErrorBody::internal(e.to_string()))?;
+            let subscription = current
+                .iter()
+                .find(|sub| sub.id == id)
+                .cloned()
+                .ok_or_else(|| ErrorBody::validation_failed("unknown subscription id"))?;
+            check_subscription_source_permission(controller, conn.peer_uid, &subscription.source)?;
+            let expected_source = subscription.source.clone();
+            let (updated, report) = SubscriptionService::new()
+                .refresh(subscription)
+                .await
+                .map_err(|err| ErrorBody::validation_failed(redact_fetch_error(&err)))?;
+            let node_count = updated.nodes.len();
+            let _guard = controller.lock_mutations().await;
+            commit_refreshed_subscription(&controller.store, updated, expected_source)
+                .await
+                .map_err(ErrorBody::validation_failed)?;
+            let revision = controller.store.revisioned().0;
+            controller.after_commit(revision);
+            Ok(Success::SubscriptionRefresh(SubscriptionRefreshResult {
+                revision,
+                node_count,
+                added: report.added,
+                removed: report.removed,
+                unchanged: report.unchanged,
+            }))
         }
         Method::SubscriptionRemove { id } => {
             let _guard = controller.lock_mutations().await;
@@ -267,6 +304,36 @@ pub async fn dispatch(
             let revision = controller.store.revisioned().0;
             controller.after_commit(revision);
             Ok(Success::ManualNodeAdd(MutationResult { revision }))
+        }
+        Method::ManualNodeImport { uri, remark } => {
+            let _guard = controller.lock_mutations().await;
+            let mut node = parse_proxy_uri(&uri)?;
+            if let Some(remark) = remark.filter(|text| !text.trim().is_empty()) {
+                match &mut node {
+                    ProxyNode::Vless(config) => config.remark = Some(remark),
+                    ProxyNode::Vmess(config) => config.remark = Some(remark),
+                    ProxyNode::Shadowsocks(config) => config.remark = Some(remark),
+                    ProxyNode::Trojan(config) => config.remark = Some(remark),
+                }
+            }
+            node.validate()
+                .map_err(|err| ErrorBody::validation_failed(err.to_string()))?;
+            let node = ManualNode::new(node);
+            let id = node.id.to_string();
+            controller
+                .store
+                .enqueue_update_manual_nodes(move |nodes| {
+                    if nodes.iter().any(|existing| existing.id == node.id) {
+                        return;
+                    }
+                    nodes.push(node);
+                })
+                .await
+                .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+                .map_err(validation_error)?;
+            let revision = controller.store.revisioned().0;
+            controller.after_commit(revision);
+            Ok(Success::ManualNodeImport(AddResult { revision, id }))
         }
         Method::ManualNodeUpdate { node } => {
             let _guard = controller.lock_mutations().await;
@@ -324,6 +391,23 @@ pub async fn dispatch(
             let state = recovery::recover(&controller.paths, &pending, &iface, backend).await?;
             controller.set_recovery(state.clone());
             Ok(Success::Recover(state))
+        }
+        Method::RecoverPending {
+            expected_kind,
+            operator_release,
+        } => {
+            check_admin(controller, conn.peer_uid, "recovery")?;
+            let _guard = controller.lock_mutations().await;
+            let pending = controller.recovery_state();
+            let state = recovery::recover_pending(
+                &controller.paths,
+                &pending,
+                &expected_kind,
+                operator_release,
+            )
+            .await?;
+            controller.set_recovery(state.clone());
+            Ok(Success::RecoverPending(state))
         }
         Method::DaemonStatus => Ok(Success::DaemonStatus(controller.daemon_status().await)),
         Method::DaemonShutdown => {
@@ -450,6 +534,34 @@ pub(crate) fn map_preflight_failure(
 
 fn validation_error(err: impl std::fmt::Display) -> ErrorBody {
     ErrorBody::validation_failed(err.to_string())
+}
+
+fn redact_fetch_error(err: &SubscriptionError) -> String {
+    let text = err.to_string();
+    let lower = text.to_ascii_lowercase();
+    let cut = [lower.find("http://"), lower.find("https://")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(text.len());
+    let prefix = text[..cut]
+        .trim_end()
+        .trim_end_matches([':', '-', '(', ',', ' ']);
+    if prefix.is_empty() {
+        "subscription update failed".to_string()
+    } else {
+        prefix.to_string()
+    }
+}
+
+fn parse_proxy_uri(uri: &str) -> Result<ProxyNode, ErrorBody> {
+    v2ray_rs_subscription::parse_uri(uri).map_err(|err| {
+        let kind = match err {
+            ParseError::UnsupportedScheme(_) => "unsupported scheme",
+            ParseError::InvalidFormat(_) => "invalid format",
+        };
+        ErrorBody::validation_failed(format!("invalid proxy URI: {kind}"))
+    })
 }
 
 fn is_admin_for(
@@ -904,5 +1016,67 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn fetch_errors_do_not_leak_subscription_urls() {
+        use v2ray_rs_subscription::{FetchError, UpdateError};
+
+        let url = "https://user-secret:pass-secret@sub.example.invalid/private-token?x=secret";
+        let cases = [
+            (
+                SubscriptionError::Update(UpdateError::Fetch(FetchError::NetworkError(format!(
+                    "error sending request for url ({url})"
+                )))),
+                "network error",
+            ),
+            (
+                SubscriptionError::Update(UpdateError::Fetch(FetchError::InvalidUrl(
+                    url.to_string(),
+                ))),
+                "invalid URL",
+            ),
+            (
+                SubscriptionError::ClientInit(format!("builder failed for {url}")),
+                "client initialization failed",
+            ),
+            (
+                SubscriptionError::Update(UpdateError::Fetch(FetchError::HttpError {
+                    status: 403,
+                })),
+                "HTTP 403",
+            ),
+        ];
+        for (err, class) in cases {
+            let message = redact_fetch_error(&err);
+            assert!(message.contains(class), "{class} missing from {message:?}");
+            for secret in [
+                "user-secret",
+                "pass-secret",
+                "sub.example.invalid",
+                "private-token",
+                "https://",
+            ] {
+                assert!(!message.contains(secret), "{secret} leaked in {message:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_proxy_uri_errors_do_not_echo_uri_text() {
+        for uri in [
+            "secret-scheme://user-secret:pass-secret@host:443?security=leak",
+            "vless://user-secret@host:443?security=leak",
+        ] {
+            let error = parse_proxy_uri(uri).expect_err("invalid URI must fail");
+            assert_eq!(error.code, ErrorCode::ValidationFailed);
+            for secret in ["secret-scheme", "user-secret", "pass-secret", "leak"] {
+                assert!(
+                    !error.message.contains(secret),
+                    "{secret} leaked in {:?}",
+                    error.message
+                );
+            }
+        }
     }
 }

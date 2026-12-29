@@ -15,8 +15,8 @@ use v2ray_rs_process::session::{
     SessionStopError, spawn,
 };
 use v2ray_rs_protocol::{
-    ErrorBody, Event, LogBatch, ProcessState as WireProcessState, RecoveryKind, RecoveryState,
-    SessionStatus,
+    ErrorBody, Event, HealthView, LogBatch, ProcessState as WireProcessState, RecoveryKind,
+    RecoveryState, SessionStatus,
 };
 use v2ray_rs_subscription::HttpHealthProber;
 
@@ -196,6 +196,7 @@ async fn spawn_prepared(
             generation,
             state: WireProcessState::Starting,
             metadata: None,
+            health: None,
         };
         slot.stop_requested = false;
         if reset_attempts {
@@ -529,6 +530,7 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
                     slot.status.metadata = None;
                 }
                 if is_terminal {
+                    slot.status.health = None;
                     slot.handle = None;
                 }
                 if running {
@@ -577,10 +579,14 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
                 v2ray_rs_process::session::Health::Healthy => (true, None),
                 v2ray_rs_process::session::Health::Unhealthy(reason) => (false, Some(reason)),
             };
-            let slot = controller.session.lock().await;
+            let mut slot = controller.session.lock().await;
             if slot.generation != generation {
                 return;
             }
+            slot.status.health = Some(HealthView {
+                healthy,
+                detail: detail.clone(),
+            });
             controller.publish_event(Event::Health {
                 generation,
                 healthy,
@@ -622,6 +628,7 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
             slot.status.state = WireProcessState::Error {
                 message: detail.clone(),
             };
+            slot.status.health = None;
             controller.publish_event(Event::CleanupPending { generation, detail });
             controller.notify_session_changed();
         }
@@ -637,6 +644,7 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
             slot.status.state = WireProcessState::Error {
                 message: detail.clone(),
             };
+            slot.status.health = None;
             controller.publish_event(Event::CleanupRecoveryRequired {
                 generation,
                 detail: detail.clone(),
