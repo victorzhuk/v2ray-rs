@@ -231,30 +231,16 @@ pub async fn dispatch(
             Ok(Success::PresetDelete(MutationResult { revision }))
         }
         Method::SubscriptionAdd { name, source } => {
-            let _guard = controller.lock_mutations().await;
-            if name.trim().is_empty() {
-                return Err(ErrorBody::validation_failed("subscription name is empty"));
-            }
-            check_subscription_source_permission(controller, conn.peer_uid, &source)?;
-            let mut subscription = Subscription::new_from_url(name, "");
-            subscription.source = source;
-            subscription.use_imported_profile =
-                matches!(subscription.source, SubscriptionSource::File { .. });
-            let id = subscription.id.to_string();
-            controller
-                .store
-                .enqueue_update_subscriptions(move |subs| {
-                    if subs.iter().any(|existing| existing.id == subscription.id) {
-                        return;
-                    }
-                    subs.push(subscription);
-                })
-                .await
-                .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
-                .map_err(validation_error)?;
-            let revision = controller.store.revisioned().0;
-            controller.after_commit(revision);
-            Ok(Success::SubscriptionAdd(AddResult { revision, id }))
+            let use_imported_profile = matches!(source, SubscriptionSource::File { .. });
+            add_subscription(
+                controller,
+                conn.peer_uid,
+                name,
+                source,
+                use_imported_profile,
+            )
+            .await
+            .map(Success::SubscriptionAdd)
         }
         Method::SubscriptionUpdate { subscription } => {
             let _guard = controller.lock_mutations().await;
@@ -290,37 +276,35 @@ pub async fn dispatch(
             Ok(Success::SubscriptionUpdate(MutationResult { revision }))
         }
         Method::SubscriptionRefresh { id } => {
-            let id = uuid::Uuid::parse_str(&id)
-                .map_err(|_| ErrorBody::validation_failed("invalid subscription id"))?;
-            let current = controller
-                .store
-                .subscriptions_snapshot()
-                .map_err(|e| ErrorBody::internal(e.to_string()))?;
-            let subscription = current
-                .iter()
-                .find(|sub| sub.id == id)
-                .cloned()
-                .ok_or_else(|| ErrorBody::validation_failed("unknown subscription id"))?;
-            check_subscription_source_permission(controller, conn.peer_uid, &subscription.source)?;
-            let expected_source = subscription.source.clone();
-            let (updated, report) = SubscriptionService::new()
-                .refresh(subscription)
+            refresh_subscription_by_id(controller, conn.peer_uid, &id)
                 .await
-                .map_err(|err| ErrorBody::validation_failed(redact_fetch_error(&err)))?;
-            let node_count = updated.nodes.len();
-            let _guard = controller.lock_mutations().await;
-            commit_refreshed_subscription(&controller.store, updated, expected_source)
+                .map(Success::SubscriptionRefresh)
+        }
+        Method::SubscriptionsMove {
+            source_id,
+            target_id,
+            expected,
+        } => crate::parity::subscriptions_move(controller, source_id, target_id, expected)
+            .await
+            .map(Success::SubscriptionsMove),
+        Method::SubscriptionNodeMove {
+            subscription_id,
+            source_id,
+            target_id,
+            expected,
+        } => crate::parity::subscription_node_move(
+            controller,
+            subscription_id,
+            source_id,
+            target_id,
+            expected,
+        )
+        .await
+        .map(Success::SubscriptionNodeMove),
+        Method::SubscriptionImport { name, content } => {
+            crate::parity::subscription_import(controller, conn.peer_uid, name, content)
                 .await
-                .map_err(ErrorBody::validation_failed)?;
-            let revision = controller.store.revisioned().0;
-            controller.after_commit(revision);
-            Ok(Success::SubscriptionRefresh(SubscriptionRefreshResult {
-                revision,
-                node_count,
-                added: report.added,
-                removed: report.removed,
-                unchanged: report.unchanged,
-            }))
+                .map(Success::SubscriptionImport)
         }
         Method::SubscriptionRemove { id } => {
             let _guard = controller.lock_mutations().await;
@@ -410,6 +394,26 @@ pub async fn dispatch(
             controller.after_commit(revision);
             Ok(Success::ManualNodeUpdate(MutationResult { revision }))
         }
+        Method::ManualNodeReplaceUri { id, uri } => {
+            crate::parity::manual_node_replace_uri(controller, id, uri)
+                .await
+                .map(Success::ManualNodeReplaceUri)
+        }
+        Method::ManualNodesMove {
+            source_id,
+            target_id,
+            expected,
+        } => crate::parity::manual_nodes_move(controller, source_id, target_id, expected)
+            .await
+            .map(Success::ManualNodesMove),
+        Method::SamplesClear { node_ref } => crate::parity::samples_clear(controller, node_ref)
+            .await
+            .map(Success::SamplesClear),
+        Method::SessionDiscardChanges { expected } => {
+            crate::parity::session_discard_changes(controller, expected)
+                .await
+                .map(Success::SessionDiscardChanges)
+        }
         Method::ManualNodeRemove { id } => {
             let _guard = controller.lock_mutations().await;
             let id = uuid::Uuid::parse_str(&id)
@@ -433,7 +437,14 @@ pub async fn dispatch(
             .map(Success::GeodataRefresh)
             .map_err(ErrorBody::validation_failed),
         Method::ProbePrivileges => {
-            let report = tokio::task::spawn_blocking(privileges_report)
+            let backend = controller
+                .store
+                .settings_snapshot()
+                .ok()
+                .and_then(|settings| {
+                    v2ray_rs_core::geodata_service::resolve_backend_binary(&settings)
+                });
+            let report = tokio::task::spawn_blocking(move || privileges_report(backend))
                 .await
                 .map_err(|err| {
                     ErrorBody::internal(format!("privilege probe task failed: {err}"))
@@ -599,11 +610,11 @@ pub(crate) fn map_preflight_failure(
     }
 }
 
-fn validation_error(err: impl std::fmt::Display) -> ErrorBody {
+pub(crate) fn validation_error(err: impl std::fmt::Display) -> ErrorBody {
     ErrorBody::validation_failed(err.to_string())
 }
 
-fn redact_fetch_error(err: &SubscriptionError) -> String {
+pub(crate) fn redact_fetch_error(err: &SubscriptionError) -> String {
     let text = err.to_string();
     let lower = text.to_ascii_lowercase();
     let cut = [lower.find("http://"), lower.find("https://")]
@@ -621,13 +632,83 @@ fn redact_fetch_error(err: &SubscriptionError) -> String {
     }
 }
 
-fn parse_proxy_uri(uri: &str) -> Result<ProxyNode, ErrorBody> {
+pub(crate) fn parse_proxy_uri(uri: &str) -> Result<ProxyNode, ErrorBody> {
     v2ray_rs_subscription::parse_uri(uri).map_err(|err| {
         let kind = match err {
             ParseError::UnsupportedScheme(_) => "unsupported scheme",
             ParseError::InvalidFormat(_) => "invalid format",
         };
         ErrorBody::validation_failed(format!("invalid proxy URI: {kind}"))
+    })
+}
+
+pub(crate) async fn add_subscription(
+    controller: &Controller,
+    peer_uid: u32,
+    name: String,
+    source: SubscriptionSource,
+    use_imported_profile: bool,
+) -> Result<AddResult, ErrorBody> {
+    let _guard = controller.lock_mutations().await;
+    if name.trim().is_empty() {
+        return Err(ErrorBody::validation_failed("subscription name is empty"));
+    }
+    check_subscription_source_permission(controller, peer_uid, &source)?;
+    let mut subscription = Subscription::new_from_url(name, "");
+    subscription.source = source;
+    subscription.use_imported_profile = use_imported_profile;
+    let id = subscription.id.to_string();
+    controller
+        .store
+        .enqueue_update_subscriptions(move |subs| {
+            if subs.iter().any(|existing| existing.id == subscription.id) {
+                return;
+            }
+            subs.push(subscription);
+        })
+        .await
+        .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+        .map_err(validation_error)?;
+    let revision = controller.store.revisioned().0;
+    controller.after_commit(revision);
+    Ok(AddResult { revision, id })
+}
+
+pub(crate) async fn refresh_subscription_by_id(
+    controller: &Controller,
+    peer_uid: u32,
+    id: &str,
+) -> Result<SubscriptionRefreshResult, ErrorBody> {
+    let id = uuid::Uuid::parse_str(id)
+        .map_err(|_| ErrorBody::validation_failed("invalid subscription id"))?;
+    let current = controller
+        .store
+        .subscriptions_snapshot()
+        .map_err(|e| ErrorBody::internal(e.to_string()))?;
+    let subscription = current
+        .iter()
+        .find(|sub| sub.id == id)
+        .cloned()
+        .ok_or_else(|| ErrorBody::validation_failed("unknown subscription id"))?;
+    check_subscription_source_permission(controller, peer_uid, &subscription.source)?;
+    let expected_source = subscription.source.clone();
+    let (updated, report) = SubscriptionService::new()
+        .refresh(subscription)
+        .await
+        .map_err(|err| ErrorBody::validation_failed(redact_fetch_error(&err)))?;
+    let node_count = updated.nodes.len();
+    let _guard = controller.lock_mutations().await;
+    commit_refreshed_subscription(&controller.store, updated, expected_source)
+        .await
+        .map_err(ErrorBody::validation_failed)?;
+    let revision = controller.store.revisioned().0;
+    controller.after_commit(revision);
+    Ok(SubscriptionRefreshResult {
+        revision,
+        node_count,
+        added: report.added,
+        removed: report.removed,
+        unchanged: report.unchanged,
     })
 }
 
@@ -752,7 +833,7 @@ fn is_file_source(source: &SubscriptionSource) -> bool {
     matches!(source, SubscriptionSource::File { .. })
 }
 
-fn check_subscription_source_permission(
+pub(crate) fn check_subscription_source_permission(
     controller: &Controller,
     peer_uid: u32,
     source: &SubscriptionSource,
@@ -902,7 +983,7 @@ fn bypass_user_exists() -> bool {
     }
 }
 
-fn privileges_report() -> PrivilegesReport {
+fn privileges_report(backend: Option<std::path::PathBuf>) -> PrivilegesReport {
     let helper_path = v2ray_rs_process::helper_path();
     let antidpi_path = v2ray_rs_process::antidpi_path();
     let access = v2ray_rs_process::helper_access(&helper_path);
@@ -911,11 +992,18 @@ fn privileges_report() -> PrivilegesReport {
         Ok(value) => (value, None),
         Err(err) => (false, Some(err.to_string())),
     };
-    let (antidpi_caps, antidpi_caps_error) =
-        match v2ray_rs_process::has_antidpi_caps(&antidpi_path) {
+    let (backend_net_admin, backend_net_admin_error) = match backend {
+        Some(path) => match v2ray_rs_process::has_net_admin(&path) {
             Ok(value) => (value, None),
             Err(err) => (false, Some(err.to_string())),
-        };
+        },
+        None => (false, None),
+    };
+    let (antidpi_caps, antidpi_caps_error) = match v2ray_rs_process::has_antidpi_caps(&antidpi_path)
+    {
+        Ok(value) => (value, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
     let grant_eligible = v2ray_rs_process::antidpi_grant_eligible(Some(&antidpi_path));
     let helper_stale = v2ray_rs_process::helpers_stale(&helper_path);
     let antidpi_stale = antidpi_stale(&antidpi_path);
@@ -930,6 +1018,8 @@ fn privileges_report() -> PrivilegesReport {
         antidpi_caps_error,
         net_admin,
         net_admin_error,
+        backend_net_admin,
+        backend_net_admin_error,
         grant_eligible,
         host_ipv6: v2ray_rs_process::host_has_ipv6(),
         helper_stale,
@@ -961,16 +1051,15 @@ async fn privilege_grant(controller: &Controller) -> Result<PrivilegesReport, Er
         .ok_or_else(|| ErrorBody::validation_failed("selected backend binary not found"))?;
     let helper = v2ray_rs_process::helper_path();
     let antidpi = v2ray_rs_process::antidpi_path();
+    let probe_backend = Some(backend.clone());
     let task = tokio::task::spawn_blocking(move || {
         v2ray_rs_process::grant(&backend, &helper, Some(&antidpi))
     });
     match tokio::time::timeout(PRIVILEGE_GRANT_TIMEOUT, task).await {
         Ok(Ok(Ok(_targets))) => {
-            tokio::task::spawn_blocking(privileges_report)
+            tokio::task::spawn_blocking(move || privileges_report(probe_backend))
                 .await
-                .map_err(|err| {
-                    ErrorBody::internal(format!("privilege probe task failed: {err}"))
-                })
+                .map_err(|err| ErrorBody::internal(format!("privilege probe task failed: {err}")))
         }
         Ok(Ok(Err(err))) => Err(ErrorBody::validation_failed(err.to_string())),
         Ok(Err(err)) => Err(ErrorBody::internal(format!(

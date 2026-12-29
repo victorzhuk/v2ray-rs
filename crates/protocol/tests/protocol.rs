@@ -14,8 +14,8 @@ use v2ray_rs_protocol::{
     HelloResponse, HelperAccess, LaunchedSession, LogBatch, MAX_FRAME_BYTES, MAX_LOG_BATCH_BYTES,
     Method, MutationResult, PrivilegesReport, ProcessState, ProtocolError, RawFrame, Request,
     RequestDecodeError, Response, SessionStatus, SnapshotAssembler, SnapshotBody, SocketDiscovery,
-    SubscribeResult, Success, WorkspaceSnapshot, decode_raw_frame, encode_frame, resolve_socket,
-    split_log_batch, split_snapshot, verify_identity,
+    SubscribeResult, SubscriptionImportResult, Success, WorkspaceSnapshot, decode_raw_frame,
+    encode_frame, resolve_socket, split_log_batch, split_snapshot, verify_identity,
 };
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -445,11 +445,8 @@ fn collection_reset_and_privilege_grant_round_trip_on_the_wire() {
     ));
     assert_eq!(decoded.method_name(), "collection_reset");
 
-    let response = Response::success(
-        3,
-        Success::CollectionReset(MutationResult { revision: 9 }),
-    )
-    .unwrap();
+    let response =
+        Response::success(3, Success::CollectionReset(MutationResult { revision: 9 })).unwrap();
     let bytes = encode_frame(&Frame::Response(response)).unwrap();
     let RawFrame::Response(response) = decode_raw_frame(&bytes).unwrap() else {
         panic!("expected response frame");
@@ -459,8 +456,7 @@ fn collection_reset_and_privilege_grant_round_trip_on_the_wire() {
     let reset: MutationResult = response.decode("collection_reset").unwrap();
     assert_eq!(reset.revision, 9);
 
-    let raw =
-        decode_raw_frame(br#"{"type":"request","id":4,"method":"privilege_grant"}"#).unwrap();
+    let raw = decode_raw_frame(br#"{"type":"request","id":4,"method":"privilege_grant"}"#).unwrap();
     let RawFrame::Request(request) = raw else {
         panic!("expected request frame");
     };
@@ -477,6 +473,8 @@ fn collection_reset_and_privilege_grant_round_trip_on_the_wire() {
         antidpi_caps_error: None,
         net_admin: true,
         net_admin_error: None,
+        backend_net_admin: false,
+        backend_net_admin_error: Some("getcap could not read backend".to_string()),
         grant_eligible: true,
         host_ipv6: false,
         helper_stale: true,
@@ -510,6 +508,8 @@ fn legacy_privileges_report_and_session_status_default_new_fields() {
     assert_eq!(legacy.antidpi_access, HelperAccess::Missing);
     assert_eq!(legacy.antidpi_caps_error, None);
     assert_eq!(legacy.net_admin_error, None);
+    assert!(!legacy.backend_net_admin);
+    assert_eq!(legacy.backend_net_admin_error, None);
     assert!(!legacy.helper_stale);
     assert!(!legacy.antidpi_stale);
     assert!(!legacy.relocation_required);
@@ -915,4 +915,93 @@ fn session_status_health_is_optional_on_the_wire() {
     let decoded: SessionStatus = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded, with_health);
     assert_eq!(decoded.state, ProcessState::Running);
+}
+
+#[test]
+fn parity_extension_methods_and_results_round_trip_on_the_wire() {
+    let cases = [
+        (
+            r#"{"type":"request","id":10,"method":"subscriptions_move","params":{"source_id":"a","target_id":"b","expected":7}}"#,
+            "subscriptions_move",
+        ),
+        (
+            r#"{"type":"request","id":11,"method":"subscription_node_move","params":{"subscription_id":"a","source_id":"b","target_id":"c","expected":8}}"#,
+            "subscription_node_move",
+        ),
+        (
+            r#"{"type":"request","id":12,"method":"manual_nodes_move","params":{"source_id":"a","target_id":"b","expected":9}}"#,
+            "manual_nodes_move",
+        ),
+        (
+            r#"{"type":"request","id":13,"method":"samples_clear","params":{"node_ref":{"type":"manual","node_id":"550e8400-e29b-41d4-a716-446655440000"}}}"#,
+            "samples_clear",
+        ),
+        (
+            r#"{"type":"request","id":14,"method":"subscription_import","params":{"name":"sub","content":"[]"}}"#,
+            "subscription_import",
+        ),
+        (
+            r#"{"type":"request","id":15,"method":"manual_node_replace_uri","params":{"id":"550e8400-e29b-41d4-a716-446655440000","uri":"vless://u@example.com:443"}}"#,
+            "manual_node_replace_uri",
+        ),
+        (
+            r#"{"type":"request","id":16,"method":"session_discard_changes","params":{"expected":7}}"#,
+            "session_discard_changes",
+        ),
+    ];
+    for (raw, expected_name) in cases {
+        let RawFrame::Request(request) = decode_raw_frame(raw.as_bytes()).unwrap() else {
+            panic!("expected request frame");
+        };
+        assert_eq!(request.method, expected_name);
+        let decoded = request.decode().unwrap();
+        assert_eq!(decoded.method_name(), expected_name);
+    }
+
+    let RawFrame::Request(bare_discard) =
+        decode_raw_frame(br#"{"type":"request","id":17,"method":"session_discard_changes"}"#)
+            .unwrap()
+    else {
+        panic!("expected request frame");
+    };
+    assert!(bare_discard.decode().is_err());
+
+    let imported = SubscriptionImportResult {
+        revision: 11,
+        id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        node_count: 3,
+    };
+    let response = Response::success(18, Success::SubscriptionImport(imported.clone())).unwrap();
+    let bytes = encode_frame(&Frame::Response(response)).unwrap();
+    let RawFrame::Response(response) = decode_raw_frame(&bytes).unwrap() else {
+        panic!("expected response frame");
+    };
+    assert_eq!(response.method.as_deref(), Some("subscription_import"));
+    assert_eq!(response.result.as_ref().unwrap()["node_count"], json!(3));
+    let decoded: SubscriptionImportResult = response.decode("subscription_import").unwrap();
+    assert_eq!(decoded, imported);
+
+    for (id, revision, success, name) in [
+        (
+            19,
+            12,
+            Success::SessionDiscardChanges(MutationResult { revision: 12 }),
+            "session_discard_changes",
+        ),
+        (
+            20,
+            13,
+            Success::ManualNodeReplaceUri(MutationResult { revision: 13 }),
+            "manual_node_replace_uri",
+        ),
+    ] {
+        let response = Response::success(id, success).unwrap();
+        let bytes = encode_frame(&Frame::Response(response)).unwrap();
+        let RawFrame::Response(response) = decode_raw_frame(&bytes).unwrap() else {
+            panic!("expected response frame");
+        };
+        assert_eq!(response.method.as_deref(), Some(name));
+        let decoded: MutationResult = response.decode(name).unwrap();
+        assert_eq!(decoded.revision, revision);
+    }
 }

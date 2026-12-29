@@ -391,17 +391,18 @@ impl Controller {
                     Ok((settings, rules, manual_nodes, subscriptions))
                 })
                 .ok();
-            status.launched = compares.map(|(settings, rules, manual_nodes, subscriptions)| {
-                LaunchedSession {
-                    tun_enabled: launched.tun.enabled,
-                    diverges: launched.diverges_from(
-                        &settings,
-                        &rules,
-                        &manual_nodes,
-                        &subscriptions,
-                    ),
-                }
-            });
+            status.launched =
+                compares.map(
+                    |(settings, rules, manual_nodes, subscriptions)| LaunchedSession {
+                        tun_enabled: launched.tun.enabled,
+                        diverges: launched.diverges_from(
+                            &settings,
+                            &rules,
+                            &manual_nodes,
+                            &subscriptions,
+                        ),
+                    },
+                );
         }
         status
     }

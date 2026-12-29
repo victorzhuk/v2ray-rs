@@ -20,12 +20,12 @@ pub use snapshot::{
 };
 pub use types::{
     AddResult, Collection, CollectionLoadError, ConfigPreviewResult, DaemonShutdownResult,
-    DaemonStatus, DirectoryIdentity, Event, ExpectedIdentity, GeodataStatus, HealthView,
-    HelloRequest, HelloResponse, HelperAccess, LaunchedSession, MutationResult, ObservatoryReport,
-    ObservatoryStatus, PingReport, PrivilegesReport, ProcessState, RealDelayReport, RecoveryKind,
-    RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus, SettingsUpdate,
-    SettingsUpdateResult, ShutdownReason, SubscribeResult, SubscriptionRefreshResult,
-    WorkspaceSnapshotResult, verify_identity,
+    DaemonStatus, DirectoryIdentity, DiscardResult, Event, ExpectedIdentity, GeodataStatus,
+    HealthView, HelloRequest, HelloResponse, HelperAccess, LaunchedSession, MutationResult,
+    ObservatoryReport, ObservatoryStatus, PingReport, PrivilegesReport, ProcessState,
+    RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult,
+    SessionStatus, SettingsUpdate, SettingsUpdateResult, ShutdownReason, SubscribeResult,
+    SubscriptionImportResult, SubscriptionRefreshResult, WorkspaceSnapshotResult, verify_identity,
 };
 pub use v2ray_rs_core::persistence::RuntimeMode;
 

@@ -163,7 +163,9 @@ pub enum HelperAccess {
     ReloginRequired,
     Permissions,
     NoExec,
-    ProbeFailed { detail: String },
+    ProbeFailed {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +329,15 @@ pub struct SubscriptionRefreshResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionImportResult {
+    pub revision: u64,
+    pub id: String,
+    pub node_count: usize,
+}
+
+pub type DiscardResult = MutationResult;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingReport {
     pub results: Vec<Option<u64>>,
 }
@@ -368,6 +379,10 @@ pub struct PrivilegesReport {
     pub net_admin: bool,
     #[serde(default)]
     pub net_admin_error: Option<String>,
+    #[serde(default)]
+    pub backend_net_admin: bool,
+    #[serde(default)]
+    pub backend_net_admin_error: Option<String>,
     pub grant_eligible: bool,
     pub host_ipv6: bool,
     #[serde(default)]

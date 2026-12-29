@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,22 +15,28 @@ use tokio::net::{UnixDatagram, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Barrier, Notify};
 use tokio::time::timeout;
+use uuid::Uuid;
 use v2ray_rs_core::models::{
-    AppSettings, Language, Preset, RoutingRuleSet, Subscription, SubscriptionNode,
-    SubscriptionSource,
+    AppSettings, BackendConfig, BackendType, ConnectionNodeRef, HealthCheckSettings, Language,
+    ManualNode, Preset, ProxyNode, RealDelaySettings, RoutingRuleSet, Subscription,
+    SubscriptionNode, SubscriptionSource, TunConfig,
 };
 use v2ray_rs_core::persistence::{
-    AppPaths, load_routing_rules, load_settings, load_subscriptions, save_settings,
+    AppPaths, load_latency_snapshot, load_manual_nodes, load_routing_rules, load_settings,
+    load_subscriptions, save_latency_snapshot, save_manual_nodes, save_settings,
     save_subscriptions,
 };
 use v2ray_rs_core::profile::AppProfile;
+use v2ray_rs_core::resolve::LatencySnapshot;
 use v2ray_rs_protocol::{
-    ClientConnection, Collection, DaemonStatus, DirectoryIdentity, ErrorCode, Event,
-    ExpectedIdentity, Frame, HelloRequest, MAX_FRAME_BYTES, Method, MutationResult,
-    PROTOCOL_VERSION, PrivilegesReport, ProtocolError, RawFrame, Request, RuntimeMode,
-    SettingsUpdateResult, SnapshotAssembler, SubscribeResult, WorkspaceSnapshot,
+    AddResult, ClientConnection, Collection, DaemonStatus, DirectoryIdentity, ErrorCode, Event,
+    ExpectedIdentity, Frame, HelloRequest, LaunchedSession, MAX_FRAME_BYTES, Method,
+    MutationResult, PROTOCOL_VERSION, PrivilegesReport, ProcessState, ProtocolError, RawFrame,
+    Request, RoutingRulesUpdateResult, RuntimeMode, SessionStatus, SettingsUpdateResult,
+    SnapshotAssembler, SubscribeResult, SubscriptionImportResult, WorkspaceSnapshot,
     WorkspaceSnapshotResult, connect, encode_frame, hello, verify_identity,
 };
+use v2ray_rs_subscription::{MAX_SUBSCRIPTION_NODES, MAX_SUBSCRIPTION_SIZE};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_COUNT: usize = 700;
@@ -323,6 +330,118 @@ async fn next_snapshot(
     .await
     .expect("timed out waiting for complete snapshot")
 }
+
+fn make_proxy_node(remark: &str) -> ProxyNode {
+    serde_json::from_value(json!({
+        "protocol": "vless",
+        "address": "127.0.0.1",
+        "port": 443,
+        "uuid": "550e8400-e29b-41d4-a716-446655440000",
+        "remark": remark
+    }))
+    .unwrap_or_else(|err| panic!("valid proxy node fixture {remark}: {err}"))
+}
+
+fn make_manual_node(remark: &str) -> ManualNode {
+    ManualNode::new(make_proxy_node(remark))
+}
+
+fn make_subscription(name: &str, node_count: usize) -> Subscription {
+    let mut subscription =
+        Subscription::new_from_url(name, format!("https://example.invalid/{name}"));
+    subscription.nodes = (0..node_count)
+        .map(|index| make_node(index, format!("{name}-{index}")))
+        .collect();
+    subscription
+}
+
+async fn rpc_value<T: DeserializeOwned>(
+    connection: &mut ClientConnection,
+    method: Method,
+    label: &str,
+) -> Result<T, ProtocolError> {
+    let response = timeout(TIMEOUT, connection.call(method))
+        .await
+        .unwrap_or_else(|_| panic!("{label} timed out"))
+        .unwrap_or_else(|err| panic!("{label} call failed: {err}"));
+    response.decode(label)
+}
+
+async fn await_launched_running(connection: &mut ClientConnection) -> LaunchedSession {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let status: DaemonStatus = rpc_value(connection, Method::DaemonStatus, "daemon_status")
+            .await
+            .expect("daemon status");
+        if matches!(status.session.state, ProcessState::Running)
+            && let Some(launched) = status.session.launched.clone()
+        {
+            return launched;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session never reached launched Running state: {:?}",
+            status.session
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn await_persisted_last_success(paths: &AppPaths) -> AppSettings {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let settings = load_settings(paths).expect("load settings after launch");
+        if settings.last_success.is_some() {
+            return settings;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon never persisted last_success for the launched session"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn validation_message(error: ProtocolError) -> String {
+    match error {
+        ProtocolError::Remote(body) => {
+            assert_eq!(
+                body.code,
+                ErrorCode::ValidationFailed,
+                "unexpected error code: {body:?}"
+            );
+            body.message
+        }
+        other => panic!("expected validation_failed remote error, got {other:?}"),
+    }
+}
+
+fn subscription_blob_count(paths: &AppPaths) -> usize {
+    match std::fs::read_dir(paths.subscription_blobs_dir()) {
+        Ok(entries) => entries.count(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => panic!("read subscription blobs dir: {err}"),
+    }
+}
+
+const FAKE_BACKEND_SCRIPT: &str = r#"#!/bin/sh
+case "${1:-}" in
+  version)
+    printf 'sing-box version 1.13.0\n'
+    exit 0
+    ;;
+  check)
+    exit 0
+    ;;
+  run)
+    trap 'exit 0' TERM INT
+    while :; do
+      sleep 0.05
+    done
+    ;;
+esac
+exit 1
+"#;
 
 #[tokio::test]
 async fn hello_rejections_unknown_method_and_reply_only_unsubscribed() {
@@ -1017,7 +1136,8 @@ async fn stalled_subscriber_closes_while_healthy_peer_continues_and_fresh_resync
 async fn corrupt_collections_report_errors_and_collection_reset_repairs_them() {
     const BROKEN_SETTINGS: &[u8] = b"not toml [";
     const BROKEN_ROUTING: &[u8] = b"{corrupt json";
-    let healthy_subscription = Subscription::new_from_file("healthy", "https://example.invalid/sub");
+    let healthy_subscription =
+        Subscription::new_from_file("healthy", "https://example.invalid/sub");
     let h = Harness::start(|paths| {
         save_subscriptions(paths, std::slice::from_ref(&healthy_subscription))
             .expect("save healthy subscriptions fixture");
@@ -1239,6 +1359,748 @@ async fn privilege_probe_reports_fields_and_user_grant_fails_without_elevation()
     };
     assert_eq!(body.code, ErrorCode::ValidationFailed);
     assert!(!body.message.is_empty());
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn moves_reorder_collections_and_refuse_stale_or_missing_targets() {
+    let sub_a = make_subscription("sub-a", 2);
+    let sub_b = make_subscription("sub-b", 2);
+    let node_x = make_manual_node("node-x");
+    let node_y = make_manual_node("node-y");
+    let sub_a_id = sub_a.id;
+    let sub_b_id = sub_b.id;
+    let node_x_id = node_x.id;
+    let node_y_id = node_y.id;
+    let h = Harness::start(move |paths| {
+        save_subscriptions(paths, &[sub_a, sub_b]).expect("save subscriptions fixture");
+        save_manual_nodes(paths, &[node_x, node_y]).expect("save manual nodes fixture");
+    })
+    .await;
+    let initial = load_subscriptions(&h.paths).expect("load subscriptions fixture");
+    assert_eq!(initial.len(), 2);
+    let a_nodes: Vec<Uuid> = initial[0].nodes.iter().map(|node| node.id).collect();
+    let b_nodes: Vec<Uuid> = initial[1].nodes.iter().map(|node| node.id).collect();
+    let mut client = connect_hello(&h.socket).await;
+
+    let moved: MutationResult = rpc_value(
+        &mut client,
+        Method::SubscriptionsMove {
+            source_id: sub_b_id.to_string(),
+            target_id: sub_a_id.to_string(),
+            expected: 0,
+        },
+        "subscriptions_move",
+    )
+    .await
+    .expect("subscriptions move");
+    assert_eq!(moved.revision, 1);
+    assert_eq!(
+        load_subscriptions(&h.paths)
+            .unwrap()
+            .iter()
+            .map(|subscription| subscription.id)
+            .collect::<Vec<_>>(),
+        vec![sub_b_id, sub_a_id]
+    );
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionsMove {
+            source_id: sub_b_id.to_string(),
+            target_id: sub_a_id.to_string(),
+            expected: 0,
+        },
+        "subscriptions_move",
+    )
+    .await
+    .expect_err("stale subscriptions move must fail");
+    assert_eq!(
+        validation_message(err),
+        "stale drag target: subscriptions changed during move"
+    );
+    assert_eq!(
+        load_subscriptions(&h.paths)
+            .unwrap()
+            .iter()
+            .map(|subscription| subscription.id)
+            .collect::<Vec<_>>(),
+        vec![sub_b_id, sub_a_id]
+    );
+    let noop: MutationResult = rpc_value(
+        &mut client,
+        Method::SubscriptionsMove {
+            source_id: sub_b_id.to_string(),
+            target_id: sub_b_id.to_string(),
+            expected: moved.revision,
+        },
+        "subscriptions_move",
+    )
+    .await
+    .expect("no-op subscriptions move");
+    assert_eq!(noop.revision, moved.revision);
+    let missing = Uuid::new_v4().to_string();
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionsMove {
+            source_id: missing.clone(),
+            target_id: sub_a_id.to_string(),
+            expected: moved.revision,
+        },
+        "subscriptions_move",
+    )
+    .await
+    .expect_err("missing source subscription must fail");
+    assert_eq!(
+        validation_message(err),
+        "source subscription no longer exists"
+    );
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionsMove {
+            source_id: sub_b_id.to_string(),
+            target_id: missing,
+            expected: moved.revision,
+        },
+        "subscriptions_move",
+    )
+    .await
+    .expect_err("missing target subscription must fail");
+    assert_eq!(
+        validation_message(err),
+        "target subscription no longer exists"
+    );
+
+    let moved: MutationResult = rpc_value(
+        &mut client,
+        Method::ManualNodesMove {
+            source_id: node_y_id.to_string(),
+            target_id: node_x_id.to_string(),
+            expected: 1,
+        },
+        "manual_nodes_move",
+    )
+    .await
+    .expect("manual nodes move");
+    assert_eq!(moved.revision, 2);
+    assert_eq!(
+        load_manual_nodes(&h.paths)
+            .unwrap()
+            .iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>(),
+        vec![node_y_id, node_x_id]
+    );
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::ManualNodesMove {
+            source_id: node_y_id.to_string(),
+            target_id: node_x_id.to_string(),
+            expected: 1,
+        },
+        "manual_nodes_move",
+    )
+    .await
+    .expect_err("stale manual nodes move must fail");
+    assert_eq!(
+        validation_message(err),
+        "stale drag target: nodes changed during move"
+    );
+    let noop: MutationResult = rpc_value(
+        &mut client,
+        Method::ManualNodesMove {
+            source_id: node_y_id.to_string(),
+            target_id: node_y_id.to_string(),
+            expected: moved.revision,
+        },
+        "manual_nodes_move",
+    )
+    .await
+    .expect("no-op manual nodes move");
+    assert_eq!(noop.revision, moved.revision);
+    let missing = Uuid::new_v4().to_string();
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::ManualNodesMove {
+            source_id: missing.clone(),
+            target_id: node_x_id.to_string(),
+            expected: moved.revision,
+        },
+        "manual_nodes_move",
+    )
+    .await
+    .expect_err("missing source manual node must fail");
+    assert_eq!(validation_message(err), "source node no longer exists");
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::ManualNodesMove {
+            source_id: node_y_id.to_string(),
+            target_id: missing,
+            expected: moved.revision,
+        },
+        "manual_nodes_move",
+    )
+    .await
+    .expect_err("missing target manual node must fail");
+    assert_eq!(validation_message(err), "target node no longer exists");
+
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionNodeMove {
+            subscription_id: sub_b_id.to_string(),
+            source_id: b_nodes[0].to_string(),
+            target_id: a_nodes[0].to_string(),
+            expected: 2,
+        },
+        "subscription_node_move",
+    )
+    .await
+    .expect_err("cross-subscription node move must fail");
+    assert_eq!(
+        validation_message(err),
+        "cannot move node across different subscriptions"
+    );
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionNodeMove {
+            subscription_id: sub_b_id.to_string(),
+            source_id: b_nodes[1].to_string(),
+            target_id: b_nodes[0].to_string(),
+            expected: 1,
+        },
+        "subscription_node_move",
+    )
+    .await
+    .expect_err("stale node move must fail");
+    assert_eq!(
+        validation_message(err),
+        "stale drag target: nodes changed during move"
+    );
+    let moved: MutationResult = rpc_value(
+        &mut client,
+        Method::SubscriptionNodeMove {
+            subscription_id: sub_b_id.to_string(),
+            source_id: b_nodes[1].to_string(),
+            target_id: b_nodes[0].to_string(),
+            expected: 2,
+        },
+        "subscription_node_move",
+    )
+    .await
+    .expect("subscription node move");
+    assert_eq!(moved.revision, 3);
+    let after = load_subscriptions(&h.paths).unwrap();
+    assert_eq!(
+        after[0]
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>(),
+        b_nodes.iter().copied().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        after[1]
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>(),
+        a_nodes
+    );
+    let noop: MutationResult = rpc_value(
+        &mut client,
+        Method::SubscriptionNodeMove {
+            subscription_id: sub_b_id.to_string(),
+            source_id: b_nodes[1].to_string(),
+            target_id: b_nodes[1].to_string(),
+            expected: moved.revision,
+        },
+        "subscription_node_move",
+    )
+    .await
+    .expect("no-op node move");
+    assert_eq!(noop.revision, moved.revision);
+    let missing = Uuid::new_v4().to_string();
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionNodeMove {
+            subscription_id: sub_b_id.to_string(),
+            source_id: missing.clone(),
+            target_id: b_nodes[0].to_string(),
+            expected: moved.revision,
+        },
+        "subscription_node_move",
+    )
+    .await
+    .expect_err("missing source node must fail");
+    assert_eq!(validation_message(err), "source node no longer exists");
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionNodeMove {
+            subscription_id: sub_b_id.to_string(),
+            source_id: b_nodes[1].to_string(),
+            target_id: missing,
+            expected: moved.revision,
+        },
+        "subscription_node_move",
+    )
+    .await
+    .expect_err("missing target node must fail");
+    assert_eq!(validation_message(err), "target node no longer exists");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_node_replace_uri_preserves_identity_and_redacts_invalid_uri() {
+    let original = make_manual_node("original");
+    let id = original.id;
+    let h = Harness::start(move |paths| {
+        save_manual_nodes(paths, &[original]).expect("save manual node fixture");
+    })
+    .await;
+    let mut client = connect_hello(&h.socket).await;
+    let replaced: MutationResult = rpc_value(
+        &mut client,
+        Method::ManualNodeReplaceUri {
+            id: id.to_string(),
+            uri: "vless://22222222-2222-4222-8222-222222222222@198.51.100.20:8443#replaced".into(),
+        },
+        "manual_node_replace_uri",
+    )
+    .await
+    .expect("replace manual node uri");
+    assert_eq!(replaced.revision, 1);
+    let nodes = load_manual_nodes(&h.paths).expect("load replaced manual node");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, id);
+    assert_eq!(nodes[0].node.address(), "198.51.100.20");
+    assert_eq!(nodes[0].node.port(), 8443);
+    assert_eq!(nodes[0].node.protocol_name(), "vless");
+
+    let secret = "secret-token-7f3a";
+    let invalid = format!("http://{secret}@example.invalid/sub");
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::ManualNodeReplaceUri {
+            id: id.to_string(),
+            uri: invalid,
+        },
+        "manual_node_replace_uri",
+    )
+    .await
+    .expect_err("invalid replacement URI must fail");
+    let message = validation_message(err);
+    assert_eq!(message, "invalid proxy URI: unsupported scheme");
+    assert!(
+        !message.contains(secret),
+        "error leaked the input URI: {message}"
+    );
+    assert!(
+        !message.contains("example.invalid"),
+        "error leaked the input URI: {message}"
+    );
+    let nodes = load_manual_nodes(&h.paths).expect("load manual node after refusal");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, id);
+    assert_eq!(nodes[0].node.address(), "198.51.100.20");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_import_validates_pasted_content_before_writing_blob() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = connect_hello(&h.socket).await;
+    let valid_entry = json!({
+        "remarks": "pasted",
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "pasted.example.net",
+                    "port": 443,
+                    "users": [{
+                        "id": "00000000-0000-4000-8000-000000000001",
+                        "encryption": "none"
+                    }]
+                }]
+            }
+        }]
+    });
+    let valid_content =
+        serde_json::to_string(&json!([valid_entry])).expect("serialize valid paste fixture");
+    let oversized = "x".repeat(MAX_SUBSCRIPTION_SIZE as usize + 1);
+    assert!(
+        oversized.len() > MAX_FRAME_BYTES,
+        "oversized paste must exceed the transport frame cap"
+    );
+    let transport_err = timeout(
+        TIMEOUT,
+        client.call(Method::SubscriptionImport {
+            name: "paste".into(),
+            content: oversized,
+        }),
+    )
+    .await
+    .expect("oversized import timed out")
+    .expect_err("transport must reject oversized paste before the daemon sees it");
+    assert!(
+        matches!(
+            transport_err,
+            ProtocolError::PayloadTooLarge { limit } if limit == MAX_FRAME_BYTES
+        ),
+        "unexpected transport error: {transport_err:?}"
+    );
+    assert_eq!(
+        subscription_blob_count(&h.paths),
+        0,
+        "transport-rejected import must not write blob files"
+    );
+    let too_many_entries = vec![valid_entry; MAX_SUBSCRIPTION_NODES + 1];
+    let too_many = serde_json::to_string(&too_many_entries).expect("serialize paste bundle");
+    let cases = vec![
+        (
+            "  ".to_string(),
+            valid_content.clone(),
+            "subscription name is empty".to_string(),
+        ),
+        (
+            "paste".to_string(),
+            "not a subscription bundle".to_string(),
+            "Pasted content is not a valid subscription bundle (JSON expected)".to_string(),
+        ),
+        (
+            "paste".to_string(),
+            json!([{"outbounds": []}]).to_string(),
+            "Pasted subscription contains no valid nodes".to_string(),
+        ),
+        (
+            "paste".to_string(),
+            too_many,
+            format!(
+                "Pasted subscription imports {} nodes, exceeding the limit of {MAX_SUBSCRIPTION_NODES}",
+                MAX_SUBSCRIPTION_NODES + 1
+            ),
+        ),
+    ];
+    for (name, content, expected) in cases {
+        let err = rpc_value::<SubscriptionImportResult>(
+            &mut client,
+            Method::SubscriptionImport { name, content },
+            "subscription_import",
+        )
+        .await
+        .expect_err("invalid paste must be rejected");
+        assert_eq!(validation_message(err), expected);
+    }
+    assert_eq!(
+        subscription_blob_count(&h.paths),
+        0,
+        "refused imports must not write blob files"
+    );
+    assert!(load_subscriptions(&h.paths).unwrap().is_empty());
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn samples_clear_removes_selected_node_samples_only() {
+    let node_a = make_manual_node("sample-a");
+    let node_b = make_manual_node("sample-b");
+    let id_a = node_a.id;
+    let id_b = node_b.id;
+    let h = Harness::start(move |paths| {
+        save_manual_nodes(paths, &[node_a, node_b]).expect("save manual node fixtures");
+        let snapshot: LatencySnapshot = serde_json::from_value(json!({
+            "samples": [
+                {
+                    "node_ref": {"type": "manual", "node_id": id_a.to_string()},
+                    "sample": {
+                        "latency_ms": 42,
+                        "measured_at": "2026-01-01T00:00:00Z",
+                        "real_delay_ms": 55,
+                        "egress": {
+                            "address": "203.0.113.10",
+                            "location": "Test",
+                            "checked_at": "2026-01-01T00:00:00Z"
+                        }
+                    }
+                },
+                {
+                    "node_ref": {"type": "manual", "node_id": id_b.to_string()},
+                    "sample": {
+                        "latency_ms": 77,
+                        "measured_at": "2026-01-01T00:01:00Z",
+                        "real_delay_ms": 88
+                    }
+                }
+            ]
+        }))
+        .expect("valid latency snapshot fixture");
+        save_latency_snapshot(paths, &snapshot).expect("save latency snapshot fixture");
+    })
+    .await;
+    let ref_a = ConnectionNodeRef::Manual { node_id: id_a };
+    let ref_b = ConnectionNodeRef::Manual { node_id: id_b };
+    let loaded = load_latency_snapshot(&h.paths).expect("load latency fixture");
+    assert!(loaded.get(ref_a).is_some());
+    assert!(loaded.get(ref_b).is_some());
+    let mut client = connect_hello(&h.socket).await;
+    let cleared: MutationResult = rpc_value(
+        &mut client,
+        Method::SamplesClear { node_ref: ref_a },
+        "samples_clear",
+    )
+    .await
+    .expect("clear samples");
+    assert_eq!(cleared.revision, 1);
+    let loaded = load_latency_snapshot(&h.paths).expect("load latency after clear");
+    assert!(
+        loaded.get(ref_a).is_none(),
+        "selected sample must be removed"
+    );
+    assert!(
+        loaded.get(ref_b).is_some(),
+        "other node sample must survive"
+    );
+    let mut observer = connect_hello(&h.socket).await;
+    subscribe_events(&mut observer).await;
+    let mut assembler = SnapshotAssembler::new();
+    let snapshot = next_snapshot(&mut observer, &mut assembler).await;
+    assert_eq!(snapshot.revision, cleared.revision);
+    assert!(snapshot.latency.get(ref_a).is_none());
+    assert!(snapshot.latency.get(ref_b).is_some());
+    let unknown = ConnectionNodeRef::Manual {
+        node_id: Uuid::new_v4(),
+    };
+    let noop: MutationResult = rpc_value(
+        &mut client,
+        Method::SamplesClear { node_ref: unknown },
+        "samples_clear",
+    )
+    .await
+    .expect("clear unknown node samples");
+    assert_eq!(noop.revision, cleared.revision);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_discard_changes_requires_launched_session_and_restores_launched_state() {
+    // The daemon only publishes Running after its readiness probe connects to
+    // the configured SOCKS endpoint, so the fake backend needs a listener the
+    // probe can reach. The fake child never binds the port itself.
+    let ready_listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind readiness port");
+    let socks_port = ready_listener
+        .local_addr()
+        .expect("read readiness port")
+        .port();
+    let launched_node = make_manual_node("launched-node");
+    let launched_node_id = launched_node.id;
+    let h = Harness::start(move |paths| {
+        let fake_binary = paths.data_dir().join("fake-sing-box");
+        std::fs::write(&fake_binary, FAKE_BACKEND_SCRIPT).expect("write fake backend");
+        std::fs::set_permissions(&fake_binary, std::fs::Permissions::from_mode(0o755))
+            .expect("mark fake backend executable");
+        let settings = AppSettings {
+            backend: BackendConfig {
+                backend_type: BackendType::SingBox,
+                binary_path: Some(fake_binary),
+                ..BackendConfig::default()
+            },
+            socks_port,
+            http_port: if socks_port == 1081 { 1082 } else { 1081 },
+            auto_update_subscriptions: false,
+            auto_update_geodata: false,
+            health_check: HealthCheckSettings {
+                enabled: false,
+                ..HealthCheckSettings::default()
+            },
+            real_delay: RealDelaySettings {
+                enabled: false,
+                ..RealDelaySettings::default()
+            },
+            tun: TunConfig {
+                interface_name: "tun0".into(),
+                ..TunConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        save_settings(paths, &settings).expect("save fake backend settings");
+        save_manual_nodes(paths, &[launched_node]).expect("save launched manual node");
+    })
+    .await;
+    let mut client = connect_hello(&h.socket).await;
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SessionDiscardChanges { expected: 0 },
+        "session_discard_changes",
+    )
+    .await
+    .expect_err("discard without session must fail");
+    assert_eq!(validation_message(err), "no running session to restore");
+
+    let _connected: SessionStatus =
+        rpc_value(&mut client, Method::Connect { target: None }, "connect")
+            .await
+            .expect("connect");
+    let launched = await_launched_running(&mut client).await;
+    assert!(!launched.diverges);
+    // Reaching Running makes the daemon persist last_success, so the settings
+    // baseline for the update and for the restore assertion is the one on disk
+    // after that write.
+    let launched_settings = await_persisted_last_success(&h.paths).await;
+    let mut changed_settings = launched_settings.clone();
+    changed_settings.idle_timeout_secs = launched_settings.idle_timeout_secs + 60;
+    let saved: SettingsUpdateResult = rpc_value(
+        &mut client,
+        Method::SettingsUpdate {
+            expected: launched_settings.clone(),
+            next: changed_settings.clone(),
+        },
+        "settings_update",
+    )
+    .await
+    .expect("settings update");
+    let added_manual = make_manual_node("added-after-launch");
+    let added_node: MutationResult = rpc_value(
+        &mut client,
+        Method::ManualNodeAdd { node: added_manual },
+        "manual_node_add",
+    )
+    .await
+    .expect("manual node add");
+    assert_eq!(added_node.revision, saved.revision + 1);
+    let added_sub: AddResult = rpc_value(
+        &mut client,
+        Method::SubscriptionAdd {
+            name: "added-sub".into(),
+            source: SubscriptionSource::Url {
+                url: "https://example.invalid/sub".into(),
+            },
+        },
+        "subscription_add",
+    )
+    .await
+    .expect("subscription add");
+    let next_rules: RoutingRuleSet = serde_json::from_value(json!({
+        "rules": [{
+            "id": Uuid::new_v4().to_string(),
+            "match_condition": {"type": "domain", "pattern": "discard.example"},
+            "action": "block",
+            "enabled": true
+        }]
+    }))
+    .expect("valid routing fixture");
+    let updated_rules: RoutingRulesUpdateResult = rpc_value(
+        &mut client,
+        Method::RoutingRulesUpdate {
+            expected: RoutingRuleSet::default(),
+            next: next_rules,
+        },
+        "routing_rules_update",
+    )
+    .await
+    .expect("routing rules update");
+    assert_eq!(updated_rules.revision, added_sub.revision + 1);
+    let stale_err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SessionDiscardChanges {
+            expected: updated_rules.revision - 1,
+        },
+        "session_discard_changes",
+    )
+    .await
+    .expect_err("stale discard must fail");
+    assert_eq!(
+        validation_message(stale_err),
+        "stale revision: workspace changed during discard"
+    );
+    assert_eq!(
+        load_settings(&h.paths).expect("settings after stale discard"),
+        changed_settings,
+        "stale discard must not change settings"
+    );
+    assert_eq!(
+        load_manual_nodes(&h.paths)
+            .expect("manual nodes after stale discard")
+            .len(),
+        2,
+        "stale discard must not change manual nodes"
+    );
+    assert_eq!(
+        load_subscriptions(&h.paths)
+            .expect("subscriptions after stale discard")
+            .len(),
+        1,
+        "stale discard must not change subscriptions"
+    );
+    assert_eq!(
+        load_routing_rules(&h.paths)
+            .expect("routing rules after stale discard")
+            .rules()
+            .len(),
+        1,
+        "stale discard must not change routing rules"
+    );
+    let status: DaemonStatus = rpc_value(&mut client, Method::DaemonStatus, "daemon_status")
+        .await
+        .expect("daemon status");
+    assert!(
+        status
+            .session
+            .launched
+            .as_ref()
+            .is_some_and(|launched| launched.diverges),
+        "session must diverge after edits"
+    );
+
+    let discarded: MutationResult = rpc_value(
+        &mut client,
+        Method::SessionDiscardChanges {
+            expected: updated_rules.revision,
+        },
+        "session_discard_changes",
+    )
+    .await
+    .expect("discard session changes");
+    assert!(discarded.revision > 0);
+    let status: DaemonStatus = rpc_value(&mut client, Method::DaemonStatus, "daemon_status")
+        .await
+        .expect("daemon status after discard");
+    let launched = status
+        .session
+        .launched
+        .expect("launched session remains after discard");
+    assert!(!launched.diverges, "discard must reconcile launched state");
+    assert_eq!(
+        load_settings(&h.paths).expect("settings after discard"),
+        launched_settings
+    );
+    assert_eq!(
+        load_manual_nodes(&h.paths)
+            .expect("manual nodes after discard")
+            .iter()
+            .map(|node| node.id)
+            .collect::<Vec<_>>(),
+        vec![launched_node_id]
+    );
+    assert!(
+        load_subscriptions(&h.paths)
+            .expect("subscriptions after discard")
+            .is_empty()
+    );
+    assert!(
+        load_routing_rules(&h.paths)
+            .expect("routing rules after discard")
+            .rules()
+            .is_empty(),
+        "discard must restore routing rules"
+    );
+    let _: SessionStatus = rpc_value(&mut client, Method::Disconnect, "disconnect")
+        .await
+        .expect("disconnect");
 
     h.shutdown().await;
 }

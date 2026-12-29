@@ -2,6 +2,7 @@ mod cli;
 mod controller;
 mod import;
 mod logging;
+mod parity;
 mod paths;
 mod peer_auth;
 mod readiness;

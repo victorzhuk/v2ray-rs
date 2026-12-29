@@ -1117,6 +1117,32 @@ impl WorkspaceStore {
         self.writer.enqueue(reset_routing_rules_job())
     }
 
+    pub fn enqueue_restore_launch_state(
+        &self,
+        settings: AppSettings,
+        routing_rules: RoutingRuleSet,
+        manual_nodes: Vec<ManualNode>,
+        subscriptions: Vec<Subscription>,
+    ) -> PersistenceReceipt<()> {
+        self.writer.enqueue(move |paths, snapshot| {
+            persistence::save_settings(paths, &settings)?;
+            persistence::save_routing_rules(paths, &routing_rules)?;
+            persistence::save_manual_nodes(paths, &manual_nodes)?;
+            persistence::save_subscriptions(paths, &subscriptions)?;
+            let settings = Arc::new(settings);
+            let routing_rules = Arc::new(routing_rules);
+            let manual_nodes = Arc::new(manual_nodes);
+            let subscriptions = Arc::new(subscriptions);
+            publish_commit(snapshot, |state| {
+                state.settings = Some(Cached::Loaded(settings));
+                state.routing_rules = Some(Cached::Loaded(routing_rules));
+                state.manual_nodes = Some(Cached::Loaded(manual_nodes));
+                state.subscriptions = Some(Cached::Loaded(subscriptions));
+            });
+            Ok(())
+        })
+    }
+
     pub fn enqueue_save_preset(&self, preset: Preset) -> PersistenceReceipt<Arc<Vec<Preset>>> {
         self.writer.enqueue(save_preset_job(preset))
     }
