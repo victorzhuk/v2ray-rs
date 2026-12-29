@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use v2ray_rs_core::cli::PathOverrides;
 use v2ray_rs_core::instance::{InstanceError, InstanceLock};
-use v2ray_rs_core::persistence::{AppPaths, SYSTEM_RUNTIME_DIR, SYSTEM_SOCKET_PARENT_DIR};
+use v2ray_rs_core::persistence::{
+    AppPaths, DAEMON_LOCK_FILE, SYSTEM_RUNTIME_DIR, SYSTEM_SOCKET_PARENT_DIR,
+};
 use v2ray_rs_core::profile::{AppProfile, StdEnv};
 
 use crate::cli::{Args, Command};
@@ -372,7 +374,7 @@ fn resolve_source(options: &ImportOptions) -> Result<SourcePaths, ImportError> {
         Some(runtime) => normalize_root("source runtime directory", runtime)?,
         None => default_source_runtime(&config_dir, &data_dir, &state_dir)?,
     };
-    let lock_path = runtime_dir.join("v2ray-rs.lock");
+    let lock_path = runtime_dir.join(DAEMON_LOCK_FILE);
 
     Ok(SourcePaths {
         config_dir,
@@ -440,14 +442,14 @@ fn infer_qualifier_runtime(qualifier: &str, data: &Path) -> Result<PathBuf, Impo
         if inferred_lock && fallback_lock {
             return Err(ImportError::refused(format!(
                 "source instance lock is ambiguous between {} and {}; pass --source-runtime",
-                inferred.join("v2ray-rs.lock").display(),
-                fallback.join("v2ray-rs.lock").display()
+                inferred.join(DAEMON_LOCK_FILE).display(),
+                fallback.join(DAEMON_LOCK_FILE).display()
             )));
         }
         if !inferred_lock && fallback_lock {
             return Err(ImportError::refused(format!(
                 "source instance lock at {} does not match inferred runtime {}; pass --source-runtime",
-                fallback.join("v2ray-rs.lock").display(),
+                fallback.join(DAEMON_LOCK_FILE).display(),
                 inferred.display()
             )));
         }
@@ -456,7 +458,7 @@ fn infer_qualifier_runtime(qualifier: &str, data: &Path) -> Result<PathBuf, Impo
 }
 
 fn source_lock_exists(runtime_dir: &Path) -> Result<bool, ImportError> {
-    let lock_path = runtime_dir.join("v2ray-rs.lock");
+    let lock_path = runtime_dir.join(DAEMON_LOCK_FILE);
     match std::fs::symlink_metadata(&lock_path) {
         Ok(_) => Ok(true),
         Err(err)
@@ -891,7 +893,7 @@ fn acquire_target_lock(target: &TargetPaths, owner: Owner) -> Result<InstanceLoc
     InstanceLock::acquire_preserving_owner(&target.app, owner).map_err(|err| match err {
         InstanceError::LockHeld { .. } => ImportError::refused(format!(
             "target workspace is active ({} is locked)",
-            target.app.runtime_dir().join("v2ray-rs.lock").display()
+            target.app.runtime_dir().join(DAEMON_LOCK_FILE).display()
         )),
         InstanceError::UnsafeRuntimeDir(path) | InstanceError::UnsafeLockFile(path) => {
             ImportError::refused(format!(

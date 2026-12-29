@@ -52,7 +52,7 @@ fn sequential_gtk_gpui_gtk_profile_roundtrip_and_lock_release() {
 
     // Step 1: GTK session seeds profile, edits settings/data, and exits cleanly.
     {
-        let lock = InstanceLock::acquire(&paths).expect("gtk acquire lock");
+        let lock = InstanceLock::acquire_daemon(&paths).expect("gtk acquire lock");
         let mut stamp = InstanceStamp::load_or_create(&paths).expect("gtk load stamp");
         assert_eq!(
             check_compatibility(&stamp, paths.profile()),
@@ -106,7 +106,7 @@ fn sequential_gtk_gpui_gtk_profile_roundtrip_and_lock_release() {
     // Step 2: GPUI session opens same profile, confirms lock released, mutates
     // one field and adds one routing rule while keeping untouched values/IDs.
     {
-        let lock = InstanceLock::acquire(&paths).expect("gpui acquire lock after gtk exit");
+        let lock = InstanceLock::acquire_daemon(&paths).expect("gpui acquire lock after gtk exit");
         let mut stamp = InstanceStamp::load_or_create(&paths).expect("gpui load stamp");
         assert_eq!(
             check_compatibility(&stamp, paths.profile()),
@@ -154,7 +154,7 @@ fn sequential_gtk_gpui_gtk_profile_roundtrip_and_lock_release() {
     // Step 3: GTK rollback session reopens the profile, verifies lock release,
     // GPUI edits preserved, untouched fields intact, and all IDs stable.
     {
-        let _lock = InstanceLock::acquire(&paths).expect("gtk rollback acquire lock");
+        let _lock = InstanceLock::acquire_daemon(&paths).expect("gtk rollback acquire lock");
         let stamp = InstanceStamp::load_or_create(&paths).expect("gtk rollback load stamp");
         assert_eq!(
             check_compatibility(&stamp, paths.profile()),

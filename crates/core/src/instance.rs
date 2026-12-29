@@ -5,7 +5,8 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
 use crate::fs::atomic_write;
-use crate::persistence::{AppPaths, PersistenceError};
+pub use crate::persistence::UI_LOCK_FILE;
+use crate::persistence::{AppPaths, DAEMON_LOCK_FILE, PersistenceError};
 use crate::profile::AppProfile;
 
 struct LockGuard {
@@ -197,10 +198,17 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
-    pub fn acquire(paths: &AppPaths) -> Result<Self, InstanceError> {
+    pub fn acquire_daemon(paths: &AppPaths) -> Result<Self, InstanceError> {
+        Self::acquire_at(paths, paths.instance_lock_path())
+    }
+
+    pub fn acquire_ui(paths: &AppPaths) -> Result<Self, InstanceError> {
+        Self::acquire_at(paths, paths.ui_lock_path())
+    }
+
+    fn acquire_at(paths: &AppPaths, path: std::path::PathBuf) -> Result<Self, InstanceError> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        let path = paths.instance_lock_path();
         let parent = path
             .parent()
             .ok_or_else(|| InstanceError::UnsafeRuntimeDir(path.clone()))?;
@@ -237,7 +245,7 @@ impl InstanceLock {
 
         let guard = LockGuard::acquire(file).map_err(|e| {
             if let InstanceError::LockHeld { .. } = e {
-                let holder_pid = read_holder_pid(paths);
+                let holder_pid = read_lock_holder(paths, &path);
                 InstanceError::LockHeld {
                     pid: holder_pid,
                     profile: paths.profile().qualifier().to_string(),
@@ -271,9 +279,12 @@ impl InstanceLock {
             return Err(InstanceError::UnsafeRuntimeDir(runtime_dir.to_path_buf()));
         }
 
-        let path = runtime_dir.join("v2ray-rs.lock");
-        let lock_path =
-            std::path::PathBuf::from(format!("/proc/self/fd/{}/v2ray-rs.lock", dir.as_raw_fd()));
+        let path = runtime_dir.join(DAEMON_LOCK_FILE);
+        let lock_path = std::path::PathBuf::from(format!(
+            "/proc/self/fd/{}/{}",
+            dir.as_raw_fd(),
+            DAEMON_LOCK_FILE
+        ));
         let file = match std_fs::OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -332,8 +343,11 @@ impl InstanceLock {
             return Err(InstanceError::UnsafeRuntimeDir(parent.to_path_buf()));
         }
 
-        let lock_path =
-            std::path::PathBuf::from(format!("/proc/self/fd/{}/v2ray-rs.lock", dir.as_raw_fd()));
+        let lock_path = std::path::PathBuf::from(format!(
+            "/proc/self/fd/{}/{}",
+            dir.as_raw_fd(),
+            DAEMON_LOCK_FILE
+        ));
         let flags = (nix::fcntl::OFlag::O_NOFOLLOW
             | nix::fcntl::OFlag::O_CLOEXEC
             | nix::fcntl::OFlag::O_NONBLOCK)
@@ -387,7 +401,7 @@ impl InstanceLock {
 
         let guard = LockGuard::acquire(file).map_err(|e| {
             if let InstanceError::LockHeld { .. } = e {
-                let holder_pid = read_holder_pid(paths);
+                let holder_pid = read_lock_holder(paths, &paths.instance_lock_path());
                 InstanceError::LockHeld {
                     pid: holder_pid,
                     profile: paths.profile().qualifier().to_string(),
@@ -429,10 +443,18 @@ pub fn holder_pid_path(lock_path: &std::path::Path) -> std::path::PathBuf {
     path
 }
 
-pub fn lock_files(paths: &AppPaths) -> [std::path::PathBuf; 2] {
-    let lock = paths.instance_lock_path();
+pub fn ui_lock_files(paths: &AppPaths) -> [std::path::PathBuf; 2] {
+    let lock = paths.ui_lock_path();
     let holder = holder_pid_path(&lock);
     [lock, holder]
+}
+
+pub fn lock_files(paths: &AppPaths) -> [std::path::PathBuf; 4] {
+    let daemon = paths.instance_lock_path();
+    let daemon_holder = holder_pid_path(&daemon);
+    let ui = paths.ui_lock_path();
+    let ui_holder = holder_pid_path(&ui);
+    [daemon, daemon_holder, ui, ui_holder]
 }
 
 /// Best effort at acquire: flock already guarantees exclusivity, so a failed
@@ -448,14 +470,23 @@ fn write_holder_pid(lock_path: &std::path::Path, pid: u32) -> std::io::Result<()
 /// only the (also cleared) stamp and reporting `PID unknown`. Callers must
 /// hold the instance lock.
 pub fn record_lock_holder(paths: &AppPaths) -> std::io::Result<()> {
-    let lock_path = paths.instance_lock_path();
+    record_lock_holder_at(&paths.instance_lock_path())
+}
+
+/// Republishes the holder pid beside the UI lock file this process holds.
+/// Callers must hold the UI lock.
+pub fn record_ui_lock_holder(paths: &AppPaths) -> std::io::Result<()> {
+    record_lock_holder_at(&paths.ui_lock_path())
+}
+
+fn record_lock_holder_at(lock_path: &std::path::Path) -> std::io::Result<()> {
     if !lock_path.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "instance lock file not found; refusing to write holder pid",
+            "lock file not found; refusing to write holder pid",
         ));
     }
-    write_holder_pid(&lock_path, std::process::id())
+    write_holder_pid(lock_path, std::process::id())
 }
 
 const MAX_HOLDER_FILE_BYTES: u64 = 4096;
@@ -496,14 +527,19 @@ fn read_stamp_holder_pid(paths: &AppPaths) -> Result<u32, InstanceError> {
 }
 
 /// The companion file is authoritative because it travels with the lock; the
-/// instance stamp is the fallback for holders written before it existed.
-fn read_holder_pid(paths: &AppPaths) -> Option<u32> {
-    if let Ok(content) = read_holder_file(&holder_pid_path(&paths.instance_lock_path()))
+/// instance stamp is the fallback for daemon holders written before it
+/// existed. Other locks (the UI lock) never fall back to the daemon stamp.
+pub fn read_lock_holder(paths: &AppPaths, lock_path: &std::path::Path) -> Option<u32> {
+    if let Ok(content) = read_holder_file(&holder_pid_path(lock_path))
         && let Ok(pid) = content.trim().parse::<u32>()
     {
         return Some(pid);
     }
-    read_stamp_holder_pid(paths).ok()
+    if lock_path == paths.instance_lock_path() {
+        read_stamp_holder_pid(paths).ok()
+    } else {
+        None
+    }
 }
 
 fn format_lock_held(pid: Option<u32>, profile: &str) -> String {
@@ -734,7 +770,7 @@ mod tests {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
 
-        let lock = InstanceLock::acquire(&paths).unwrap();
+        let lock = InstanceLock::acquire_daemon(&paths).unwrap();
 
         assert!(paths.instance_lock_path().exists());
         #[cfg(unix)]
@@ -758,7 +794,7 @@ mod tests {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
 
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
 
         let meta = std_fs::symlink_metadata(paths.instance_lock_path()).unwrap();
         assert!(meta.file_type().is_file());
@@ -773,7 +809,7 @@ mod tests {
         std_fs::write(&target, b"x").unwrap();
         std::os::unix::fs::symlink(&target, paths.instance_lock_path()).unwrap();
 
-        let err = InstanceLock::acquire(&paths)
+        let err = InstanceLock::acquire_daemon(&paths)
             .err()
             .expect("symlinked lock file must be refused");
         assert!(matches!(err, InstanceError::Io(_)), "{err:?}");
@@ -790,7 +826,7 @@ mod tests {
         std_fs::set_permissions(&target, std_fs::Permissions::from_mode(0o644)).unwrap();
         std_fs::hard_link(&target, paths.instance_lock_path()).unwrap();
 
-        let err = InstanceLock::acquire(&paths)
+        let err = InstanceLock::acquire_daemon(&paths)
             .err()
             .expect("hardlinked lock file must be refused");
         assert!(matches!(err, InstanceError::UnsafeLockFile(_)), "{err:?}");
@@ -810,13 +846,13 @@ mod tests {
 
         let (tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
         let companion = holder_pid_path(&paths.instance_lock_path());
         let mut stamp = InstanceStamp::load_or_create(&paths).unwrap();
         stamp.last_started_pid = 4242;
         stamp.save_to(&paths.instance_stamp_path()).unwrap();
 
-        let expect_stamp_pid = |paths: &AppPaths| match InstanceLock::acquire(paths).err() {
+        let expect_stamp_pid = |paths: &AppPaths| match InstanceLock::acquire_daemon(paths).err() {
             Some(InstanceError::LockHeld { pid, .. }) => {
                 assert_eq!(pid, Some(4242), "companion read must fall back to stamp")
             }
@@ -844,7 +880,7 @@ mod tests {
     fn unsafe_instance_stamp_reads_report_unknown_pid() {
         let (tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
         std_fs::remove_file(holder_pid_path(&paths.instance_lock_path())).unwrap();
         let stamp_path = paths.instance_stamp_path();
         let mut stamp = InstanceStamp::load_or_create(&paths).unwrap();
@@ -852,7 +888,7 @@ mod tests {
         stamp.save_to(&stamp_path).unwrap();
 
         let expect_unknown_pid = |paths: &AppPaths| {
-            let err = InstanceLock::acquire(paths)
+            let err = InstanceLock::acquire_daemon(paths)
                 .err()
                 .expect("second acquire must fail");
             match &err {
@@ -885,7 +921,7 @@ mod tests {
         std_fs::set_permissions(paths.runtime_dir(), std_fs::Permissions::from_mode(0o770))
             .unwrap();
 
-        let err = InstanceLock::acquire(&paths)
+        let err = InstanceLock::acquire_daemon(&paths)
             .err()
             .expect("group-writable runtime dir must be refused");
         assert!(matches!(err, InstanceError::UnsafeRuntimeDir(_)), "{err:?}");
@@ -895,13 +931,27 @@ mod tests {
     fn reset_keeps_the_held_lock_files() {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _daemon_lock = InstanceLock::acquire_daemon(&paths).unwrap();
+        let _ui_lock = InstanceLock::acquire_ui(&paths).unwrap();
 
         reset_instance(&paths, &AppProfile::Test, false).unwrap();
 
+        assert_eq!(
+            lock_files(&paths),
+            [
+                paths.instance_lock_path(),
+                holder_pid_path(&paths.instance_lock_path()),
+                paths.ui_lock_path(),
+                holder_pid_path(&paths.ui_lock_path()),
+            ]
+        );
         for path in lock_files(&paths) {
             assert!(path.exists(), "{} must survive reset", path.display());
         }
+        assert_eq!(
+            ui_lock_files(&paths),
+            [paths.ui_lock_path(), holder_pid_path(&paths.ui_lock_path()),]
+        );
     }
 
     #[test]
@@ -951,7 +1001,8 @@ mod tests {
                 _ => unreachable!(),
             };
             paths.ensure_dirs().unwrap();
-            let _lock = InstanceLock::acquire(&paths).unwrap();
+            let _daemon_lock = InstanceLock::acquire_daemon(&paths).unwrap();
+            let _ui_lock = InstanceLock::acquire_ui(&paths).unwrap();
 
             let other_data = paths.data_dir().join("other.txt");
             std_fs::write(&other_data, b"x").unwrap();
@@ -979,9 +1030,13 @@ mod tests {
             assert!(!other_runtime.exists(), "{alias}");
             assert!(!link.exists(), "{alias}");
             assert!(outside_file.exists(), "{alias}");
-            match InstanceLock::acquire(&paths).err() {
+            match InstanceLock::acquire_daemon(&paths).err() {
                 Some(InstanceError::LockHeld { .. }) => {}
                 other => panic!("expected LockHeld after nested reset ({alias}), got {other:?}"),
+            }
+            match InstanceLock::acquire_ui(&paths).err() {
+                Some(InstanceError::LockHeld { .. }) => {}
+                other => panic!("expected UI LockHeld after nested reset ({alias}), got {other:?}"),
             }
         }
     }
@@ -995,9 +1050,9 @@ mod tests {
         stamp.last_started_pid = 4242;
         stamp.save_to(&paths.instance_stamp_path()).unwrap();
 
-        let _lock1 = InstanceLock::acquire(&paths).unwrap();
+        let _lock1 = InstanceLock::acquire_daemon(&paths).unwrap();
 
-        let result = InstanceLock::acquire(&paths);
+        let result = InstanceLock::acquire_daemon(&paths);
         match result.err() {
             Some(InstanceError::LockHeld { pid, .. }) => {
                 assert_eq!(
@@ -1021,7 +1076,7 @@ mod tests {
     fn test_instance_lock_holder_pid_prefers_companion_over_stamp() {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
-        let _lock1 = InstanceLock::acquire(&paths).unwrap();
+        let _lock1 = InstanceLock::acquire_daemon(&paths).unwrap();
 
         // Companion and stamp disagree: the companion travels with the lock
         // and must win.
@@ -1030,7 +1085,7 @@ mod tests {
         stamp.last_started_pid = 4242;
         stamp.save_to(&paths.instance_stamp_path()).unwrap();
 
-        let err = InstanceLock::acquire(&paths)
+        let err = InstanceLock::acquire_daemon(&paths)
             .err()
             .expect("second acquire must fail");
         match err {
@@ -1045,7 +1100,7 @@ mod tests {
     fn test_instance_lock_holder_pid_falls_back_to_stamp_without_companion() {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
-        let _lock1 = InstanceLock::acquire(&paths).unwrap();
+        let _lock1 = InstanceLock::acquire_daemon(&paths).unwrap();
 
         // Holders written before the companion existed leave no .pid file.
         std_fs::remove_file(holder_pid_path(&paths.instance_lock_path())).unwrap();
@@ -1053,7 +1108,7 @@ mod tests {
         stamp.last_started_pid = 4242;
         stamp.save_to(&paths.instance_stamp_path()).unwrap();
 
-        let err = InstanceLock::acquire(&paths)
+        let err = InstanceLock::acquire_daemon(&paths)
             .err()
             .expect("second acquire must fail");
         match err {
@@ -1067,11 +1122,11 @@ mod tests {
     #[test]
     fn test_instance_lock_missing_stamp_reports_unknown_pid() {
         let (_tmp, paths) = test_paths();
-        let _lock1 = InstanceLock::acquire(&paths).unwrap();
+        let _lock1 = InstanceLock::acquire_daemon(&paths).unwrap();
         // Neither companion nor stamp carries holder identity.
         std_fs::remove_file(holder_pid_path(&paths.instance_lock_path())).unwrap();
 
-        let err = InstanceLock::acquire(&paths)
+        let err = InstanceLock::acquire_daemon(&paths)
             .err()
             .expect("second acquire must fail");
         match &err {
@@ -1084,15 +1139,103 @@ mod tests {
     }
 
     #[test]
+    fn daemon_and_ui_locks_contend_independently() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+
+        let daemon = InstanceLock::acquire_daemon(&paths).unwrap();
+        let ui = InstanceLock::acquire_ui(&paths).unwrap();
+
+        match InstanceLock::acquire_daemon(&paths).err() {
+            Some(InstanceError::LockHeld { pid, .. }) => {
+                assert_eq!(pid, Some(std::process::id()));
+            }
+            other => panic!("daemon lock must stay held, got {other:?}"),
+        }
+        match InstanceLock::acquire_ui(&paths).err() {
+            Some(InstanceError::LockHeld { pid, .. }) => {
+                assert_eq!(pid, Some(std::process::id()));
+            }
+            other => panic!("UI lock must stay held, got {other:?}"),
+        }
+
+        drop(ui);
+        let ui = InstanceLock::acquire_ui(&paths).expect("UI lock releases alone");
+        assert!(matches!(
+            InstanceLock::acquire_daemon(&paths),
+            Err(InstanceError::LockHeld { .. })
+        ));
+
+        drop(daemon);
+        let _daemon = InstanceLock::acquire_daemon(&paths).expect("daemon lock releases");
+        drop(ui);
+    }
+
+    #[test]
+    fn ui_lock_holder_is_isolated_from_daemon_stamp() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+
+        let mut stamp = InstanceStamp::load_or_create(&paths).unwrap();
+        stamp.last_started_pid = 4242;
+        stamp.save_to(&paths.instance_stamp_path()).unwrap();
+
+        let _daemon = InstanceLock::acquire_daemon(&paths).unwrap();
+        let _ui = InstanceLock::acquire_ui(&paths).unwrap();
+        std_fs::remove_file(holder_pid_path(&paths.instance_lock_path())).unwrap();
+        std_fs::remove_file(holder_pid_path(&paths.ui_lock_path())).unwrap();
+
+        match InstanceLock::acquire_ui(&paths).err() {
+            Some(InstanceError::LockHeld { pid, .. }) => {
+                assert_eq!(pid, None, "UI lock must not adopt the daemon stamp pid")
+            }
+            other => panic!("expected LockHeld, got {other:?}"),
+        }
+        match InstanceLock::acquire_daemon(&paths).err() {
+            Some(InstanceError::LockHeld { pid, .. }) => {
+                assert_eq!(pid, Some(4242), "daemon lock keeps stamp fallback")
+            }
+            other => panic!("expected LockHeld, got {other:?}"),
+        }
+        assert_eq!(read_lock_holder(&paths, &paths.ui_lock_path()), None);
+        assert_eq!(
+            read_lock_holder(&paths, &paths.instance_lock_path()),
+            Some(4242)
+        );
+    }
+
+    #[test]
+    fn ui_lock_holder_prefers_ui_companion() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let _ui = InstanceLock::acquire_ui(&paths).unwrap();
+
+        std_fs::write(holder_pid_path(&paths.ui_lock_path()), b"9999").unwrap();
+        let mut stamp = InstanceStamp::load_or_create(&paths).unwrap();
+        stamp.last_started_pid = 4242;
+        stamp.save_to(&paths.instance_stamp_path()).unwrap();
+
+        let err = InstanceLock::acquire_ui(&paths)
+            .err()
+            .expect("second acquire must fail");
+        match err {
+            InstanceError::LockHeld {
+                pid: Some(9999), ..
+            } => {}
+            other => panic!("expected LockHeld with UI companion pid, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_instance_lock_released_on_drop() {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
 
         {
-            let _lock = InstanceLock::acquire(&paths).unwrap();
+            let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
         }
 
-        let lock2 = InstanceLock::acquire(&paths);
+        let lock2 = InstanceLock::acquire_daemon(&paths);
         assert!(lock2.is_ok());
     }
 
@@ -1100,7 +1243,7 @@ mod tests {
     fn test_record_lock_holder_rewrites_companion_after_wipe() {
         let (_tmp, paths) = test_paths();
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
         let companion = holder_pid_path(&paths.instance_lock_path());
         std_fs::remove_file(&companion).unwrap();
 
@@ -1117,6 +1260,30 @@ mod tests {
 
         assert!(record_lock_holder(&paths).is_err());
         assert!(!holder_pid_path(&paths.instance_lock_path()).exists());
+    }
+
+    #[test]
+    fn record_ui_lock_holder_rewrites_ui_companion_after_wipe() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+        let _ui = InstanceLock::acquire_ui(&paths).unwrap();
+        let companion = holder_pid_path(&paths.ui_lock_path());
+        std_fs::remove_file(&companion).unwrap();
+
+        record_ui_lock_holder(&paths).unwrap();
+
+        let content = std_fs::read_to_string(&companion).unwrap();
+        assert_eq!(content.trim(), std::process::id().to_string());
+        assert!(!holder_pid_path(&paths.instance_lock_path()).exists());
+    }
+
+    #[test]
+    fn record_ui_lock_holder_refuses_without_lock_file() {
+        let (_tmp, paths) = test_paths();
+        paths.ensure_dirs().unwrap();
+
+        assert!(record_ui_lock_holder(&paths).is_err());
+        assert!(!holder_pid_path(&paths.ui_lock_path()).exists());
     }
 
     #[test]

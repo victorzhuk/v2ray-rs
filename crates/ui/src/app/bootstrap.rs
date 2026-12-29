@@ -367,7 +367,7 @@ mod tests {
         let paths =
             v2ray_rs_core::persistence::AppPaths::for_profile_in(AppProfile::Test, tmp.path());
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
         let mut companion = paths.instance_lock_path().into_os_string();
         companion.push(".pid");
 

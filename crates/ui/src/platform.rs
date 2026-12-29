@@ -168,7 +168,7 @@ fn exit_lock_held(pid: Option<u32>, profile: &str) -> ! {
 }
 
 pub(crate) fn acquire_lock_or_exit(paths: &AppPaths) -> Result<InstanceLock, String> {
-    InstanceLock::acquire(paths).map_err(|e| {
+    InstanceLock::acquire_daemon(paths).map_err(|e| {
         if let InstanceError::LockHeld { pid, profile } = e {
             exit_lock_held(pid, &profile);
         }
@@ -213,7 +213,7 @@ fn acquire_lock_with_activation(
     paths: &AppPaths,
     mut activate: impl FnMut(Option<u32>) -> bool,
 ) -> Result<LockOutcome, String> {
-    match InstanceLock::acquire(paths) {
+    match InstanceLock::acquire_daemon(paths) {
         Ok(lock) => Ok(LockOutcome::Acquired(lock)),
         Err(InstanceError::LockHeld { pid, profile }) => {
             for attempt in 0..ACTIVATION_ATTEMPTS {
@@ -1112,7 +1112,7 @@ mod tests {
         )
         .unwrap();
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
 
         let data_file = data.join("custom_nodes.json");
         std::fs::write(&data_file, b"{}").unwrap();
@@ -1439,7 +1439,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder_paths = paths.clone();
         let holder = std::thread::spawn(move || {
-            let _lock = InstanceLock::acquire(&holder_paths).expect("holder acquires lock");
+            let _lock = InstanceLock::acquire_daemon(&holder_paths).expect("holder acquires lock");
             ready_tx.send(()).unwrap();
             let _ = release_rx.recv();
         });
@@ -1457,7 +1457,7 @@ mod tests {
         holder.join().unwrap();
         assert!(matches!(outcome, LockOutcome::Activated));
         assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 2);
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
     }
 
     #[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]

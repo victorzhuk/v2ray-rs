@@ -55,7 +55,7 @@ fn run(args: Args) -> Result<i32, String> {
         std::env::set_var("V2RAYRS_ANTIDPI_STATE", &antidpi_state);
     }
 
-    let _lock = InstanceLock::acquire(&paths).map_err(|err| match err {
+    let _lock = InstanceLock::acquire_daemon(&paths).map_err(|err| match err {
         InstanceError::LockHeld { .. } => {
             format!("another instance holds {}", paths.runtime_dir().display())
         }

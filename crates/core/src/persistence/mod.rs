@@ -88,6 +88,8 @@ pub const SYSTEM_CACHE_DIR: &str = "/var/cache/v2ray-rs";
 pub const SYSTEM_RUNTIME_DIR: &str = "/run/v2ray-rs/private";
 pub const SYSTEM_SOCKET_PARENT_DIR: &str = "/run/v2ray-rs";
 pub const DAEMON_SOCKET_FILE: &str = "v2ray-rsd.sock";
+pub const DAEMON_LOCK_FILE: &str = "v2ray-rs.lock";
+pub const UI_LOCK_FILE: &str = "v2ray-rs-ui.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -499,7 +501,11 @@ impl AppPaths {
     }
 
     pub fn instance_lock_path(&self) -> PathBuf {
-        self.runtime_dir.join("v2ray-rs.lock")
+        self.runtime_dir.join(DAEMON_LOCK_FILE)
+    }
+
+    pub fn ui_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join(UI_LOCK_FILE)
     }
 
     pub fn presets_dir(&self) -> PathBuf {
@@ -1078,6 +1084,7 @@ mod tests {
             paths.instance_lock_path(),
             paths.runtime_dir().join("v2ray-rs.lock")
         );
+        assert_eq!(paths.ui_lock_path(), paths.runtime_dir().join(UI_LOCK_FILE));
     }
 
     #[test]

@@ -4864,10 +4864,10 @@ mod tests {
     #[test]
     fn reset_is_refused_while_another_instance_holds_the_lock() {
         let (_tmp, paths) = test_instance_paths();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
         assert!(
             matches!(
-                InstanceLock::acquire(&paths),
+                InstanceLock::acquire_daemon(&paths),
                 Err(InstanceError::LockHeld { .. })
             ),
             "second acquire must fail while the lock is held"
@@ -4881,7 +4881,7 @@ mod tests {
         std::fs::write(paths.config_dir().join("settings.json"), "{}").unwrap();
         std::fs::write(paths.runtime_dir().join("v2ray-rs.pid"), "123").unwrap();
         let lock_path = paths.instance_lock_path();
-        let _lock = InstanceLock::acquire(&paths).unwrap();
+        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
 
         crate::platform::reset_instance_preserving_lock(&paths, &AppProfile::Test, true).unwrap();
 
@@ -4890,7 +4890,7 @@ mod tests {
         assert!(!paths.runtime_dir().join("v2ray-rs.pid").exists());
         assert!(
             matches!(
-                InstanceLock::acquire(&paths),
+                InstanceLock::acquire_daemon(&paths),
                 Err(InstanceError::LockHeld { .. })
             ),
             "lock must still be held after reset"
