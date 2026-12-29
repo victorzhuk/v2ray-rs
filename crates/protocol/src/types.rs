@@ -153,16 +153,32 @@ impl From<ProcessState> for v2ray_rs_core::state::ProcessState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HelperAccess {
     Ready,
+    #[default]
     Missing,
     EnrollmentRequired,
     ReloginRequired,
     Permissions,
     NoExec,
     ProbeFailed { detail: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Collection {
+    Settings,
+    Subscriptions,
+    ManualNodes,
+    RoutingRules,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionLoadError {
+    pub collection: Collection,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +223,12 @@ pub struct HealthView {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchedSession {
+    pub tun_enabled: bool,
+    pub diverges: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStatus {
     pub generation: u64,
@@ -215,6 +237,8 @@ pub struct SessionStatus {
     pub metadata: Option<ConnectionMetadata>,
     #[serde(default)]
     pub health: Option<HealthView>,
+    #[serde(default)]
+    pub launched: Option<LaunchedSession>,
 }
 
 impl Default for SessionStatus {
@@ -224,6 +248,7 @@ impl Default for SessionStatus {
             state: ProcessState::Stopped,
             metadata: None,
             health: None,
+            launched: None,
         }
     }
 }
@@ -335,10 +360,26 @@ pub struct PrivilegesReport {
     pub helper: HelperAccess,
     pub helper_path: PathBuf,
     pub antidpi_path: PathBuf,
+    #[serde(default)]
+    pub antidpi_access: HelperAccess,
     pub antidpi_caps: bool,
+    #[serde(default)]
+    pub antidpi_caps_error: Option<String>,
     pub net_admin: bool,
+    #[serde(default)]
+    pub net_admin_error: Option<String>,
     pub grant_eligible: bool,
     pub host_ipv6: bool,
+    #[serde(default)]
+    pub helper_stale: bool,
+    #[serde(default)]
+    pub antidpi_stale: bool,
+    #[serde(default)]
+    pub relocation_required: bool,
+    #[serde(default)]
+    pub bypass_wrapper_on_disk: bool,
+    #[serde(default)]
+    pub bypass_user_exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -19,12 +19,13 @@ pub use snapshot::{
     SnapshotAssembler, SnapshotBody, SnapshotPart, WorkspaceSnapshot, split_snapshot,
 };
 pub use types::{
-    AddResult, ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, DirectoryIdentity, Event,
-    ExpectedIdentity, GeodataStatus, HealthView, HelloRequest, HelloResponse, HelperAccess,
-    MutationResult, ObservatoryReport, ObservatoryStatus, PingReport, PrivilegesReport,
-    ProcessState, RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate,
-    RoutingRulesUpdateResult, SessionStatus, SettingsUpdate, SettingsUpdateResult, ShutdownReason,
-    SubscribeResult, SubscriptionRefreshResult, WorkspaceSnapshotResult, verify_identity,
+    AddResult, Collection, CollectionLoadError, ConfigPreviewResult, DaemonShutdownResult,
+    DaemonStatus, DirectoryIdentity, Event, ExpectedIdentity, GeodataStatus, HealthView,
+    HelloRequest, HelloResponse, HelperAccess, LaunchedSession, MutationResult, ObservatoryReport,
+    ObservatoryStatus, PingReport, PrivilegesReport, ProcessState, RealDelayReport, RecoveryKind,
+    RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus, SettingsUpdate,
+    SettingsUpdateResult, ShutdownReason, SubscribeResult, SubscriptionRefreshResult,
+    WorkspaceSnapshotResult, verify_identity,
 };
 pub use v2ray_rs_core::persistence::RuntimeMode;
 

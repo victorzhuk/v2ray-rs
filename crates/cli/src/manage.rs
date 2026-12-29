@@ -733,6 +733,7 @@ mod tests {
             subscriptions: vec![first, second],
             manual_nodes: Vec::new(),
             latency: LatencySnapshot::default(),
+            load_errors: Vec::new(),
         };
         (snapshot, first_id, second_id)
     }
@@ -912,6 +913,7 @@ mod tests {
             subscriptions: vec![neighbor, target],
             manual_nodes: Vec::new(),
             latency: LatencySnapshot::default(),
+            load_errors: Vec::new(),
         };
         let found = find_subscription(&snapshot, &target_id).expect("find by result id");
         assert_eq!(found.name, "target");

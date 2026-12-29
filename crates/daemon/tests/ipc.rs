@@ -15,17 +15,20 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Barrier, Notify};
 use tokio::time::timeout;
 use v2ray_rs_core::models::{
-    AppSettings, Language, Preset, Subscription, SubscriptionNode, SubscriptionSource,
+    AppSettings, Language, Preset, RoutingRuleSet, Subscription, SubscriptionNode,
+    SubscriptionSource,
 };
 use v2ray_rs_core::persistence::{
-    AppPaths, load_settings, load_subscriptions, save_settings, save_subscriptions,
+    AppPaths, load_routing_rules, load_settings, load_subscriptions, save_settings,
+    save_subscriptions,
 };
 use v2ray_rs_core::profile::AppProfile;
 use v2ray_rs_protocol::{
-    ClientConnection, DaemonStatus, DirectoryIdentity, ErrorCode, Event, ExpectedIdentity, Frame,
-    HelloRequest, MAX_FRAME_BYTES, Method, MutationResult, PROTOCOL_VERSION, ProtocolError,
-    RawFrame, Request, RuntimeMode, SettingsUpdateResult, SnapshotAssembler, SubscribeResult,
-    WorkspaceSnapshot, WorkspaceSnapshotResult, connect, encode_frame, hello, verify_identity,
+    ClientConnection, Collection, DaemonStatus, DirectoryIdentity, ErrorCode, Event,
+    ExpectedIdentity, Frame, HelloRequest, MAX_FRAME_BYTES, Method, MutationResult,
+    PROTOCOL_VERSION, PrivilegesReport, ProtocolError, RawFrame, Request, RuntimeMode,
+    SettingsUpdateResult, SnapshotAssembler, SubscribeResult, WorkspaceSnapshot,
+    WorkspaceSnapshotResult, connect, encode_frame, hello, verify_identity,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1006,6 +1009,236 @@ async fn stalled_subscriber_closes_while_healthy_peer_continues_and_fresh_resync
     let delivered = next_snapshot(&mut fresh, &mut fresh_assembler).await;
     assert_eq!(delivered.revision, after_resync.revision);
     assert_eq!(delivered.settings, next);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn corrupt_collections_report_errors_and_collection_reset_repairs_them() {
+    const BROKEN_SETTINGS: &[u8] = b"not toml [";
+    const BROKEN_ROUTING: &[u8] = b"{corrupt json";
+    let healthy_subscription = Subscription::new_from_file("healthy", "https://example.invalid/sub");
+    let h = Harness::start(|paths| {
+        save_subscriptions(paths, std::slice::from_ref(&healthy_subscription))
+            .expect("save healthy subscriptions fixture");
+        std::fs::write(paths.settings_path(), BROKEN_SETTINGS)
+            .expect("write corrupt settings fixture");
+        std::fs::write(paths.routing_rules_path(), BROKEN_ROUTING)
+            .expect("write corrupt routing rules fixture");
+    })
+    .await;
+    let healthy_subscriptions_bytes =
+        std::fs::read(h.paths.subscriptions_path()).expect("read healthy subscriptions fixture");
+
+    let mut client = connect_hello(&h.socket).await;
+    let subscribed = subscribe_events(&mut client).await;
+    assert!(subscribed.events);
+    let mut assembler = SnapshotAssembler::new();
+    let initial = next_snapshot(&mut client, &mut assembler).await;
+    assert_eq!(initial.revision, 0);
+    assert_eq!(initial.settings, AppSettings::default());
+    assert_eq!(initial.routing_rules, RoutingRuleSet::default());
+    assert_eq!(initial.subscriptions, vec![healthy_subscription]);
+    assert_eq!(initial.load_errors.len(), 2);
+    assert!(
+        initial
+            .load_errors
+            .iter()
+            .any(|error| error.collection == Collection::Settings),
+        "missing settings load error: {:?}",
+        initial.load_errors
+    );
+    assert!(
+        initial
+            .load_errors
+            .iter()
+            .any(|error| error.collection == Collection::RoutingRules),
+        "missing routing rules load error: {:?}",
+        initial.load_errors
+    );
+    assert_eq!(
+        std::fs::read(h.paths.settings_path()).unwrap(),
+        BROKEN_SETTINGS
+    );
+    assert_eq!(
+        std::fs::read(h.paths.routing_rules_path()).unwrap(),
+        BROKEN_ROUTING
+    );
+
+    let response = timeout(
+        TIMEOUT,
+        client.call(Method::CollectionReset {
+            collection: Collection::Subscriptions,
+        }),
+    )
+    .await
+    .expect("healthy reset timed out")
+    .expect("healthy reset reply");
+    let error = response
+        .decode::<MutationResult>("collection_reset")
+        .expect_err("healthy collection reset must be rejected");
+    let ProtocolError::Remote(body) = error else {
+        panic!("expected remote rejection, got {error:?}");
+    };
+    assert_eq!(body.code, ErrorCode::ValidationFailed);
+    assert!(!body.message.is_empty());
+    assert_eq!(
+        std::fs::read(h.paths.subscriptions_path()).expect("healthy subscriptions preserved"),
+        healthy_subscriptions_bytes
+    );
+    assert!(
+        !h.paths
+            .data_dir()
+            .join("subscriptions.json.corrupt")
+            .exists(),
+        "rejected reset must not create a backup"
+    );
+
+    let response = timeout(
+        TIMEOUT,
+        client.call(Method::CollectionReset {
+            collection: Collection::Settings,
+        }),
+    )
+    .await
+    .expect("settings reset timed out")
+    .expect("settings reset reply");
+    let reset: MutationResult = response
+        .decode("collection_reset")
+        .expect("decode settings reset");
+    let after_settings = next_snapshot(&mut client, &mut assembler).await;
+    assert_eq!(after_settings.revision, reset.revision);
+    assert!(
+        after_settings
+            .load_errors
+            .iter()
+            .all(|error| error.collection != Collection::Settings)
+    );
+    assert!(
+        after_settings
+            .load_errors
+            .iter()
+            .any(|error| error.collection == Collection::RoutingRules)
+    );
+    assert_eq!(
+        std::fs::read(h.paths.config_dir().join("settings.toml.corrupt")).unwrap(),
+        BROKEN_SETTINGS
+    );
+    assert_eq!(
+        std::fs::read(h.paths.routing_rules_path()).unwrap(),
+        BROKEN_ROUTING
+    );
+
+    let repaired_settings_bytes = std::fs::read(h.paths.settings_path()).ok();
+    let response = timeout(
+        TIMEOUT,
+        client.call(Method::CollectionReset {
+            collection: Collection::Settings,
+        }),
+    )
+    .await
+    .expect("stale settings reset timed out")
+    .expect("stale settings reset reply");
+    let error = response
+        .decode::<MutationResult>("collection_reset")
+        .expect_err("stale reset of a repaired collection must be rejected");
+    let ProtocolError::Remote(body) = error else {
+        panic!("expected remote rejection, got {error:?}");
+    };
+    assert_eq!(body.code, ErrorCode::ValidationFailed);
+    assert_eq!(
+        std::fs::read(h.paths.settings_path()).ok(),
+        repaired_settings_bytes,
+        "repaired settings state must be preserved"
+    );
+    assert!(
+        !h.paths
+            .config_dir()
+            .join("settings.toml.corrupt.1")
+            .exists(),
+        "stale reset must not create another backup"
+    );
+
+    let response = timeout(
+        TIMEOUT,
+        client.call(Method::CollectionReset {
+            collection: Collection::RoutingRules,
+        }),
+    )
+    .await
+    .expect("routing rules reset timed out")
+    .expect("routing rules reset reply");
+    let reset: MutationResult = response
+        .decode("collection_reset")
+        .expect("decode routing rules reset");
+    let after_routing = next_snapshot(&mut client, &mut assembler).await;
+    assert_eq!(after_routing.revision, reset.revision);
+    assert!(
+        after_routing.load_errors.is_empty(),
+        "unexpected load errors: {:?}",
+        after_routing.load_errors
+    );
+    assert_eq!(after_routing.settings, AppSettings::default());
+    assert_eq!(after_routing.routing_rules, RoutingRuleSet::default());
+    assert_eq!(
+        std::fs::read(h.paths.data_dir().join("routing_rules.json.corrupt")).unwrap(),
+        BROKEN_ROUTING
+    );
+    assert!(
+        load_routing_rules(&h.paths).unwrap().rules().is_empty(),
+        "routing reset must persist an empty rule set"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn privilege_probe_reports_fields_and_user_grant_fails_without_elevation() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = connect_hello(&h.socket).await;
+
+    let response = timeout(TIMEOUT, client.call(Method::ProbePrivileges))
+        .await
+        .expect("privilege probe timed out")
+        .expect("privilege probe reply");
+    let report: PrivilegesReport = response
+        .decode("probe_privileges")
+        .expect("decode privileges report");
+    assert!(report.helper_path.is_absolute());
+    assert!(report.antidpi_path.is_absolute());
+
+    let fake_backend = h.root.join("fake-backend");
+    std::fs::write(&fake_backend, b"#!/bin/sh\n").expect("write fake backend");
+    std::fs::set_permissions(&fake_backend, std::fs::Permissions::from_mode(0o755))
+        .expect("mark fake backend executable");
+    let mut next = h.settings.clone();
+    next.backend.binary_path = Some(fake_backend);
+    let response = timeout(
+        TIMEOUT,
+        client.call(Method::SettingsUpdate {
+            expected: h.settings.clone(),
+            next,
+        }),
+    )
+    .await
+    .expect("settings update timed out")
+    .expect("settings update reply");
+    let _: SettingsUpdateResult = response
+        .decode("settings_update")
+        .expect("decode settings update");
+
+    let response = timeout(TIMEOUT, client.call(Method::PrivilegeGrant))
+        .await
+        .expect("privilege grant reply timed out")
+        .expect("privilege grant reply");
+    let error = response
+        .decode::<PrivilegesReport>("privilege_grant")
+        .expect_err("grant must refuse without elevating");
+    let ProtocolError::Remote(body) = error else {
+        panic!("expected remote refusal, got {error:?}");
+    };
+    assert_eq!(body.code, ErrorCode::ValidationFailed);
+    assert!(!body.message.is_empty());
 
     h.shutdown().await;
 }

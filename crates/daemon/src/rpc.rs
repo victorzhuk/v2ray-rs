@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::time::Duration;
+
 use v2ray_rs_core::config::{ResolvedNodeSet, generator_for, redact_json, validate_runtime_inputs};
 use v2ray_rs_core::models::{
     AppSettings, ConnectionNodeRef, ManualNode, Preset, ProxyNode, RoutingRuleSet, Subscription,
@@ -5,9 +8,10 @@ use v2ray_rs_core::models::{
 };
 use v2ray_rs_protocol::frame::is_known_method;
 use v2ray_rs_protocol::{
-    AddResult, ConfigPreviewResult, ErrorBody, Method, MutationResult, PrivilegesReport,
-    RawRequest, RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus, SettingsUpdate,
-    SettingsUpdateResult, SubscriptionRefreshResult, Success, WorkspaceSnapshotResult,
+    AddResult, Collection, ConfigPreviewResult, ErrorBody, Method, MutationResult,
+    PrivilegesReport, RawRequest, RoutingRulesUpdate, RoutingRulesUpdateResult, SessionStatus,
+    SettingsUpdate, SettingsUpdateResult, SubscriptionRefreshResult, Success,
+    WorkspaceSnapshotResult,
 };
 use v2ray_rs_subscription::{
     ParseError, SubscriptionError, SubscriptionService, commit_refreshed_subscription,
@@ -145,6 +149,58 @@ pub async fn dispatch(
                     .map_err(|e| ErrorBody::internal(e.to_string()))?)
                 .clone(),
             }))
+        }
+        Method::CollectionReset { collection } => {
+            let _guard = controller.lock_mutations().await;
+            let (_, snapshot) = controller.store.revisioned();
+            let corrupt = match collection {
+                Collection::Settings => snapshot.settings().is_err(),
+                Collection::Subscriptions => snapshot.subscriptions().is_err(),
+                Collection::ManualNodes => snapshot.manual_nodes().is_err(),
+                Collection::RoutingRules => snapshot.routing_rules().is_err(),
+            };
+            if !corrupt {
+                return Err(ErrorBody::validation_failed(
+                    "collection reset requires a corrupt collection",
+                ));
+            }
+            match collection {
+                Collection::Settings => {
+                    controller
+                        .store
+                        .enqueue_reset_settings()
+                        .await
+                        .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+                        .map_err(validation_error)?;
+                }
+                Collection::Subscriptions => {
+                    controller
+                        .store
+                        .enqueue_reset_subscriptions()
+                        .await
+                        .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+                        .map_err(validation_error)?;
+                }
+                Collection::ManualNodes => {
+                    controller
+                        .store
+                        .enqueue_reset_manual_nodes()
+                        .await
+                        .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+                        .map_err(validation_error)?;
+                }
+                Collection::RoutingRules => {
+                    controller
+                        .store
+                        .enqueue_reset_routing_rules()
+                        .await
+                        .map_err(|_| ErrorBody::internal("workspace writer stopped"))?
+                        .map_err(validation_error)?;
+                }
+            }
+            let revision = controller.store.revisioned().0;
+            controller.after_commit(revision);
+            Ok(Success::CollectionReset(MutationResult { revision }))
         }
         Method::PresetSave { preset } => {
             let _guard = controller.lock_mutations().await;
@@ -376,7 +432,18 @@ pub async fn dispatch(
             .await
             .map(Success::GeodataRefresh)
             .map_err(ErrorBody::validation_failed),
-        Method::ProbePrivileges => Ok(Success::ProbePrivileges(privileges_report())),
+        Method::ProbePrivileges => {
+            let report = tokio::task::spawn_blocking(privileges_report)
+                .await
+                .map_err(|err| {
+                    ErrorBody::internal(format!("privilege probe task failed: {err}"))
+                })?;
+            Ok(Success::ProbePrivileges(report))
+        }
+        Method::PrivilegeGrant => {
+            let report = privilege_grant(controller).await?;
+            Ok(Success::PrivilegeGrant(report))
+        }
         Method::ConfigPreview { node_ref } => {
             let preview = config_preview(controller, node_ref)?;
             Ok(Success::ConfigPreview(ConfigPreviewResult {
@@ -757,11 +824,10 @@ fn validate_preset(preset: &Preset) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-fn privileges_report() -> PrivilegesReport {
-    let helper_path = v2ray_rs_process::helper_path();
-    let antidpi_path = v2ray_rs_process::antidpi_path();
-    let access = v2ray_rs_process::helper_access(&helper_path);
-    let helper = match access {
+const PRIVILEGE_GRANT_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn wire_helper_access(access: v2ray_rs_process::HelperAccess) -> v2ray_rs_protocol::HelperAccess {
+    match access {
         v2ray_rs_process::HelperAccess::Ready => v2ray_rs_protocol::HelperAccess::Ready,
         v2ray_rs_process::HelperAccess::Missing => v2ray_rs_protocol::HelperAccess::Missing,
         v2ray_rs_process::HelperAccess::EnrollmentRequired => {
@@ -775,17 +841,145 @@ fn privileges_report() -> PrivilegesReport {
         v2ray_rs_process::HelperAccess::ProbeFailed(detail) => {
             v2ray_rs_protocol::HelperAccess::ProbeFailed { detail }
         }
+    }
+}
+
+fn antidpi_stale(installed: &Path) -> bool {
+    let Some(src) = v2ray_rs_process::bundled_antidpi_path() else {
+        return false;
     };
-    let net_admin = v2ray_rs_process::has_net_admin(&helper_path).unwrap_or(false);
-    let antidpi_caps = v2ray_rs_process::has_antidpi_caps(&antidpi_path).unwrap_or(false);
+    let (Ok(src_meta), Ok(dst_meta)) = (src.metadata(), installed.metadata()) else {
+        return false;
+    };
+    if src_meta.len() != dst_meta.len() {
+        return true;
+    }
+    match (src_meta.modified().ok(), dst_meta.modified().ok()) {
+        (Some(src), Some(dst)) => src > dst,
+        _ => false,
+    }
+}
+
+fn bypass_wrapper_on_disk() -> bool {
+    let run_bin = v2ray_rs_process::run_path();
+    run_bin.is_file()
+        || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|dir| dir.join(&run_bin).is_file())
+}
+
+fn bypass_user_exists() -> bool {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+
+    let Ok(name) = CString::new(v2ray_rs_process::BYPASS_USER) else {
+        return false;
+    };
+    let mut size = 1024usize;
+    loop {
+        let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+        let mut buffer = vec![0 as libc::c_char; size];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated, `pwd`/`buffer`/`result` are valid
+        // writable pointers for the duration of the call, and `buffer` has
+        // length `size` as passed.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                pwd.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            return !result.is_null();
+        }
+        if rc == libc::ERANGE && size < 64 * 1024 {
+            size *= 2;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn privileges_report() -> PrivilegesReport {
+    let helper_path = v2ray_rs_process::helper_path();
+    let antidpi_path = v2ray_rs_process::antidpi_path();
+    let access = v2ray_rs_process::helper_access(&helper_path);
+    let antidpi_access = v2ray_rs_process::helper_access(&antidpi_path);
+    let (net_admin, net_admin_error) = match v2ray_rs_process::has_net_admin(&helper_path) {
+        Ok(value) => (value, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    let (antidpi_caps, antidpi_caps_error) =
+        match v2ray_rs_process::has_antidpi_caps(&antidpi_path) {
+            Ok(value) => (value, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
+    let grant_eligible = v2ray_rs_process::antidpi_grant_eligible(Some(&antidpi_path));
+    let helper_stale = v2ray_rs_process::helpers_stale(&helper_path);
+    let antidpi_stale = antidpi_stale(&antidpi_path);
+    let bypass_wrapper_on_disk = bypass_wrapper_on_disk();
+    let bypass_user_exists = bypass_user_exists();
     PrivilegesReport {
-        helper,
+        helper: wire_helper_access(access),
         helper_path,
-        antidpi_path: antidpi_path.clone(),
+        antidpi_path,
+        antidpi_access: wire_helper_access(antidpi_access),
         antidpi_caps,
+        antidpi_caps_error,
         net_admin,
-        grant_eligible: v2ray_rs_process::antidpi_grant_eligible(Some(&antidpi_path)),
+        net_admin_error,
+        grant_eligible,
         host_ipv6: v2ray_rs_process::host_has_ipv6(),
+        helper_stale,
+        antidpi_stale,
+        relocation_required: v2ray_rs_process::relocation_required(),
+        bypass_wrapper_on_disk,
+        bypass_user_exists,
+    }
+}
+
+fn ensure_privilege_grant_mode(
+    runtime_mode: v2ray_rs_protocol::RuntimeMode,
+) -> Result<(), ErrorBody> {
+    if runtime_mode == v2ray_rs_protocol::RuntimeMode::System {
+        return Err(ErrorBody::validation_failed(
+            "privilege grant is unavailable from the system daemon; install the distribution package or ask an administrator",
+        ));
+    }
+    Ok(())
+}
+
+async fn privilege_grant(controller: &Controller) -> Result<PrivilegesReport, ErrorBody> {
+    ensure_privilege_grant_mode(controller.paths.runtime_mode())?;
+    let settings = controller
+        .store
+        .settings_snapshot()
+        .map_err(|err| ErrorBody::validation_failed(err.to_string()))?;
+    let backend = v2ray_rs_core::geodata_service::resolve_backend_binary(&settings)
+        .ok_or_else(|| ErrorBody::validation_failed("selected backend binary not found"))?;
+    let helper = v2ray_rs_process::helper_path();
+    let antidpi = v2ray_rs_process::antidpi_path();
+    let task = tokio::task::spawn_blocking(move || {
+        v2ray_rs_process::grant(&backend, &helper, Some(&antidpi))
+    });
+    match tokio::time::timeout(PRIVILEGE_GRANT_TIMEOUT, task).await {
+        Ok(Ok(Ok(_targets))) => {
+            tokio::task::spawn_blocking(privileges_report)
+                .await
+                .map_err(|err| {
+                    ErrorBody::internal(format!("privilege probe task failed: {err}"))
+                })
+        }
+        Ok(Ok(Err(err))) => Err(ErrorBody::validation_failed(err.to_string())),
+        Ok(Err(err)) => Err(ErrorBody::internal(format!(
+            "privilege grant task failed: {err}"
+        ))),
+        Err(_) => Err(ErrorBody::internal(format!(
+            "privilege grant timed out after {}s",
+            PRIVILEGE_GRANT_TIMEOUT.as_secs()
+        ))),
     }
 }
 
@@ -865,6 +1059,19 @@ mod tests {
 
     const DAEMON_UID: u32 = 1000;
     const GROUP_UID: u32 = 1001;
+
+    #[test]
+    fn privilege_grant_refuses_system_mode_and_allows_user_mode() {
+        let error =
+            ensure_privilege_grant_mode(RuntimeMode::System).expect_err("system mode must refuse");
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert!(
+            error.message.contains("system daemon"),
+            "unexpected refusal message: {}",
+            error.message
+        );
+        ensure_privilege_grant_mode(RuntimeMode::User).expect("user mode allows grant");
+    }
 
     #[test]
     fn preflight_failures_map_to_validation_failed() {

@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use v2ray_rs_core::config::ConfigWriter;
 use v2ray_rs_core::models::{
-    HostOverride, LastSuccessMetadata, ManualNode, RoutingRule, Subscription,
+    HostOverride, LastSuccessMetadata, ManualNode, RoutingRule, RoutingRuleSet, Subscription,
 };
 use v2ray_rs_core::resolve::{ConnectionCandidate, ConnectionPlanner, resolve_candidate};
+use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_process::StopReason;
 use v2ray_rs_process::preflight::{ConnectPreflight, check_connect_prerequisites};
 use v2ray_rs_process::session::{
@@ -83,10 +84,18 @@ struct PreparedSession {
     binary_path: PathBuf,
     candidates: Vec<ConnectionCandidate>,
     settings: v2ray_rs_core::models::AppSettings,
+    routing: RoutingRuleSet,
     enabled_rules: Vec<RoutingRule>,
     subscriptions: Vec<Subscription>,
     manual_nodes: Vec<ManualNode>,
     host_has_ipv6: bool,
+}
+
+fn unix_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn prepare_session(
@@ -151,6 +160,7 @@ fn prepare_session(
         binary_path,
         candidates,
         settings: (*settings).clone(),
+        routing: (*rules).clone(),
         enabled_rules,
         subscriptions: (*subscriptions).clone(),
         manual_nodes: (*manual_nodes).clone(),
@@ -168,6 +178,27 @@ async fn spawn_prepared(
     let pins = last_good_pins(controller);
     let writer = ConfigWriter::new(&prepared.settings, &controller.paths);
     let (sender, receiver) = EventSender::channel();
+    let launched_snapshot = RuntimeConfigSnapshot {
+        backend_type: prepared.settings.backend.backend_type,
+        binary_path: prepared.settings.backend.binary_path.clone(),
+        config_output_dir: prepared.settings.backend.config_output_dir.clone(),
+        socks_port: prepared.settings.socks_port,
+        http_port: prepared.settings.http_port,
+        listen_address: prepared.settings.listen_address.clone(),
+        dns: prepared.settings.dns.clone(),
+        routing: prepared.routing.clone(),
+        manual_nodes: prepared.manual_nodes.clone(),
+        subscriptions: prepared.subscriptions.clone(),
+        auto_resolve_strategy: prepared.settings.auto_resolve_strategy,
+        use_real_delay_for_lowest_latency: prepared.settings.real_delay.use_for_lowest_latency,
+        tun: prepared.settings.tun.clone(),
+        antidpi: prepared.settings.antidpi.clone(),
+        idle_timeout_secs: prepared.settings.idle_timeout_secs,
+        ws_heartbeat_secs: prepared.settings.ws_heartbeat_secs,
+        tcp_keepalive_secs: prepared.settings.tcp_keepalive_secs,
+        logging: prepared.settings.logging,
+        timestamp: unix_timestamp(),
+    };
 
     let (generation, status) = {
         let mut slot = controller.session.lock().await;
@@ -197,7 +228,9 @@ async fn spawn_prepared(
             state: WireProcessState::Starting,
             metadata: None,
             health: None,
+            launched: None,
         };
+        slot.launched_snapshot = Some(launched_snapshot);
         slot.stop_requested = false;
         if reset_attempts {
             slot.reconnect_attempts = 0;
@@ -532,6 +565,7 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
                 if is_terminal {
                     slot.status.health = None;
                     slot.handle = None;
+                    slot.launched_snapshot = None;
                 }
                 if running {
                     slot.reconnect_attempts = 0;
@@ -629,6 +663,7 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
                 message: detail.clone(),
             };
             slot.status.health = None;
+            slot.launched_snapshot = None;
             controller.publish_event(Event::CleanupPending { generation, detail });
             controller.notify_session_changed();
         }
@@ -645,6 +680,7 @@ async fn handle_session_event(controller: &Controller, generation: u64, event: S
                 message: detail.clone(),
             };
             slot.status.health = None;
+            slot.launched_snapshot = None;
             controller.publish_event(Event::CleanupRecoveryRequired {
                 generation,
                 detail: detail.clone(),

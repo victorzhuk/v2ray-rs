@@ -79,22 +79,22 @@ fn run(args: Args) -> Result<i32, String> {
         .warm()
         .map_err(|err| format!("warm workspace: {err}"))?;
     if let Err(err) = warm.settings {
-        return Err(format!("load settings: {err}"));
+        log::error!("load settings: {err}");
     }
     if let Err(err) = warm.subscriptions {
-        return Err(format!("load subscriptions: {err}"));
+        log::error!("load subscriptions: {err}");
     }
     if let Err(err) = warm.manual_nodes {
-        return Err(format!("load manual nodes: {err}"));
+        log::error!("load manual nodes: {err}");
     }
     if let Err(err) = warm.routing_rules {
-        return Err(format!("load routing rules: {err}"));
+        log::error!("load routing rules: {err}");
     }
     if let Err(err) = warm.presets {
-        return Err(format!("load presets: {err}"));
+        log::error!("load presets: {err}");
     }
     if let Err(err) = warm.latency {
-        return Err(format!("load latency: {err}"));
+        log::error!("load latency: {err}");
     }
 
     let pid_file = args

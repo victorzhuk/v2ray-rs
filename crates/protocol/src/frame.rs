@@ -11,10 +11,10 @@ use v2ray_rs_core::models::{
 
 use crate::error::{ErrorBody, ProtocolError, RequestDecodeError};
 use crate::types::{
-    AddResult, ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, Event, GeodataStatus,
-    HelloRequest, HelloResponse, MutationResult, ObservatoryReport, PingReport, PrivilegesReport,
-    RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate, RoutingRulesUpdateResult,
-    SessionStatus, SettingsUpdate, SettingsUpdateResult, SubscribeResult,
+    AddResult, Collection, ConfigPreviewResult, DaemonShutdownResult, DaemonStatus, Event,
+    GeodataStatus, HelloRequest, HelloResponse, MutationResult, ObservatoryReport, PingReport,
+    PrivilegesReport, RealDelayReport, RecoveryKind, RecoveryState, RoutingRulesUpdate,
+    RoutingRulesUpdateResult, SessionStatus, SettingsUpdate, SettingsUpdateResult, SubscribeResult,
     SubscriptionRefreshResult, WorkspaceSnapshotResult,
 };
 use crate::{MAX_FRAME_BYTES, MAX_LOG_BATCH_BYTES};
@@ -91,6 +91,10 @@ pub enum Method {
         nodes: Vec<ConnectionNodeRef>,
     },
     ProbePrivileges,
+    PrivilegeGrant,
+    CollectionReset {
+        collection: Collection,
+    },
     ConfigPreview {
         node_ref: ConnectionNodeRef,
     },
@@ -145,6 +149,8 @@ pub const METHOD_NAMES: &[&str] = &[
     "probe_observatory",
     "probe_geo_availability",
     "probe_privileges",
+    "privilege_grant",
+    "collection_reset",
     "config_preview",
     "connect",
     "connect_node",
@@ -187,6 +193,8 @@ impl Method {
             Self::ProbeObservatory { .. } => "probe_observatory",
             Self::ProbeGeoAvailability { .. } => "probe_geo_availability",
             Self::ProbePrivileges => "probe_privileges",
+            Self::PrivilegeGrant => "privilege_grant",
+            Self::CollectionReset { .. } => "collection_reset",
             Self::ConfigPreview { .. } => "config_preview",
             Self::Connect { .. } => "connect",
             Self::ConnectNode { .. } => "connect_node",
@@ -288,6 +296,8 @@ pub enum Success {
     ProbeObservatory(ObservatoryReport),
     ProbeGeoAvailability(RealDelayReport),
     ProbePrivileges(PrivilegesReport),
+    PrivilegeGrant(PrivilegesReport),
+    CollectionReset(MutationResult),
     ConfigPreview(ConfigPreviewResult),
     Connect(SessionStatus),
     ConnectNode(SessionStatus),
@@ -326,6 +336,8 @@ impl Success {
             Self::ProbeObservatory(_) => "probe_observatory",
             Self::ProbeGeoAvailability(_) => "probe_geo_availability",
             Self::ProbePrivileges(_) => "probe_privileges",
+            Self::PrivilegeGrant(_) => "privilege_grant",
+            Self::CollectionReset(_) => "collection_reset",
             Self::ConfigPreview(_) => "config_preview",
             Self::Connect(_) => "connect",
             Self::ConnectNode(_) => "connect_node",

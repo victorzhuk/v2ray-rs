@@ -60,6 +60,28 @@ impl SettingsBaseline {
     pub fn current(&self) -> AppSettings {
         self.0.lock().unwrap().committed.clone()
     }
+
+    pub fn submit(&self, settings: &AppSettings) -> (AppSettings, u64) {
+        let mut inner = self.0.lock().unwrap();
+        let snapshot = (inner.queued_expected.clone(), inner.epoch);
+        inner.queued_expected = settings.clone();
+        snapshot
+    }
+
+    pub fn fail(&self, epoch: u64) {
+        let mut inner = self.0.lock().unwrap();
+        if inner.epoch == epoch {
+            inner.failed_epoch = Some(epoch);
+            inner.queued_expected = inner.committed.clone();
+        }
+    }
+
+    pub fn commit(&self, epoch: u64, committed: &AppSettings) {
+        let mut inner = self.0.lock().unwrap();
+        if inner.epoch == epoch {
+            inner.committed = committed.clone();
+        }
+    }
 }
 
 pub fn keep_last_success(mut incoming: AppSettings, current: &AppSettings) -> AppSettings {
@@ -947,39 +969,23 @@ impl WorkspaceStore {
         baseline: SettingsBaseline,
         settings: AppSettings,
     ) -> PersistenceReceipt<Arc<AppSettings>> {
-        let (expected, enqueue_epoch) = {
-            let mut inner = baseline.0.lock().unwrap();
-            let snapshot = (inner.queued_expected.clone(), inner.epoch);
-            inner.queued_expected = settings.clone();
-            snapshot
-        };
+        let (expected, enqueue_epoch) = baseline.submit(&settings);
         self.writer.enqueue(move |paths, snapshot| {
             let current = committed_settings(snapshot, paths)?;
             let prior_failed = baseline.0.lock().unwrap().failed_epoch == Some(enqueue_epoch);
             if prior_failed || keep_last_success(expected, &current) != *current {
-                let mut inner = baseline.0.lock().unwrap();
-                if inner.epoch == enqueue_epoch {
-                    inner.failed_epoch = Some(enqueue_epoch);
-                    inner.queued_expected = inner.committed.clone();
-                }
+                baseline.fail(enqueue_epoch);
                 return Err(PersistenceError::InvalidSettings(
                     "Settings changed in another dialog. Review the saved values and retry.".into(),
                 ));
             }
             match save_settings_job(keep_last_success(settings, &current))(paths, snapshot) {
                 Ok(committed) => {
-                    let mut inner = baseline.0.lock().unwrap();
-                    if inner.epoch == enqueue_epoch {
-                        inner.committed = (*committed).clone();
-                    }
+                    baseline.commit(enqueue_epoch, &committed);
                     Ok(committed)
                 }
                 Err(err) => {
-                    let mut inner = baseline.0.lock().unwrap();
-                    if inner.epoch == enqueue_epoch {
-                        inner.failed_epoch = Some(enqueue_epoch);
-                        inner.queued_expected = inner.committed.clone();
-                    }
+                    baseline.fail(enqueue_epoch);
                     Err(err)
                 }
             }

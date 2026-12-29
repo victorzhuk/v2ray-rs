@@ -9,9 +9,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
 use v2ray_rs_core::models::{AppSettings, RoutingRuleSet, Subscription, SubscriptionNode};
 use v2ray_rs_core::persistence::RuntimeMode;
 use v2ray_rs_protocol::{
-    ClientConnection, DirectoryIdentity, ErrorBody, ErrorCode, Event, ExpectedIdentity, Frame,
-    FrameReader, FrameWriter, HealthView, HelloRequest, HelloResponse, LogBatch, MAX_FRAME_BYTES,
-    MAX_LOG_BATCH_BYTES, Method, ProcessState, ProtocolError, RawFrame, Request,
+    ClientConnection, Collection, CollectionLoadError, DirectoryIdentity, ErrorBody, ErrorCode,
+    Event, ExpectedIdentity, Frame, FrameReader, FrameWriter, HealthView, HelloRequest,
+    HelloResponse, HelperAccess, LaunchedSession, LogBatch, MAX_FRAME_BYTES, MAX_LOG_BATCH_BYTES,
+    Method, MutationResult, PrivilegesReport, ProcessState, ProtocolError, RawFrame, Request,
     RequestDecodeError, Response, SessionStatus, SnapshotAssembler, SnapshotBody, SocketDiscovery,
     SubscribeResult, Success, WorkspaceSnapshot, decode_raw_frame, encode_frame, resolve_socket,
     split_log_batch, split_snapshot, verify_identity,
@@ -128,6 +129,7 @@ fn make_snapshot() -> WorkspaceSnapshot {
         subscriptions: vec![big, small, empty],
         manual_nodes: Vec::new(),
         latency: Default::default(),
+        load_errors: Vec::new(),
     }
 }
 
@@ -414,6 +416,7 @@ fn snapshots_split_into_bounded_parts_and_require_complete_same_revision() {
         subscriptions: vec![huge],
         manual_nodes: Vec::new(),
         latency: Default::default(),
+        load_errors: Vec::new(),
     };
     assert!(matches!(
         split_snapshot(&oversized),
@@ -421,6 +424,139 @@ fn snapshots_split_into_bounded_parts_and_require_complete_same_revision() {
             limit: MAX_FRAME_BYTES
         })
     ));
+}
+
+#[test]
+fn collection_reset_and_privilege_grant_round_trip_on_the_wire() {
+    let raw = decode_raw_frame(
+        br#"{"type":"request","id":3,"method":"collection_reset","params":{"collection":"routing_rules"}}"#,
+    )
+    .unwrap();
+    let RawFrame::Request(request) = raw else {
+        panic!("expected request frame");
+    };
+    assert_eq!(request.method, "collection_reset");
+    let decoded = request.decode().unwrap();
+    assert!(matches!(
+        decoded.method,
+        Method::CollectionReset {
+            collection: Collection::RoutingRules
+        }
+    ));
+    assert_eq!(decoded.method_name(), "collection_reset");
+
+    let response = Response::success(
+        3,
+        Success::CollectionReset(MutationResult { revision: 9 }),
+    )
+    .unwrap();
+    let bytes = encode_frame(&Frame::Response(response)).unwrap();
+    let RawFrame::Response(response) = decode_raw_frame(&bytes).unwrap() else {
+        panic!("expected response frame");
+    };
+    assert_eq!(response.method.as_deref(), Some("collection_reset"));
+    assert_eq!(response.result.as_ref().unwrap()["revision"], json!(9));
+    let reset: MutationResult = response.decode("collection_reset").unwrap();
+    assert_eq!(reset.revision, 9);
+
+    let raw =
+        decode_raw_frame(br#"{"type":"request","id":4,"method":"privilege_grant"}"#).unwrap();
+    let RawFrame::Request(request) = raw else {
+        panic!("expected request frame");
+    };
+    let decoded = request.decode().unwrap();
+    assert!(matches!(decoded.method, Method::PrivilegeGrant));
+    assert_eq!(decoded.method_name(), "privilege_grant");
+
+    let report = PrivilegesReport {
+        helper: HelperAccess::Ready,
+        helper_path: PathBuf::from("/usr/bin/v2ray-rs-netctl"),
+        antidpi_path: PathBuf::from("/usr/bin/v2ray-rs-antidpi"),
+        antidpi_access: HelperAccess::Permissions,
+        antidpi_caps: true,
+        antidpi_caps_error: None,
+        net_admin: true,
+        net_admin_error: None,
+        grant_eligible: true,
+        host_ipv6: false,
+        helper_stale: true,
+        antidpi_stale: false,
+        relocation_required: true,
+        bypass_wrapper_on_disk: true,
+        bypass_user_exists: true,
+    };
+    let response = Response::success(4, Success::PrivilegeGrant(report.clone())).unwrap();
+    let bytes = encode_frame(&Frame::Response(response)).unwrap();
+    let RawFrame::Response(response) = decode_raw_frame(&bytes).unwrap() else {
+        panic!("expected response frame");
+    };
+    assert_eq!(response.method.as_deref(), Some("privilege_grant"));
+    let decoded: PrivilegesReport = response.decode("privilege_grant").unwrap();
+    assert_eq!(decoded, report);
+}
+
+#[test]
+fn legacy_privileges_report_and_session_status_default_new_fields() {
+    let legacy: PrivilegesReport = serde_json::from_value(json!({
+        "helper": {"state": "missing"},
+        "helper_path": "/usr/bin/v2ray-rs-netctl",
+        "antidpi_path": "/usr/bin/v2ray-rs-antidpi",
+        "antidpi_caps": false,
+        "net_admin": false,
+        "grant_eligible": false,
+        "host_ipv6": true
+    }))
+    .unwrap();
+    assert_eq!(legacy.antidpi_access, HelperAccess::Missing);
+    assert_eq!(legacy.antidpi_caps_error, None);
+    assert_eq!(legacy.net_admin_error, None);
+    assert!(!legacy.helper_stale);
+    assert!(!legacy.antidpi_stale);
+    assert!(!legacy.relocation_required);
+    assert!(!legacy.bypass_wrapper_on_disk);
+    assert!(!legacy.bypass_user_exists);
+    assert!(legacy.host_ipv6);
+
+    let legacy_status: SessionStatus = serde_json::from_value(json!({
+        "generation": 1,
+        "state": {"state": "running"}
+    }))
+    .unwrap();
+    assert_eq!(legacy_status.launched, None);
+
+    let launched = SessionStatus {
+        generation: 1,
+        state: ProcessState::Running,
+        metadata: None,
+        health: None,
+        launched: Some(LaunchedSession {
+            tun_enabled: true,
+            diverges: true,
+        }),
+    };
+    let encoded = serde_json::to_value(&launched).unwrap();
+    let decoded: SessionStatus = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, launched);
+}
+
+#[test]
+fn collection_load_errors_are_optional_on_the_wire() {
+    let snapshot = make_snapshot();
+    let mut value = serde_json::to_value(&snapshot).unwrap();
+    value.as_object_mut().unwrap().remove("load_errors");
+    let legacy: WorkspaceSnapshot = serde_json::from_value(value).unwrap();
+    assert!(legacy.load_errors.is_empty());
+
+    let with_errors = WorkspaceSnapshot {
+        load_errors: vec![CollectionLoadError {
+            collection: Collection::Subscriptions,
+            message: "corrupt subscriptions".into(),
+        }],
+        ..snapshot
+    };
+    let value = serde_json::to_value(&with_errors).unwrap();
+    let decoded: WorkspaceSnapshot = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.load_errors, with_errors.load_errors);
 }
 
 #[test]
@@ -758,6 +894,7 @@ fn session_status_health_is_optional_on_the_wire() {
     }))
     .unwrap();
     assert_eq!(legacy.health, None);
+    assert_eq!(legacy.launched, None);
     assert_eq!(legacy, SessionStatus::default());
 
     let with_health: SessionStatus = serde_json::from_value(json!({

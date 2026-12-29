@@ -8,7 +8,7 @@ use v2ray_rs_core::resolve::LatencySnapshot;
 
 use crate::error::ProtocolError;
 use crate::frame::serialized_len;
-use crate::types::Event;
+use crate::types::{CollectionLoadError, Event};
 use crate::{MAX_FRAME_BYTES, MAX_SNAPSHOT_NODES_PER_PART};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +20,8 @@ pub struct WorkspaceSnapshot {
     pub subscriptions: Vec<Subscription>,
     pub manual_nodes: Vec<ManualNode>,
     pub latency: LatencySnapshot,
+    #[serde(default)]
+    pub load_errors: Vec<CollectionLoadError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,7 @@ struct CorePayloadRef<'a> {
     presets: &'a [Preset],
     manual_nodes: &'a [ManualNode],
     latency: &'a LatencySnapshot,
+    load_errors: &'a [CollectionLoadError],
 }
 
 #[derive(Deserialize)]
@@ -65,6 +68,8 @@ struct CorePayload {
     presets: Vec<Preset>,
     manual_nodes: Vec<ManualNode>,
     latency: LatencySnapshot,
+    #[serde(default)]
+    load_errors: Vec<CollectionLoadError>,
 }
 
 #[derive(Serialize)]
@@ -163,6 +168,7 @@ fn split_core(snapshot: &WorkspaceSnapshot) -> Result<Vec<SnapshotBody>, Protoco
         presets: &snapshot.presets,
         manual_nodes: &snapshot.manual_nodes,
         latency: &snapshot.latency,
+        load_errors: &snapshot.load_errors,
     })?;
     let total_len = json.len();
     let mut bodies = Vec::new();
@@ -609,5 +615,6 @@ fn assemble(
         subscriptions,
         manual_nodes: core.manual_nodes,
         latency: core.latency,
+        load_errors: core.load_errors,
     })
 }

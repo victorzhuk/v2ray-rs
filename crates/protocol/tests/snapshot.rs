@@ -4,8 +4,9 @@ use v2ray_rs_core::models::{
 };
 use v2ray_rs_core::resolve::LatencySnapshot;
 use v2ray_rs_protocol::{
-    Event, Frame, MAX_FRAME_BYTES, ProtocolError, SnapshotAssembler, SnapshotBody,
-    WorkspaceSnapshot, decode_raw_frame, encode_frame, split_snapshot,
+    Collection, CollectionLoadError, Event, Frame, MAX_FRAME_BYTES, ProtocolError,
+    SnapshotAssembler, SnapshotBody, WorkspaceSnapshot, decode_raw_frame, encode_frame,
+    split_snapshot,
 };
 
 fn make_manual_node(remark: String) -> ManualNode {
@@ -100,6 +101,16 @@ fn oversized_core_collections_split_and_round_trip_through_frames() {
         subscriptions: vec![subscription],
         manual_nodes,
         latency,
+        load_errors: vec![
+            CollectionLoadError {
+                collection: Collection::ManualNodes,
+                message: "custom nodes file is corrupt".into(),
+            },
+            CollectionLoadError {
+                collection: Collection::RoutingRules,
+                message: "routing rules file is corrupt".into(),
+            },
+        ],
     };
 
     let parts = split_snapshot(&snapshot).unwrap();
@@ -145,10 +156,16 @@ fn oversized_core_collections_split_and_round_trip_through_frames() {
     assert_eq!(rebuilt.manual_nodes, snapshot.manual_nodes);
     assert_eq!(rebuilt.subscriptions, snapshot.subscriptions);
     assert_eq!(rebuilt.latency, snapshot.latency);
+    assert_eq!(rebuilt.load_errors, snapshot.load_errors);
     assert_eq!(
         serde_json::to_value(&rebuilt).unwrap(),
         serde_json::to_value(&snapshot).unwrap()
     );
+
+    let mut legacy = serde_json::to_value(&snapshot).unwrap();
+    legacy.as_object_mut().unwrap().remove("load_errors");
+    let legacy: WorkspaceSnapshot = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.load_errors.is_empty());
 
     let mut huge_subscription = Subscription::new_from_url("huge", "https://example.com/huge");
     huge_subscription
@@ -162,6 +179,7 @@ fn oversized_core_collections_split_and_round_trip_through_frames() {
         subscriptions: vec![huge_subscription],
         manual_nodes: Vec::new(),
         latency: Default::default(),
+        load_errors: Vec::new(),
     };
     assert!(matches!(
         split_snapshot(&oversized_subscription),

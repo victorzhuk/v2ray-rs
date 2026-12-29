@@ -551,6 +551,7 @@ fn snapshot_with_empty_subscriptions(count: usize, revision: u64) -> WorkspaceSn
         subscriptions,
         manual_nodes: Vec::new(),
         latency: Default::default(),
+        load_errors: Vec::new(),
     }
 }
 

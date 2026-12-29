@@ -274,6 +274,7 @@ mod tests {
             subscriptions,
             manual_nodes,
             latency: LatencySnapshot::default(),
+            load_errors: Vec::new(),
         }
     }
 

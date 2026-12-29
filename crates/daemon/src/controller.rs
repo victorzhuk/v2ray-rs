@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, broadcast, watch};
 use v2ray_rs_core::geodata::GeodataManager;
 use v2ray_rs_core::geodata_service::update_geodata;
-use v2ray_rs_core::models::ConnectionNodeRef;
+use v2ray_rs_core::models::{AppSettings, ConnectionNodeRef, RoutingRuleSet};
 use v2ray_rs_core::persistence::AppPaths;
+use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
 use v2ray_rs_core::workspace::WorkspaceStore;
 use v2ray_rs_process::session::{SessionHandle, TunLifecycle};
 use v2ray_rs_protocol::{
-    DaemonStatus, DirectoryIdentity, Event, GeodataStatus, LogBatch, PROTOCOL_VERSION,
-    RecoveryState, SessionStatus, ShutdownReason, split_snapshot,
+    Collection, CollectionLoadError, DaemonStatus, DirectoryIdentity, Event, GeodataStatus,
+    LaunchedSession, LogBatch, PROTOCOL_VERSION, RecoveryState, SessionStatus, ShutdownReason,
+    split_snapshot,
 };
 
 #[path = "scheduler.rs"]
@@ -46,6 +48,7 @@ pub struct SessionSlot {
     pub stop_requested: bool,
     pub reconnect_attempts: u32,
     pub last_target: Option<ConnectionNodeRef>,
+    pub launched_snapshot: Option<RuntimeConfigSnapshot>,
 }
 
 #[derive(Default)]
@@ -203,15 +206,57 @@ impl Controller {
     }
 
     pub fn capture_snapshot(&self) -> Result<CapturedSnapshot, String> {
-        let (revision, snapshot) = self.store.revisioned();
+        let (revision, store_snapshot) = self.store.revisioned();
+        let mut load_errors = Vec::new();
+        let settings = match store_snapshot.settings() {
+            Ok(value) => (*value).clone(),
+            Err(err) => {
+                load_errors.push(CollectionLoadError {
+                    collection: Collection::Settings,
+                    message: err.to_string(),
+                });
+                AppSettings::default()
+            }
+        };
+        let subscriptions = match store_snapshot.subscriptions() {
+            Ok(value) => (*value).clone(),
+            Err(err) => {
+                load_errors.push(CollectionLoadError {
+                    collection: Collection::Subscriptions,
+                    message: err.to_string(),
+                });
+                Vec::new()
+            }
+        };
+        let manual_nodes = match store_snapshot.manual_nodes() {
+            Ok(value) => (*value).clone(),
+            Err(err) => {
+                load_errors.push(CollectionLoadError {
+                    collection: Collection::ManualNodes,
+                    message: err.to_string(),
+                });
+                Vec::new()
+            }
+        };
+        let routing_rules = match store_snapshot.routing_rules() {
+            Ok(value) => (*value).clone(),
+            Err(err) => {
+                load_errors.push(CollectionLoadError {
+                    collection: Collection::RoutingRules,
+                    message: err.to_string(),
+                });
+                RoutingRuleSet::default()
+            }
+        };
         let snapshot = v2ray_rs_protocol::WorkspaceSnapshot {
             revision,
-            settings: (*snapshot.settings().map_err(|e| e.to_string())?).clone(),
-            routing_rules: (*snapshot.routing_rules().map_err(|e| e.to_string())?).clone(),
-            presets: (*snapshot.presets().map_err(|e| e.to_string())?).clone(),
-            subscriptions: (*snapshot.subscriptions().map_err(|e| e.to_string())?).clone(),
-            manual_nodes: (*snapshot.manual_nodes().map_err(|e| e.to_string())?).clone(),
-            latency: (*snapshot.latency().map_err(|e| e.to_string())?).clone(),
+            settings,
+            routing_rules,
+            presets: (*store_snapshot.presets().map_err(|e| e.to_string())?).clone(),
+            subscriptions,
+            manual_nodes,
+            latency: (*store_snapshot.latency().map_err(|e| e.to_string())?).clone(),
+            load_errors,
         };
         let parts = split_snapshot(&snapshot).map_err(|err| err.to_string())?;
         let part_count = parts.len() as u32;
@@ -331,7 +376,34 @@ impl Controller {
     }
 
     pub async fn session_status(&self) -> SessionStatus {
-        self.session.lock().await.status.clone()
+        let (mut status, launched_snapshot) = {
+            let slot = self.session.lock().await;
+            (slot.status.clone(), slot.launched_snapshot.clone())
+        };
+        if let Some(launched) = launched_snapshot {
+            let (_, snapshot) = self.store.revisioned();
+            let compares = snapshot
+                .settings()
+                .and_then(|settings| {
+                    let rules = snapshot.routing_rules()?;
+                    let manual_nodes = snapshot.manual_nodes()?;
+                    let subscriptions = snapshot.subscriptions()?;
+                    Ok((settings, rules, manual_nodes, subscriptions))
+                })
+                .ok();
+            status.launched = compares.map(|(settings, rules, manual_nodes, subscriptions)| {
+                LaunchedSession {
+                    tun_enabled: launched.tun.enabled,
+                    diverges: launched.diverges_from(
+                        &settings,
+                        &rules,
+                        &manual_nodes,
+                        &subscriptions,
+                    ),
+                }
+            });
+        }
+        status
     }
 
     pub fn notify_session_changed(&self) {
