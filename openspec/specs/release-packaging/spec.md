@@ -18,9 +18,11 @@ The GitHub release workflow SHALL derive the package version from a `v*` tag ref
 
 ### Requirement: Arch source package builds and installs required binaries
 `pkg/archlinux/PKGBUILD` SHALL include `protobuf` in `makedepends`.
-It SHALL build `v2ray-rs-ui`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi`.
+It SHALL build `v2ray-rs-ui`, `v2ray-rs-daemon`, `v2ray-rs-cli`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi`.
 It SHALL install each binary under `/usr/bin` with mode `755`.
-The install hook tightens the privileged helpers.
+It SHALL ship the systemd system and user units disabled by default.
+It SHALL include the `sysusers.d` and `tmpfiles.d` fragments.
+The install hook SHALL tighten privileged helper permissions and preserve system identities.
 
 #### Scenario: Arch source PKGBUILD declares protobuf makedepend
 - **WHEN** `pkg/archlinux/PKGBUILD` is inspected or built in a clean Arch chroot
@@ -30,33 +32,64 @@ The install hook tightens the privileged helpers.
 - **WHEN** `pkg/archlinux/PKGBUILD` is inspected
 - **THEN** its `build()` SHALL include `-p v2ray-rs-antidpi` and `package()` SHALL install `v2ray-rs-antidpi` to `/usr/bin` with mode `755`
 
+#### Scenario: Arch source PKGBUILD builds and installs daemon, CLI, and service units
+- **WHEN** `pkg/archlinux/PKGBUILD` is inspected
+- **THEN** its `build()` SHALL include `-p v2ray-rs-daemon` and `-p v2ray-rs-cli`
+- **AND** `package()` SHALL install `v2ray-rsd` and `v2ray-rsctl` under `/usr/bin` with mode `755`
+- **AND** `package()` SHALL include the systemd system and user units, `sysusers.d`, and `tmpfiles.d` without enabling any service
+
 ### Requirement: Debian package metadata covers assets and helpers
-`[package.metadata.deb]` in `crates/ui/Cargo.toml` SHALL reference existing icon files.
-It SHALL include `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` with mode `755`.
+`[package.metadata.deb]` in `crates/ui/Cargo.toml` SHALL reference existing icon, desktop, and service files.
+It SHALL include `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` with mode `755`.
+It SHALL include the systemd system and user units, `sysusers.d`, `tmpfiles.d`, and `/etc/init.d/v2ray-rsd`.
+The systemd and SysV services SHALL be disabled by default.
 It SHALL declare runtime shared-library dependencies.
 
 #### Scenario: Debian package metadata references existing assets and helpers
 - **WHEN** `[package.metadata.deb]` in `crates/ui/Cargo.toml` is validated against repository paths and release binaries
-- **THEN** every static icon/desktop asset path SHALL exist in the repository and `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` SHALL be mapped to `/usr/bin/` with mode `755`
+- **THEN** every static icon, desktop, and service asset path SHALL exist in the repository
+- **AND** `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` SHALL map to `/usr/bin/` with mode `755`
 
-### Requirement: Makefile covers all nine workspace crates
-The root `Makefile` SHALL define per-crate `build-*` and `test-*` targets for all 9 workspace crates (`core`, `subscription`, `process`, `netctl`, `run`, `tun-session`, `tray`, `ui`, `antidpi`) and SHALL pass `--workspace` on aggregate check, lint, fix, and documentation targets. The `dist` target SHALL build the anti-DPI helper statically against musl alongside the other helpers and stage it as `bin/v2ray-rs-antidpi` in the release tree.
+### Requirement: Makefile covers all workspace crates
+The root `Makefile` SHALL define `build-*` and `test-*` targets for all 12 crates: `core`, `subscription`, `process`, `netctl`, `run`, `tun-session`, `tray`, `protocol`, `daemon`, `cli`, `ui`, and `antidpi`.
+Aggregate check, lint, fix, and documentation targets SHALL pass `--workspace`.
+The `dist` target SHALL stage `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, static musl helpers, and Linux service files.
 
 #### Scenario: Aggregate check and per-crate targets cover every crate
 - **WHEN** a developer runs `make check`, `make check-all`, or per-crate `make build-<crate>` / `make test-<crate>` targets
-- **THEN** `v2ray-rs-netctl`, `v2ray-rs-run`, `v2ray-rs-antidpi`, and `v2ray-rs-tun-session` SHALL be checked, linted, and addressable alongside the other 5 crates
+- **THEN** aggregate targets SHALL check and lint all 12 crates, including `v2ray-rs-protocol`, `v2ray-rs-daemon`, and `v2ray-rs-cli`
+- **AND** per-crate build and test targets SHALL address all 12 crates
 
 #### Scenario: dist tarball carries the anti-DPI helper
 - **WHEN** `make dist` completes and the tarball is listed
-- **THEN** the staged release tree SHALL contain `bin/v2ray-rs-antidpi` beside the other binaries, and the tarball installer and uninstaller SHALL treat it as one of the installed binaries
+- **THEN** `dist` SHALL build the helpers statically against musl and stage `bin/v2ray-rs-antidpi` beside the other binaries
+- **AND** the tarball installer and uninstaller SHALL treat `v2ray-rs-antidpi` as an installed binary
+
+#### Scenario: dist tarball carries daemon, CLI, and service files
+- **WHEN** `make dist` completes and the tarball is listed
+- **THEN** the staged release tree SHALL contain `bin/v2ray-rsd`, `bin/v2ray-rsctl`, and the shipped systemd and SysV service templates
 
 ### Requirement: Repository documentation reflects workspace boundaries and release assets
-`AGENTS.md` and `docs/ARCHITECTURE.md` SHALL map source modules, identify the shared `desktop/` controller, and separate production and test-only modules. `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `docs/real-delay-privacy.md`, `docs/TUN_ACCEPTANCE.md`, `README.md`, `CONTRIBUTING.md`, `Makefile help`, and `PKGBUILD` comments SHALL describe the nine crates accurately, distinguish direct Cargo dependencies from external executables, match actual workflows (including AppImage locale bundling, `appimage` job unpacking the tarball, `check-pkgbuild-version.sh` args, `groupadd`/`useradd` rather than `systemd-sysusers`, pixmap-only tray rendering, `Preferences → Network` Real Delay location, 3-arg `grant()`, and `netctl reserve`), and remain free of stale claims.
+`AGENTS.md` and `docs/ARCHITECTURE.md` SHALL map source modules and all 12 workspace crates.
+They SHALL describe the daemon, IPC, CLI, and thin GUI boundaries.
+`docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `README.md`, and `CONTRIBUTING.md` SHALL describe systemd and SysV setup, `v2ray-rsctl`, `import-user-data`, and packaged assets.
 
 #### Scenario: Architecture and contributor docs match Cargo manifests and file tree
 - **WHEN** source modules, workspace boundaries, or release assets change
-- **THEN** documentation SHALL match module declarations, Cargo manifests, and packaged files
-- **AND** they SHALL cover process supervision, DNS pinning, `WorkspaceStore`, `subscription_blobs/`, `v2ray-rs.install`, the tested compiler floor, `protobuf-compiler`, bounded tests, and `.agents/skills/` paths
+- **THEN** documentation SHALL match module declarations, Cargo manifests, service units, and packaged files
+- **AND** `AGENTS.md` and `docs/ARCHITECTURE.md` SHALL distinguish direct Cargo dependencies from external executables
+- **AND** documentation SHALL cover `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-protocol`, systemd and SysV setup, and `import-user-data`
+- **AND** documentation SHALL cover process supervision, DNS pinning, `WorkspaceStore`, `subscription_blobs/`, and `v2ray-rs.install`
+- **AND** documentation SHALL cover the tested compiler floor, `protobuf-compiler`, bounded tests, and `.agents/skills/` paths
+
+#### Scenario: Existing documentation remains accurate
+- **WHEN** service packaging changes the workspace
+- **THEN** the module map SHALL identify the shared `desktop/` controller and distinguish production code from test-only code
+- **AND** `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `README.md`, and `CONTRIBUTING.md` SHALL match current workspace and release behavior
+- **AND** `docs/real-delay-privacy.md`, `docs/TUN_ACCEPTANCE.md`, Makefile help, and `PKGBUILD` comments SHALL match shipped behavior
+- **AND** release guidance SHALL describe AppImage locale bundling, tarball extraction by the `appimage` job, and `check-pkgbuild-version.sh` arguments
+- **AND** Arch hook guidance SHALL identify `groupadd` and `useradd`, not `systemd-sysusers`, as the hook's identity provisioning commands
+- **AND** related guidance SHALL retain pixmap-only tray rendering, Real Delay under `Preferences → Network`, the three-argument `grant()`, and `netctl reserve`
 
 #### Scenario: Renderer adoption changes the compiler requirement
 - **WHEN** a renderer changes the supported compiler floor
@@ -123,7 +156,15 @@ When the AppImage installer prints post-install TUN setup instructions, the syst
 - **THEN** the installer SHALL exit with status `0` after printing TUN instructions whose system-wide install command points to `.../install.sh`
 
 ### Requirement: Release workflow verifies PKGBUILD versions and stamps release asset checksums
-Before publishing a tag, the release SHALL verify that both Arch recipe versions match the workspace and tag. Version verification SHALL treat each recipe path as one argument. Stamping SHALL capture `sha256sum` exit status before parsing output, stage both rewritten recipes inside the assets directory with mode `0644`, validate both complete staged recipes and their digests before replacing either destination recipe, and avoid word-splitting temp paths. Uploaded `PKGBUILD` and `PKGBUILD-bin` SHALL contain concrete SHA-256 digests, not `SKIP`.
+Before publishing a tag, the release SHALL verify that both Arch recipe versions match the workspace and tag.
+Version verification SHALL treat each recipe path as one argument.
+Uploaded `PKGBUILD` and `PKGBUILD-bin` SHALL contain concrete SHA-256 digests, not `SKIP`.
+
+#### Scenario: Stage both recipes before replacement
+- **WHEN** the release stamps the Arch recipes
+- **THEN** it SHALL check the `sha256sum` exit status before parsing output
+- **AND** it SHALL stage both rewritten recipes inside the assets directory with mode `0644` without splitting temporary paths
+- **AND** it SHALL validate both complete staged recipes and their digests before replacing either destination
 
 #### Scenario: Tag push with stale PKGBUILD version fails before publication
 - **WHEN** either recipe fails verification or a checksum command fails (even in POSIX `sh` without `pipefail`)
@@ -139,7 +180,22 @@ Before publishing a tag, the release SHALL verify that both Arch recipe versions
 - **AND** `PKGBUILD-bin` SHALL carry the built Linux tarball's 64-hex digest
 
 ### Requirement: Installers validate the complete payload before writing
-Installers SHALL normalize explicit versions, reject relative `V2RAY_RS_INSTALL_DIR` (or canonicalize `$PREFIX`) before `is_nosuid` and desktop `Exec=` generation, shell-escape `"`, `$`, `` ` ``, and `\` when writing `env`, `env.fish`, and shell rc source lines, exit non-zero on `SIGINT`/`SIGTERM` after cleanup, avoid copying an unrelated CWD `LICENSE` on piped `curl | sh` runs, omit `%U` unless `CliArgs` accepts URI arguments, and use payload-specific runtime checks, required files, and guidance. The tarball installer SHALL validate all required binaries and share files before writing the prefix. The AppImage installer SHALL extract the verified payload, validate assets, and pass its self-check before prefix writes. Failed checks SHALL leave existing installations intact.
+Installers SHALL normalize explicit versions and apply payload-specific runtime checks, asset requirements, and guidance.
+The tarball installer SHALL validate all required binaries and share files before writing to the prefix.
+The AppImage installer SHALL extract the verified payload, validate its assets, and pass its self-check before writing to the prefix.
+Failed checks SHALL leave existing installations intact.
+
+#### Scenario: Install prefix is relative
+- **WHEN** `V2RAY_RS_INSTALL_DIR` is relative
+- **THEN** the installer SHALL reject it or canonicalize `$PREFIX` before `is_nosuid` checks and desktop `Exec=` generation
+
+#### Scenario: Installation receives an interruption signal
+- **WHEN** the installer receives `SIGINT` or `SIGTERM`
+- **THEN** it SHALL clean up and exit non-zero
+
+#### Scenario: Client does not accept URIs
+- **WHEN** `CliArgs` does not accept URI arguments
+- **THEN** the installer SHALL omit `%U` from desktop `Exec=` lines
 
 #### Scenario: Special-character prefix is safely escaped in setup_path
 - **WHEN** `V2RAY_RS_INSTALL_DIR` contains `"`, `$`, `` ` ``, or `\` with `setup_path` enabled
@@ -150,12 +206,23 @@ Installers SHALL normalize explicit versions, reject relative `V2RAY_RS_INSTALL_
 - **THEN** it SHALL NOT copy the unrelated `LICENSE` into `$PREFIX/share/licenses/v2ray-rs/`
 
 #### Scenario: Older verified archive is accepted
-- **WHEN** the user selects an older verified GTK payload on a host with the required runtime but without development metadata
-- **THEN** the installer SHALL accept the normalized version and install using the older release's asset set and guidance
+- **WHEN** the user selects an older verified GTK or pre-daemon payload on a host with the required runtime but without development metadata
+- **THEN** the installer SHALL accept the normalized version and use that release's asset set and guidance
+- **AND** the installer SHALL NOT require `v2ray-rsd` or `v2ray-rsctl` for those payloads
 
 #### Scenario: Tarball helper requirements vary by version
 - **WHEN** the installer validates a tarball
-- **THEN** it SHALL require `v2ray-rs-antidpi` only for releases that ship it
+- **THEN** it SHALL require `v2ray-rs-antidpi`, `v2ray-rsd`, `v2ray-rsctl`, and service assets only for releases that ship them
+
+#### Scenario: AppImage bundles v2ray-rsd for zero-setup user mode
+- **WHEN** the AppImage payload is built and validated
+- **THEN** it SHALL bundle `v2ray-rsd` beside `v2ray-rs`
+- **AND** launching the AppImage SHALL start `v2ray-rsd` in user mode without prior system service installation
+
+#### Scenario: Installed client detaches and reattaches
+- **WHEN** each current Linux package runs in an isolated profile without a preinstalled service
+- **THEN** GUI Quit SHALL leave the same daemon reachable for a status request and subsequent GUI launch
+- **AND** explicit daemon shutdown SHALL release the profile before rollback or fixture cleanup
 
 #### Scenario: Damaged archive changes nothing
 - **WHEN** a required asset is missing or the AppImage self-check fails
@@ -215,11 +282,15 @@ The AUR workflow SHALL accept only a release workflow call, declare `permissions
 - **THEN** the release SHALL NOT publish to AUR
 
 ### Requirement: Package smoke exercises installed graphical clients
-Release checks SHALL install the staged tarball and AppImage with their generated installers (without regenerating `install.sh` inside `tarball-smoke`) and launch the installed entries. AppImage checks SHALL NOT substitute manual extraction. No-display smoke checks SHALL fail on exit `0`, timeout (`124`), or signal/command errors (`>= 126`), asserting expected error exit `1`. Both Arch recipes SHALL pass a bounded installed GUI launch. The tarball and AppImage SHALL pass interactive smoke on X11 and native Wayland before publication.
+Release checks SHALL install the staged tarball and AppImage with their generated installers and launch the installed entries.
+AppImage checks SHALL NOT substitute manual extraction.
+Both Arch recipes SHALL pass a bounded installed GUI launch.
+The tarball and AppImage SHALL pass interactive smoke on X11 and native Wayland before publication.
 
 #### Scenario: No-display hang or crash fails smoke check
-- **WHEN** the no-display probe in `smoke-gpui-package.sh` exits `0`, times out (`124`), or crashes (`139`)
-- **THEN** `smoke-gpui-package.sh` SHALL exit non-zero
+- **WHEN** the no-display probe in `smoke-gpui-package.sh` runs
+- **THEN** only exit `1` SHALL pass
+- **AND** exit `0`, timeout (`124`), and signal or command errors (`>= 126`) SHALL fail the smoke check
 
 #### Scenario: tarball-smoke executes uploaded install.sh artifact
 - **WHEN** `tarball-smoke` runs in `release.yml`
