@@ -1,0 +1,15 @@
+[Unit]
+Description=v2ray-rs user daemon
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/v2ray-rsd
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,355 @@
+#!/bin/sh
+# shellcheck shell=sh
+### BEGIN INIT INFO
+# Provides:          v2ray-rsd
+# Required-Start:    $local_fs $network
+# Required-Stop:     $local_fs $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: v2ray-rs daemon
+# Description:       Start the v2ray-rs system daemon.
+### END INIT INFO
+
+NAME=v2ray-rsd
+DEFAULT_SOCKET=/run/v2ray-rs/v2ray-rsd.sock
+V2RAY_RS_BIN=${V2RAY_RS_BIN-/usr/bin/v2ray-rsd}
+V2RAY_RS_CTL=${V2RAY_RS_CTL-/usr/bin/v2ray-rsctl}
+V2RAY_RS_SOCKET=${V2RAY_RS_SOCKET-$DEFAULT_SOCKET}
+V2RAY_RS_RUN_DIR=${V2RAY_RS_RUN_DIR-/run/v2ray-rs/private}
+V2RAY_RS_ARGS=${V2RAY_RS_ARGS-}
+V2RAY_RS_CHUID=${V2RAY_RS_CHUID-v2ray-rs:v2ray-rs}
+V2RAY_RS_START_TIMEOUT=${V2RAY_RS_START_TIMEOUT-10}
+V2RAY_RS_STOP_TIMEOUT=${V2RAY_RS_STOP_TIMEOUT-20}
+PIDFILE=$V2RAY_RS_RUN_DIR/v2ray-rsd.pid
+SSD=
+
+usage() {
+    echo "usage: $0 {start|stop|restart|force-reload|status}" >&2
+}
+
+read_pid() {
+    [ -r "$PIDFILE" ] || return 1
+    IFS= read -r _pid < "$PIDFILE" || return 1
+    case $_pid in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    if [ "$_pid" -le 1 ]; then
+        return 1
+    fi
+    printf '%s\n' "$_pid"
+}
+
+same_path() {
+    [ "$1" = "$2" ] && return 0
+    _sp_a=$(readlink -f "$1" 2>/dev/null) || return 1
+    _sp_b=$(readlink -f "$2" 2>/dev/null) || return 1
+    [ -n "$_sp_a" ] && [ "$_sp_a" = "$_sp_b" ]
+}
+
+proc_flag_value() {
+    tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | {
+        _pflag=$2
+        _pnext=0
+        while IFS= read -r _parg; do
+            if [ "$_pnext" -eq 1 ]; then
+                printf '%s\n' "$_parg"
+                exit 0
+            fi
+            case $_parg in
+                "$_pflag") _pnext=1 ;;
+                "$_pflag"=*) printf '%s\n' "${_parg#*=}"; exit 0 ;;
+            esac
+        done
+        exit 1
+    }
+}
+
+pid_matches() {
+    _pid=$1
+    kill -0 "$_pid" 2>/dev/null || return 1
+    _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null) || return 1
+    _exe=${_exe% (deleted)}
+    _want=$(readlink -f "$V2RAY_RS_BIN" 2>/dev/null) || return 1
+    [ -n "$_exe" ] && [ "$_exe" = "$_want" ] || return 1
+    _arg_pidfile=$(proc_flag_value "$_pid" --pid-file) || return 1
+    same_path "$_arg_pidfile" "$PIDFILE" || return 1
+    _arg_socket=$(proc_flag_value "$_pid" --socket) || _arg_socket=$DEFAULT_SOCKET
+    same_path "$_arg_socket" "$V2RAY_RS_SOCKET"
+}
+
+cli_status() {
+    _cli_limit=$1
+    [ "$_cli_limit" -gt 0 ] || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_cli_limit" "$V2RAY_RS_CTL" --socket "$V2RAY_RS_SOCKET" status >/dev/null 2>&1
+    else
+        "$V2RAY_RS_CTL" --socket "$V2RAY_RS_SOCKET" status >/dev/null 2>&1
+    fi
+}
+
+pid_alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    if [ -r "/proc/$1/stat" ]; then
+        IFS= read -r _stat < "/proc/$1/stat" || return 0
+        _state=${_stat##*") "}
+        case $_state in
+            Z*) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+current_pid() {
+    _pid=$(read_pid) || return 1
+    pid_matches "$_pid" || return 1
+    printf '%s\n' "$_pid"
+}
+
+find_ssd() {
+    SSD=$(command -v start-stop-daemon 2>/dev/null)
+    if [ -z "$SSD" ]; then
+        for _candidate in /sbin/start-stop-daemon /usr/sbin/start-stop-daemon; do
+            if [ -x "$_candidate" ]; then
+                SSD=$_candidate
+                break
+            fi
+        done
+    fi
+    if [ -z "$SSD" ]; then
+        echo "$NAME: start-stop-daemon not found" >&2
+        return 1
+    fi
+}
+
+ensure_parents() {
+    [ -d "$1" ] && return 0
+    _up=${1%/*}
+    [ -n "$_up" ] || _up=/
+    ensure_parents "$_up" || return 1
+    mkdir -m 0755 "$1" || return 1
+    chown root:root "$1" || return 1
+}
+
+ensure_dir() {
+    if [ -d "$1" ]; then
+        return 0
+    fi
+    _ed_parent=${1%/*}
+    [ -n "$_ed_parent" ] || _ed_parent=/
+    ensure_parents "$_ed_parent" || return 1
+    mkdir -m "$2" "$1" || return 1
+    chown "$3" "$1" || return 1
+}
+
+provision() {
+    if ! getent group v2ray-rs >/dev/null 2>&1; then
+        groupadd --system v2ray-rs || return 1
+    fi
+    if ! getent passwd v2ray-rs >/dev/null 2>&1; then
+        _shell=/bin/false
+        for _candidate in /usr/sbin/nologin /usr/bin/nologin /sbin/nologin; do
+            if [ -x "$_candidate" ]; then
+                _shell=$_candidate
+                break
+            fi
+        done
+        useradd --system --gid v2ray-rs --no-create-home --shell "$_shell" v2ray-rs || return 1
+    fi
+    ensure_dir /run/v2ray-rs 0750 v2ray-rs:v2ray-rs || return 1
+    ensure_dir /run/v2ray-rs/private 0700 v2ray-rs:v2ray-rs || return 1
+    ensure_dir /etc/v2ray-rs 0700 v2ray-rs:v2ray-rs || return 1
+    ensure_dir /var/lib/v2ray-rs/data 0700 v2ray-rs:v2ray-rs || return 1
+    ensure_dir /var/lib/v2ray-rs/state 0700 v2ray-rs:v2ray-rs || return 1
+    ensure_dir /var/cache/v2ray-rs 0700 v2ray-rs:v2ray-rs || return 1
+}
+
+validate_socket() {
+    if [ "$V2RAY_RS_SOCKET" != "$DEFAULT_SOCKET" ]; then
+        echo "$NAME: unsupported socket ${V2RAY_RS_SOCKET} (only ${DEFAULT_SOCKET} is supported)" >&2
+        return 1
+    fi
+    _vs_pending=0
+    # V2RAY_RS_ARGS is an intentional word-split list of extra daemon flags.
+    # shellcheck disable=SC2086
+    for _vs_arg in $V2RAY_RS_ARGS; do
+        if [ "$_vs_pending" -eq 1 ]; then
+            _vs_pending=0
+            if [ "$_vs_arg" != "$DEFAULT_SOCKET" ]; then
+                echo "$NAME: unsupported socket argument ${_vs_arg} (only ${DEFAULT_SOCKET} is supported)" >&2
+                return 1
+            fi
+            continue
+        fi
+        case $_vs_arg in
+            --socket)
+                _vs_pending=1
+                ;;
+            --socket=*)
+                _vs_value=${_vs_arg#*=}
+                if [ "$_vs_value" != "$DEFAULT_SOCKET" ]; then
+                    echo "$NAME: unsupported socket argument ${_vs_value} (only ${DEFAULT_SOCKET} is supported)" >&2
+                    return 1
+                fi
+                ;;
+        esac
+    done
+    if [ "$_vs_pending" -eq 1 ]; then
+        echo "$NAME: socket argument requires a value" >&2
+        return 1
+    fi
+    return 0
+}
+
+launch_daemon() {
+    set -- --start --background --make-pidfile --pidfile "$PIDFILE" --exec "$V2RAY_RS_BIN"
+    if [ -n "$V2RAY_RS_CHUID" ]; then
+        set -- "$@" --chuid "$V2RAY_RS_CHUID"
+    fi
+    # V2RAY_RS_ARGS is an intentional word-split list of extra daemon flags.
+    # shellcheck disable=SC2086
+    set -- "$@" -- $V2RAY_RS_ARGS --system --pid-file "$PIDFILE"
+    "$SSD" "$@"
+}
+
+abort_start() {
+    _pid=
+    if _raw=$(read_pid); then
+        _n=0
+        while [ "$_n" -lt 20 ]; do
+            if pid_matches "$_raw"; then
+                _pid=$_raw
+                break
+            fi
+            pid_alive "$_raw" || break
+            sleep 0.1
+            _n=$((_n + 1))
+        done
+    fi
+    if [ -n "$_pid" ] && pid_matches "$_pid"; then
+        kill -TERM "$_pid" 2>/dev/null
+        _n=0
+        while [ "$_n" -lt 20 ] && pid_alive "$_pid"; do
+            sleep 0.1
+            _n=$((_n + 1))
+        done
+        if pid_matches "$_pid" && pid_alive "$_pid"; then
+            kill -KILL "$_pid" 2>/dev/null
+        fi
+    fi
+    rm -f "$PIDFILE"
+}
+
+start_daemon() {
+    if ! validate_socket; then
+        return 1
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        if ! provision; then
+            echo "$NAME: provisioning failed" >&2
+            return 1
+        fi
+    fi
+    find_ssd || return 1
+    if pid=$(current_pid); then
+        if cli_status "$V2RAY_RS_START_TIMEOUT"; then
+            echo "$NAME already running (pid $pid)"
+            return 0
+        fi
+        echo "$NAME: pid $pid is not answering on ${V2RAY_RS_SOCKET}" >&2
+        return 1
+    fi
+    if [ -e "$PIDFILE" ] || [ -L "$PIDFILE" ]; then
+        if ! rm -f "$PIDFILE"; then
+            echo "$NAME: failed to remove stale pid file $PIDFILE" >&2
+            return 1
+        fi
+    fi
+    if ! launch_daemon; then
+        echo "$NAME: failed to launch" >&2
+        return 1
+    fi
+    _deadline=$(($(date +%s) + V2RAY_RS_START_TIMEOUT))
+    while :; do
+        if pid=$(current_pid); then
+            _remaining=$((_deadline - $(date +%s)))
+            if [ "$_remaining" -gt 0 ] && cli_status "$_remaining"; then
+                echo "$NAME started (pid $pid)"
+                return 0
+            fi
+        fi
+        if [ "$(date +%s)" -ge "$_deadline" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    abort_start
+    echo "$NAME: failed to become ready within ${V2RAY_RS_START_TIMEOUT}s" >&2
+    return 1
+}
+
+stop_daemon() {
+    if ! pid=$(current_pid); then
+        if [ -f "$PIDFILE" ]; then
+            rm -f "$PIDFILE"
+        fi
+        echo "$NAME is not running"
+        return 0
+    fi
+    if ! kill -TERM "$pid" 2>/dev/null; then
+        echo "$NAME: failed to signal pid $pid" >&2
+        return 1
+    fi
+    _limit=$((V2RAY_RS_STOP_TIMEOUT * 10))
+    _i=0
+    while [ "$_i" -le "$_limit" ]; do
+        if ! pid_alive "$pid"; then
+            rm -f "$PIDFILE"
+            echo "$NAME stopped"
+            return 0
+        fi
+        if [ "$_i" -eq "$_limit" ]; then
+            break
+        fi
+        _i=$((_i + 1))
+        sleep 0.1
+    done
+    echo "$NAME: did not stop within ${V2RAY_RS_STOP_TIMEOUT}s" >&2
+    return 1
+}
+
+status_daemon() {
+    if [ ! -e "$PIDFILE" ]; then
+        echo "$NAME is not running"
+        return 3
+    fi
+    if pid=$(current_pid); then
+        if cli_status "$V2RAY_RS_START_TIMEOUT"; then
+            echo "$NAME is running (pid $pid)"
+            return 0
+        fi
+        echo "$NAME is not running (pid $pid did not answer on ${V2RAY_RS_SOCKET})"
+        return 1
+    fi
+    echo "$NAME is not running (stale pid file)"
+    return 1
+}
+
+case ${1-} in
+    start)
+        start_daemon
+        ;;
+    stop)
+        stop_daemon
+        ;;
+    restart | force-reload)
+        stop_daemon && start_daemon
+        ;;
+    status)
+        status_daemon
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac
+exit $?

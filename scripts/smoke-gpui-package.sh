@@ -4,7 +4,7 @@
 #
 # Usage:
 #   scripts/smoke-gpui-package.sh --bin PATH --backend x11|wayland \
-#       [--locale ru_RU.UTF-8] [--deadline 35]
+#       [--ctl PATH] [--locale ru_RU.UTF-8] [--deadline 35]
 #
 # What it proves:
 #   1. `--help` succeeds with no display variables (loader resolves every lib).
@@ -18,6 +18,7 @@
 set -euo pipefail
 
 bin=""
+ctl=""
 backend=""
 locale_name="ru_RU.UTF-8"
 deadline=35
@@ -25,13 +26,14 @@ deadline=35
 usage() {
     cat <<'EOF'
 usage: smoke-gpui-package.sh --bin PATH --backend x11|wayland
-                             [--locale LOCALE] [--deadline SECS]
+                             [--ctl PATH] [--locale LOCALE] [--deadline SECS]
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --bin)      bin=$2; shift 2 ;;
+        --ctl)      ctl=$2; shift 2 ;;
         --backend)  backend=$2; shift 2 ;;
         --locale)   locale_name=$2; shift 2 ;;
         --deadline) deadline=$2; shift 2 ;;
@@ -50,9 +52,28 @@ if [[ $backend != x11 && $backend != wayland ]]; then
     exit 2
 fi
 
+if [[ -n $ctl && ! -x $ctl ]]; then
+    echo "smoke-gpui-package: executable --ctl required (got '$ctl')" >&2
+    exit 2
+fi
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-rs-gpui-smoke.XXXXXX")
 cleanup_work() {
     trap '' INT TERM
+    if [[ -n $ctl ]]; then
+        XDG_CONFIG_HOME="$work/config" \
+        XDG_DATA_HOME="$work/data" \
+        XDG_STATE_HOME="$work/state" \
+        XDG_CACHE_HOME="$work/cache" \
+        XDG_RUNTIME_DIR="$work/runtime" \
+            "$ctl" --profile development daemon stop >/dev/null 2>&1 || true
+        XDG_CONFIG_HOME="$work/config-other" \
+        XDG_DATA_HOME="$work/data-other" \
+        XDG_STATE_HOME="$work/state-other" \
+        XDG_CACHE_HOME="$work/cache-other" \
+        XDG_RUNTIME_DIR="$work/runtime" \
+            "$ctl" --profile development daemon stop >/dev/null 2>&1 || true
+    fi
     rm -rf "$work"
 }
 trap cleanup_work EXIT
@@ -271,19 +292,20 @@ if [[ $backend == x11 ]]; then
         LC_ALL="$locale_name" LANG="$locale_name" \
         LIBGL_ALWAYS_SOFTWARE=1 GPUI_X11_SCALE_FACTOR=2 \
         xvfb-run --auto-servernum --server-args="-screen 0 2560x1600x24" \
-        timeout -k "${smoke_kill_after}s" "${smoke_timeout}s" bash -s -- "$bin" "$app_log" "$frame1" "$frame2" "$deadline" \
+        timeout -k "${smoke_kill_after}s" "${smoke_timeout}s" bash -s -- "$bin" "$ctl" "$app_log" "$frame1" "$frame2" "$deadline" \
             "$frame_other" "$config_other" "$data_other" "$state_other" "$cache_other" <<'X11_SMOKE'
 set -euo pipefail
 bin=$1
-app_log=$2
-frame1=$3
-frame2=$4
-deadline=$5
-frame_other=$6
-config_other=$7
-data_other=$8
-state_other=$9
-cache_other=${10}
+ctl=$2
+app_log=$3
+frame1=$4
+frame2=$5
+deadline=$6
+frame_other=$7
+config_other=$8
+data_other=$9
+state_other=${10}
+cache_other=${11}
 
 eval "$smoke_helpers"
 unset smoke_helpers
@@ -367,6 +389,16 @@ if [[ $rendered -ne 1 ]]; then
     exit 1
 fi
 
+if [[ -n $ctl ]]; then
+    status_json=$("$ctl" --profile development status --json)
+    if [[ $status_json =~ \"pid\":([0-9]+) ]]; then
+        daemon_pid=${BASH_REMATCH[1]}
+    else
+        echo "smoke-gpui-package(x11): daemon status did not report a pid" >&2
+        exit 1
+    fi
+fi
+
 # Focus the window on bare Xvfb (no WM for _NET_ACTIVE_WINDOW) and send real
 # XTest keystrokes (Ctrl+,) to open Preferences, then require a rendered
 # pixel delta rather than a byte-count change.
@@ -413,6 +445,60 @@ fi
 key_delta=$changed
 
 stop_app
+
+if [[ -n $ctl ]]; then
+    status_json=$("$ctl" --profile development status --json)
+    if [[ $status_json =~ \"pid\":([0-9]+) ]]; then
+        daemon_pid_after=${BASH_REMATCH[1]}
+    else
+        echo "smoke-gpui-package(x11): daemon status did not report a pid after app quit" >&2
+        exit 1
+    fi
+    if [[ $daemon_pid_after != "$daemon_pid" ]]; then
+        echo "smoke-gpui-package(x11): daemon pid changed when the app quit (${daemon_pid} -> ${daemon_pid_after})" >&2
+        exit 1
+    fi
+
+    app_log="${app_log}.reattach"
+    "$bin" --profile development >"$app_log" 2>&1 &
+    app_pid=$!
+    app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
+
+    ready=0
+    win_id=""
+    for _ in $(seq 1 $((deadline * 4))); do
+        if ! kill -0 "$app_pid" 2>/dev/null; then
+            echo "smoke-gpui-package(x11): relaunch app exited prematurely" >&2
+            cat "$app_log" >&2 || true
+            exit 1
+        fi
+        win_id=$(xdotool search --onlyvisible --name "V2Ray Manager" | head -1 || true)
+        if [[ -n $win_id ]]; then
+            ready=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [[ $ready -ne 1 ]]; then
+        echo "smoke-gpui-package(x11): relaunch window 'V2Ray Manager' did not become visible" >&2
+        xwininfo -root -tree >&2 || true
+        cat "$app_log" >&2 || true
+        exit 1
+    fi
+
+    status_json=$("$ctl" --profile development status --json)
+    if [[ ! $status_json =~ \"pid\":([0-9]+) ]]; then
+        echo "smoke-gpui-package(x11): daemon status did not report a pid" >&2
+        exit 1
+    fi
+    if [[ ${BASH_REMATCH[1]} != "$daemon_pid" ]]; then
+        echo "smoke-gpui-package(x11): relaunch did not reuse the existing daemon (pid ${daemon_pid} -> ${BASH_REMATCH[1]})" >&2
+        exit 1
+    fi
+
+    stop_app
+    app_log="${app_log%.reattach}"
+fi
 
 app_log="${app_log}.other"
 XDG_CONFIG_HOME="$config_other" \
@@ -509,6 +595,42 @@ if [[ $language_changed -ne 1 ]]; then
 fi
 
 stop_app
+
+if [[ -n $ctl ]]; then
+    "$ctl" --profile development daemon stop
+    stopped=0
+    for _ in $(seq 1 40); do
+        if "$ctl" --profile development status >/dev/null 2>&1; then
+            status_rc=0
+        else
+            status_rc=$?
+        fi
+        if [[ $status_rc -eq 3 ]]; then
+            lock_path="$XDG_RUNTIME_DIR/v2ray-rs-dev/v2ray-rs.lock"
+            reacquired=0
+            until_time=$((SECONDS + deadline))
+            while (( SECONDS < until_time )); do
+                if [[ -f $lock_path ]] && flock -n "$lock_path" true 2>/dev/null; then
+                    reacquired=1
+                    break
+                fi
+                sleep 0.25
+            done
+            if [[ $reacquired -ne 1 ]]; then
+                echo "smoke-gpui-package(x11): daemon instance lock $lock_path was not released within ${deadline}s" >&2
+                exit 1
+            fi
+            stopped=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [[ $stopped -ne 1 ]]; then
+        echo "smoke-gpui-package(x11): daemon did not stop" >&2
+        exit 1
+    fi
+fi
+
 printf '%s %s\n' "$key_delta" "$lang_delta" >"$(dirname "$config_other")/x11-deltas"
 exit 0
 X11_SMOKE
@@ -537,22 +659,23 @@ LC_ALL="$locale_name" LANG="$locale_name" \
     LIBGL_ALWAYS_SOFTWARE=1 \
     xvfb-run --auto-servernum --server-args="-screen 0 2560x1600x24 -nolisten tcp" \
     timeout -k "${smoke_kill_after}s" "${smoke_timeout}s" bash -s -- \
-    "$bin" "$wl_socket" "$XDG_RUNTIME_DIR" "$weston_log" "$app_log" "$frame1" "$frame2" "$deadline" \
+    "$bin" "$ctl" "$wl_socket" "$XDG_RUNTIME_DIR" "$weston_log" "$app_log" "$frame1" "$frame2" "$deadline" \
     "$frame_other" "$config_other" "$data_other" "$state_other" "$cache_other" <<'WL_SMOKE'
 set -euo pipefail
 bin=$1
-wl_socket=$2
-runtime_dir=$3
-weston_log=$4
-app_log=$5
-frame1=$6
-frame2=$7
-deadline=$8
-frame_other=$9
-config_other=${10}
-data_other=${11}
-state_other=${12}
-cache_other=${13}
+ctl=$2
+wl_socket=$3
+runtime_dir=$4
+weston_log=$5
+app_log=$6
+frame1=$7
+frame2=$8
+deadline=$9
+frame_other=${10}
+config_other=${11}
+data_other=${12}
+state_other=${13}
+cache_other=${14}
 
 eval "$smoke_helpers"
 unset smoke_helpers
@@ -714,6 +837,17 @@ fi
 # Weston sets _NET_WM_NAME but not the legacy WM_NAME that xdotool searches.
 win_id=$(find_weston_window)
 wait_rendered "$frame1" ""
+
+if [[ -n $ctl ]]; then
+    status_json=$("$ctl" --profile development status --json)
+    if [[ $status_json =~ \"pid\":([0-9]+) ]]; then
+        daemon_pid=${BASH_REMATCH[1]}
+    else
+        echo "smoke-gpui-package(wayland): daemon status did not report a pid" >&2
+        exit 1
+    fi
+fi
+
 focus_weston "$win_id"
 capture_after_click "$frame1" ""
 
@@ -745,6 +879,55 @@ fi
 key_delta=$changed
 
 stop_app
+
+if [[ -n $ctl ]]; then
+    status_json=$("$ctl" --profile development status --json)
+    if [[ $status_json =~ \"pid\":([0-9]+) ]]; then
+        daemon_pid_after=${BASH_REMATCH[1]}
+    else
+        echo "smoke-gpui-package(wayland): daemon status did not report a pid after app quit" >&2
+        exit 1
+    fi
+    if [[ $daemon_pid_after != "$daemon_pid" ]]; then
+        echo "smoke-gpui-package(wayland): daemon pid changed when the app quit (${daemon_pid} -> ${daemon_pid_after})" >&2
+        exit 1
+    fi
+
+    app_log="${app_log}.reattach"
+    env -u DISPLAY -u XAUTHORITY \
+        WAYLAND_DISPLAY="$wl_socket" \
+        XDG_RUNTIME_DIR="$runtime_dir" \
+        LIBGL_ALWAYS_SOFTWARE=1 \
+        "$bin" --profile development >"$app_log" 2>&1 &
+    app_pid=$!
+    app_start=$(smoke_proc_start_ticks "$app_pid") || app_start=""
+
+    for _ in $(seq 1 12); do
+        if ! kill -0 "$app_pid" 2>/dev/null; then
+            echo "smoke-gpui-package(wayland): relaunch app exited prematurely under native Wayland" >&2
+            cat "$app_log" >&2 || true
+            cat "$weston_log" >&2 || true
+            exit 1
+        fi
+        sleep 0.25
+    done
+
+    win_id=$(find_weston_window)
+    wait_rendered "$(dirname "$config_other")/wayland-relaunch.png" "relaunch "
+
+    status_json=$("$ctl" --profile development status --json)
+    if [[ ! $status_json =~ \"pid\":([0-9]+) ]]; then
+        echo "smoke-gpui-package(wayland): daemon status did not report a pid" >&2
+        exit 1
+    fi
+    if [[ ${BASH_REMATCH[1]} != "$daemon_pid" ]]; then
+        echo "smoke-gpui-package(wayland): relaunch did not reuse the existing daemon (pid ${daemon_pid} -> ${BASH_REMATCH[1]})" >&2
+        exit 1
+    fi
+
+    stop_app
+    app_log="${app_log%.reattach}"
+fi
 
 app_log="${app_log}.other"
 env -u DISPLAY -u XAUTHORITY \
@@ -812,6 +995,42 @@ if [[ $language_changed -ne 1 ]]; then
 fi
 
 stop_app
+
+if [[ -n $ctl ]]; then
+    "$ctl" --profile development daemon stop
+    stopped=0
+    for _ in $(seq 1 40); do
+        if "$ctl" --profile development status >/dev/null 2>&1; then
+            status_rc=0
+        else
+            status_rc=$?
+        fi
+        if [[ $status_rc -eq 3 ]]; then
+            lock_path="$runtime_dir/v2ray-rs-dev/v2ray-rs.lock"
+            reacquired=0
+            until_time=$((SECONDS + deadline))
+            while (( SECONDS < until_time )); do
+                if [[ -f $lock_path ]] && flock -n "$lock_path" true 2>/dev/null; then
+                    reacquired=1
+                    break
+                fi
+                sleep 0.25
+            done
+            if [[ $reacquired -ne 1 ]]; then
+                echo "smoke-gpui-package(wayland): daemon instance lock $lock_path was not released within ${deadline}s" >&2
+                exit 1
+            fi
+            stopped=1
+            break
+        fi
+        sleep 0.25
+    done
+    if [[ $stopped -ne 1 ]]; then
+        echo "smoke-gpui-package(wayland): daemon did not stop" >&2
+        exit 1
+    fi
+fi
+
 printf '%s %s\n' "$key_delta" "$lang_delta" >"$(dirname "$config_other")/wayland-deltas"
 exit 0
 WL_SMOKE

@@ -32,6 +32,10 @@
 
 Prebuilt release tarballs ship the GPUI client, require **glibc 2.41 or newer**, and link neither GTK4 nor libadwaita. The host provides `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack. Use a native Wayland session or X11, including XWayland.
 
+The desktop client (`v2ray-rs`), daemon (`v2ray-rsd`), and control CLI (`v2ray-rsctl`) ship together in current packages. The desktop client needs a daemon, but you do not have to enable a service: the client can start a user daemon on demand. Quitting the client does not stop the tunnel. Use **Disconnect** or `v2ray-rsctl disconnect`.
+
+**Upgrades:** Quit the desktop client and stop its daemon before replacing the binaries. Use the service manager if one runs the daemon, or `v2ray-rsctl daemon stop` for an on-demand daemon. Wait for it to exit. Upgrade all three binaries together: IPC version 2 rejects version 1 peers. Reload systemd units if applicable, then start the daemon as before. The installer does not restart the daemon, change service enablement, or move your workspace.
+
 ### Install script
 
 ```bash
@@ -42,11 +46,12 @@ Installs under `$HOME/.local` by default:
 
 | Path | Contents |
 | --- | --- |
-| `bin/` | `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-antidpi`, `v2ray-rs-run` (`v2ray-rs-run` is skipped on non-root installs) |
+| `bin/` | `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-antidpi`, `v2ray-rs-run` (root only) |
 | `share/applications/` | desktop entry |
 | `share/icons/hicolor/` | app and symbolic icons |
 | `share/locale/` | `en_US` and `ru_RU` compiled message catalogs |
 | `share/licenses/v2ray-rs/LICENSE` | Apache-2.0 license text |
+| `share/v2ray-rs/services/` | both systemd units, `sysusers.d` and `tmpfiles.d` fragments, and the SysV init script |
 | `env`, `env.fish` | shell snippets adding `bin/` to `PATH` |
 
 Behavior and requirements:
@@ -56,7 +61,7 @@ Behavior and requirements:
 - **Payload-specific runtime checks**: checks `libxcb.so.1`, `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0` for GPUI releases newer than `0.22.1` without requiring development packages. Explicit pins at or below `0.22.1` run the historical GTK4 (`>= 4.18`) / libadwaita (`>= 1.7`) runtime check instead.
 - **PATH handling**: rejects relative `V2RAY_RS_INSTALL_DIR` values, shell-escapes special characters in `env`, `env.fish`, and shell rc source lines, exits non-zero on `SIGINT`/`SIGTERM` after temp cleanup, and adds `bin/` to `PATH` only when missing (appending to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without creating a `~/.bash_profile` that would shadow `~/.profile`).
 - **Privileges**: never runs `sudo`. Non-root installs skip `v2ray-rs-run` because setuid requires root ownership, so *Run Command with Bypass* (xray TUN) needs the Arch package or a root install. TUN and Anti-DPI require **Grant TUN Privileges** (or a distribution package).
-- **Uninstall**: `--uninstall` removes installed binaries (including `v2ray-rs-run` if installed) and desktop assets, and leaves any root-owned `/usr/local/lib/v2ray-rs/v2ray-rs-netctl` or `/usr/local/lib/v2ray-rs/v2ray-rs-antidpi` (created by a privilege grant) and backend binary capabilities untouched, printing manual cleanup instructions.
+- **Uninstall**: stop the daemon and disable any service you enabled before running `--uninstall`. The installer does neither. It removes binaries, desktop assets, and service templates. It removes generated service files only if they still match the templates for that prefix. Workspace data, relocated privileged helpers, and backend capabilities remain.
 
 ```bash
 V2RAY_RS_INSTALL_DIR=/usr/local sh install.sh   # different prefix
@@ -68,11 +73,50 @@ sh install.sh --no-modify-path                  # leave shell rc files alone
 sh install.sh --uninstall                       # remove installed files
 ```
 
-Supported environment variables: `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_VERSION`, `V2RAY_RS_NO_MODIFY_PATH`, and `V2RAY_RS_DOWNLOAD_URL`.
+Supported environment variables: `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_VERSION`, `V2RAY_RS_NO_MODIFY_PATH`, `V2RAY_RS_DOWNLOAD_URL`, and `V2RAY_RS_INSTALL_USER_UNIT`.
+
+#### Service file eligibility
+
+The installer accepts stable releases through `0.23.1` without the daemon, CLI, or service templates. For later releases, prereleases, and an unpinned development installer, it requires both binaries and all five templates before any prefix write.
+
+| Install | Generated service files |
+| --- | --- |
+| Root, canonical prefix `/usr` or `/usr/local` | Both units and both fragments under `$PREFIX/lib/`. The SysV script goes to `/etc/init.d/v2ray-rsd` only if `/etc/init.d` exists. |
+| Non-root with `V2RAY_RS_INSTALL_USER_UNIT=1` | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/v2ray-rsd.service`; leaves an existing different unit unchanged. |
+| Other installs | None; templates stay under `$PREFIX/share/v2ray-rs/services/`. |
+
+If `$PREFIX/bin` contains characters outside `A-Z`, `a-z`, `0-9`, and `._+@:/-`, the installer leaves the templates in `share` without generating service files. It does not provision accounts or enable, start, stop, or disable services.
+
+### Linux services
+
+Choose either a user service or a system service. Do not manage the same system workspace with both systemd and SysV.
+
+- **systemd user:** With the user unit installed, run `systemctl --user daemon-reload` and `systemctl --user enable --now v2ray-rsd.service`. This uses your existing user workspace. No import is needed.
+- **systemd system:** With the service files installed, run `sudo systemd-sysusers` and `sudo systemd-tmpfiles --create` to provision the target. Import your user data now if needed. Then run `sudo systemctl daemon-reload` and `sudo systemctl enable --now v2ray-rsd.service`.
+- **SysV:** With `/etc/init.d/v2ray-rsd` installed, use `sudo /etc/init.d/v2ray-rsd start`, `stop`, `restart`, or `status` as the respective argument. It requires `start-stop-daemon`. A root `start` provisions missing accounts and directories but does not fix existing ownership or modes. To migrate before the first start, provision the system account and directories first using the supplied fragments above. If those commands are unavailable, provision them manually with the ownership and modes in the fragments. On hosts with `update-rc.d`, run `sudo update-rc.d v2ray-rsd defaults` only if you want boot startup, after migration.
+
+The system service uses `/etc/v2ray-rs` for config, `/var/lib/v2ray-rs/data` for data, `/var/lib/v2ray-rs/state` for state, `/var/cache/v2ray-rs` for cache, and `/run/v2ray-rs/private` for runtime state. To grant socket access, run `sudo usermod -aG v2ray-rs "$USER"` and log in again. Check the service with `v2ray-rsctl --socket /run/v2ray-rs/v2ray-rsd.sock status`. A permission error is not a stopped service.
+
+#### Migrate a user workspace to the system service
+
+1. Quit the GUI so it cannot launch the source daemon. Stop both the source and target daemons as described above and wait for them to exit. Leave the source runtime directory in place.
+2. Provision the system workspace as above. Back up the target before replacing any existing data.
+3. Run the import before enabling or starting the system service. The example uses default user paths. Substitute the actual config, data, and state directories for your profile.
+
+   ```bash
+   sudo v2ray-rsd import-user-data \
+     --source-config "$HOME/.config/v2ray-rs" \
+     --source-data "$HOME/.local/share/v2ray-rs" \
+     --source-state "$HOME/.local/state/v2ray-rs"
+   ```
+
+   If the runtime path cannot be inferred, pass `--source-runtime` with the actual source runtime directory, for example `"$XDG_RUNTIME_DIR/v2ray-rs"`. The import copies data without changing the source. It refuses active workspaces and requires `--force` to replace files in a non-empty target. Installing a service never imports data.
+
+**Rollback:** Stop the system daemon first. If you are switching back to user mode, also disable system boot startup. Use `sudo systemctl disable --now v2ray-rsd.service` on systemd, or stop the SysV script and disable its boot registration with `sudo update-rc.d v2ray-rsd disable` where available. To recover an interrupted import, run `sudo v2ray-rsd import-user-data --recover` with the same target directory overrides used for the import. Recovery leaves later edits intact and does not undo a completed import. After a successful import, restore your backup while the system daemon is stopped, or reopen the GUI on the original user workspace.
 
 ### AppImage
 
-The AppImage bundles `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libxcb-xkb.so.1`, `libXau.so.6`, `libXdmcp.so.6`, gettext catalogs, `v2ray-rs-netctl`, and `v2ray-rs-antidpi`. It does **not** bundle `v2ray-rs-run`.
+The AppImage bundles the desktop client, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-antidpi`, gettext catalogs, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libxcb-xkb.so.1`, `libXau.so.6`, and `libXdmcp.so.6`. It does **not** install service files or bundle `v2ray-rs-run`.
 
 The host still provides `libxcb.so.1`, fontconfig, D-Bus, and a Vulkan loader or EGL stack, plus an X11 or Wayland session and an installed proxy backend (`v2ray`, `xray`, or `sing-box`). The image uses FUSE to mount; on systems without FUSE (including Ubuntu 24.04+ unless `libfuse2` is installed), pass `--appimage-extract-and-run` or set `APPIMAGE_EXTRACT_AND_RUN=1`.
 
@@ -125,6 +169,8 @@ yay -S v2ray-rs-bin   # prebuilt from the release tarball
 yay -S v2ray-rs       # compiled from source (requires Rust >= 1.100 and protobuf)
 ```
 
+Both AUR packages ship `v2ray-rs`, `v2ray-rsd`, and `v2ray-rsctl`, plus the system and user systemd units and the `sysusers.d` and `tmpfiles.d` fragments. They do not ship the SysV script. The package hook does not enable or start either unit.
+
 Both packages declare runtime dependencies on `libxcb`, `libxkbcommon`, `libxkbcommon-x11`, `fontconfig`, `ttf-dejavu`, `dbus`, and `libcap` (with `polkit` as an optional dependency) and share `pkg/archlinux/v2ray-rs.install`. During installation, the hook:
 
 1. Creates the `v2ray-rs` group and the `v2ray-rs-bypass` system user.
@@ -138,7 +184,11 @@ Both packages declare runtime dependencies on `libxcb`, `libxkbcommon`, `libxkbc
 sudo usermod -aG v2ray-rs "$USER"
 ```
 
-Removing either package revokes helper capabilities and resets modes to `0750` while keeping the `v2ray-rs` group and `v2ray-rs-bypass` user intact.
+Disable any enabled unit before removing either package. Removal revokes helper capabilities and resets modes to `0750` while keeping the `v2ray-rs` group and `v2ray-rs-bypass` user intact.
+
+### Debian packaging metadata
+
+The Debian asset list includes all three binaries, both systemd units, both fragments, and `/etc/init.d/v2ray-rsd`. The GitHub release workflow does not publish a `.deb`.
 
 ### From Source
 
@@ -160,10 +210,10 @@ sudo pacman -S base-devel pkgconf libxcb libxkbcommon libxkbcommon-x11 fontconfi
 git clone https://github.com/victorzhuk/v2ray-rs.git
 cd v2ray-rs
 cargo build --release
-cargo run -p v2ray-rs-ui
+./target/release/v2ray-rs-ui
 ```
 
-`cargo build --release` builds the GPUI binary at `target/release/v2ray-rs-ui` (release staging and packaging install it as `v2ray-rs`).
+`cargo build --release` builds the GPUI client as `target/release/v2ray-rs-ui`, alongside `v2ray-rsd` and `v2ray-rsctl`. Release packages install the client as `v2ray-rs`.
 
 GTK4/Relm4 remains an optional source build. With the GTK4 and libadwaita development files installed, build it with:
 
@@ -336,13 +386,17 @@ v2ray-rs --profile production --reset-instance --i-understand
 
 ```bash
 cargo check --workspace --all-targets                           # type-check
-cargo build --release                                           # build target/release/v2ray-rs-ui
+cargo build --release                                          # build the desktop client, daemon, CLI, and helpers
 cargo test --workspace --all-targets -- --test-threads=4        # bounded workspace tests
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check                                      # verify formatting
 ```
 
 Makefile targets: `make build`, `make check-all`, `make clippy` (locked full feature matrix), `make test`, `make test-<crate>`, `make test-installers`, `make test-qualification`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
+
+Build the protocol, daemon, and CLI crates with `make build-protocol build-daemon build-cli`. Their focused checks are `make test-protocol test-daemon test-cli`.
+
+`make test-services` checks the service assets. The systemd smoke path requires root, a running systemd, and `V2RAY_RS_SERVICE_SMOKE=1`. For SysV smoke, run `V2RAY_RS_SYSV_SMOKE=1 make test-sysv-init` as an unprivileged user in a disposable container with `start-stop-daemon` and debug daemon and CLI binaries. Before running it, have container root create `/run/v2ray-rs` owned by the test user with mode `0750`, as in the [release workflow](.github/workflows/release.yml).
 
 ## Documentation
 

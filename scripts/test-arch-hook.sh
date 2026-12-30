@@ -13,7 +13,7 @@ pass() { printf 'ok: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
 note() { printf '\n== %s\n' "$*"; }
 
-real_stat=$(command -v stat)
+real_stat=$(type -P stat)
 stub="$work/stub"
 mkdir -p "$stub"
 
@@ -125,6 +125,12 @@ for file in "$@"; do
 done
 printf 'setcap %s %s\n' "$capabilities" "$*" >>"$CALL_LOG"
 EOF
+
+cat >"$stub/systemctl" <<'EOF'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >>"$CALL_LOG"
+exit 0
+EOF
 chmod 0755 "$stub"/*
 
 setup_case() {
@@ -181,7 +187,7 @@ owner_of() {
 caps_of() { cat "$1.caps" 2>/dev/null || true; }
 identity_count() { grep -c "^$1:" "$work/$2/identities" 2>/dev/null || true; }
 call_count() { grep -c "^$1" "$work/$2/calls" 2>/dev/null || true; }
-output_has() { grep -q "$1" "$work/$2/out"; }
+output_has() { grep -q -- "$1" "$work/$2/out"; }
 
 assert_helpers() {
     local name=$1
@@ -228,6 +234,14 @@ if run_hook install post_install; then
     [ "$(call_count groupadd install)" = 1 ] || fail "install: unexpected groupadd count"
     [ "$(call_count useradd install)" = 1 ] || fail "install: unexpected useradd count"
     output_has "usermod -aG v2ray-rs" install || fail "install: group instructions missing"
+    [ "$(call_count systemctl install)" = 0 ] || fail "install: systemctl was called"
+    output_has "sudo systemctl enable --now v2ray-rsd.service" install ||
+        fail "install: systemd opt-in command missing"
+    output_has 'sudo v2ray-rsd import-user-data --source-config "$HOME/.config/v2ray-rs" --source-data "$HOME/.local/share/v2ray-rs" --source-state "$HOME/.local/state/v2ray-rs"' install ||
+        fail "install: profile migration command missing"
+    output_has '--source-runtime "$XDG_RUNTIME_DIR/v2ray-rs"' install ||
+        fail "install: source-runtime note missing"
+    output_has "v2ray-rsctl status" install || fail "install: control command missing"
     pass "install provisions restricted helpers with exact capsets"
 else
     fail "install: post_install failed: $(tail -n 4 "$work/install/out" | tr '\n' ' ')"
@@ -238,6 +252,7 @@ if run_hook install post_upgrade; then
     assert_helpers install
     [ "$(call_count groupadd install)" = 1 ] || fail "upgrade: groupadd ran again"
     [ "$(call_count useradd install)" = 1 ] || fail "upgrade: useradd ran again"
+    [ "$(call_count systemctl install)" = 0 ] || fail "upgrade: systemctl was called"
     pass "upgrade reapplies helper privileges without new identities"
 else
     fail "upgrade: post_upgrade failed: $(tail -n 4 "$work/install/out" | tr '\n' ' ')"
@@ -535,6 +550,9 @@ if run_hook install pre_remove; then
         fail "removal: the backend-grant note was not reported"
     output_has "with its administrator" install ||
         fail "removal: the administrator advice was not reported"
+    output_has "sudo systemctl disable --now v2ray-rsd.service" install ||
+        fail "removal: disable reminder missing"
+    [ "$(call_count systemctl install)" = 0 ] || fail "removal: systemctl was called"
     assert_unprivileged install
     pass "removal revokes privileges and keeps system identities"
 else

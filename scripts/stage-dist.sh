@@ -6,8 +6,9 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-usage: stage-dist.sh --version VER --ui PATH --netctl PATH --run PATH
-                     --antidpi PATH --out DIR [--name NAME]
+usage: stage-dist.sh --version VER --ui PATH --daemon PATH --cli PATH
+                     --netctl PATH --run PATH --antidpi PATH --out DIR
+                     [--name NAME]
 
 Populates OUT/NAME with the release tree. NAME defaults to
 v2ray-rs-VER-x86_64-linux.
@@ -16,6 +17,8 @@ EOF
 
 version=
 ui=
+daemon=
+cli=
 netctl=
 run=
 antidpi=
@@ -26,6 +29,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --version) version=$2; shift 2 ;;
         --ui)      ui=$2;      shift 2 ;;
+        --daemon)  daemon=$2;  shift 2 ;;
+        --cli)     cli=$2;     shift 2 ;;
         --netctl)  netctl=$2;  shift 2 ;;
         --run)     run=$2;     shift 2 ;;
         --antidpi) antidpi=$2; shift 2 ;;
@@ -36,7 +41,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for var in version ui netctl out; do
+for var in version ui daemon cli netctl out; do
     if [[ -z ${!var} ]]; then
         echo "missing --${var}" >&2
         exit 2
@@ -57,12 +62,23 @@ root=${out}/${name}
 
 rm -rf "$root"
 install -Dm755 "$ui" "$root/bin/v2ray-rs"
+install -Dm755 "$daemon" "$root/bin/v2ray-rsd"
+install -Dm755 "$cli" "$root/bin/v2ray-rsctl"
 install -Dm755 "$netctl" "$root/bin/v2ray-rs-netctl"
 # Shipped 0755; the setuid bit is applied at install time by the package hook,
 # never baked into a tarball.
 install -Dm755 "$run" "$root/bin/v2ray-rs-run"
 # Anti-DPI engine; shipped 0755, the capability grant happens at install time.
 install -Dm755 "$antidpi" "$root/bin/v2ray-rs-antidpi"
+
+for rel in \
+    systemd/v2ray-rsd.service \
+    systemd/v2ray-rsd.user.service \
+    sysusers/v2ray-rs.conf \
+    tmpfiles/v2ray-rs.conf \
+    sysv/v2ray-rsd; do
+    install -Dm644 "$repo/pkg/services/$rel" "$root/share/v2ray-rs/services/$rel"
+done
 
 install -Dm644 "$repo/assets/com.github.v2ray-rs.desktop" \
     "$root/share/applications/com.github.v2ray-rs.desktop"

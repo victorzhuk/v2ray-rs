@@ -1,12 +1,13 @@
 # Architecture
 
 `v2ray-rsd` manages subscriptions, routing, DNS, backend sessions, TUN and
-anti-DPI. The Linux desktop and CLI control the same daemon over a Unix socket.
+anti-DPI. The desktop (`v2ray-rs`) and CLI (`v2ray-rsctl`) control the same
+daemon over a Unix socket.
 The installed v2ray, xray or sing-box binary implements the proxy protocols.
 
 ## Crate dependency graph
 
-Direct workspace Cargo dependencies:
+Direct Cargo dependencies within the 12-crate workspace:
 
 ```text
 ui           -> core, protocol, tray
@@ -23,10 +24,14 @@ run          -> none
 tun-session  -> none
 ```
 
-`netctl -> core` is a dev-dependency (test-only). The `process` crate invokes
-the anti-DPI helper, route helper, and bypass wrapper as separate executables,
-not as Cargo dependencies. `subscription -> process` provides `ProbeRunner` for
-Real Delay probing.
+`netctl -> core` is a dev-dependency (test-only). `subscription -> process`
+provides `ProbeRunner` for Real Delay probing.
+
+These are build-time crate edges, not a process tree. At runtime, `v2ray-rsd`
+uses the `process` crate to start the proxy backend, route helper
+(`v2ray-rs-netctl`), and anti-DPI helper (`v2ray-rs-antidpi`) as separate
+executables. The desktop starts the bypass wrapper (`v2ray-rs-run`) for the
+TUN bypass action. Neither client links the daemon or the process supervisor.
 
 ## Runtime data flow
 
@@ -50,12 +55,84 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
   → SessionEvent → daemon → IPC events and logs → Desktop / UI / TraySnapshot
 ```
 
+## Linux services
+
+The canonical assets live under `pkg/services/`:
+
+| Asset | Role |
+|---|---|
+| `systemd/v2ray-rsd.service` | System unit. Runs `v2ray-rsd --system` as `v2ray-rs:v2ray-rs`. |
+| `systemd/v2ray-rsd.user.service` | User unit. Installs as `v2ray-rsd.service` in the user manager and uses the user's XDG workspace. |
+| `sysusers/v2ray-rs.conf` | Declares the `v2ray-rs` service and `v2ray-rs-bypass` accounts and their groups. |
+| `tmpfiles/v2ray-rs.conf` | Provisions the system workspace and socket parent. |
+| `sysv/v2ray-rsd` | Init script. Installs as `/etc/init.d/v2ray-rsd` and launches the system daemon via `start-stop-daemon`. |
+
+Both systemd units use `Type=notify`. SysV checks the pid file, process
+identity, and a successful `v2ray-rsctl status` before reporting readiness.
+When run as root, the SysV `start` command creates missing service accounts
+and directories without changing existing directory modes.
+
+Both units use `UMask=0077`. The system unit limits its capability bounding
+set to `CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SETUID CAP_SETGID`.
+Neither unit can set `NoNewPrivileges=yes` or use directives that imply it.
+The backend and network helpers acquire file capabilities at exec. The
+setuid bypass wrapper needs `CAP_SETUID` and `CAP_SETGID` to switch identities.
+The bounding set limits which capabilities a child can acquire. It does not
+grant them to the daemon.
+
+Arch installs the systemd units and both fragments. Debian package metadata
+also includes the SysV script. The tarball stages all five assets under
+`share/v2ray-rs/services/`. The tarball installer can install the user unit
+for a non-root user with `V2RAY_RS_INSTALL_USER_UNIT=1`. Installation does not
+start or enable services or migrate a workspace.
+
+### Setup and migration
+
+1. Provision the service account and [system roots](#on-disk-layout). On
+   systemd hosts, run `sudo systemd-sysusers` and
+   `sudo systemd-tmpfiles --create` if packaging has not provisioned them.
+   On SysV hosts, provision them before the first start if you plan to migrate.
+2. To migrate a desktop profile, stop the source daemon first. Keep the
+   system daemon stopped. Run `import-user-data` as root after provisioning
+   and before enabling or starting the system service:
+
+   ```sh
+   sudo v2ray-rsd import-user-data \
+     --source-config "$HOME/.config/v2ray-rs" \
+     --source-data "$HOME/.local/share/v2ray-rs" \
+     --source-state "$HOME/.local/state/v2ray-rs"
+   ```
+
+   Use the profile's actual paths. Pass `--source-runtime` with the source
+   runtime directory if the importer cannot infer where to find its lock.
+3. On systemd, run `sudo systemctl daemon-reload`, then
+   `sudo systemctl enable --now v2ray-rsd.service`. On SysV, start the
+   installed script with `sudo /etc/init.d/v2ray-rsd start`. The script also
+   accepts `stop`, `restart`, and `status`.
+   On Debian SysV hosts, use `sudo update-rc.d v2ray-rsd defaults` to opt
+   into boot-time startup after any migration.
+
+To opt into the systemd user unit instead, run `systemctl --user daemon-reload`
+and `systemctl --user enable --now v2ray-rsd.service`. This uses the existing
+user workspace rather than migrating it. Check the selected daemon with
+`v2ray-rsctl status`.
+
+`scripts/test-services.sh` checks the assets. The systemd smoke tier requires
+`V2RAY_RS_SERVICE_SMOKE=1`, root, and running systemd. The separate SysV smoke
+requires `V2RAY_RS_SYSV_SMOKE=1`, `start-stop-daemon`, and an unprivileged test
+user in a disposable container. Give that user an empty `/run/v2ray-rs` with
+mode `0750`, as the release `tarball-smoke` job does. The smoke uses the
+default system socket in that directory.
+
 ## Crates
 
 ### Headless daemon and CLI
 
-The daemon and clients require IPC version 2. Upgrade all three binaries
-together and restart the daemon before reconnecting.
+The `protocol` crate owns IPC messages and the client. The `daemon` crate
+serves the workspace and sessions through `v2ray-rsd`. The `cli` crate builds
+`v2ray-rsctl`. The daemon and clients require IPC version 2. Upgrade
+`v2ray-rs`, `v2ray-rsd`, and `v2ray-rsctl` together. Restart the daemon before
+reconnecting.
 
 `v2ray-rsctl` and both desktop frontends verify the daemon's protocol version
 and workspace identity before sending requests. The daemon owns the workspace
@@ -374,11 +451,13 @@ sibling executable with matching profile and directory overrides.
 
 #### Desktop state and edits
 
-GPUI (`gpui_app/live.rs`) and GTK (`app/mod.rs`) share `desktop::Desktop`,
-`ServiceRunner` and `DaemonBridge`. The bridge subscribes to workspace events
-and logs on one connection. Requests use separate connections so a slow probe
+GPUI (`gpui_app/live.rs`) and GTK (`app/mod.rs`) share the adapter in
+`ui::desktop`. `Desktop` projects daemon snapshots and events into frontend
+state. `ServiceRunner` and `DaemonBridge` carry frontend intents to daemon
+RPCs through `DaemonClient`. The bridge subscribes to workspace events and
+logs on one connection. Requests use separate connections so a slow probe
 does not block Disconnect. `LogDelivery` retains 10,000 lines and coalesces
-paint requests.
+paint requests. The daemon owns the workspace writer and session supervisor.
 
 The desktop reads committed snapshots and keeps editor drafts separate.
 Preferences saves include the last committed settings as a baseline. A
@@ -744,9 +823,8 @@ Constraints on the relocating elevation:
 
 `v2ray-rs-run` is deliberately **not** relocated and not shipped in the
 AppImage. It drops to the `v2ray-rs-bypass` system user
-(`crates/run/src/main.rs`), which only a distribution package creates, so a
-setuid-root copy outside one could not function and would be pure attack
-surface. The TUN page hides *Run with bypass* when that user is absent.
+(`crates/run/src/main.rs`). A system install provisions that account.
+The TUN page hides *Run with bypass* when the account is absent.
 
 Two residual risks are accepted rather than fixed: a same-user process that
 overwrites the `.AppImage` before a grant (indistinguishable from the existing
@@ -802,6 +880,24 @@ with the same qualifier, falling back to `<data_dir>/state` and
 
 Dev mode (`AppProfile::Development`) uses the qualifier `v2ray-rs-dev`,
 keeping its paths fully separate from production.
+
+### System workspace
+
+| Role | Default path |
+|---|---|
+| Config | `/etc/v2ray-rs` |
+| Data | `/var/lib/v2ray-rs/data` |
+| State | `/var/lib/v2ray-rs/state` |
+| Cache | `/var/cache/v2ray-rs` |
+| Private runtime | `/run/v2ray-rs/private` |
+| IPC socket | `/run/v2ray-rs/v2ray-rsd.sock` |
+
+The tmpfiles fragment keeps `/var/lib/v2ray-rs` owned by root with mode
+`0755`. The five workspace roots belong to `v2ray-rs:v2ray-rs` and use mode
+`0700`. The socket sits outside the private runtime directory. Its parent
+uses mode `0750`, and the daemon gives the socket group `v2ray-rs` and mode
+`0660` on a provisioned system. Group members can reach the socket without
+access to workspace files.
 
 ### File-only settings
 

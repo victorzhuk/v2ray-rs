@@ -6,7 +6,29 @@ set -uo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/v2ray-rs-installers.XXXXXX") || exit 1
-trap 'rm -rf "$work"' EXIT INT TERM
+root_backup_dir="$work/root-backup"
+root_test_paths=()
+root_test_active=0
+restore_root_paths() {
+    [ "$root_test_active" = 1 ] || return 0
+    local path backup
+    for path in "${root_test_paths[@]}"; do
+        backup="$root_backup_dir$path"
+        if [ -e "$backup" ] || [ -L "$backup" ]; then
+            mkdir -p "$(dirname "$path")"
+            rm -rf "$path"
+            cp -a "$backup" "$path"
+        else
+            rm -rf "$path"
+        fi
+    done
+    root_test_active=0
+}
+cleanup() {
+    restore_root_paths
+    rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
 
 failures=0
 note() { printf '\n== %s\n' "$*"; }
@@ -15,6 +37,20 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
 
 marker="$work/executed"
 : >"$marker"
+chmod 0666 "$marker"
+chmod 0755 "$work"
+
+stubbin="$work/stubbin"
+mkdir -p "$stubbin"
+cat >"$stubbin/systemctl" <<EOF
+#!/bin/sh
+printf 'systemctl %s\n' "\$*" >>"$work/systemctl.log"
+exit 1
+EOF
+chmod 0755 "$stubbin/systemctl"
+: >"$work/systemctl.log"
+chmod 0666 "$work/systemctl.log"
+export PATH="$stubbin:$PATH"
 
 fixtures="$work/fixtures"
 mkdir -p "$fixtures"
@@ -28,8 +64,12 @@ mkdir -p "$tar_root/bin" \
     "$tar_root/share/icons/hicolor/symbolic/apps" \
     "$tar_root/share/icons/hicolor/256x256/apps" \
     "$tar_root/share/locale/en_US/LC_MESSAGES" \
-    "$tar_root/share/locale/ru_RU/LC_MESSAGES"
-for bin in v2ray-rs v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi; do
+    "$tar_root/share/locale/ru_RU/LC_MESSAGES" \
+    "$tar_root/share/v2ray-rs/services/systemd" \
+    "$tar_root/share/v2ray-rs/services/sysusers" \
+    "$tar_root/share/v2ray-rs/services/tmpfiles" \
+    "$tar_root/share/v2ray-rs/services/sysv"
+for bin in v2ray-rs v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi v2ray-rsd v2ray-rsctl; do
     printf '#!/bin/sh\nprintf "%%s\\n" "%s" >>"%s"\nexit 0\n' "$bin" "$marker" >"$tar_root/bin/$bin"
     chmod 0755 "$tar_root/bin/$bin"
 done
@@ -42,6 +82,30 @@ for rel in \
     share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo; do
     printf 'fixture\n' >"$tar_root/$rel"
 done
+cat >"$tar_root/share/v2ray-rs/services/systemd/v2ray-rsd.service" <<'EOF'
+[Unit]
+Description=v2ray-rs fixture
+[Service]
+ExecStart=/usr/bin/v2ray-rsd --system
+EOF
+cat >"$tar_root/share/v2ray-rs/services/systemd/v2ray-rsd.user.service" <<'EOF'
+[Unit]
+Description=v2ray-rs fixture user
+[Service]
+ExecStart=/usr/bin/v2ray-rsd
+EOF
+cat >"$tar_root/share/v2ray-rs/services/sysusers/v2ray-rs.conf" <<'EOF'
+# fixture service template /usr/bin/v2ray-rsd
+u v2ray-rs - "v2ray-rs system service" -
+EOF
+cat >"$tar_root/share/v2ray-rs/services/tmpfiles/v2ray-rs.conf" <<'EOF'
+# fixture service template /usr/bin/v2ray-rsd
+d /run/v2ray-rs 0750 v2ray-rs v2ray-rs -
+EOF
+cat >"$tar_root/share/v2ray-rs/services/sysv/v2ray-rsd" <<'EOF'
+#!/bin/sh
+# fixture service template /usr/bin/v2ray-rsd
+EOF
 printf 'fixture license\n' >"$tar_root/LICENSE"
 
 tarball="$fixtures/v2ray-rs-x86_64-linux.tar.gz"
@@ -114,6 +178,43 @@ tar -C "$damaged_fixture" -czf "$damaged_tarball" "$(basename "$damaged_root")"
 damaged_tarball_sha=$(sha256sum -b "$damaged_tarball" | awk '{print $1}')
 printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$damaged_tarball_sha" >"$damaged_tarball.sha256"
 
+# A release before the daemon/CLI/service payload: four binaries, no services.
+pre_daemon_fixture="$work/pre-daemon"
+pre_daemon_root="$pre_daemon_fixture/v2ray-rs-0.23.1-x86_64-linux"
+mkdir -p "$pre_daemon_fixture"
+cp -R "$tar_root" "$pre_daemon_root"
+rm -f "$pre_daemon_root/bin/v2ray-rsd" "$pre_daemon_root/bin/v2ray-rsctl"
+rm -rf "$pre_daemon_root/share/v2ray-rs"
+pre_daemon_tarball="$pre_daemon_fixture/v2ray-rs-x86_64-linux.tar.gz"
+tar -C "$pre_daemon_fixture" -czf "$pre_daemon_tarball" "$(basename "$pre_daemon_root")"
+pre_daemon_tarball_sha=$(sha256sum -b "$pre_daemon_tarball" | awk '{print $1}')
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$pre_daemon_tarball_sha" >"$pre_daemon_tarball.sha256"
+
+# Current release missing the CLI binary or the SysV service template.
+damaged_missing_cli_fixture="$work/damaged-missing-cli"
+damaged_missing_cli_root="$damaged_missing_cli_fixture/v2ray-rs-1.2.3-x86_64-linux"
+mkdir -p "$damaged_missing_cli_fixture"
+cp -R "$tar_root" "$damaged_missing_cli_root"
+rm -f "$damaged_missing_cli_root/bin/v2ray-rsctl"
+damaged_missing_cli_tarball="$damaged_missing_cli_fixture/v2ray-rs-x86_64-linux.tar.gz"
+tar -C "$damaged_missing_cli_fixture" -czf "$damaged_missing_cli_tarball" \
+    "$(basename "$damaged_missing_cli_root")"
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' \
+    "$(sha256sum -b "$damaged_missing_cli_tarball" | awk '{print $1}')" \
+    >"$damaged_missing_cli_tarball.sha256"
+
+damaged_missing_service_fixture="$work/damaged-missing-service"
+damaged_missing_service_root="$damaged_missing_service_fixture/v2ray-rs-1.2.3-x86_64-linux"
+mkdir -p "$damaged_missing_service_fixture"
+cp -R "$tar_root" "$damaged_missing_service_root"
+rm -f "$damaged_missing_service_root/share/v2ray-rs/services/sysv/v2ray-rsd"
+damaged_missing_service_tarball="$damaged_missing_service_fixture/v2ray-rs-x86_64-linux.tar.gz"
+tar -C "$damaged_missing_service_fixture" -czf "$damaged_missing_service_tarball" \
+    "$(basename "$damaged_missing_service_root")"
+printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' \
+    "$(sha256sum -b "$damaged_missing_service_tarball" | awk '{print $1}')" \
+    >"$damaged_missing_service_tarball.sha256"
+
 # Malformed payloads that -f alone accepts: a zero-byte helper, a symlinked
 # binary, and a symlinked payload directory. Each must be refused before the
 # first prefix write.
@@ -177,8 +278,63 @@ run_installer() {
     local script=$1 prefix=$2 url=$3
     shift 3
     : >"$marker"
-    env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$prefix" \
+    env HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" \
+        V2RAY_RS_INSTALL_DIR="$prefix" \
         V2RAY_RS_DOWNLOAD_URL="$url" V2RAY_RS_NO_MODIFY_PATH=1 \
+        sh "$script" "$@"
+}
+
+add_systemctl_stub() {
+    local dir=$1
+    mkdir -p "$dir"
+    cp "$work/stubbin/systemctl" "$dir/systemctl" ||
+        fail "systemctl stub: could not copy into $dir"
+    chmod 0755 "$dir/systemctl"
+}
+
+backup_root_paths() {
+    local path backup
+    for path in "${root_test_paths[@]}"; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        backup="$root_backup_dir$path"
+        mkdir -p "$(dirname "$backup")" || return 1
+        cp -a "$path" "$backup" || return 1
+    done
+    return 0
+}
+
+nonroot_runner=()
+nonroot_uid=""
+nonroot_gid=""
+nonroot_ok=1
+if [ "$(id -u)" -eq 0 ]; then
+    nonroot_uid=$(id -u nobody 2>/dev/null || printf '65534')
+    nonroot_gid=$(id -g nobody 2>/dev/null || printf '65534')
+    if type -P setpriv >/dev/null 2>&1; then
+        nonroot_runner=(setpriv --reuid="$nonroot_uid" --regid="$nonroot_gid" --clear-groups)
+    else
+        nonroot_ok=0
+    fi
+fi
+
+prepare_unpriv_path() {
+    local path=$1
+    mkdir -p "$path"
+    if [ -n "$nonroot_uid" ]; then
+        chown -R "$nonroot_uid:$nonroot_gid" "$path" ||
+            fail "nonroot-service-tests: could not make $path writable by uid $nonroot_uid"
+    fi
+}
+
+run_unprivileged_installer() {
+    local script=$1 prefix=$2 url=$3 home=$4 xdg=$5
+    shift 5
+    : >"$marker"
+    env HOME="$home" XDG_CONFIG_HOME="$xdg" \
+        V2RAY_RS_INSTALL_USER_UNIT=1 \
+        V2RAY_RS_INSTALL_DIR="$prefix" \
+        V2RAY_RS_DOWNLOAD_URL="$url" V2RAY_RS_NO_MODIFY_PATH=1 \
+        "${nonroot_runner[@]}" \
         sh "$script" "$@"
 }
 
@@ -344,12 +500,14 @@ expect_success() {
     pass "$name"
 }
 
+# `type -P` resolves PATH entries only: `command -v` may answer with a shell
+# builtin, which would symlink a name that no exec can run.
 make_minbin() {
-    local dir=$1 bin
+    local dir=$1 bin path
     mkdir -p "$dir"
     for bin in sh uname mktemp install rm sed awk cat grep tput curl tar gzip \
-        dirname id mkdir chmod cp mv ln env; do
-        if path=$(command -v "$bin" 2>/dev/null); then
+        dirname id mkdir chmod cp mv ln env cmp; do
+        if path=$(type -P "$bin" 2>/dev/null) && [ -n "$path" ]; then
             ln -s "$path" "$dir/$bin"
         fi
     done
@@ -357,6 +515,7 @@ make_minbin() {
 
 minbin="$work/minbin"
 make_minbin "$minbin"
+add_systemctl_stub "$minbin"
 
 # A curl stand-in that serves the fixtures for any release URL, so the pinned
 # installer (which cannot use V2RAY_RS_DOWNLOAD_URL without losing its digest)
@@ -390,7 +549,8 @@ chmod 0755 "$fakebin/curl"
 # A sha256sum that prints the correct digest and then fails: both installers
 # must treat a failed verifier as fatal instead of trusting what it printed
 # before dying.
-real_sha256sum=$(command -v sha256sum)
+real_sha256sum=$(type -P sha256sum 2>/dev/null || true)
+[ -n "$real_sha256sum" ] || fail "verifier stubs: sha256sum is not on PATH"
 failbin="$work/failbin"
 mkdir -p "$failbin"
 cat >"$failbin/sha256sum" <<'EOF'
@@ -401,6 +561,7 @@ exit 1
 EOF
 sed -i "s|@REAL_SHA256SUM@|$real_sha256sum|g" "$failbin/sha256sum"
 chmod 0755 "$failbin/sha256sum"
+add_systemctl_stub "$failbin"
 
 # --- tarball installer -----------------------------------------------------
 
@@ -449,6 +610,19 @@ fi
 expect_success "tar-sidecar-install" "$tar_installer" "$work/p-tar-sidecar" \
     "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz"
 [ -x "$work/p-tar-sidecar/bin/v2ray-rs" ] || fail "tar-sidecar-install: binary missing"
+[ -x "$work/p-tar-sidecar/bin/v2ray-rsd" ] ||
+    fail "tar-sidecar-install: bin/v2ray-rsd missing"
+[ -x "$work/p-tar-sidecar/bin/v2ray-rsctl" ] ||
+    fail "tar-sidecar-install: bin/v2ray-rsctl missing"
+for rel in \
+    share/v2ray-rs/services/systemd/v2ray-rsd.service \
+    share/v2ray-rs/services/systemd/v2ray-rsd.user.service \
+    share/v2ray-rs/services/sysusers/v2ray-rs.conf \
+    share/v2ray-rs/services/tmpfiles/v2ray-rs.conf \
+    share/v2ray-rs/services/sysv/v2ray-rsd; do
+    [ -f "$work/p-tar-sidecar/$rel" ] ||
+        fail "tar-sidecar-install: $rel missing"
+done
 
 pinned_installer="$work/install-pinned.sh"
 bash "$repo/scripts/gen-installer.sh" 1.2.3 "$tarball" "$pinned_installer" >/dev/null ||
@@ -542,6 +716,67 @@ fi
 expect_failure "tar-damaged-missing-share" \
     "archive is missing share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo" \
     "$tar_installer" "$work/p-tar-dmg" "file://$damaged_fixture/v2ray-rs-x86_64-linux.tar.gz"
+
+expect_failure "tar-damaged-missing-cli" \
+    "archive is missing bin/v2ray-rsctl" \
+    "$tar_installer" "$work/p-tar-dmg-cli" \
+    "file://$damaged_missing_cli_fixture/v2ray-rs-x86_64-linux.tar.gz"
+
+expect_failure "tar-damaged-missing-service" \
+    "archive is missing share/v2ray-rs/services/sysv/v2ray-rsd" \
+    "$tar_installer" "$work/p-tar-dmg-service" \
+    "file://$damaged_missing_service_fixture/v2ray-rs-x86_64-linux.tar.gz"
+
+# A pinned installer for a post-baseline release still requires the daemon/CLI
+# payload, even when its baked digest accepts the damaged archive.
+pinned_damaged_cli="$work/install-pinned-damaged-cli.sh"
+bash "$repo/scripts/gen-installer.sh" 1.2.3 "$damaged_missing_cli_tarball" \
+    "$pinned_damaged_cli" >/dev/null || fail "gen-installer-damaged-cli failed"
+
+seed_prefix "$work/p-tar-pinned-dmg-cli"
+: >"$work/curl-log"
+: >"$marker"
+if env -u V2RAY_RS_VERSION -u V2RAY_RS_DOWNLOAD_URL \
+    HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-pinned-dmg-cli" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$fakebin:$PATH" \
+    CURL_LOG="$work/curl-log" FIXTURE_TARBALL="$damaged_missing_cli_tarball" \
+    FIXTURE_TARBALL_SHA="$damaged_missing_cli_tarball.sha256" \
+    sh "$pinned_damaged_cli" >"$work/tar-pinned-dmg-cli.log" 2>&1; then
+    fail "tar-pinned-damaged-missing-cli: installer exited successfully"
+else
+    grep -q "archive is missing bin/v2ray-rsctl" "$work/tar-pinned-dmg-cli.log" ||
+        fail "tar-pinned-damaged-missing-cli: the missing CLI was not reported"
+    assert_untouched "$work/p-tar-pinned-dmg-cli" "tar-pinned-damaged-missing-cli"
+    pass "tar-pinned-damaged-missing-cli"
+fi
+
+# The last release before system services installs without daemon/CLI/service
+# files when its pinned installer is used.
+pre_daemon_pinned="$work/install-pinned-pre-daemon.sh"
+bash "$repo/scripts/gen-installer.sh" 0.23.1 "$pre_daemon_tarball" \
+    "$pre_daemon_pinned" >/dev/null || fail "gen-installer-pre-daemon failed"
+: >"$work/curl-log"
+: >"$marker"
+if env -u V2RAY_RS_VERSION -u V2RAY_RS_DOWNLOAD_URL \
+    HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-pre-daemon" \
+    V2RAY_RS_NO_MODIFY_PATH=1 PATH="$fakebin:$PATH" \
+    CURL_LOG="$work/curl-log" FIXTURE_TARBALL="$pre_daemon_tarball" \
+    FIXTURE_TARBALL_SHA="$pre_daemon_tarball.sha256" \
+    sh "$pre_daemon_pinned" >"$work/tar-pre-daemon.log" 2>&1; then
+    for bin in v2ray-rs v2ray-rs-antidpi; do
+        [ -x "$work/p-tar-pre-daemon/bin/$bin" ] ||
+            fail "tar-pre-daemon-install: bin/$bin missing"
+    done
+    for rel in bin/v2ray-rsd bin/v2ray-rsctl share/v2ray-rs/services; do
+        [ ! -e "$work/p-tar-pre-daemon/$rel" ] ||
+            fail "tar-pre-daemon-install: $rel must not be installed"
+    done
+    grep -q "v0.23.1" "$work/curl-log" ||
+        fail "tar-pre-daemon-install: wrong release URL"
+    pass "tar-pre-daemon-install"
+else
+    fail "tar-pre-daemon-install: installer failed: $(tail -n 3 "$work/tar-pre-daemon.log" | tr '\n' ' ')"
+fi
 
 # A zero-byte required helper is a malformed archive, not an install.
 expect_failure "tar-empty-helper" \
@@ -648,6 +883,262 @@ else
         fail "tar-newer-missing-antidpi: the missing helper was not reported"
     assert_untouched "$work/p-tar-newermiss" "tar-newer-missing-antidpi"
     pass "tar-newer-missing-antidpi"
+fi
+
+# --- service integration ----------------------------------------------------
+
+note "service integration (unprivileged)"
+if [ "$nonroot_ok" -ne 1 ]; then
+    fail "nonroot-service-tests: setpriv is required to exercise unprivileged cases as root"
+else
+    chmod -R a+rX "$fixtures"
+    chmod 0755 "$stubbin"
+
+    special_unpriv_home="$work/unpriv-special-home"
+    special_unpriv_xdg="$special_unpriv_home/.config"
+    special_unpriv_prefix="$work/unpriv special \"quote\" \$dollar \`tick\`"
+    prepare_unpriv_path "$special_unpriv_home"
+    prepare_unpriv_path "$special_unpriv_xdg"
+    prepare_unpriv_path "$special_unpriv_prefix"
+    special_log="$work/unpriv-special.log"
+    if run_unprivileged_installer "$tar_installer" "$special_unpriv_prefix" \
+        "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+        "$special_unpriv_home" "$special_unpriv_xdg" >"$special_log" 2>&1; then
+        [ ! -e "$special_unpriv_xdg/systemd/user/v2ray-rsd.service" ] ||
+            fail "unpriv-special-prefix: a user unit was written for a non-renderable prefix"
+        grep -Fq "$special_unpriv_prefix/share/v2ray-rs/services" "$special_log" ||
+            fail "unpriv-special-prefix: the share template note was not printed"
+        for rel in \
+            share/v2ray-rs/services/systemd/v2ray-rsd.service \
+            share/v2ray-rs/services/systemd/v2ray-rsd.user.service \
+            share/v2ray-rs/services/sysusers/v2ray-rs.conf \
+            share/v2ray-rs/services/tmpfiles/v2ray-rs.conf \
+            share/v2ray-rs/services/sysv/v2ray-rsd; do
+            [ -f "$special_unpriv_prefix/$rel" ] ||
+                fail "unpriv-special-prefix: $rel missing"
+        done
+        pass "unpriv-special-prefix"
+    else
+        fail "unpriv-special-prefix: installer failed: $(tail -n 3 "$special_log" | tr '\n' ' ')"
+    fi
+
+    unpriv_home="$work/unpriv-home"
+    unpriv_xdg="$unpriv_home/.config"
+    unpriv_prefix="$unpriv_home/.local"
+    prepare_unpriv_path "$unpriv_home"
+    prepare_unpriv_path "$unpriv_xdg"
+    unpriv_unit="$unpriv_xdg/systemd/user/v2ray-rsd.service"
+    unpriv_log="$work/unpriv-unit-install.log"
+    if run_unprivileged_installer "$tar_installer" "$unpriv_prefix" \
+        "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+        "$unpriv_home" "$unpriv_xdg" >"$unpriv_log" 2>&1; then
+        if [ -f "$unpriv_unit" ]; then
+            grep -Fq "ExecStart=$unpriv_prefix/bin/v2ray-rsd" "$unpriv_unit" ||
+                fail "unpriv-user-unit: unit does not point at the prefix binary"
+            sed "s#/usr/bin/#$unpriv_prefix/bin/#g" \
+                "$tar_root/share/v2ray-rs/services/systemd/v2ray-rsd.user.service" \
+                >"$work/unpriv-expected-unit"
+            cmp -s "$unpriv_unit" "$work/unpriv-expected-unit" ||
+                fail "unpriv-user-unit: unit does not match the rendered fixture"
+        else
+            fail "unpriv-user-unit: user unit was not written"
+        fi
+        grep -Fq 'systemctl --user daemon-reload && systemctl --user enable --now v2ray-rsd.service' "$unpriv_log" ||
+            fail "unpriv-user-unit: enable command was not printed"
+        pass "unpriv-user-unit"
+    else
+        fail "unpriv-user-unit: installer failed: $(tail -n 3 "$unpriv_log" | tr '\n' ' ')"
+    fi
+
+    if [ -f "$unpriv_unit" ]; then
+        printf '# modified by test\n' >>"$unpriv_unit"
+        cp "$unpriv_unit" "$work/unpriv-modified-unit"
+        unpriv_rerun_log="$work/unpriv-unit-rerun.log"
+        if run_unprivileged_installer "$tar_installer" "$unpriv_prefix" \
+            "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+            "$unpriv_home" "$unpriv_xdg" >"$unpriv_rerun_log" 2>&1; then
+            cmp -s "$unpriv_unit" "$work/unpriv-modified-unit" ||
+                fail "unpriv-user-unit-rerun: modified unit was overwritten"
+            grep -Fq "existing user unit $unpriv_unit differs; leaving it unchanged" "$unpriv_rerun_log" ||
+                fail "unpriv-user-unit-rerun: differing-unit note was not printed"
+            pass "unpriv-user-unit-rerun"
+        else
+            fail "unpriv-user-unit-rerun: installer failed: $(tail -n 3 "$unpriv_rerun_log" | tr '\n' ' ')"
+        fi
+    else
+        fail "unpriv-user-unit-rerun: cannot rerun without the user unit"
+    fi
+
+    unpriv_clean_home="$work/unpriv-uninstall-home"
+    unpriv_clean_xdg="$unpriv_clean_home/.config"
+    unpriv_clean_prefix="$unpriv_clean_home/.local"
+    prepare_unpriv_path "$unpriv_clean_home"
+    prepare_unpriv_path "$unpriv_clean_xdg"
+    unpriv_clean_unit="$unpriv_clean_xdg/systemd/user/v2ray-rsd.service"
+    unpriv_clean_install_log="$work/unpriv-uninstall-install.log"
+    if run_unprivileged_installer "$tar_installer" "$unpriv_clean_prefix" \
+        "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+        "$unpriv_clean_home" "$unpriv_clean_xdg" >"$unpriv_clean_install_log" 2>&1; then
+        if [ -f "$unpriv_clean_unit" ]; then
+            unpriv_clean_uninstall_log="$work/unpriv-uninstall.log"
+            if run_unprivileged_installer "$tar_installer" "$unpriv_clean_prefix" \
+                "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+                "$unpriv_clean_home" "$unpriv_clean_xdg" --uninstall \
+                >"$unpriv_clean_uninstall_log" 2>&1; then
+                [ ! -e "$unpriv_clean_unit" ] ||
+                    fail "unpriv-user-unit-uninstall: user unit was left behind"
+                [ ! -e "$unpriv_clean_prefix/share/v2ray-rs/services" ] ||
+                    fail "unpriv-user-unit-uninstall: share/v2ray-rs/services was left behind"
+                grep -Fq 'systemctl --user disable --now v2ray-rsd.service' "$unpriv_clean_uninstall_log" ||
+                    fail "unpriv-user-unit-uninstall: user disable reminder missing"
+                pass "unpriv-user-unit-uninstall"
+            else
+                fail "unpriv-user-unit-uninstall: uninstaller failed: $(tail -n 3 "$unpriv_clean_uninstall_log" | tr '\n' ' ')"
+            fi
+        else
+            fail "unpriv-user-unit-uninstall: user unit was not written before uninstall"
+        fi
+    else
+        fail "unpriv-user-unit-uninstall: installer failed: $(tail -n 3 "$unpriv_clean_install_log" | tr '\n' ' ')"
+    fi
+
+    if [ -f "$unpriv_unit" ] && [ -f "$work/unpriv-modified-unit" ]; then
+        unpriv_mod_uninstall_log="$work/unpriv-uninstall-modified.log"
+        if run_unprivileged_installer "$tar_installer" "$unpriv_prefix" \
+            "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" \
+            "$unpriv_home" "$unpriv_xdg" --uninstall \
+            >"$unpriv_mod_uninstall_log" 2>&1; then
+            if [ -f "$unpriv_unit" ] &&
+                cmp -s "$unpriv_unit" "$work/unpriv-modified-unit"; then
+                grep -Fq "leaving modified $unpriv_unit" "$unpriv_mod_uninstall_log" ||
+                    fail "unpriv-user-unit-uninstall-modified: modified-unit note was not printed"
+                pass "unpriv-user-unit-uninstall-modified"
+            else
+                fail "unpriv-user-unit-uninstall-modified: modified unit was removed or changed"
+            fi
+        else
+            fail "unpriv-user-unit-uninstall-modified: uninstaller failed: $(tail -n 3 "$unpriv_mod_uninstall_log" | tr '\n' ' ')"
+        fi
+    else
+        fail "unpriv-user-unit-uninstall-modified: cannot uninstall without the modified unit"
+    fi
+fi
+
+# --- service integration (root) ---------------------------------------------
+
+note "service integration (root)"
+if [ "$(id -u)" -ne 0 ] || [ ! -w /usr/local ]; then
+    printf 'SKIP: root service integration requires uid 0 and a writable /usr/local\n'
+else
+    root_test_paths=(
+        /usr/local/bin/v2ray-rs
+        /usr/local/bin/v2ray-rs-netctl
+        /usr/local/bin/v2ray-rs-run
+        /usr/local/bin/v2ray-rs-antidpi
+        /usr/local/bin/v2ray-rsd
+        /usr/local/bin/v2ray-rsctl
+        /usr/local/share/applications/com.github.v2ray-rs.desktop
+        /usr/local/share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg
+        /usr/local/share/icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg
+        /usr/local/share/icons/hicolor/256x256/apps/com.github.v2ray-rs.png
+        /usr/local/share/locale/en_US/LC_MESSAGES/v2ray-rs.mo
+        /usr/local/share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo
+        /usr/local/share/licenses/v2ray-rs
+        /usr/local/share/v2ray-rs
+        /usr/local/lib/systemd/system/v2ray-rsd.service
+        /usr/local/lib/systemd/user/v2ray-rsd.service
+        /usr/local/lib/sysusers.d/v2ray-rs.conf
+        /usr/local/lib/tmpfiles.d/v2ray-rs.conf
+        /etc/init.d/v2ray-rsd
+        /usr/local/env
+        /usr/local/env.fish
+        /usr/local/share/applications/mimeinfo.cache
+        /usr/local/share/icons/hicolor/icon-theme.cache
+    )
+    if backup_root_paths; then
+        root_test_active=1
+        root_failures=$failures
+        root_log="$work/root-service-install.log"
+        if run_installer "$tar_installer" /usr/local \
+            "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" >"$root_log" 2>&1; then
+            expected_render="$work/root-render.expected"
+            for pair in \
+                "/usr/local/lib/systemd/system/v2ray-rsd.service:$tar_root/share/v2ray-rs/services/systemd/v2ray-rsd.service" \
+                "/usr/local/lib/systemd/user/v2ray-rsd.service:$tar_root/share/v2ray-rs/services/systemd/v2ray-rsd.user.service" \
+                "/usr/local/lib/sysusers.d/v2ray-rs.conf:$tar_root/share/v2ray-rs/services/sysusers/v2ray-rs.conf" \
+                "/usr/local/lib/tmpfiles.d/v2ray-rs.conf:$tar_root/share/v2ray-rs/services/tmpfiles/v2ray-rs.conf"; do
+                dst=${pair%%:*}
+                src=${pair#*:}
+                if [ ! -f "$dst" ]; then
+                    fail "root-service-install: $dst missing"
+                    continue
+                fi
+                sed 's#/usr/bin/#/usr/local/bin/#g' "$src" >"$expected_render"
+                cmp -s "$dst" "$expected_render" ||
+                    fail "root-service-install: $dst does not match the rendered fixture"
+            done
+            grep -Fq 'ExecStart=/usr/local/bin/v2ray-rsd --system' \
+                /usr/local/lib/systemd/system/v2ray-rsd.service ||
+                fail "root-service-install: system unit ExecStart was not repointed"
+            for line in \
+                'sudo systemd-sysusers' \
+                'sudo systemd-tmpfiles --create' \
+                'sudo systemctl daemon-reload' \
+                'sudo systemctl enable --now v2ray-rsd.service'; do
+                grep -Fq -- "$line" "$root_log" ||
+                    fail "root-service-install: opt-in output missing: $line"
+            done
+            grep -Eq 'sudo v2ray-rsd import-user-data --source-config "[^"]*/\.config/v2ray-rs" --source-data "[^"]*/\.local/share/v2ray-rs" --source-state "[^"]*/\.local/state/v2ray-rs"' "$root_log" ||
+                fail "root-service-install: user-data migration command missing"
+            if [ -d /etc/init.d ]; then
+                [ -x /etc/init.d/v2ray-rsd ] ||
+                    fail "root-service-install: /etc/init.d/v2ray-rsd missing or not executable"
+                if [ -f /etc/init.d/v2ray-rsd ]; then
+                    sed 's#/usr/bin/#/usr/local/bin/#g' \
+                        "$tar_root/share/v2ray-rs/services/sysv/v2ray-rsd" >"$expected_render"
+                    cmp -s /etc/init.d/v2ray-rsd "$expected_render" ||
+                        fail "root-service-install: init script does not match the rendered fixture"
+                fi
+                grep -Fq 'sudo update-rc.d v2ray-rsd defaults && sudo service v2ray-rsd start' "$root_log" ||
+                    fail "root-service-install: SysV opt-in command missing"
+            else
+                [ ! -e /etc/init.d/v2ray-rsd ] ||
+                    fail "root-service-install: init script installed without /etc/init.d"
+                if grep -Fq 'update-rc.d' "$root_log"; then
+                    fail "root-service-install: SysV opt-in command printed without /etc/init.d"
+                fi
+            fi
+            root_uninstall_log="$work/root-service-uninstall.log"
+            if run_installer "$tar_installer" /usr/local \
+                "file://$fixtures/v2ray-rs-x86_64-linux.tar.gz" --uninstall \
+                >"$root_uninstall_log" 2>&1; then
+                for dst in \
+                    /usr/local/lib/systemd/system/v2ray-rsd.service \
+                    /usr/local/lib/systemd/user/v2ray-rsd.service \
+                    /usr/local/lib/sysusers.d/v2ray-rs.conf \
+                    /usr/local/lib/tmpfiles.d/v2ray-rs.conf; do
+                    [ ! -e "$dst" ] ||
+                        fail "root-service-uninstall: $dst was left behind"
+                done
+                [ ! -e /etc/init.d/v2ray-rsd ] ||
+                    fail "root-service-uninstall: /etc/init.d/v2ray-rsd was left behind"
+                [ ! -e /usr/local/share/v2ray-rs/services ] ||
+                    fail "root-service-uninstall: share/v2ray-rs/services was left behind"
+                grep -Fq 'sudo systemctl disable --now v2ray-rsd.service' "$root_uninstall_log" ||
+                    fail "root-service-uninstall: system disable reminder missing"
+                grep -Fq 'systemctl --user disable --now v2ray-rsd.service' "$root_uninstall_log" ||
+                    fail "root-service-uninstall: user disable reminder missing"
+            else
+                fail "root-service-uninstall: uninstaller failed: $(tail -n 3 "$root_uninstall_log" | tr '\n' ' ')"
+            fi
+        else
+            fail "root-service-install: installer failed: $(tail -n 3 "$root_log" | tr '\n' ' ')"
+        fi
+        [ "$failures" -eq "$root_failures" ] && pass "root-service-integration"
+        restore_root_paths
+    else
+        fail "root-service-integration: could not back up existing system files"
+    fi
 fi
 
 # --- AppImage installer ----------------------------------------------------
@@ -973,6 +1464,97 @@ else
     fail "parity-space-in-root: a repository root containing a space was rejected"
 fi
 
+note "deb metadata"
+deb_toml="$repo/crates/ui/Cargo.toml"
+deb_in_section=0
+deb_rows=()
+deb_ok=1
+if [ -f "$deb_toml" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        if [ "$deb_in_section" -eq 0 ] &&
+            [[ "$line" =~ ^[[:space:]]*\[package\.metadata\.deb\][[:space:]]*$ ]]; then
+            deb_in_section=1
+            continue
+        fi
+        if [ "$deb_in_section" -eq 1 ] && [[ "$line" =~ ^[[:space:]]*\[ ]]; then
+            if [[ ! "$line" =~ ^[[:space:]]*\[[[:space:]]*\" ]]; then
+                deb_in_section=0
+                continue
+            fi
+        fi
+        [ "$deb_in_section" -eq 1 ] || continue
+        if [[ "$line" =~ ^[[:space:]]*\[[[:space:]]*\"([^\"]+)\"[[:space:]]*,[[:space:]]*\"([^\"]+)\"[[:space:]]*,[[:space:]]*\"([^\"]+)\"[[:space:]]*\][[:space:]]*,?[[:space:]]*$ ]]; then
+            deb_rows+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}")
+        fi
+    done <"$deb_toml"
+else
+    fail "deb metadata: crates/ui/Cargo.toml is missing"
+    deb_ok=0
+fi
+
+has_deb_row() {
+    local want=$1 row
+    for row in "${deb_rows[@]}"; do
+        [ "$row" = "$want" ] && return 0
+    done
+    return 1
+}
+
+for row in "${deb_rows[@]}"; do
+    IFS=$'\t' read -r src dst mode <<<"$row"
+    case "$src" in
+        target/release/*)
+            name=${src#target/release/}
+            if [ -z "$name" ]; then
+                fail "deb metadata: empty target name for $dst"
+                deb_ok=0
+            elif ! grep -rIq --include=Cargo.toml --exclude-dir=target --exclude-dir=.git \
+                -F "name = \"$name\"" "$repo"; then
+                fail "deb metadata: target/release/$name has no name = \"$name\" in a Cargo.toml"
+                deb_ok=0
+            fi
+            ;;
+        *)
+            if [ ! -e "$repo/crates/ui/$src" ]; then
+                fail "deb metadata: source $src does not exist under crates/ui/"
+                deb_ok=0
+            fi
+            ;;
+    esac
+    case "$dst" in
+        usr/bin/*|etc/init.d/*)
+            if [ "$mode" != 755 ]; then
+                fail "deb metadata: $dst has mode $mode, expected 755"
+                deb_ok=0
+            fi
+            ;;
+    esac
+done
+
+required_deb_rows=(
+    "target/release/v2ray-rsd"$'\t'"usr/bin/v2ray-rsd"$'\t'"755"
+    "target/release/v2ray-rsctl"$'\t'"usr/bin/v2ray-rsctl"$'\t'"755"
+    "../../pkg/services/systemd/v2ray-rsd.service"$'\t'"usr/lib/systemd/system/v2ray-rsd.service"$'\t'"644"
+    "../../pkg/services/systemd/v2ray-rsd.user.service"$'\t'"usr/lib/systemd/user/v2ray-rsd.service"$'\t'"644"
+    "../../pkg/services/sysusers/v2ray-rs.conf"$'\t'"usr/lib/sysusers.d/v2ray-rs.conf"$'\t'"644"
+    "../../pkg/services/tmpfiles/v2ray-rs.conf"$'\t'"usr/lib/tmpfiles.d/v2ray-rs.conf"$'\t'"644"
+    "../../pkg/services/sysv/v2ray-rsd"$'\t'"etc/init.d/v2ray-rsd"$'\t'"755"
+)
+for want in "${required_deb_rows[@]}"; do
+    if ! has_deb_row "$want"; then
+        src=${want%%$'\t'*}
+        rest=${want#*$'\t'}
+        dst=${rest%%$'\t'*}
+        mode=${rest#*$'\t'}
+        fail "deb metadata: missing row [\"$src\", \"$dst\", \"$mode\"]"
+        deb_ok=0
+    fi
+done
+if [ "$deb_ok" -eq 1 ]; then
+    pass "deb metadata"
+fi
+
 note "release PKGBUILD checksum stamping"
 src_archive="$work/src-archive-1.2.3.tar.gz"
 printf 'fixture source archive\n' >"$src_archive"
@@ -1164,13 +1746,15 @@ note "version-aware runtime dependency checks"
 rt_gpui_ok="$work/rt-gpui-ok"
 rt_gpui_miss="$work/rt-gpui-miss"
 mkdir -p "$rt_gpui_ok" "$rt_gpui_miss"
-for cmd in sh uname mktemp tar gzip install rm awk grep sed tr cat id chmod find dirname sha256sum curl; do
-    real=$(command -v "$cmd" 2>/dev/null || true)
+for cmd in sh uname mktemp tar gzip install rm awk grep sed tr cat id chmod find dirname sha256sum curl cmp; do
+    real=$(type -P "$cmd" 2>/dev/null || true)
     if [ -n "$real" ]; then
         ln -sf "$real" "$rt_gpui_ok/$cmd"
         ln -sf "$real" "$rt_gpui_miss/$cmd"
     fi
 done
+add_systemctl_stub "$rt_gpui_ok"
+add_systemctl_stub "$rt_gpui_miss"
 
 cat >"$rt_gpui_ok/ldconfig" <<'EOF'
 #!/bin/sh
@@ -1191,12 +1775,13 @@ chmod 0755 "$rt_gpui_miss/ldconfig"
 # A GTK-era host: ldconfig reports GTK4/libadwaita but no GPUI libraries.
 rt_gtk_ok="$work/rt-gtk-ok"
 mkdir -p "$rt_gtk_ok"
-for cmd in sh uname mktemp tar gzip install rm awk grep sed tr cat id chmod find dirname sha256sum curl; do
-    real=$(command -v "$cmd" 2>/dev/null || true)
+for cmd in sh uname mktemp tar gzip install rm awk grep sed tr cat id chmod find dirname sha256sum curl cmp; do
+    real=$(type -P "$cmd" 2>/dev/null || true)
     if [ -n "$real" ]; then
         ln -sf "$real" "$rt_gtk_ok/$cmd"
     fi
 done
+add_systemctl_stub "$rt_gtk_ok"
 
 cat >"$rt_gtk_ok/ldconfig" <<'EOF'
 #!/bin/sh
@@ -1436,7 +2021,7 @@ fi
 # whose gtk4 dependency is missing must still fail on its own Version.
 rt_gtk_pcdep="$work/rt-gtk-pkgdep"
 cp -R "$rt_gtk_ok" "$rt_gtk_pcdep"
-real_pkg_config=$(command -v pkg-config 2>/dev/null || true)
+real_pkg_config=$(type -P pkg-config 2>/dev/null || true)
 if [ -n "$real_pkg_config" ]; then
     ln -s "$real_pkg_config" "$rt_gtk_pcdep/pkg-config"
     mkdir -p "$work/rt-gtk-pkgdep-pc"
@@ -1478,12 +2063,20 @@ workflow_job_block() {
         in_job { print }
     ' "$release_workflow"
 }
+# Collapse shell line continuations so one multi-line command is one line.
+join_continuations() {
+    awk '
+        /\\$/ { sub(/[ \t]*\\$/, ""); acc = acc $0 " "; next }
+        { line = acc $0; acc = ""; gsub(/[ \t]+/, " ", line); print line }
+        END { if (acc != "") { gsub(/[ \t]+/, " ", acc); print acc } }
+    '
+}
 if [ -f "$release_workflow" ]; then
     release_block=$(workflow_job_block release)
     needs_line=$(printf '%s\n' "$release_block" | sed -n 's/^ *needs: *//p')
     case "$needs_line" in
-        "[quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]") ;;
-        *) fail "release-gating: release needs '$needs_line', expected all seven gates" ;;
+        "[quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages, services]") ;;
+        *) fail "release-gating: release needs '$needs_line', expected all eight gates" ;;
     esac
     grep -Fq "if: startsWith(github.ref, 'refs/tags/')" <<<"$release_block" ||
         fail "release-gating: release job is not tag-gated"
@@ -1495,15 +2088,25 @@ if [ -f "$release_workflow" ]; then
     arch_block=$(workflow_job_block arch-packages)
     grep -Fq "needs: tarball" <<<"$arch_block" ||
         fail "release-gating: arch-packages does not need tarball"
+    services_block=$(workflow_job_block services)
+    grep -Fq 'V2RAY_RS_SERVICE_SMOKE=1' <<<"$services_block" ||
+        fail "release-gating: services does not run the systemd service smoke"
+    grep -Fq 'scripts/test-services.sh' <<<"$services_block" ||
+        fail "release-gating: services does not run scripts/test-services.sh"
     appimage_block=$(workflow_job_block appimage-smoke)
     grep -Fq 'sh install-appimage.sh' <<<"$appimage_block" ||
         fail "release-gating: appimage-smoke does not install through install-appimage.sh"
-    grep -Fq -- '--bin "$prefix/bin/v2ray-rs.AppImage" --backend wayland' <<<"$appimage_block" ||
+    # The smoke invocation spans several lines, so match the joined command.
+    appimage_wayland=$(printf '%s\n' "$appimage_block" | join_continuations |
+        grep -F -- '--backend wayland' || true)
+    grep -Fq 'smoke-gpui-package.sh --bin "$prefix/bin/v2ray-rs.AppImage"' <<<"$appimage_wayland" ||
         fail "release-gating: appimage-smoke does not smoke the installed AppImage on wayland"
-    arch_smokes=$(printf '%s\n' "$arch_block" |
-        grep -Fc 'smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11' || true)
+    grep -Eq -- '--ctl "[^"]+"' <<<"$appimage_wayland" ||
+        fail "release-gating: appimage-smoke wayland smoke does not pass --ctl"
+    arch_smokes=$(printf '%s\n' "$arch_block" | join_continuations |
+        grep -Fc 'smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --ctl /usr/bin/v2ray-rsctl --backend x11' || true)
     if [ "$arch_smokes" -ne 2 ]; then
-        fail "release-gating: arch-packages must smoke both installed packages on x11, got $arch_smokes"
+        fail "release-gating: arch-packages must smoke both installed packages on x11 with --ctl, got $arch_smokes"
     fi
     if grep -q 'gpui-candidate' "$release_workflow"; then
         fail "release-gating: gpui-candidate jobs remain in release.yml"
@@ -1608,7 +2211,7 @@ check_setup_path_escape() {
     [ "$bash_out" = "$prefix/bin:/usr/bin:/bin" ] ||
         fail "$label: bash PATH was '$bash_out', expected '$prefix/bin:/usr/bin:/bin'"
 
-    if command -v fish >/dev/null 2>&1; then
+    if type -P fish >/dev/null 2>&1; then
         local fish_out
         fish_out=$(env -i HOME="$test_home" \
             XDG_CONFIG_HOME="$test_home/.config" XDG_DATA_HOME="$test_home/.local/share" \
@@ -1879,6 +2482,10 @@ else
 fi
 
 # --- result ----------------------------------------------------------------
+
+if [ -s "$work/systemctl.log" ]; then
+    fail "systemctl-was-called: $(tr '\n' ' ' <"$work/systemctl.log")"
+fi
 
 if [ "$failures" -ne 0 ]; then
     printf '\n%d installer check(s) failed\n' "$failures" >&2

@@ -105,9 +105,9 @@ Integration tests construct isolated paths under temporary directories with `App
 
 ## Workspace Architecture and Runtime Boundaries
 
-### The Nine Workspace Crates
+### The Twelve Workspace Crates
 
-The workspace contains nine crates under `crates/*`:
+The workspace contains twelve crates under `crates/*`:
 
 | Crate | Package name | Role | Direct workspace Cargo dependencies |
 | --- | --- | --- | --- |
@@ -118,25 +118,34 @@ The workspace contains nine crates under `crates/*`:
 | `crates/run` | `v2ray-rs-run` | Minimal setuid-root wrapper (`libc` only) that drops privileges to `v2ray-rs-bypass` for xray TUN bypass commands | None |
 | `crates/tun-session` | `v2ray-rs-tun-session` | Shared TUN ownership journal and fail-closed recovery state machine | None (leaf crate) |
 | `crates/tray` | `v2ray-rs-tray` | StatusNotifierItem desktop tray integration | `core` |
-| `crates/ui` | `v2ray-rs-ui` | Desktop binary (`v2ray-rs` when packaged), shared `desktop/` controller, `WorkspaceStore`, default `gpui_app/` frontend, optional `gtk-ui` frontend | `core`, `process`, `subscription`, `tray` |
+| `crates/ui` | `v2ray-rs-ui` | Desktop client (`v2ray-rs` when packaged), with a shared controller, default GPUI frontend, and optional GTK frontend | `core`, `protocol`, `tray` |
 | `crates/antidpi` | `v2ray-rs-antidpi` | NFQUEUE DPI-circumvention library and `v2ray-rs-antidpi` helper binary | `tun-session` |
+| `crates/protocol` | `v2ray-rs-protocol` | Daemon wire types and client transport | `core` |
+| `crates/daemon` | `v2ray-rs-daemon` | `v2ray-rsd`, the workspace and backend session owner | `core`, `process`, `subscription`, `protocol` |
+| `crates/cli` | `v2ray-rs-cli` | `v2ray-rsctl`, the command-line daemon client | `core`, `protocol` |
 
 **Direct Cargo dependencies vs external executables**:
 
-- The Cargo dependency graph links only Rust workspace crates listed in the table above.
-- Four external executable families are **not** Cargo dependencies and are invoked at runtime:
-  - `v2ray-rs-antidpi` (invoked by `crates/process` as an external NFQUEUE helper binary built from `crates/antidpi`)
-  - `v2ray-rs-netctl` (invoked by `crates/process` as an external privileged route helper built from `crates/netctl`)
-  - `v2ray-rs-run` (invoked by `crates/ui` as an external setuid-root bypass wrapper built from `crates/run`)
-  - External proxy backends: `v2ray`, `xray`, and `sing-box`
+The desktop and CLI talk to `v2ray-rsd` over a Unix socket rather than linking to the daemon crate. The privileged helpers (`v2ray-rs-antidpi`, `v2ray-rs-netctl`, and `v2ray-rs-run`) and proxy backends (`v2ray`, `xray`, and `sing-box`) also run as separate executables.
 
 ### Key Runtime Boundaries
 
-- **Shared desktop controller and `WorkspaceStore`**: `crates/ui/src/desktop/` implements the shared `Desktop` state machine, session orchestration, privilege grant coordination (`privileges.rs`), and persistence coordination used by both the GPUI (`crates/ui/src/gpui_app/`) and optional GTK (`crates/ui/src/app/`) frontends. `crates/ui/src/workspace.rs` implements `WorkspaceStore`, which initializes after acquiring the single-instance lock, loads persisted settings, subscriptions, routing rules, and custom nodes, publishes store snapshots before the UI starts, and serializes runtime updates on its writer thread. Production modules and test-only helpers are kept explicitly separated (`#[cfg(test)]` and `test-utils` on `process`/`subscription`; `v2ray-rs-core` integration tests run without `test-utils`).
+- **Desktop and daemon:** GPUI and GTK share the desktop controller. The daemon owns `WorkspaceStore`, session orchestration, and persisted settings, subscriptions, routing rules, and custom nodes. The desktop and CLI use the protocol crate to access that state.
 - **Process supervision and pre-launch TUN DNS pinning**: `crates/process/src/session/` (`supervisor.rs`, `builders.rs`, `health.rs`, `probe.rs`, `cleanup.rs`, `backend_warning.rs`) supervises running proxy backends, delegates `https://` health probes to `v2ray-rs-subscription::HttpHealthProber` (`health_probe.rs`), delivers control events reliably while bounding log channels (dropping excess lines rather than growing memory without bound), tracks health and DNS failure windows for optional failover, and enforces fail-closed cleanup (`CleanupPending`, `CleanupRecoveryRequired`, and `EngineDegraded`) for TUN and Anti-DPI helpers. The same session layer owns pre-launch TUN hostname DNS pinning (`pins_enabled`, `resolve_pins`, `pin_hosts_for`, `pin_hosts`, `apply_pins`, `unpinned_host`, `probe_pins`): it runs **only** when `settings.tun.enabled && settings.backend.backend_type != BackendType::V2ray` (TUN mode with `xray` or `sing-box`, never proxy-only mode and never `v2ray`), resolves node hostnames via OS lookup, writes `HostOverride` entries into `effective_settings.dns.hosts`, and gates xray TUN `capture_dns`.
 - **Effective DNS and host-override rendering**: `crates/core/src/resolve.rs` does not perform DNS pinning (`resolve_via_nodes`, `ConnectionCandidate`, `LatencySnapshot`, `ConnectionPlanner`); `crates/core/src/config/` consumes `settings.dns.hosts` (`HostOverride`), `EffectiveDns`, and `effective_dns_strategy` (enforcing IPv4-only when TUN has no IPv6 tunnel address, protecting reserved server tags `hosts`, `fakeip`, `sys-dns-bootstrap`, `tun-dns-fallback`, and normalizing sing-box domain suffixes via `normalize_domain_suffix`) when emitting generated backend configs for `v2ray`, `xray`, and `sing-box`.
-- **Subscription config bundles (`subscription_blobs/`)**: `AppPaths::subscription_blobs_dir()` resolves to `<data-dir>/subscriptions/` (created with mode `0700`) to store persisted JSON config-bundle subscription files written as `<uuid>.json` (mode `0600` via `crates/core/src/fs.rs` and `crates/ui/src/subscriptions/dialogs.rs`). Subscription removal canonicalizes paths inside `subscription_blobs_dir()` so user-added local `File` sources outside that directory are never deleted.
-- **Release assets and packaging**: `cargo build --release` builds `target/release/v2ray-rs-ui`, while `scripts/stage-dist.sh` packages `v2ray-rs` alongside static musl helpers (`v2ray-rs-netctl`, `v2ray-rs-run`, `v2ray-rs-antidpi`), `share/applications/com.github.v2ray-rs.desktop`, icons, compiled `en_US` and `ru_RU` catalogs, and `share/licenses/v2ray-rs/LICENSE`. The AppImage bundles `v2ray-rs`, `v2ray-rs-netctl`, `v2ray-rs-antidpi`, desktop entry, icons, and `en_US`/`ru_RU` catalogs (excluding `v2ray-rs-run`, `LICENSE`, and `README.md`). Arch recipes `pkg/archlinux/PKGBUILD` and `pkg/archlinux/bin/PKGBUILD` share `pkg/archlinux/v2ray-rs.install`.
+- **Subscription config bundles (`subscription_blobs/`):** `AppPaths::subscription_blobs_dir()` resolves to `<data-dir>/subscriptions/` for persisted JSON config bundles. User-added local `File` sources outside that directory are not managed bundle files.
+- **Release assets:** `make dist` stages `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, the static helpers, desktop assets, catalogs, the license, and all five templates under `share/v2ray-rs/services/`. The tarball installer requires the daemon, CLI, and templates for releases after the stable `0.23.1` baseline. Both Arch recipes ship the two systemd units and the `sysusers.d` and `tmpfiles.d` fragments. Debian asset metadata also ships `/etc/init.d/v2ray-rsd`. The AppImage bundles the desktop, daemon, and CLI but omits `v2ray-rs-run`. Its installer does not install host services.
+- **Service assets:** Edit the canonical templates in `pkg/services/`. Do not add `NoNewPrivileges` or a directive that implies it to either systemd unit. This would block the privileged helper paths that rely on file capabilities or setuid. Run `v2ray-rsd import-user-data` before enabling a new system service when moving an existing user workspace. See the [release runbook](docs/RELEASE.md#service-opt-in-upgrades-and-rollback) for explicit systemd and SysV opt-in.
+
+Use the per-crate targets and static service checks for changes in this area:
+
+```bash
+make build-protocol build-daemon build-cli
+make test-protocol test-daemon test-cli
+make test-services
+```
+
+Run systemd lifecycle smoke only in a clean, disposable VM running systemd. Run `V2RAY_RS_SYSV_SMOKE=1 make test-sysv-init` only as an unprivileged user in a disposable Debian container with `start-stop-daemon`, built debug binaries, and an empty `/run/v2ray-rs` owned by that user. See [local verification](docs/RELEASE.md#local-build-and-verification-commands) for package binaries and the default socket parent setup.
 
 ---
 

@@ -9,12 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Add `v2ray-rsd`, a headless daemon that manages workspace data and backend sessions over an authorized Unix socket in user or system mode.
-- Add `v2ray-rsd import-user-data` to copy a user workspace into the system workspace. Pass `--source-config`, `--source-data`, and `--source-state` explicitly. Pass `--source-runtime` if the command cannot infer the source runtime directory. The command refuses active workspaces and requires `--force` for a non-empty target. A pending import blocks daemon startup for that workspace. Run `v2ray-rsd import-user-data --recover` with the same target directory overrides to roll back the import without overwriting later edits.
+- Add `v2ray-rsd import-user-data` to copy a user workspace into the system workspace while both daemons are stopped. Use `--force` only to replace files in a non-empty target. A pending import blocks daemon startup until you run `v2ray-rsd import-user-data --recover` with the same target directory overrides. Recovery preserves later edits and does not undo completed imports.
 - Add `v2ray-rsctl` for headless daemon control, live logs, node and subscription management, probes, recovery, redacted config preview, and settings import and export. Use `--json` for scripts.
+- Ship `v2ray-rsd` and `v2ray-rsctl` with both Arch packages and the release tarball, and include both in the Debian packaging metadata and AppImage.
+- Add systemd system and user units and `sysusers.d` and `tmpfiles.d` fragments to the Arch packages, Debian packaging metadata, and tarball. Add the SysV init script to the Debian metadata and tarball only.
 
 ### Changed
 - **Breaking:** Upgrade `v2ray-rsd`, `v2ray-rsctl` and the GUI together, then restart the daemon. IPC version 2 rejects version 1 peers.
 - **Breaking:** GPUI and GTK now require `v2ray-rsd`. Quitting the GUI keeps the tunnel running. Use **Disconnect** or `v2ray-rsctl disconnect` to stop it. The GUI can start a missing user daemon automatically. Set `--socket` or `V2RAY_RS_SOCKET` to connect to a specific daemon instead.
+- Require the daemon, CLI, and five service templates before writing a current tarball install. Stable releases through `0.23.1` do not require these files.
+- The tarball installer writes system service files for eligible root prefixes. Non-root installs can opt in to a systemd user unit with `V2RAY_RS_INSTALL_USER_UNIT=1`. Installing service files does not enable or start a service or migrate user data.
 
 ### Fixed
 - Enable `v2ray-rs-core` integration tests (`dns_suffix_heal` and `routing_rules_wildcard_roundtrip`) without `test-utils`, remove unused `v2ray-rs-core/test-utils` feature, slim workspace `tokio` features per crate (removing `full` from `v2ray-rs-netctl` and `v2ray-rs-tray`), remove unused/duplicate Cargo dependencies (`serde`/`tempfile` in `subscription`, `uuid` in `process`), gate `ipnet` under `gtk-ui` and `gpui-kit` `test-support` behind `gpui-test-support` in `v2ray-rs-ui`, add `--locked` per-feature Clippy gates to CI and `Makefile`, and clear `--no-default-features` / no-`geodata-fetch` UI lint issues.

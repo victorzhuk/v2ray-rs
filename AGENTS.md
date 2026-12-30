@@ -6,8 +6,9 @@ This file provides guidance to coding agents working in this repository.
 
 A Linux desktop GUI and a headless daemon for v2ray/xray/sing-box CLI proxy tools. They manage subscriptions, generate config files, and coordinate backend lifecycle. The system-installed CLI binaries implement the proxy protocols.
 
-UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend. Both use `DaemonBridge` to control `v2ray-rsd`. Quit detaches the GUI. Disconnect stops the session.
-Crates: core, subscription, process, protocol, daemon, cli, netctl, tray, ui, run, tun-session, antidpi.
+`v2ray-rs` is the desktop client (GPUI by default, GTK4/Relm4 optional). `v2ray-rsctl` is the CLI client. Both control `v2ray-rsd` over a Unix socket. Quit detaches the GUI. Disconnect stops the session.
+
+The workspace has 12 crates: core, subscription, process, protocol, daemon, cli, netctl, tray, ui, run, tun-session, antidpi.
 
 ## Commands
 
@@ -23,9 +24,16 @@ cargo test -p v2ray-rs-core -- test_name # run a single test by name
 cargo check -p v2ray-rs-protocol -p v2ray-rs-daemon
 timeout 5m cargo test -j 4 -p v2ray-rs-protocol -- --test-threads=4
 timeout 5m cargo test -j 4 -p v2ray-rs-daemon -- --test-threads=4
+make build-protocol build-daemon build-cli # build release targets
+make test-protocol test-daemon test-cli   # test the IPC, daemon, and CLI crates
+make test-services                       # validate service assets
 ```
 
 ## Architecture
+
+The [crate dependency graph](docs/ARCHITECTURE.md#crate-dependency-graph) lists Cargo dependencies. Runtime subprocesses are not Cargo dependencies. `process` launches the backend, `v2ray-rs-netctl`, and `v2ray-rs-antidpi`. The UI launches `v2ray-rs-run` for the TUN bypass action.
+
+`ui::desktop` is the shared GPUI and GTK adapter. `Desktop` projects committed daemon state. `ServiceRunner` and `DaemonBridge` send requests and receive events through `protocol::DaemonClient`. The adapter does not own the workspace writer or supervise backends.
 
 Rust workspace crates:
 
@@ -234,6 +242,18 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
 
 v2ray-rsctl (crates/cli) → DaemonClient → Unix socket → v2ray-rsd rpc.rs → controller / WorkspaceStore / session
 ```
+
+## Linux Services
+
+`pkg/services/` owns the system and user units (`systemd/v2ray-rsd.service` and `systemd/v2ray-rsd.user.service`), the account fragment (`sysusers/v2ray-rs.conf`), the directory fragment (`tmpfiles/v2ray-rs.conf`), and the SysV script (`sysv/v2ray-rsd`, installed as `/etc/init.d/v2ray-rsd`).
+
+System mode uses `/etc/v2ray-rs` for config, `/var/lib/v2ray-rs/data` for data, `/var/lib/v2ray-rs/state` for state, `/var/cache/v2ray-rs` for cache, and `/run/v2ray-rs/private` for runtime. The group-accessible socket is `/run/v2ray-rs/v2ray-rsd.sock`, outside the private runtime directory.
+
+Keep `UMask=0077` in both units. Keep the system unit's bounding set at `CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SETUID CAP_SETGID`. Do not add `NoNewPrivileges=yes` or directives that imply it. File-capability helpers and backends need privilege changes on exec. The setuid bypass wrapper also needs that behavior.
+
+Installation does not start or enable either systemd unit or register the SysV service. To migrate a desktop profile, provision the system account and roots, stop the source daemon, then run `v2ray-rsd import-user-data` before enabling or starting the system service. See [setup and migration](docs/ARCHITECTURE.md#setup-and-migration) for systemd and SysV commands. Use `v2ray-rsctl status` to check the selected daemon.
+
+`make test-services` runs static checks. Tier B requires root, running systemd, and `V2RAY_RS_SERVICE_SMOKE=1`. Run `make test-sysv-init` only in a disposable container as an unprivileged user with `V2RAY_RS_SYSV_SMOKE=1` and `start-stop-daemon`. Provision an empty `/run/v2ray-rs` owned by the test user with mode `0750`, as in the release `tarball-smoke` job. The check uses the default system socket there.
 
 ## Key Patterns
 

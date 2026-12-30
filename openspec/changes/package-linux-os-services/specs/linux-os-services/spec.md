@@ -27,12 +27,14 @@ The repository SHALL ship a systemd user unit (`v2ray-rsd.service` under `/usr/l
 - **THEN** it SHALL invoke `/usr/bin/v2ray-rsd` without `--system` and declare `Type=notify`
 
 ### Requirement: Declarative system identity and FHS directory provisioning
-The repository SHALL ship `sysusers.d/v2ray-rs.conf` defining the `v2ray-rs` service user and group plus `v2ray-rs-bypass`, and `tmpfiles.d/v2ray-rs.conf` provisioning `/run/v2ray-rs` (`0750 v2ray-rs v2ray-rs`), `/etc/v2ray-rs` (`0700 v2ray-rs v2ray-rs`), `/var/lib/v2ray-rs` (`0700 v2ray-rs v2ray-rs`), and `/var/cache/v2ray-rs` (`0700 v2ray-rs v2ray-rs`).
+The repository SHALL ship `sysusers.d/v2ray-rs.conf` defining the `v2ray-rs` service user and group plus `v2ray-rs-bypass`. `tmpfiles.d/v2ray-rs.conf` SHALL provision the socket parent, private runtime, configuration, data, state and cache directories.
 
 #### Scenario: System directories enforce strict ownership and modes
 - **WHEN** `sysusers.d/v2ray-rs.conf` and `tmpfiles.d/v2ray-rs.conf` are inspected
 - **THEN** `/run/v2ray-rs/private` SHALL be provisioned as `0700 v2ray-rs v2ray-rs`
-- **AND** `/run/v2ray-rs` SHALL allow group traversal (`0750`) for socket access while `/etc/v2ray-rs`, `/var/lib/v2ray-rs`, and `/var/cache/v2ray-rs` SHALL be `0700` owned by `v2ray-rs:v2ray-rs`
+- **AND** `/run/v2ray-rs` SHALL allow group traversal (`0750 v2ray-rs v2ray-rs`) for socket access
+- **AND** `/var/lib/v2ray-rs` SHALL be `0755 root root`
+- **AND** `/etc/v2ray-rs`, `/var/lib/v2ray-rs/data`, `/var/lib/v2ray-rs/state`, and `/var/cache/v2ray-rs` SHALL be `0700` owned by `v2ray-rs:v2ray-rs`
 
 ### Requirement: SysV LSB init script manages v2ray-rsd without systemd
 The repository SHALL ship a POSIX SysV LSB init script (`v2ray-rsd` targeting `/etc/init.d/v2ray-rsd`) supporting `start`, `stop`, `restart`, and `status`. `start` SHALL launch `v2ray-rsd --system --pid-file` as `v2ray-rs:v2ray-rs` and verify PID liveness and UDS readiness within a bounded deadline. `stop` SHALL send `SIGTERM` and wait for graceful teardown.

@@ -89,7 +89,7 @@ jobs:
           name: helpers
           path: helpers
       - name: Build GUI
-        run: cargo build --release --locked -p v2ray-rs-ui
+        run: cargo build --release --locked -p v2ray-rs-ui -p v2ray-rs-daemon -p v2ray-rs-cli
       - name: Assert zero GTK dependencies and glibc floor
         run: |
           # A NEEDED entry is the only definitive proof of a runtime dependency,
@@ -135,6 +135,8 @@ jobs:
           scripts/stage-dist.sh \
             --version "${{ steps.meta.outputs.version }}" \
             --ui target/release/v2ray-rs-ui \
+            --daemon target/release/v2ray-rsd \
+            --cli target/release/v2ray-rsctl \
             --netctl helpers/v2ray-rs-netctl \
             --run helpers/v2ray-rs-run \
             --antidpi helpers/v2ray-rs-antidpi \
@@ -212,10 +214,20 @@ jobs:
             V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-x86_64-linux.tar.gz" \
             V2RAY_RS_NO_MODIFY_PATH=1 \
             sh install.sh
+          useradd -m -s /bin/bash sysvsmoke
+          test ! -e /run/v2ray-rs
+          install -d -m750 -o sysvsmoke -g sysvsmoke /run/v2ray-rs
+          install -Dm755 "$prefix/share/v2ray-rs/services/sysv/v2ray-rsd" /usr/local/sbin/v2ray-rsd
+          runuser -u sysvsmoke -- env V2RAY_RS_SYSV_SMOKE=1 scripts/test-sysv-init.sh \
+            --daemon "$prefix/bin/v2ray-rsd" --ctl "$prefix/bin/v2ray-rsctl" \
+            --script /usr/local/sbin/v2ray-rsd
+          rmdir /run/v2ray-rs
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
-            --bin "$prefix/bin/v2ray-rs" --backend x11 --locale ru_RU.UTF-8
+            --bin "$prefix/bin/v2ray-rs" --ctl "$prefix/bin/v2ray-rsctl" \
+            --backend x11 --locale ru_RU.UTF-8
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
-            --bin "$prefix/bin/v2ray-rs" --backend wayland --locale ru_RU.UTF-8
+            --bin "$prefix/bin/v2ray-rs" --ctl "$prefix/bin/v2ray-rsctl" \
+            --backend wayland --locale ru_RU.UTF-8
 
   appimage:
     name: AppImage
@@ -319,6 +331,8 @@ jobs:
             fi
           done
           test ! -e AppDir/usr/bin/v2ray-rs-run
+          test -x AppDir/usr/bin/v2ray-rsd
+          test -x AppDir/usr/bin/v2ray-rsctl
           for rel in \
             share/applications/com.github.v2ray-rs.desktop \
             share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg \
@@ -380,6 +394,8 @@ jobs:
           # carry the setuid wrapper removed at staging time.
           test -x "$extract_dir/squashfs-root/usr/bin/v2ray-rs-netctl"
           test -x "$extract_dir/squashfs-root/usr/bin/v2ray-rs-antidpi"
+          test -x "$extract_dir/squashfs-root/usr/bin/v2ray-rsd"
+          test -x "$extract_dir/squashfs-root/usr/bin/v2ray-rsctl"
           test ! -e "$extract_dir/squashfs-root/usr/bin/v2ray-rs-run"
           if [ -d "$extract_dir/squashfs-root/usr/lib" ] && \
             find "$extract_dir/squashfs-root/usr/lib" \( -iname '*libgtk*' -o -iname '*libadwaita*' \) | grep -q .; then
@@ -391,9 +407,13 @@ jobs:
           test -x "$prefix/bin/v2ray-rs.AppImage"
           grep -Fxq "Exec=\"$prefix/bin/v2ray-rs.AppImage\"" "$prefix/share/applications/com.github.v2ray-rs.desktop"
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
-            --bin "$prefix/bin/v2ray-rs.AppImage" --backend x11 --locale ru_RU.UTF-8
+            --bin "$prefix/bin/v2ray-rs.AppImage" \
+            --ctl "$extract_dir/squashfs-root/usr/bin/v2ray-rsctl" \
+            --backend x11 --locale ru_RU.UTF-8
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
-            --bin "$prefix/bin/v2ray-rs.AppImage" --backend wayland --locale ru_RU.UTF-8
+            --bin "$prefix/bin/v2ray-rs.AppImage" \
+            --ctl "$extract_dir/squashfs-root/usr/bin/v2ray-rsctl" \
+            --backend wayland --locale ru_RU.UTF-8
 
   arch-packages:
     name: Arch packages (source + binary, no GTK)
@@ -477,7 +497,7 @@ jobs:
             printf '%s\n' "$readelf_out"
             exit 1
           fi
-          timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11 --locale ru_RU.UTF-8
+          timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --ctl /usr/bin/v2ray-rsctl --backend x11 --locale ru_RU.UTF-8
           pacman -Rns --noconfirm v2ray-rs
 
           pacman --config "$pacman_conf" -U --noconfirm "$work/bin/v2ray-rs-bin-${version}-"*.pkg.tar.zst
@@ -491,12 +511,35 @@ jobs:
             printf '%s\n' "$readelf_out"
             exit 1
           fi
-          timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --backend x11 --locale ru_RU.UTF-8
+          timeout 3m dbus-run-session -- bash scripts/smoke-gpui-package.sh --bin /usr/bin/v2ray-rs --ctl /usr/bin/v2ray-rsctl --backend x11 --locale ru_RU.UTF-8
           pacman -Rns --noconfirm v2ray-rs-bin
+
+  services:
+    name: System service smoke (systemd)
+    needs: tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install service smoke dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap2-bin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tarball
+      - name: Run systemd service smoke
+        run: |
+          set -euo pipefail
+          version=$(scripts/check-pkgbuild-version.sh --print-version)
+          sha256sum -c v2ray-rs-x86_64-linux.tar.gz.sha256
+          mkdir -p extracted
+          tar -xzf v2ray-rs-x86_64-linux.tar.gz -C extracted
+          sudo env V2RAY_RS_SERVICE_SMOKE=1 \
+            scripts/test-services.sh --root "extracted/v2ray-rs-${version}-x86_64-linux"
 
   release:
     name: Publish release
-    needs: [quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages]
+    needs: [quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages, services]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:

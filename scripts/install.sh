@@ -11,6 +11,7 @@
 #   V2RAY_RS_VERSION        pin a release, e.g. 0.16.1 (default: latest)
 #   V2RAY_RS_NO_MODIFY_PATH set to 1 to leave shell rc files alone
 #   V2RAY_RS_DOWNLOAD_URL   override the release asset base URL
+#   V2RAY_RS_INSTALL_USER_UNIT set to 1 to install a systemd user unit (non-root)
 
 set -u
 
@@ -47,21 +48,26 @@ PRINT_VERBOSE=0
 DO_UNINSTALL=0
 _tmp_dir=""
 
-BINS="v2ray-rs v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi"
+BINS="v2ray-rs v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi v2ray-rsd v2ray-rsctl"
 SHARE_FILES="applications/com.github.v2ray-rs.desktop
 icons/hicolor/scalable/apps/com.github.v2ray-rs.svg
 icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg
 icons/hicolor/256x256/apps/com.github.v2ray-rs.png
 locale/en_US/LC_MESSAGES/v2ray-rs.mo
 locale/ru_RU/LC_MESSAGES/v2ray-rs.mo"
+SERVICE_FILES="services/systemd/v2ray-rsd.service
+services/systemd/v2ray-rsd.user.service
+services/sysusers/v2ray-rs.conf
+services/tmpfiles/v2ray-rs.conf
+services/sysv/v2ray-rsd"
 
 usage() {
     cat <<EOF
 $APP_NAME installer
 
 Downloads the current $APP_NAME release and installs it under a prefix,
-defaulting to \$HOME/.local. Installs four binaries, a desktop entry, icons,
-and translations.
+defaulting to \$HOME/.local. Installs the release binaries, a desktop entry,
+icons, translations, and service templates.
 
 USAGE:
     install.sh [OPTIONS]
@@ -77,6 +83,7 @@ ENVIRONMENT:
     V2RAY_RS_INSTALL_DIR    install prefix (default: \$HOME/.local)
     V2RAY_RS_VERSION        pin a release, e.g. 0.16.1
     V2RAY_RS_NO_MODIFY_PATH set to 1 to leave shell rc files alone
+    V2RAY_RS_INSTALL_USER_UNIT set to 1 to install a systemd user unit
 EOF
 }
 
@@ -127,6 +134,7 @@ main() {
     need_cmd mktemp
     need_cmd tar
     need_cmd install
+    need_cmd cmp
     need_cmd rm
     downloader --check
 
@@ -337,6 +345,9 @@ selected_version() {
 # carries v2ray-rs-antidpi as well.
 ANTIDPI_BASELINE="0.21.0"
 
+# Last release without the daemon, CLI, and service templates.
+SERVICES_BASELINE="0.23.1"
+
 # Strips leading zeros so a numeric comparison cannot read a field as octal.
 version_field() {
     local _f="$1"
@@ -418,6 +429,12 @@ is_historical_version() {
     version_at_most "$1" "$ANTIDPI_BASELINE"
 }
 
+# True when $1 is a stable release at or before $SERVICES_BASELINE. Pre-release
+# strings and anything unparseable return false and keep the service set.
+is_pre_services_version() {
+    version_at_most "$1" "$SERVICES_BASELINE"
+}
+
 # Which binaries the selected release must ship. The current release, and the
 # unversioned development tree tracking latest, always ships the anti-DPI
 # helper; only an explicitly selected release at or before $ANTIDPI_BASELINE
@@ -429,6 +446,10 @@ required_bins() {
 
     local _sel
     _sel=$(selected_version)
+
+    if ! is_pre_services_version "$_sel"; then
+        echo "v2ray-rsd v2ray-rsctl"
+    fi
 
     # The target is the pin itself: no override, or an override naming the
     # pinned release.
@@ -546,7 +567,8 @@ reject_payload_symlinks() {
 # zero bytes: install -D would follow the link or copy an empty binary, and
 # -f alone accepts several malformed archives.
 require_payload_file() {
-    local _src="$1" _rel="$2" _path="$_src/$2"
+    local _src="$1" _rel="$2"
+    local _path="$1/$2"
 
     [ -e "$_path" ] || [ -L "$_path" ] || err "archive is missing $_rel"
     [ ! -L "$_path" ] || err "archive $_rel is a symlink; refusing to install it"
@@ -556,11 +578,192 @@ require_payload_file() {
     reject_payload_symlinks "$_src" "$_rel"
 }
 
+canonical_prefix() {
+    local _cp
+
+    if [ -d "$PREFIX" ]; then
+        _cp=$(cd -P "$PREFIX" 2>/dev/null && pwd -P) || _cp="$PREFIX"
+        printf '%s\n' "$_cp"
+    else
+        printf '%s\n' "$PREFIX"
+    fi
+}
+
+is_system_prefix() {
+    case "$(canonical_prefix)" in
+        /usr|/usr/local) return 0 ;;
+    esac
+    return 1
+}
+
+can_render_prefix() {
+    case "$PREFIX/bin" in
+        *[!A-Za-z0-9._+@:/-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Replaces every literal /usr/bin/ in SRC with $PREFIX/bin/ and writes DST.
+# awk index() avoids regex and escape processing entirely.
+render_template() {
+    local _src="$1" _dst="$2" _cand _dir
+
+    _dir=$(dirname "$_dst")
+    mkdir -p "$_dir" || err "cannot create $_dir"
+    _cand="${_dst}.tmp.$$"
+    RENDER_PREFIX_BIN="$PREFIX/bin/" awk '
+        {
+            out = ""
+            line = $0
+            while ((pos = index(line, "/usr/bin/")) > 0) {
+                out = out substr(line, 1, pos - 1) ENVIRON["RENDER_PREFIX_BIN"]
+                line = substr(line, pos + length("/usr/bin/"))
+            }
+            print out line
+        }' "$_src" >"$_cand" || err "cannot render $_src to $_dst"
+    mv -f "$_cand" "$_dst" || err "cannot install rendered $_dst"
+}
+
+print_template_install_commands() {
+    local _share="$PREFIX/share/v2ray-rs/services"
+
+    if ! can_render_prefix; then
+        say "service templates stay in $_share"
+        return 0
+    fi
+    say "service templates stay in $_share; they reference /usr/bin paths."
+    say "Render them with the absolute prefix $PREFIX/bin before copying;"
+    say "an unmodified copy keeps /usr/bin paths:"
+    say "    sed 's#/usr/bin/#$PREFIX/bin/#g' \"$_share/systemd/v2ray-rsd.service\" | sudo install -Dm644 /dev/stdin /usr/lib/systemd/system/v2ray-rsd.service"
+    say "    sed 's#/usr/bin/#$PREFIX/bin/#g' \"$_share/systemd/v2ray-rsd.user.service\" | sudo install -Dm644 /dev/stdin /usr/lib/systemd/user/v2ray-rsd.service"
+    say "    sed 's#/usr/bin/#$PREFIX/bin/#g' \"$_share/sysusers/v2ray-rs.conf\" | sudo install -Dm644 /dev/stdin /usr/lib/sysusers.d/v2ray-rs.conf"
+    say "    sed 's#/usr/bin/#$PREFIX/bin/#g' \"$_share/tmpfiles/v2ray-rs.conf\" | sudo install -Dm644 /dev/stdin /usr/lib/tmpfiles.d/v2ray-rs.conf"
+    say "    sed 's#/usr/bin/#$PREFIX/bin/#g' \"$_share/sysv/v2ray-rsd\" | sudo install -Dm755 /dev/stdin /etc/init.d/v2ray-rsd"
+}
+
+install_system_services() {
+    local _share="$PREFIX/share/v2ray-rs/services" _r="$_tmp_dir/render-service" _init=0
+
+    render_template "$_share/systemd/v2ray-rsd.service" "$_r/systemd/v2ray-rsd.service"
+    render_template "$_share/systemd/v2ray-rsd.user.service" "$_r/systemd/v2ray-rsd.user.service"
+    render_template "$_share/sysusers/v2ray-rs.conf" "$_r/sysusers/v2ray-rs.conf"
+    render_template "$_share/tmpfiles/v2ray-rs.conf" "$_r/tmpfiles/v2ray-rs.conf"
+
+    ensure install -Dm644 "$_r/systemd/v2ray-rsd.service" "$PREFIX/lib/systemd/system/v2ray-rsd.service"
+    ensure install -Dm644 "$_r/systemd/v2ray-rsd.user.service" "$PREFIX/lib/systemd/user/v2ray-rsd.service"
+    ensure install -Dm644 "$_r/sysusers/v2ray-rs.conf" "$PREFIX/lib/sysusers.d/v2ray-rs.conf"
+    ensure install -Dm644 "$_r/tmpfiles/v2ray-rs.conf" "$PREFIX/lib/tmpfiles.d/v2ray-rs.conf"
+
+    if [ -d /etc/init.d ]; then
+        render_template "$_share/sysv/v2ray-rsd" "$_r/sysv/v2ray-rsd"
+        ensure install -Dm755 "$_r/sysv/v2ray-rsd" /etc/init.d/v2ray-rsd
+        _init=1
+    fi
+
+    say "system service files are installed disabled; provision and reload first:"
+    say "    sudo systemd-sysusers"
+    say "    sudo systemd-tmpfiles --create"
+    say "    sudo systemctl daemon-reload"
+    say ""
+    say "Optional profile migration, before enabling the service; stop the"
+    say "source and target daemons first and wait for them to exit:"
+    say "    systemctl --user stop v2ray-rsd.service"
+    say "    v2ray-rsctl daemon stop"
+    say "    sudo systemctl stop v2ray-rsd.service"
+    if [ "$_init" -eq 1 ]; then
+        say "    sudo /etc/init.d/v2ray-rsd stop"
+    fi
+    say "    sudo v2ray-rsd import-user-data --source-config \"\$HOME/.config/v2ray-rs\" --source-data \"\$HOME/.local/share/v2ray-rs\" --source-state \"\$HOME/.local/state/v2ray-rs\""
+    say ""
+    say "To enable and start the service:"
+    say "    sudo systemctl enable --now v2ray-rsd.service"
+    if [ "$_init" -eq 1 ]; then
+        say "    sudo update-rc.d v2ray-rsd defaults && sudo service v2ray-rsd start"
+    fi
+}
+
+install_user_unit() {
+    local _share="$PREFIX/share/v2ray-rs/services" _dest _rendered
+
+    if ! can_render_prefix; then
+        say "service templates stay in $_share"
+        return 0
+    fi
+
+    _dest="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/v2ray-rsd.service"
+    _rendered="$_tmp_dir/render-user/v2ray-rsd.service"
+    render_template "$_share/systemd/v2ray-rsd.user.service" "$_rendered"
+
+    if [ ! -e "$_dest" ]; then
+        ensure install -Dm644 "$_rendered" "$_dest"
+        say "  user unit installed to $_dest"
+    elif cmp -s "$_rendered" "$_dest"; then
+        say_verbose "user unit $_dest is unchanged"
+    else
+        say "existing user unit $_dest differs; leaving it unchanged"
+    fi
+
+    say "to enable the user service, run:"
+    say "    systemctl --user daemon-reload && systemctl --user enable --now v2ray-rsd.service"
+}
+
+install_service_integration() {
+    local _is_root="$1"
+
+    if [ "$_is_root" -eq 1 ]; then
+        if is_system_prefix; then
+            if can_render_prefix; then
+                install_system_services
+            else
+                say "service templates stay in $PREFIX/share/v2ray-rs/services"
+            fi
+        else
+            print_template_install_commands
+        fi
+    elif [ "${V2RAY_RS_INSTALL_USER_UNIT:-0}" = 1 ]; then
+        install_user_unit
+    fi
+}
+
+remove_rendered() {
+    local _src="$1" _dst="$2" _cand="$3"
+
+    [ -e "$_dst" ] || return 0
+    if [ ! -r "$_src" ]; then
+        say "leaving $_dst (template $_src is missing)"
+        return 0
+    fi
+    render_template "$_src" "$_cand"
+    if cmp -s "$_cand" "$_dst"; then
+        rm -f "$_dst" || err "cannot remove $_dst"
+        say_verbose "  removed $_dst"
+    else
+        say "leaving modified $_dst"
+    fi
+}
+
 install_tree() {
-    local _src="$1" _bin _rel _is_root=0 _bins
+    local _src="$1" _bin _rel _is_root=0 _bins _with_services=0
 
     [ "$(id -u)" -eq 0 ] && _is_root=1
     _bins=$(required_bins)
+    # A development payload stamped with the pre-services baseline still
+    # carries the daemon. Its presence turns on the full service set so a
+    # partial payload fails before writes, while pre-daemon archives stay valid.
+    if ! is_pre_services_version "$(selected_version)" ||
+        [ -e "$_src/bin/v2ray-rsd" ] || [ -L "$_src/bin/v2ray-rsd" ]; then
+        _with_services=1
+    fi
+    if [ "$_with_services" -eq 1 ]; then
+        case " $_bins " in
+            *" v2ray-rsd "*) ;;
+            *) _bins="$_bins v2ray-rsd" ;;
+        esac
+        case " $_bins " in
+            *" v2ray-rsctl "*) ;;
+            *) _bins="$_bins v2ray-rsctl" ;;
+        esac
+    fi
 
     # Validate the complete planned set for the selected version before the
     # first write to the prefix: a damaged or pre-feature archive must leave
@@ -571,6 +774,11 @@ install_tree() {
     for _rel in $SHARE_FILES; do
         require_payload_file "$_src" "share/$_rel"
     done
+    if [ "$_with_services" -eq 1 ]; then
+        for _rel in $SERVICE_FILES; do
+            require_payload_file "$_src" "share/v2ray-rs/$_rel"
+        done
+    fi
     require_payload_file "$_src" "LICENSE"
 
     say "installing to $PREFIX"
@@ -589,12 +797,28 @@ install_tree() {
         ensure install -Dm644 "$_src/share/$_rel" "$PREFIX/share/$_rel"
     done
 
+    if [ "$_with_services" -eq 1 ]; then
+        for _rel in $SERVICE_FILES; do
+            ensure install -Dm644 "$_src/share/v2ray-rs/$_rel" "$PREFIX/share/v2ray-rs/$_rel"
+        done
+    fi
+
     ensure install -Dm644 "$_src/LICENSE" "$PREFIX/share/licenses/$APP_NAME/LICENSE"
+
+    if [ "$_with_services" -eq 1 ]; then
+        install_service_integration "$_is_root"
+    fi
     say "everything's installed"
 }
 
 uninstall() {
-    local _bin _rel
+    local _bin _rel _is_root=0 _had_units=0 _share _unit _user_dest
+
+    need_cmd mktemp
+    need_cmd cmp
+    [ "$(id -u)" -eq 0 ] && _is_root=1
+    _tmp_dir=$(mktemp -d) || err "could not create a temporary directory"
+    trap 'rm -rf "${_tmp_dir:-}"' EXIT
 
     say "removing $APP_NAME from $PREFIX"
     for _bin in $BINS; do
@@ -607,11 +831,42 @@ uninstall() {
     rm -f "$PREFIX/env" "$PREFIX/env.fish"
     rm -f "$HOME/.config/fish/conf.d/$APP_NAME.fish"
 
+    _share="$PREFIX/share/v2ray-rs/services"
+    if [ "$_is_root" -eq 1 ] && is_system_prefix; then
+        _unit="$PREFIX/lib/systemd/system/v2ray-rsd.service"
+        [ -e "$_unit" ] && _had_units=1
+        remove_rendered "$_share/systemd/v2ray-rsd.service" "$_unit" "$_tmp_dir/system.service"
+        _unit="$PREFIX/lib/systemd/user/v2ray-rsd.service"
+        [ -e "$_unit" ] && _had_units=1
+        remove_rendered "$_share/systemd/v2ray-rsd.user.service" "$_unit" "$_tmp_dir/lib-user.service"
+        remove_rendered "$_share/sysusers/v2ray-rs.conf" "$PREFIX/lib/sysusers.d/v2ray-rs.conf" "$_tmp_dir/sysusers.conf"
+        remove_rendered "$_share/tmpfiles/v2ray-rs.conf" "$PREFIX/lib/tmpfiles.d/v2ray-rs.conf" "$_tmp_dir/tmpfiles.conf"
+        _unit=/etc/init.d/v2ray-rsd
+        [ -e "$_unit" ] && _had_units=1
+        remove_rendered "$_share/sysv/v2ray-rsd" "$_unit" "$_tmp_dir/initd"
+    fi
+
+    if can_render_prefix; then
+        _user_dest="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/v2ray-rsd.service"
+        [ -e "$_user_dest" ] && _had_units=1
+        remove_rendered "$_share/systemd/v2ray-rsd.user.service" "$_user_dest" "$_tmp_dir/user.service"
+    fi
+
+    if [ "$_had_units" -eq 1 ]; then
+        say "If you enabled the service, disable it first:"
+        say "    sudo systemctl disable --now v2ray-rsd.service"
+        say "    systemctl --user disable --now v2ray-rsd.service"
+    fi
+
+    rm -rf "$_share"
+
     # Refresh first so the caches drop our entry, then discard them only where
     # the prefix holds nothing else -- another application may share it.
     refresh_desktop_caches
     prune_cache "$PREFIX/share/applications" mimeinfo.cache
     prune_cache "$PREFIX/share/icons/hicolor" icon-theme.cache
+    rm -rf "$_tmp_dir"
+    _tmp_dir=""
     say "done. Shell rc files were not modified; drop the '$PREFIX/env' line if you added one."
     say "Privileged helpers relocated by a grant are deliberately left alone;"
     say "they only exist if a grant ran:"
@@ -870,7 +1125,7 @@ is_nosuid() {
     # nosuid warning is never printed.
     while read -r _ _mp _ _opts _; do
         case "$_mp" in
-            *'\'*) _mp=$(printf '%b' "$(printf '%s' "$_mp" | sed 's/\\\([0-7][0-7][0-7]\)/\\0\1/g')") ;;
+            *\\*) _mp=$(printf '%b' "$(printf '%s' "$_mp" | sed 's/\\\([0-7][0-7][0-7]\)/\\0\1/g')") ;;
         esac
         if [ "$_mp" = / ] || [ "$_path" = "$_mp" ] \
             || [ "${_path#"$_mp"/}" != "$_path" ]; then

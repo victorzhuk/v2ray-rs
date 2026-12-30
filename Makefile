@@ -33,6 +33,9 @@ NETCTL := v2ray-rs-netctl
 RUN := v2ray-rs-run
 TUN_SESSION := v2ray-rs-tun-session
 ANTIDPI := v2ray-rs-antidpi
+PROTOCOL := v2ray-rs-protocol
+DAEMON := v2ray-rs-daemon
+CLI := v2ray-rs-cli
 
 # =============================================================================
 # Default Target
@@ -48,7 +51,8 @@ default: check build test
 
 .PHONY: build build-dev \
         build-core build-ui build-tray build-process build-subscription \
-        build-netctl build-run build-tun-session build-antidpi
+        build-netctl build-run build-tun-session build-antidpi \
+        build-protocol build-daemon build-cli
 
 build:
 	@printf "$(BLUE)Building release...$(RESET)\n"
@@ -94,6 +98,18 @@ build-antidpi:
 	@printf "$(BLUE)Building antidpi crate...$(RESET)\n"
 	$(CARGO) build -p $(ANTIDPI) --release $(CARGO_FLAGS)
 
+build-protocol:
+	@printf "$(BLUE)Building protocol crate...$(RESET)\n"
+	$(CARGO) build -p $(PROTOCOL) --release $(CARGO_FLAGS)
+
+build-daemon:
+	@printf "$(BLUE)Building daemon crate...$(RESET)\n"
+	$(CARGO) build -p $(DAEMON) --release $(CARGO_FLAGS)
+
+build-cli:
+	@printf "$(BLUE)Building cli crate...$(RESET)\n"
+	$(CARGO) build -p $(CLI) --release $(CARGO_FLAGS)
+
 # =============================================================================
 # Check Targets
 # =============================================================================
@@ -132,7 +148,8 @@ fmt-fix:
 
 .PHONY: test test-core test-ui test-tray test-process test-subscription \
         test-netctl test-run test-tun-session test-antidpi test-installers \
-        test-qualification test-watch
+        test-qualification test-watch \
+        test-protocol test-daemon test-cli test-services test-sysv-init
 
 test:
 	@printf "$(BLUE)Running all tests...$(RESET)\n"
@@ -173,6 +190,27 @@ test-tun-session:
 test-antidpi:
 	@printf "$(BLUE)Testing antidpi crate...$(RESET)\n"
 	$(TEST) -p $(ANTIDPI) $(CARGO_FLAGS) $(TEST_ARGS)
+
+test-protocol:
+	@printf "$(BLUE)Testing protocol crate...$(RESET)\n"
+	$(TEST) -p $(PROTOCOL) $(CARGO_FLAGS) $(TEST_ARGS)
+
+test-daemon:
+	@printf "$(BLUE)Testing daemon crate...$(RESET)\n"
+	$(TEST) -p $(DAEMON) $(CARGO_FLAGS) $(TEST_ARGS)
+
+test-cli:
+	@printf "$(BLUE)Testing cli crate...$(RESET)\n"
+	$(CARGO) build -p $(DAEMON) $(CARGO_FLAGS)
+	$(TEST) -p $(CLI) $(CARGO_FLAGS) $(TEST_ARGS)
+
+test-services:
+	@printf "$(BLUE)Testing service assets...$(RESET)\n"
+	scripts/test-services.sh
+
+test-sysv-init:
+	@printf "$(BLUE)Testing SysV init script...$(RESET)\n"
+	scripts/test-sysv-init.sh
 
 test-installers:
 	@printf "$(BLUE)Testing release installers...$(RESET)\n"
@@ -260,7 +298,7 @@ release:
 dist: VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 dist:
 	@printf "$(BLUE)Building dist artifacts for $(VERSION)...$(RESET)\n"
-	$(CARGO) build --release --locked -p v2ray-rs-ui
+	$(CARGO) build --release --locked -p v2ray-rs-ui -p v2ray-rs-daemon -p v2ray-rs-cli
 	@if ! readelf_out=$$(readelf -d target/release/v2ray-rs-ui); then \
 		printf "$(RED)readelf -d failed for v2ray-rs-ui; the ELF is broken or unreadable$(RESET)\n" >&2; \
 		exit 1; \
@@ -277,6 +315,8 @@ dist:
 		--netctl target/x86_64-unknown-linux-musl/release/v2ray-rs-netctl \
 		--run target/x86_64-unknown-linux-musl/release/v2ray-rs-run \
 		--antidpi target/x86_64-unknown-linux-musl/release/v2ray-rs-antidpi \
+		--daemon target/release/v2ray-rsd \
+		--cli target/release/v2ray-rsctl \
 		--out dist
 	tar -C dist -czf dist/v2ray-rs-x86_64-linux.tar.gz \
 		"v2ray-rs-$(VERSION)-x86_64-linux"
@@ -308,6 +348,9 @@ help:
 	@echo "  make build-run      Build run crate"
 	@echo "  make build-tun-session Build tun-session crate"
 	@echo "  make build-antidpi  Build antidpi crate"
+	@echo "  make build-protocol Build protocol crate"
+	@echo "  make build-daemon   Build daemon crate"
+	@echo "  make build-cli      Build cli crate"
 	@echo ""
 	@printf "$(BLUE)Check:$(RESET)\n"
 	@echo "  make check          Run cargo check"
@@ -327,6 +370,11 @@ help:
 	@echo "  make test-run       Test run crate"
 	@echo "  make test-tun-session Test tun-session crate"
 	@echo "  make test-antidpi   Test antidpi crate"
+	@echo "  make test-protocol  Test protocol crate"
+	@echo "  make test-daemon    Test daemon crate"
+	@echo "  make test-cli       Test cli crate"
+	@echo "  make test-services  Test service assets"
+	@echo "  make test-sysv-init Test SysV init script"
 	@echo "  make test-installers Test release installers"
 	@echo "  make test-qualification Test release qualification gate"
 	@echo "  make test-watch     Run tests in watch mode"

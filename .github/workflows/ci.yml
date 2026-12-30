@@ -122,7 +122,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test release installers
-        run: make test-installers
+        run: make test-installers test-services
       - name: Create non-root builder user
         run: |
           useradd -m -s /bin/bash builder
