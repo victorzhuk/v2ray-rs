@@ -1,12 +1,33 @@
+#[cfg(any(test, feature = "gpui-ui"))]
 use std::collections::HashMap;
+#[cfg(any(test, feature = "gpui-ui"))]
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(test, feature = "gpui-ui"))]
 use uuid::Uuid;
 #[cfg(feature = "gpui-ui")]
-use v2ray_rs_core::models::{ConnectionNodeRef, EgressSample, ManualNode, VerdictRecord};
+use v2ray_rs_core::models::{ConnectionNodeRef, ManualNode};
+#[cfg(any(test, feature = "gpui-ui"))]
 use v2ray_rs_core::models::{ProxyNode, Subscription, SubscriptionNode};
-use v2ray_rs_subscription::same_connection;
 
+#[cfg(any(test, feature = "gpui-ui"))]
+fn without_remark(node: &ProxyNode) -> ProxyNode {
+    let mut node = node.clone();
+    match &mut node {
+        ProxyNode::Vless(config) => config.remark = None,
+        ProxyNode::Vmess(config) => config.remark = None,
+        ProxyNode::Shadowsocks(config) => config.remark = None,
+        ProxyNode::Trojan(config) => config.remark = None,
+    }
+    node
+}
+
+#[cfg(any(test, feature = "gpui-ui"))]
+fn same_connection(left: &ProxyNode, right: &ProxyNode) -> bool {
+    without_remark(left) == without_remark(right)
+}
+
+#[cfg(any(test, feature = "gpui-ui"))]
 const MAX_PROBE_JOBS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -16,6 +37,7 @@ pub(crate) enum ProbeKind {
     Availability,
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ProbeJob {
     pub(crate) source: Uuid,
@@ -23,19 +45,22 @@ pub(crate) struct ProbeJob {
     generation: u64,
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 impl ProbeJob {
-    #[cfg(any(test, feature = "gtk-ui"))]
+    #[cfg(test)]
     pub(crate) fn generation(self) -> u64 {
         self.generation
     }
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 #[derive(Debug)]
 pub(crate) struct ProbeTarget {
     pub(crate) node_id: Uuid,
     pub(crate) connection: ProxyNode,
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 impl ProbeTarget {
     pub(crate) fn matches(&self, node: &SubscriptionNode) -> bool {
         self.node_id == node.id && same_connection(&self.connection, &node.node)
@@ -49,14 +74,10 @@ impl ProbeTarget {
 
 /// An accepted probe result to persist in one snapshot transaction.
 #[cfg(feature = "gpui-ui")]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum ProbeSample {
     Tcp(Option<u64>),
-    RealDelay {
-        delay_ms: Option<u64>,
-        egress: Option<EgressSample>,
-        verdicts: HashMap<String, VerdictRecord>,
-    },
+    RealDelay { delay_ms: Option<u64> },
 }
 
 /// Orders monotonic probe revisions so a late completion cannot overwrite a
@@ -86,6 +107,7 @@ impl LatencyWriteState {
     }
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 pub(crate) fn probe_targets(nodes: &[SubscriptionNode]) -> Vec<ProbeTarget> {
     nodes
         .iter()
@@ -96,6 +118,7 @@ pub(crate) fn probe_targets(nodes: &[SubscriptionNode]) -> Vec<ProbeTarget> {
         .collect()
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 pub(crate) fn current_probe_targets<'a>(
     subscription: &Subscription,
     targets: &'a [ProbeTarget],
@@ -112,32 +135,35 @@ pub(crate) fn current_probe_targets<'a>(
     })
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 pub(crate) struct ProbeResults<T> {
     generation: u64,
     jobs: HashMap<ProbeJob, bool>,
-    #[cfg(any(test, feature = "gtk-ui"))]
+    #[cfg(test)]
     ready: Vec<(ProbeJob, T)>,
-    #[cfg(any(test, feature = "gtk-ui"))]
+    #[cfg(test)]
     wake_pending: bool,
-    #[cfg(not(any(test, feature = "gtk-ui")))]
+    #[cfg(not(test))]
     _marker: std::marker::PhantomData<T>,
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 impl<T> Default for ProbeResults<T> {
     fn default() -> Self {
         Self {
             generation: 0,
             jobs: HashMap::new(),
-            #[cfg(any(test, feature = "gtk-ui"))]
+            #[cfg(test)]
             ready: Vec::new(),
-            #[cfg(any(test, feature = "gtk-ui"))]
+            #[cfg(test)]
             wake_pending: false,
-            #[cfg(not(any(test, feature = "gtk-ui")))]
+            #[cfg(not(test))]
             _marker: std::marker::PhantomData,
         }
     }
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 impl<T> ProbeResults<T> {
     pub(crate) fn available(&self) -> usize {
         MAX_PROBE_JOBS - self.jobs.len()
@@ -172,7 +198,7 @@ impl<T> ProbeResults<T> {
                 *current = false;
             }
         }
-        #[cfg(any(test, feature = "gtk-ui"))]
+        #[cfg(test)]
         self.ready.retain(|(job, _)| {
             let current = job.kind == ProbeKind::Latency;
             if !current {
@@ -184,7 +210,7 @@ impl<T> ProbeResults<T> {
 
     /// True only when the view needs a wake. Admission holds the slot until
     /// the view takes the completion, even if the worker has finished.
-    #[cfg(any(test, feature = "gtk-ui"))]
+    #[cfg(test)]
     pub(crate) fn finish(&mut self, job: ProbeJob, result: T) -> bool {
         match self.jobs.get(&job) {
             Some(false) => {
@@ -202,14 +228,14 @@ impl<T> ProbeResults<T> {
     }
 
     pub(crate) fn abandon(&mut self, job: ProbeJob) {
-        #[cfg(any(test, feature = "gtk-ui"))]
+        #[cfg(test)]
         if self.ready.iter().any(|(ready, _)| *ready == job) {
             return;
         }
         self.jobs.remove(&job);
     }
 
-    #[cfg(any(test, feature = "gtk-ui"))]
+    #[cfg(test)]
     pub(crate) fn take_ready(&mut self) -> Vec<(ProbeJob, T)> {
         self.wake_pending = false;
         let ready = std::mem::take(&mut self.ready);
@@ -220,11 +246,13 @@ impl<T> ProbeResults<T> {
     }
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 pub(crate) struct ProbeGuard<T> {
     mailbox: Arc<Mutex<ProbeResults<T>>>,
     job: Option<ProbeJob>,
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 impl<T> ProbeGuard<T> {
     pub(crate) fn new(mailbox: Arc<Mutex<ProbeResults<T>>>, job: ProbeJob) -> Self {
         Self {
@@ -238,6 +266,7 @@ impl<T> ProbeGuard<T> {
     }
 }
 
+#[cfg(any(test, feature = "gpui-ui"))]
 impl<T> Drop for ProbeGuard<T> {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {

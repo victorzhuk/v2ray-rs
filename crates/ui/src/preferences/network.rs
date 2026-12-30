@@ -5,6 +5,7 @@ use relm4::gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use v2ray_rs_core::backend::{DetectedBackend, detect_all, validate_custom_path};
 use v2ray_rs_core::geodata_index::GeodataIndexManager;
@@ -13,6 +14,7 @@ use v2ray_rs_core::models::{
 };
 use v2ray_rs_core::persistence::AppPaths;
 
+use crate::desktop::bridge::DaemonBridge;
 use crate::i18n::tr;
 
 use super::{
@@ -25,6 +27,7 @@ pub(super) fn build_network_page(
     state: &Rc<RefCell<AppSettings>>,
     cb: &SettingsCallback,
     settings_observers: &SettingsObservers,
+    bridge: Arc<DaemonBridge>,
     paths: &AppPaths,
     toast_cb: &ToastCallback,
 ) -> adw::PreferencesPage {
@@ -251,6 +254,7 @@ pub(super) fn build_network_page(
         let status_row = geodata_row.clone();
         let paths = paths.clone();
         let st = state.clone();
+        let bridge = bridge.clone();
 
         geodata_update_btn.connect_clicked(move |_| {
             btn.set_sensitive(false);
@@ -259,17 +263,14 @@ pub(super) fn build_network_page(
 
             let backend_type = st.borrow().backend.backend_type;
             let paths_for_status = paths.clone();
-            let paths_for_task = paths.clone();
+            let receipt = bridge.geodata_refresh();
 
             let btn_clone = btn.clone();
             let spinner_clone = spinner.clone();
             let status_row_clone = status_row.clone();
 
             glib::MainContext::default().spawn_local(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::geodata_service::update_geodata(&paths_for_task, backend_type)
-                })
-                .await;
+                let result = receipt.await;
 
                 spinner_clone.stop();
                 spinner_clone.set_visible(false);
@@ -296,9 +297,9 @@ pub(super) fn build_network_page(
                     Ok(Err(err)) => {
                         status_row_clone.set_subtitle(&format!("Error: {}", err));
                     }
-                    Err(join_err) => {
+                    Err(_) => {
                         status_row_clone
-                            .set_subtitle(&format!("Error: task panicked: {}", join_err));
+                            .set_subtitle("Error: geodata refresh request was cancelled");
                     }
                 }
             });
@@ -1180,7 +1181,24 @@ mod tests {
             let observers: SettingsObservers = Rc::new(RefCell::new(Vec::new()));
             let toast_cb: ToastCallback = Rc::new(|_| {});
 
-            let _page = build_network_page(&state, &cb, &observers, &paths, &toast_cb);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut cli_args = <crate::cli::CliArgs as clap::Parser>::parse_from(["v2ray-rs"]);
+            cli_args.socket = Some(tmp.path().join("daemon.sock"));
+            let profile = v2ray_rs_core::profile::AppProfile::Test;
+            let ctx = crate::platform::EarlyContext {
+                cli_args,
+                profile: profile.clone(),
+                overrides: Default::default(),
+                paths: paths.clone(),
+                app_id: profile.app_id(),
+            };
+            let target = crate::platform::DaemonTarget::resolve(&ctx).unwrap();
+            let (bridge, _events) = crate::desktop::runner::ServiceRunner::default()
+                .spawn_bridge(runtime.handle().clone(), target);
+            let _page = build_network_page(&state, &cb, &observers, bridge, &paths, &toast_cb);
             let mut next = state.borrow().clone();
             next.socks_port = 1090;
             next.http_port = 1091;

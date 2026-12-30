@@ -230,6 +230,46 @@ fn requests_and_responses_round_trip_and_decode_in_two_phases() {
 }
 
 #[test]
+fn subscription_update_requires_expected_revision_on_the_wire() {
+    let subscription = Subscription::new_from_url("sub", "https://example.invalid/sub");
+    let request = Request::new(
+        18,
+        Method::SubscriptionUpdate {
+            subscription: subscription.clone(),
+            expected: 7,
+        },
+    );
+    let bytes = encode_frame(&Frame::Request(request)).unwrap();
+    let RawFrame::Request(raw) = decode_raw_frame(&bytes).unwrap() else {
+        panic!("expected request frame");
+    };
+    let Method::SubscriptionUpdate {
+        subscription: decoded,
+        expected,
+    } = raw.decode().unwrap().method
+    else {
+        panic!("expected subscription_update method");
+    };
+    assert_eq!(expected, 7);
+    assert_eq!(decoded, subscription);
+
+    let missing = json!({
+        "type": "request",
+        "id": 19,
+        "method": "subscription_update",
+        "params": {"subscription": subscription},
+    });
+    let err = decode_raw_frame(missing.to_string().as_bytes())
+        .unwrap()
+        .into_frame()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ProtocolError::UnknownMethod(RequestDecodeError::InvalidParams { id: 19, .. })
+    ));
+}
+
+#[test]
 fn frame_bounds_include_newline_and_log_batches_split_with_dropped_count() {
     let base = encode_frame(&Frame::Event(Event::Advisory {
         message: String::new(),
@@ -674,10 +714,10 @@ fn hello_version_and_identity_checks_and_client_event_demux() {
     let request = HelloRequest::new("client", vec!["logs".into()]);
     assert!(request.validate_version().is_ok());
     let mut wrong = request.clone();
-    wrong.protocol_version = 2;
+    wrong.protocol_version = 1;
     let error = wrong.validate_version().unwrap_err();
     assert_eq!(error.code, ErrorCode::VersionMismatch);
-    assert_eq!(error.details["supported"], json!([1]));
+    assert_eq!(error.details["supported"], json!([2]));
 
     let directories = DirectoryIdentity {
         config_dir: PathBuf::from("/tmp/cfg"),
@@ -688,7 +728,7 @@ fn hello_version_and_identity_checks_and_client_event_demux() {
     };
     let hello = HelloResponse {
         server_version: "0.23.1".into(),
-        protocol_version: 1,
+        protocol_version: 2,
         capabilities: vec!["logs".into()],
         runtime_mode: RuntimeMode::User,
         profile: "default".into(),
@@ -776,7 +816,7 @@ fn hello_version_and_identity_checks_and_client_event_demux() {
 
 #[test]
 fn hello_rejects_versions_inconsistent_with_offered_or_supported() {
-    for (offered, returned) in [(1u32, 2u32), (2, 2), (2, 1)] {
+    for (offered, returned) in [(1u32, 1u32), (1, 2), (2, 1), (2, 3), (3, 2), (3, 3)] {
         let mut request = HelloRequest::new("client", vec!["logs".into()]);
         request.protocol_version = offered;
         let response = HelloResponse {
@@ -797,7 +837,7 @@ fn hello_rejects_versions_inconsistent_with_offered_or_supported() {
         match error {
             ProtocolError::Remote(body) => {
                 assert_eq!(body.code, ErrorCode::VersionMismatch);
-                assert_eq!(body.details["supported"], json!([1]));
+                assert_eq!(body.details["supported"], json!([2]));
             }
             other => panic!("unexpected error for {offered}->{returned}: {other}"),
         }

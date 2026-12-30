@@ -1,116 +1,272 @@
 use std::path::{Path, PathBuf};
 
+use v2ray_rs_protocol::{HelperAccess, PrivilegesReport, RuntimeMode};
+
 use crate::i18n::tr;
 
-/// One blocking snapshot of the route-helper and anti-DPI-helper facts.
-/// Everything here hits the filesystem or NSS, so it must be collected off
-/// the UI thread.
+pub(crate) const BACKEND_CAPS: &str = "cap_net_admin,cap_net_bind_service,cap_net_raw+ep";
+pub(crate) const HELPER_CAPS: &str = "cap_net_admin+ep";
+pub(crate) const ANTIDPI_CAPS: &str = "cap_net_admin,cap_net_raw+ep";
+pub(crate) const HELPER_GROUP: &str = "v2ray-rs";
+#[cfg(feature = "gpui-ui")]
+pub(crate) const BYPASS_USER: &str = "v2ray-rs-bypass";
+
+/// Manual `setcap` command shown to the user when an automatic grant is not
+/// possible.
+pub(crate) fn manual_command(path: &Path, caps: &str) -> String {
+    format!(
+        "sudo setcap {} {}",
+        shell_quote(caps),
+        shell_quote(&path.display().to_string())
+    )
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Projection of the route-helper and anti-DPI-helper facts from a daemon
+/// `PrivilegesReport`. Collected by the daemon, never probed in the UI.
 #[derive(Clone)]
 pub(crate) struct HelperProbe {
     pub(crate) helper: PathBuf,
-    pub(crate) access: v2ray_rs_process::HelperAccess,
+    pub(crate) access: HelperAccess,
     pub(crate) capability: Option<Result<bool, String>>,
     pub(crate) stale: bool,
     pub(crate) missing_installable: bool,
     pub(crate) antidpi: AntiDpiProbe,
 }
 
-/// One blocking snapshot of the resolved anti-DPI helper facts.
+/// Projection of the resolved anti-DPI helper facts from a daemon
+/// `PrivilegesReport`.
 #[derive(Clone)]
 pub(crate) struct AntiDpiProbe {
     pub(crate) path: PathBuf,
-    pub(crate) access: v2ray_rs_process::HelperAccess,
+    pub(crate) access: HelperAccess,
     pub(crate) capability: Option<Result<bool, String>>,
     pub(crate) stale: bool,
     pub(crate) grant_eligible: bool,
 }
 
-/// One blocking snapshot of the `v2ray-rs-run` wrapper and bypass system user.
-#[cfg(feature = "gpui-ui")]
+/// Projection of the `v2ray-rs-run` wrapper and bypass system user facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BypassProbe {
     pub(crate) wrapper_on_disk: bool,
     pub(crate) bypass_user_exists: bool,
 }
 
-#[cfg(feature = "gpui-ui")]
-pub(crate) fn probe_bypass_wrapper() -> BypassProbe {
-    let run_bin = v2ray_rs_process::run_path();
-    let wrapper_on_disk = run_bin.is_file()
-        || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .any(|dir| dir.join(&run_bin).is_file());
-    let bypass_user_exists = wrapper_on_disk
-        && nix::unistd::User::from_name(v2ray_rs_process::BYPASS_USER)
-            .ok()
-            .flatten()
-            .is_some();
-    BypassProbe {
-        wrapper_on_disk,
-        bypass_user_exists,
+impl HelperProbe {
+    pub(crate) fn from_report(report: &PrivilegesReport) -> Self {
+        let access = report.helper.clone();
+        let ready = access == HelperAccess::Ready;
+        let capability = ready.then(|| match &report.net_admin_error {
+            Some(err) => Err(err.clone()),
+            None => Ok(report.net_admin),
+        });
+        let stale = ready && report.helper_stale;
+        Self {
+            helper: report.helper_path.clone(),
+            access,
+            capability,
+            stale,
+            missing_installable: report.relocation_required,
+            antidpi: AntiDpiProbe::from_report(report),
+        }
     }
 }
 
-pub(crate) fn probe_helper() -> HelperProbe {
-    let helper = v2ray_rs_process::helper_path();
-    let access = v2ray_rs_process::helper_access(&helper);
-    let ready = access == v2ray_rs_process::HelperAccess::Ready;
-    let capability =
-        ready.then(|| v2ray_rs_process::has_net_admin(&helper).map_err(|err| err.to_string()));
-    let stale = ready && v2ray_rs_process::helpers_stale(&helper);
-    let missing_installable = v2ray_rs_process::relocation_required();
-    HelperProbe {
-        helper,
-        access,
-        capability,
-        stale,
-        missing_installable,
-        antidpi: probe_antidpi(),
+impl AntiDpiProbe {
+    pub(crate) fn from_report(report: &PrivilegesReport) -> Self {
+        let access = report.antidpi_access.clone();
+        let ready = access == HelperAccess::Ready;
+        let capability = ready.then(|| match &report.antidpi_caps_error {
+            Some(err) => Err(err.clone()),
+            None => Ok(report.antidpi_caps),
+        });
+        let stale = ready && report.antidpi_stale;
+        Self {
+            path: report.antidpi_path.clone(),
+            access,
+            capability,
+            stale,
+            grant_eligible: report.grant_eligible,
+        }
     }
 }
 
-pub(crate) fn probe_antidpi() -> AntiDpiProbe {
-    let path = v2ray_rs_process::antidpi_path();
-    let access = v2ray_rs_process::helper_access(&path);
-    let ready = access == v2ray_rs_process::HelperAccess::Ready;
-    let capability =
-        ready.then(|| v2ray_rs_process::has_antidpi_caps(&path).map_err(|err| err.to_string()));
-    let stale = ready && antidpi_stale(&path);
-    let grant_eligible = v2ray_rs_process::antidpi_grant_eligible(Some(&path));
-    AntiDpiProbe {
-        path,
-        access,
-        capability,
-        stale,
-        grant_eligible,
+impl BypassProbe {
+    pub(crate) fn from_report(report: &PrivilegesReport) -> Self {
+        Self {
+            wrapper_on_disk: report.bypass_wrapper_on_disk,
+            bypass_user_exists: report.bypass_user_exists,
+        }
     }
 }
 
-fn antidpi_stale(installed: &Path) -> bool {
-    let Some(src) = v2ray_rs_process::bundled_antidpi_path() else {
-        return false;
-    };
-    let (Ok(src_meta), Ok(dst_meta)) = (src.metadata(), installed.metadata()) else {
-        return false;
-    };
-    if src_meta.len() != dst_meta.len() {
-        return true;
+/// Shared projection of one daemon privilege report and the runtime mode the
+/// frontends must apply to the grant action.
+#[derive(Clone)]
+pub(crate) struct Privileges {
+    helper: HelperProbe,
+    bypass: BypassProbe,
+    runtime_mode: RuntimeMode,
+    backend_net_admin: Result<bool, String>,
+}
+
+/// What both frontends render for the TUN capability row and the grant flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CapabilityStatus {
+    pub(crate) message: String,
+    pub(crate) grant_visible: bool,
+    pub(crate) tun_ready: bool,
+    pub(crate) antidpi_ready: bool,
+    pub(crate) admin_commands: Vec<String>,
+}
+
+impl Privileges {
+    pub(crate) fn from_report(report: &PrivilegesReport, runtime_mode: RuntimeMode) -> Self {
+        let backend_net_admin = match &report.backend_net_admin_error {
+            Some(err) => Err(err.clone()),
+            None => Ok(report.backend_net_admin),
+        };
+        Self {
+            helper: HelperProbe::from_report(report),
+            bypass: BypassProbe::from_report(report),
+            runtime_mode,
+            backend_net_admin,
+        }
     }
-    match (src_meta.modified().ok(), dst_meta.modified().ok()) {
-        (Some(src), Some(dst)) => src > dst,
-        _ => false,
+
+    #[cfg(test)]
+    pub(crate) fn helper(&self) -> &HelperProbe {
+        &self.helper
     }
+
+    pub(crate) fn bypass(&self) -> BypassProbe {
+        self.bypass
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_mode(&self) -> RuntimeMode {
+        self.runtime_mode
+    }
+
+    #[cfg(any(test, feature = "gpui-ui"))]
+    pub(crate) fn grant_available(&self) -> bool {
+        self.runtime_mode == RuntimeMode::User
+    }
+
+    /// Chooses the capability row's state for the selected backend and helper
+    /// requirement. User mode keeps the grant action for fixable states; system
+    /// mode never offers a grant and shows package guidance with the exact
+    /// admin commands instead.
+    pub(crate) fn status(&self, helper_needed: bool, backend: Option<&Path>) -> CapabilityStatus {
+        let backend_caps = backend.map(|_| self.backend_net_admin.clone());
+        let (message, mut grant_visible) =
+            capability_status(backend_caps.as_ref(), helper_needed, &self.helper);
+        let tun_ready = matches!(backend_caps.as_ref(), Some(Ok(true)))
+            && (!helper_needed || helper_install_reason(&self.helper).is_none());
+        let antidpi_ready = matches!(
+            antidpi_install_reason(&self.helper.antidpi),
+            AntidpiVerdict::Ready
+        );
+        if self.runtime_mode == RuntimeMode::System
+            && backend.is_some()
+            && (!tun_ready || !antidpi_ready)
+        {
+            grant_visible = false;
+            let commands =
+                system_admin_commands(&self.helper, backend_caps.as_ref(), backend, helper_needed);
+            let message = system_guidance(&message, &commands);
+            return CapabilityStatus {
+                message,
+                grant_visible,
+                tun_ready,
+                antidpi_ready,
+                admin_commands: commands,
+            };
+        }
+        CapabilityStatus {
+            message,
+            grant_visible,
+            tun_ready,
+            antidpi_ready,
+            admin_commands: Vec::new(),
+        }
+    }
+
+    /// Whether a completed daemon grant verifies the destinations it reports.
+    /// The daemon returns a fresh report after elevation, so the report paths
+    /// are the targets that must be healthy.
+    #[cfg(any(test, feature = "gtk-ui"))]
+    pub(crate) fn grant_confirmed(&self, helper_needed: bool, backend: Option<&Path>) -> bool {
+        let status = self.status(helper_needed, backend);
+        if !status.tun_ready {
+            return false;
+        }
+        let antidpi = antidpi_install_reason(&self.helper.antidpi);
+        if self.helper.antidpi.grant_eligible {
+            matches!(antidpi, AntidpiVerdict::Ready)
+        } else {
+            !matches!(antidpi, AntidpiVerdict::Terminal(_))
+        }
+    }
+}
+
+fn helper_access_error(path: &Path, access: &HelperAccess) -> Option<String> {
+    Some(match access {
+        HelperAccess::Ready => return None,
+        HelperAccess::Missing => "route helper v2ray-rs-netctl not found".to_string(),
+        HelperAccess::EnrollmentRequired => {
+            "TUN access requires membership in the v2ray-rs group. Grant TUN privileges to enroll this account".to_string()
+        }
+        HelperAccess::ReloginRequired => "log out and back in to finish enabling TUN".to_string(),
+        HelperAccess::Permissions => format!(
+            "route helper {} must be owned by root:v2ray-rs with mode 0750. Grant TUN privileges to repair it",
+            path.display()
+        ),
+        HelperAccess::NoExec => format!(
+            "route helper {} is on a noexec filesystem. Move or reinstall it on an executable filesystem",
+            path.display()
+        ),
+        HelperAccess::ProbeFailed { detail } => {
+            format!("could not verify route helper {}: {detail}", path.display())
+        }
+    })
+}
+
+fn antidpi_access_error(path: &Path, access: &HelperAccess) -> Option<String> {
+    Some(match access {
+        HelperAccess::Ready => return None,
+        HelperAccess::Missing => {
+            "anti-DPI helper v2ray-rs-antidpi not found; install the v2ray-rs distribution package"
+                .to_string()
+        }
+        HelperAccess::EnrollmentRequired => {
+            "anti-DPI access requires membership in the v2ray-rs group. Grant anti-DPI privileges to enroll this account".to_string()
+        }
+        HelperAccess::ReloginRequired => {
+            "log out and back in to finish enabling the anti-DPI engine".to_string()
+        }
+        HelperAccess::Permissions => format!(
+            "anti-DPI helper {} must be owned by root:v2ray-rs with mode 0750. Grant anti-DPI privileges to repair it",
+            path.display()
+        ),
+        HelperAccess::NoExec => format!(
+            "anti-DPI helper {} is on a noexec filesystem. Move or reinstall it on an executable filesystem",
+            path.display()
+        ),
+        HelperAccess::ProbeFailed { detail } => {
+            format!("could not verify anti-DPI helper {}: {detail}", path.display())
+        }
+    })
 }
 
 /// Maps the probed helper facts to `(message, grant_visible)`, or `None` when
 /// the helper is fully ready.
 pub(crate) fn helper_install_reason(probe: &HelperProbe) -> Option<(String, bool)> {
-    let message = |access: &v2ray_rs_process::HelperAccess| {
-        v2ray_rs_process::ProcessError::from_helper_access(&probe.helper, access.clone())
-            .expect("non-Ready access always maps to an error")
-            .to_string()
-    };
     match &probe.access {
-        v2ray_rs_process::HelperAccess::Ready => {
+        HelperAccess::Ready => {
             if probe.stale {
                 return Some((
                     "Installed route helper is out of date; grant again".to_string(),
@@ -123,7 +279,7 @@ pub(crate) fn helper_install_reason(probe: &HelperProbe) -> Option<(String, bool
                 Some(Err(err)) => Some((format!("Cannot read capabilities: {err}"), false)),
             }
         }
-        v2ray_rs_process::HelperAccess::Missing => {
+        HelperAccess::Missing => {
             if probe.missing_installable {
                 Some((
                     "Route helper needs installing before TUN can start".to_string(),
@@ -137,15 +293,23 @@ pub(crate) fn helper_install_reason(probe: &HelperProbe) -> Option<(String, bool
                 ))
             }
         }
-        access @ (v2ray_rs_process::HelperAccess::EnrollmentRequired
-        | v2ray_rs_process::HelperAccess::Permissions) => Some((message(access), true)),
-        access @ (v2ray_rs_process::HelperAccess::ReloginRequired
-        | v2ray_rs_process::HelperAccess::NoExec
-        | v2ray_rs_process::HelperAccess::ProbeFailed(_)) => Some((message(access), false)),
+        access @ (HelperAccess::EnrollmentRequired | HelperAccess::Permissions) => Some((
+            helper_access_error(&probe.helper, access)
+                .expect("non-Ready access always maps to an error"),
+            true,
+        )),
+        access @ (HelperAccess::ReloginRequired
+        | HelperAccess::NoExec
+        | HelperAccess::ProbeFailed { .. }) => Some((
+            helper_access_error(&probe.helper, access)
+                .expect("non-Ready access always maps to an error"),
+            false,
+        )),
     }
 }
 
 /// How the capability row treats the optional anti-DPI helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AntidpiVerdict {
     Ready,
     Fixable(String),
@@ -158,11 +322,6 @@ fn package_repair_message() -> String {
 }
 
 pub(crate) fn antidpi_install_reason(probe: &AntiDpiProbe) -> AntidpiVerdict {
-    let message = |access: &v2ray_rs_process::HelperAccess| {
-        v2ray_rs_process::ProcessError::from_antidpi_access(&probe.path, access.clone())
-            .expect("non-Ready access always maps to an error")
-            .to_string()
-    };
     let classify = |fixable: bool, message: String| {
         if !probe.grant_eligible {
             return AntidpiVerdict::PackageRepair(package_repair_message());
@@ -174,7 +333,7 @@ pub(crate) fn antidpi_install_reason(probe: &AntiDpiProbe) -> AntidpiVerdict {
         }
     };
     match &probe.access {
-        v2ray_rs_process::HelperAccess::Ready => {
+        HelperAccess::Ready => {
             if probe.stale {
                 return classify(
                     true,
@@ -193,20 +352,30 @@ pub(crate) fn antidpi_install_reason(probe: &AntiDpiProbe) -> AntidpiVerdict {
                 ),
             }
         }
-        v2ray_rs_process::HelperAccess::Missing => {
+        HelperAccess::Missing => {
             if probe.grant_eligible {
                 AntidpiVerdict::Fixable(tr(
                     "Anti-DPI helper needs installing before the anti-DPI engine can start",
                 ))
             } else {
-                AntidpiVerdict::PackageRepair(message(&probe.access))
+                AntidpiVerdict::PackageRepair(
+                    antidpi_access_error(&probe.path, &probe.access)
+                        .expect("non-Ready access always maps to an error"),
+                )
             }
         }
-        access @ (v2ray_rs_process::HelperAccess::EnrollmentRequired
-        | v2ray_rs_process::HelperAccess::Permissions) => classify(true, message(access)),
-        access @ (v2ray_rs_process::HelperAccess::ReloginRequired
-        | v2ray_rs_process::HelperAccess::NoExec
-        | v2ray_rs_process::HelperAccess::ProbeFailed(_)) => classify(false, message(access)),
+        access @ (HelperAccess::EnrollmentRequired | HelperAccess::Permissions) => classify(
+            true,
+            antidpi_access_error(&probe.path, access)
+                .expect("non-Ready access always maps to an error"),
+        ),
+        access @ (HelperAccess::ReloginRequired
+        | HelperAccess::NoExec
+        | HelperAccess::ProbeFailed { .. }) => classify(
+            false,
+            antidpi_access_error(&probe.path, access)
+                .expect("non-Ready access always maps to an error"),
+        ),
     }
 }
 
@@ -258,31 +427,95 @@ pub(crate) fn capability_status(
     }
 }
 
-/// Whether a fresh post-grant probe verifies the destinations reported by the
-/// elevation receipt.
-pub(crate) fn grant_confirmed(
-    backend_caps: Option<&Result<bool, String>>,
-    helper_needed: bool,
-    targets: &v2ray_rs_process::GrantedTargets,
+fn system_admin_commands(
     probe: &HelperProbe,
-) -> bool {
-    if !matches!(backend_caps, Some(Ok(true))) {
-        return false;
+    backend_caps: Option<&Result<bool, String>>,
+    backend: Option<&Path>,
+    helper_needed: bool,
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut enrolled = false;
+    if helper_needed && helper_install_reason(probe).is_some() {
+        add_access_commands(
+            &mut commands,
+            &mut enrolled,
+            &probe.helper,
+            &probe.access,
+            HELPER_CAPS,
+        );
     }
-    if probe.helper != targets.helper {
-        return false;
+    if matches!(
+        antidpi_install_reason(&probe.antidpi),
+        AntidpiVerdict::Fixable(_)
+    ) {
+        add_access_commands(
+            &mut commands,
+            &mut enrolled,
+            &probe.antidpi.path,
+            &probe.antidpi.access,
+            ANTIDPI_CAPS,
+        );
     }
-    if helper_needed
-        .then(|| helper_install_reason(probe))
-        .flatten()
-        .is_some()
+    if matches!(backend_caps, Some(Ok(false)))
+        && let Some(path) = backend
     {
-        return false;
+        push_unique(&mut commands, manual_command(path, BACKEND_CAPS));
     }
-    let antidpi = antidpi_install_reason(&probe.antidpi);
-    match &targets.antidpi {
-        Some(target) => probe.antidpi.path == *target && matches!(antidpi, AntidpiVerdict::Ready),
-        None => !matches!(antidpi, AntidpiVerdict::Terminal(_)),
+    if enrolled {
+        push_unique(
+            &mut commands,
+            format!("sudo usermod -aG {} $USER", HELPER_GROUP),
+        );
+    }
+    commands
+}
+
+fn add_access_commands(
+    commands: &mut Vec<String>,
+    enrolled: &mut bool,
+    path: &Path,
+    access: &HelperAccess,
+    caps: &str,
+) {
+    match access {
+        HelperAccess::Ready => push_unique(commands, manual_command(path, caps)),
+        HelperAccess::EnrollmentRequired | HelperAccess::ReloginRequired => *enrolled = true,
+        HelperAccess::Permissions => {
+            push_unique(
+                commands,
+                format!(
+                    "sudo chown 'root:{}' {}",
+                    HELPER_GROUP,
+                    shell_quote(&path.display().to_string())
+                ),
+            );
+            push_unique(
+                commands,
+                format!(
+                    "sudo chmod 0750 {}",
+                    shell_quote(&path.display().to_string())
+                ),
+            );
+            push_unique(commands, manual_command(path, caps));
+        }
+        HelperAccess::Missing | HelperAccess::NoExec | HelperAccess::ProbeFailed { .. } => {}
+    }
+}
+
+fn push_unique(commands: &mut Vec<String>, command: String) {
+    if !commands.contains(&command) {
+        commands.push(command);
+    }
+}
+
+fn system_guidance(base: &str, commands: &[String]) -> String {
+    let guidance = tr(
+        "privilege grant is unavailable from the system daemon; install the v2ray-rs distribution package or ask an administrator",
+    );
+    if commands.is_empty() {
+        format!("{base}; {guidance}")
+    } else {
+        format!("{base}; {guidance}: {}", commands.join("; "))
     }
 }
 
@@ -291,7 +524,7 @@ mod tests {
     use super::*;
 
     fn probe(
-        access: v2ray_rs_process::HelperAccess,
+        access: HelperAccess,
         capability: Option<Result<bool, String>>,
         stale: bool,
         missing_installable: bool,
@@ -302,17 +535,12 @@ mod tests {
             capability,
             stale,
             missing_installable,
-            antidpi: antidpi_probe(
-                v2ray_rs_process::HelperAccess::Ready,
-                Some(Ok(true)),
-                false,
-                true,
-            ),
+            antidpi: antidpi_probe(HelperAccess::Ready, Some(Ok(true)), false, true),
         }
     }
 
     fn antidpi_probe(
-        access: v2ray_rs_process::HelperAccess,
+        access: HelperAccess,
         capability: Option<Result<bool, String>>,
         stale: bool,
         grant_eligible: bool,
@@ -326,41 +554,374 @@ mod tests {
         }
     }
 
+    fn sample_report(
+        helper: HelperAccess,
+        net_admin: Result<bool, String>,
+        antidpi_access: HelperAccess,
+        antidpi_caps: Result<bool, String>,
+        grant_eligible: bool,
+    ) -> PrivilegesReport {
+        let (net_admin, net_admin_error) = match net_admin {
+            Ok(value) => (value, None),
+            Err(err) => (false, Some(err)),
+        };
+        let (antidpi_caps, antidpi_caps_error) = match antidpi_caps {
+            Ok(value) => (value, None),
+            Err(err) => (false, Some(err)),
+        };
+        let backend_net_admin = net_admin;
+        let backend_net_admin_error = net_admin_error.clone();
+        PrivilegesReport {
+            helper,
+            helper_path: PathBuf::from("/usr/local/bin/v2ray-rs-netctl"),
+            antidpi_path: PathBuf::from("/usr/local/bin/v2ray-rs-antidpi"),
+            antidpi_access,
+            antidpi_caps,
+            antidpi_caps_error,
+            net_admin,
+            net_admin_error,
+            backend_net_admin,
+            backend_net_admin_error,
+            grant_eligible,
+            host_ipv6: false,
+            helper_stale: false,
+            antidpi_stale: false,
+            relocation_required: false,
+            bypass_wrapper_on_disk: true,
+            bypass_user_exists: true,
+        }
+    }
+
+    fn set_backend_capability(report: &mut PrivilegesReport, caps: Result<bool, String>) {
+        let (value, error) = match caps {
+            Ok(value) => (value, None),
+            Err(err) => (false, Some(err)),
+        };
+        report.backend_net_admin = value;
+        report.backend_net_admin_error = error;
+    }
+
+    #[test]
+    fn report_projection_maps_helper_antidpi_and_bypass() {
+        let mut report = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Missing,
+            Ok(false),
+            false,
+        );
+        report.helper_stale = true;
+        report.antidpi_stale = true;
+        report.relocation_required = true;
+        report.bypass_wrapper_on_disk = false;
+        report.bypass_user_exists = false;
+        let privileges = Privileges::from_report(&report, RuntimeMode::System);
+        let helper = privileges.helper();
+        assert_eq!(helper.helper, report.helper_path);
+        assert_eq!(helper.access, HelperAccess::Ready);
+        assert_eq!(helper.capability, Some(Ok(true)));
+        assert!(helper.stale);
+        assert!(helper.missing_installable);
+        assert_eq!(helper.antidpi.path, report.antidpi_path);
+        assert_eq!(helper.antidpi.access, HelperAccess::Missing);
+        assert_eq!(helper.antidpi.capability, None);
+        assert!(!helper.antidpi.stale);
+        assert!(!helper.antidpi.grant_eligible);
+        assert_eq!(
+            privileges.bypass(),
+            BypassProbe {
+                wrapper_on_disk: false,
+                bypass_user_exists: false,
+            }
+        );
+        assert_eq!(privileges.runtime_mode(), RuntimeMode::System);
+        assert!(!privileges.grant_available());
+    }
+
+    #[test]
+    fn helper_and_backend_capabilities_are_projected_independently() {
+        let backend = Path::new("/usr/bin/xray");
+
+        let mut helper_missing = sample_report(
+            HelperAccess::Ready,
+            Ok(false),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        set_backend_capability(&mut helper_missing, Ok(true));
+        let privileges = Privileges::from_report(&helper_missing, RuntimeMode::User);
+        assert_eq!(
+            privileges.helper().capability,
+            Some(Ok(false)),
+            "helper probe must come from net_admin"
+        );
+        let status = privileges.status(true, Some(backend));
+        assert_eq!(status.message, "Route helper lacks CAP_NET_ADMIN");
+        assert!(status.grant_visible);
+        assert!(!status.tun_ready);
+
+        let mut backend_missing = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        set_backend_capability(&mut backend_missing, Ok(false));
+        let privileges = Privileges::from_report(&backend_missing, RuntimeMode::User);
+        assert_eq!(privileges.helper().capability, Some(Ok(true)));
+        let status = privileges.status(true, Some(backend));
+        assert_eq!(status.message, "Backend lacks CAP_NET_ADMIN");
+        assert!(status.grant_visible);
+        assert!(!status.tun_ready);
+
+        let system = Privileges::from_report(&backend_missing, RuntimeMode::System);
+        let status = system.status(true, Some(backend));
+        assert_eq!(
+            status.admin_commands,
+            vec![
+                "sudo setcap 'cap_net_admin,cap_net_bind_service,cap_net_raw+ep' '/usr/bin/xray'"
+                    .to_string(),
+            ],
+            "only the lacking backend needs a manual command"
+        );
+    }
+
+    #[test]
+    fn differing_helper_and_backend_probe_errors_stay_separate() {
+        let backend = Path::new("/usr/bin/xray");
+
+        let mut backend_error = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        set_backend_capability(&mut backend_error, Err("backend getcap failed".to_string()));
+        let privileges = Privileges::from_report(&backend_error, RuntimeMode::User);
+        assert_eq!(privileges.helper().capability, Some(Ok(true)));
+        let status = privileges.status(true, Some(backend));
+        assert_eq!(
+            status.message,
+            "Cannot read capabilities: backend getcap failed"
+        );
+        assert!(!status.grant_visible);
+        assert!(!status.tun_ready);
+
+        let helper_error = sample_report(
+            HelperAccess::Ready,
+            Err("helper getcap failed".to_string()),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        let mut helper_error = helper_error;
+        set_backend_capability(&mut helper_error, Ok(true));
+        let privileges = Privileges::from_report(&helper_error, RuntimeMode::User);
+        let status = privileges.status(true, Some(backend));
+        assert_eq!(
+            status.message,
+            "Cannot read capabilities: helper getcap failed"
+        );
+        assert!(!status.grant_visible);
+        assert!(!status.tun_ready);
+    }
+
+    #[test]
+    fn report_projection_keeps_capability_errors() {
+        let report = sample_report(
+            HelperAccess::Ready,
+            Err("getcap crashed".to_string()),
+            HelperAccess::Ready,
+            Err("getcap crashed".to_string()),
+            true,
+        );
+        let privileges = Privileges::from_report(&report, RuntimeMode::User);
+        let helper = privileges.helper();
+        assert_eq!(helper.capability, Some(Err("getcap crashed".to_string())));
+        assert_eq!(
+            helper.antidpi.capability,
+            Some(Err("getcap crashed".to_string()))
+        );
+    }
+
+    #[test]
+    fn manual_command_quotes_caps_and_path() {
+        assert_eq!(
+            manual_command(Path::new("/usr/bin/xray"), BACKEND_CAPS),
+            "sudo setcap 'cap_net_admin,cap_net_bind_service,cap_net_raw+ep' '/usr/bin/xray'"
+        );
+        assert_eq!(
+            manual_command(Path::new("/opt/it's/xray"), BACKEND_CAPS),
+            "sudo setcap 'cap_net_admin,cap_net_bind_service,cap_net_raw+ep' '/opt/it'\\''s/xray'"
+        );
+    }
+
+    #[test]
+    fn system_mode_replaces_grant_with_package_guidance_and_admin_commands() {
+        let report = sample_report(
+            HelperAccess::Ready,
+            Ok(false),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        let backend = Path::new("/usr/bin/xray");
+        let system = Privileges::from_report(&report, RuntimeMode::System);
+        let status = system.status(true, Some(backend));
+        assert!(!status.grant_visible);
+        assert!(!status.tun_ready);
+        assert!(status.antidpi_ready);
+        assert!(
+            status.message.contains("system daemon"),
+            "{}",
+            status.message
+        );
+        assert!(
+            status
+                .message
+                .contains("install the v2ray-rs distribution package"),
+            "{}",
+            status.message
+        );
+        assert_eq!(
+            status.admin_commands,
+            vec![
+                "sudo setcap 'cap_net_admin+ep' '/usr/local/bin/v2ray-rs-netctl'".to_string(),
+                "sudo setcap 'cap_net_admin,cap_net_bind_service,cap_net_raw+ep' '/usr/bin/xray'"
+                    .to_string(),
+            ]
+        );
+        for command in &status.admin_commands {
+            assert!(status.message.contains(command), "{}", status.message);
+        }
+
+        let user = Privileges::from_report(&report, RuntimeMode::User);
+        let status = user.status(true, Some(backend));
+        assert!(status.grant_visible);
+        assert_eq!(status.message, "Backend lacks CAP_NET_ADMIN");
+        assert!(status.admin_commands.is_empty());
+    }
+
+    #[test]
+    fn system_mode_ready_row_stays_silent() {
+        let report = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        let system = Privileges::from_report(&report, RuntimeMode::System);
+        let status = system.status(true, Some(Path::new("/usr/bin/xray")));
+        assert_eq!(status.message, "CAP_NET_ADMIN granted");
+        assert!(!status.grant_visible);
+        assert!(status.tun_ready);
+        assert!(status.antidpi_ready);
+        assert!(status.admin_commands.is_empty());
+    }
+
+    #[test]
+    fn system_mode_enrollment_uses_exact_usermod_command() {
+        let report = sample_report(
+            HelperAccess::EnrollmentRequired,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        let system = Privileges::from_report(&report, RuntimeMode::System);
+        let status = system.status(true, Some(Path::new("/usr/bin/xray")));
+        assert!(!status.grant_visible);
+        assert_eq!(
+            status.admin_commands,
+            vec!["sudo usermod -aG v2ray-rs $USER".to_string()]
+        );
+        assert!(
+            status.message.contains("TUN access requires membership"),
+            "{}",
+            status.message
+        );
+        assert!(
+            status.message.contains("sudo usermod -aG v2ray-rs $USER"),
+            "{}",
+            status.message
+        );
+    }
+
+    #[test]
+    fn system_mode_missing_backend_keeps_configuration_message() {
+        let report = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
+        );
+        let system = Privileges::from_report(&report, RuntimeMode::System);
+        let status = system.status(true, None);
+        assert_eq!(status.message, "Configure a backend binary first");
+        assert!(!status.grant_visible);
+        assert!(status.admin_commands.is_empty());
+    }
+
+    #[test]
+    fn system_mode_missing_helper_keeps_package_guidance_without_grant() {
+        let report = sample_report(
+            HelperAccess::Missing,
+            Ok(false),
+            HelperAccess::Missing,
+            Ok(false),
+            false,
+        );
+        let system = Privileges::from_report(&report, RuntimeMode::System);
+        let status = system.status(true, Some(Path::new("/usr/bin/xray")));
+        assert!(!status.grant_visible);
+        assert!(
+            status
+                .message
+                .contains("install the v2ray-rs distribution package"),
+            "{}",
+            status.message
+        );
+        assert!(
+            status.message.contains("system daemon"),
+            "{}",
+            status.message
+        );
+        assert_eq!(
+            status.admin_commands,
+            vec![
+                "sudo setcap 'cap_net_admin,cap_net_bind_service,cap_net_raw+ep' '/usr/bin/xray'"
+                    .to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn ready_helper_with_capability_is_silent() {
         assert!(
-            helper_install_reason(&probe(
-                v2ray_rs_process::HelperAccess::Ready,
-                Some(Ok(true)),
-                false,
-                false,
-            ))
-            .is_none()
+            helper_install_reason(&probe(HelperAccess::Ready, Some(Ok(true)), false, false))
+                .is_none()
         );
     }
 
     #[test]
     fn stale_relocated_helper_offers_grant() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            false,
-        ))
-        .expect("stale helper has a reason");
+        let (message, grant) =
+            helper_install_reason(&probe(HelperAccess::Ready, Some(Ok(true)), true, false))
+                .expect("stale helper has a reason");
         assert!(message.contains("out of date"));
         assert!(grant);
     }
 
     #[test]
     fn missing_helper_capability_offers_grant() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        ))
-        .expect("missing capability has a reason");
+        let (message, grant) =
+            helper_install_reason(&probe(HelperAccess::Ready, Some(Ok(false)), false, false))
+                .expect("missing capability has a reason");
         assert!(message.contains("lacks CAP_NET_ADMIN"));
         assert!(grant);
     }
@@ -368,7 +929,7 @@ mod tests {
     #[test]
     fn failed_capability_probe_shows_error_without_grant() {
         let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Ready,
+            HelperAccess::Ready,
             Some(Err("getcap crashed".to_string())),
             false,
             false,
@@ -381,10 +942,7 @@ mod tests {
 
     #[test]
     fn enrollment_and_permissions_offer_grant() {
-        for access in [
-            v2ray_rs_process::HelperAccess::EnrollmentRequired,
-            v2ray_rs_process::HelperAccess::Permissions,
-        ] {
+        for access in [HelperAccess::EnrollmentRequired, HelperAccess::Permissions] {
             let (message, grant) = helper_install_reason(&probe(access, None, false, false))
                 .expect("repairable access has a reason");
             assert!(grant, "{message}");
@@ -394,9 +952,11 @@ mod tests {
     #[test]
     fn relogin_noexec_and_probe_failure_show_error_without_grant() {
         for access in [
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            v2ray_rs_process::HelperAccess::NoExec,
-            v2ray_rs_process::HelperAccess::ProbeFailed("mount unreadable".to_string()),
+            HelperAccess::ReloginRequired,
+            HelperAccess::NoExec,
+            HelperAccess::ProbeFailed {
+                detail: "mount unreadable".to_string(),
+            },
         ] {
             let (message, grant) = helper_install_reason(&probe(access, None, false, false))
                 .expect("nonrepairable access has a reason");
@@ -406,35 +966,22 @@ mod tests {
 
     #[test]
     fn missing_helper_grant_tracks_relocation_source() {
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Missing,
-            None,
-            false,
-            true,
-        ))
-        .expect("missing helper has a reason");
+        let (message, grant) =
+            helper_install_reason(&probe(HelperAccess::Missing, None, false, true))
+                .expect("missing helper has a reason");
         assert!(message.contains("needs installing"));
         assert!(grant);
 
-        let (message, grant) = helper_install_reason(&probe(
-            v2ray_rs_process::HelperAccess::Missing,
-            None,
-            false,
-            false,
-        ))
-        .expect("missing helper has a reason");
+        let (message, grant) =
+            helper_install_reason(&probe(HelperAccess::Missing, None, false, false))
+                .expect("missing helper has a reason");
         assert!(message.contains("distribution package"));
         assert!(!grant);
     }
 
     #[test]
     fn nonrepairable_helper_blocker_wins_over_backend_grant() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            false,
-        );
+        let helper = probe(HelperAccess::ReloginRequired, None, false, false);
         let backend_missing = Ok::<bool, String>(false);
         let (message, grant) = capability_status(Some(&backend_missing), true, &helper);
         assert!(message.contains("log out and back in"));
@@ -443,12 +990,7 @@ mod tests {
 
     #[test]
     fn helper_skipped_when_backend_does_not_need_it() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            false,
-        );
+        let helper = probe(HelperAccess::ReloginRequired, None, false, false);
         let backend_ready = Ok::<bool, String>(true);
         let (message, grant) = capability_status(Some(&backend_ready), false, &helper);
         assert_eq!(message, "CAP_NET_ADMIN granted");
@@ -457,12 +999,7 @@ mod tests {
 
     #[test]
     fn backend_decisions_unchanged_by_ready_helper() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
+        let helper = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
         let backend_missing = Ok::<bool, String>(false);
         let (message, grant) = capability_status(Some(&backend_missing), true, &helper);
         assert_eq!(message, "Backend lacks CAP_NET_ADMIN");
@@ -480,18 +1017,8 @@ mod tests {
 
     #[test]
     fn antidpi_caps_missing_offers_grant_when_backend_and_helper_are_healthy() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            true,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
+        full.antidpi = antidpi_probe(HelperAccess::Ready, Some(Ok(false)), false, true);
         let backend_ready = Ok::<bool, String>(true);
 
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
@@ -511,14 +1038,9 @@ mod tests {
 
     #[test]
     fn unreadable_antidpi_probe_reports_without_grant() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
         full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
+            HelperAccess::Ready,
             Some(Err("getcap crashed".to_string())),
             false,
             true,
@@ -531,7 +1053,9 @@ mod tests {
         assert!(!grant);
 
         full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::ProbeFailed("metadata unreadable".to_string()),
+            HelperAccess::ProbeFailed {
+                detail: "metadata unreadable".to_string(),
+            },
             None,
             false,
             false,
@@ -547,12 +1071,7 @@ mod tests {
 
     #[test]
     fn ready_antidpi_changes_no_backend_or_helper_message() {
-        let helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
+        let helper = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
         let backend_ready = Ok::<bool, String>(true);
         let (message, grant) = capability_status(Some(&backend_ready), true, &helper);
         assert_eq!(message, "CAP_NET_ADMIN granted");
@@ -566,18 +1085,8 @@ mod tests {
 
     #[test]
     fn stale_antidpi_helper_offers_grant() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            true,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
+        full.antidpi = antidpi_probe(HelperAccess::Ready, Some(Ok(true)), true, true);
         let backend_ready = Ok::<bool, String>(true);
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
         assert_eq!(
@@ -589,15 +1098,10 @@ mod tests {
 
     #[test]
     fn antidpi_missing_helper_grant_tracks_the_install_source() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
         let backend_ready = Ok::<bool, String>(true);
 
-        full.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, true);
+        full.antidpi = antidpi_probe(HelperAccess::Missing, None, false, true);
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
         assert_eq!(
             message,
@@ -605,7 +1109,7 @@ mod tests {
         );
         assert!(grant);
 
-        full.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, false);
+        full.antidpi = antidpi_probe(HelperAccess::Missing, None, false, false);
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
         assert!(message.contains("not found"), "{message}");
         assert!(!grant);
@@ -615,17 +1119,12 @@ mod tests {
     fn antidpi_enrollment_and_permissions_offer_grant_terminal_ones_do_not() {
         let backend_ready = Ok::<bool, String>(true);
         for (access, expect_grant) in [
-            (v2ray_rs_process::HelperAccess::EnrollmentRequired, true),
-            (v2ray_rs_process::HelperAccess::Permissions, true),
-            (v2ray_rs_process::HelperAccess::ReloginRequired, false),
-            (v2ray_rs_process::HelperAccess::NoExec, false),
+            (HelperAccess::EnrollmentRequired, true),
+            (HelperAccess::Permissions, true),
+            (HelperAccess::ReloginRequired, false),
+            (HelperAccess::NoExec, false),
         ] {
-            let mut full = probe(
-                v2ray_rs_process::HelperAccess::Ready,
-                Some(Ok(true)),
-                false,
-                false,
-            );
+            let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
             full.antidpi = antidpi_probe(access, None, false, true);
             let (message, grant) = capability_status(Some(&backend_ready), true, &full);
             assert!(message.contains("anti-DPI"), "{message}");
@@ -635,18 +1134,8 @@ mod tests {
 
     #[test]
     fn tun_only_missing_backend_caps_with_broken_managed_helper() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            true,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
+        full.antidpi = antidpi_probe(HelperAccess::Ready, Some(Ok(false)), false, true);
         let backend_missing = Ok::<bool, String>(false);
         let (message, grant) = capability_status(Some(&backend_missing), false, &full);
         assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
@@ -659,21 +1148,11 @@ mod tests {
 
     #[test]
     fn path_only_unmanaged_helper_shows_package_guidance() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
         let guidance =
             tr("Anti-DPI helper is not managed by v2ray-rs; install the distribution package");
 
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        );
+        full.antidpi = antidpi_probe(HelperAccess::Ready, Some(Ok(false)), false, false);
         let backend_ready = Ok::<bool, String>(true);
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
         assert_eq!(message, guidance);
@@ -688,7 +1167,7 @@ mod tests {
         );
         assert!(grant);
 
-        full.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, false);
+        full.antidpi = antidpi_probe(HelperAccess::Missing, None, false, false);
         let (message, grant) = capability_status(Some(&backend_missing), true, &full);
         assert!(message.contains("not found"), "{message}");
         assert!(message.contains("Backend lacks CAP_NET_ADMIN"), "{message}");
@@ -697,18 +1176,8 @@ mod tests {
 
     #[test]
     fn grant_eligible_stale_helper_offers_grant() {
-        let mut full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            true,
-        );
+        let mut full = probe(HelperAccess::Ready, Some(Ok(true)), false, false);
+        full.antidpi = antidpi_probe(HelperAccess::Ready, Some(Ok(true)), true, true);
         let backend_ready = Ok::<bool, String>(true);
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
         assert_eq!(
@@ -723,12 +1192,7 @@ mod tests {
         assert!(message.contains("out of date"), "{message}");
         assert!(grant);
 
-        full.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            true,
-            false,
-        );
+        full.antidpi = antidpi_probe(HelperAccess::Ready, Some(Ok(true)), true, false);
         let (message, grant) = capability_status(Some(&backend_ready), true, &full);
         assert_eq!(
             message,
@@ -739,258 +1203,155 @@ mod tests {
 
     #[test]
     fn grant_confirmation_requires_verified_targets() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: full.helper.clone(),
-            antidpi: None,
-        };
-        assert!(grant_confirmed(backend_ready, true, &targets, &full));
-
-        let mut capsless = full.clone();
-        capsless.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
+        let backend = Path::new("/usr/bin/xray");
+        let report = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
             true,
         );
-        let targeted = v2ray_rs_process::GrantedTargets {
-            antidpi: Some(full.antidpi.path.clone()),
-            ..targets.clone()
-        };
-        assert!(!grant_confirmed(backend_ready, true, &targeted, &capsless));
-        assert!(grant_confirmed(backend_ready, true, &targets, &capsless));
+        let privileges = Privileges::from_report(&report, RuntimeMode::User);
+        assert!(privileges.grant_confirmed(true, Some(backend)));
 
-        let mut unmanaged = full.clone();
-        unmanaged.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
+        let capsless = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(false),
+            true,
+        );
+        let capsless = Privileges::from_report(&capsless, RuntimeMode::User);
+        assert!(!capsless.grant_confirmed(true, Some(backend)));
+
+        let unmanaged = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(false),
             false,
         );
-        assert!(grant_confirmed(backend_ready, true, &targets, &unmanaged));
+        let unmanaged = Privileges::from_report(&unmanaged, RuntimeMode::User);
+        assert!(unmanaged.grant_confirmed(true, Some(backend)));
 
-        let mut relocated = full.clone();
-        relocated.antidpi.path = PathBuf::from("/home/user/.local/bin/v2ray-rs-antidpi");
-        assert!(!grant_confirmed(backend_ready, true, &targeted, &relocated));
-        let mut moved_helper = full.clone();
-        moved_helper.helper = PathBuf::from("/run/user/1000/bin/v2ray-rs-netctl");
-        assert!(!grant_confirmed(
-            backend_ready,
+        let unreadable = sample_report(
+            HelperAccess::Ready,
+            Err("getcap missing".to_string()),
+            HelperAccess::Ready,
+            Ok(true),
             true,
-            &targets,
-            &moved_helper
-        ));
-
-        let unreadable = Err::<bool, String>("getcap missing".to_string());
-        assert!(!grant_confirmed(Some(&unreadable), true, &targets, &full));
+        );
+        let unreadable = Privileges::from_report(&unreadable, RuntimeMode::User);
+        assert!(!unreadable.grant_confirmed(true, Some(backend)));
+        assert!(!privileges.grant_confirmed(true, None));
     }
 
     #[test]
     fn receipt_does_not_confirm_a_relogin_blocked_helper() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let full = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
+        let backend = Path::new("/usr/bin/xray");
+        let route_blocked = sample_report(
+            HelperAccess::ReloginRequired,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
+            true,
         );
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: full.helper.clone(),
-            antidpi: Some(full.antidpi.path.clone()),
-        };
+        let route_blocked = Privileges::from_report(&route_blocked, RuntimeMode::User);
+        assert!(!route_blocked.grant_confirmed(true, Some(backend)));
 
-        let mut route_blocked = probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
-            false,
-        );
-        route_blocked.antidpi = full.antidpi.clone();
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &route_blocked
-        ));
-
-        let mut antidpi_blocked = full.clone();
-        antidpi_blocked.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::ReloginRequired,
-            None,
-            false,
+        let antidpi_blocked = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::ReloginRequired,
+            Ok(true),
             true,
         );
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &antidpi_blocked
-        ));
+        let antidpi_blocked = Privileges::from_report(&antidpi_blocked, RuntimeMode::User);
+        assert!(!antidpi_blocked.grant_confirmed(true, Some(backend)));
     }
 
     #[test]
-    fn relocating_grant_confirmation_uses_receipt_destinations() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let bundled_helper = PathBuf::from("/tmp/appimg/bin/v2ray-rs-netctl");
-        let bundled_antidpi = PathBuf::from("/tmp/appimg/bin/v2ray-rs-antidpi");
-        let relocated_helper = PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-netctl");
-        let relocated_antidpi = PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-antidpi");
-
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: relocated_helper.clone(),
-            antidpi: Some(relocated_antidpi.clone()),
-        };
-
-        let mut relocated = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        relocated.helper = relocated_helper.clone();
-        relocated.antidpi.path = relocated_antidpi.clone();
-        assert!(grant_confirmed(backend_ready, true, &targets, &relocated));
-        assert!(grant_confirmed(backend_ready, false, &targets, &relocated));
-
-        let mut still_bundled = relocated.clone();
-        still_bundled.helper = bundled_helper.clone();
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &targets,
-            &still_bundled
-        ));
-        let mut stale_antidpi = relocated.clone();
-        stale_antidpi.antidpi.path = bundled_antidpi.clone();
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &targets,
-            &stale_antidpi
-        ));
-
-        let inplace = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: bundled_helper.clone(),
-            antidpi: Some(bundled_antidpi.clone()),
-        };
-        let mut inplace_probe = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
-            false,
-        );
-        inplace_probe.helper = bundled_helper.clone();
-        inplace_probe.antidpi.path = bundled_antidpi.clone();
-        assert!(grant_confirmed(
-            backend_ready,
-            true,
-            &inplace,
-            &inplace_probe
-        ));
-
-        let helper_only = v2ray_rs_process::GrantedTargets {
-            antidpi: None,
-            ..inplace
-        };
-        let mut fixable = inplace_probe.clone();
-        fixable.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
+    fn relocating_grant_confirmation_uses_report_paths() {
+        let backend = Path::new("/usr/bin/xray");
+        let mut report = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
             true,
         );
-        assert!(grant_confirmed(
-            backend_ready,
-            false,
-            &helper_only,
-            &fixable
-        ));
+        report.helper_path = PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-netctl");
+        report.antidpi_path = PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-antidpi");
+        let relocated = Privileges::from_report(&report, RuntimeMode::User);
+        assert!(relocated.grant_confirmed(true, Some(backend)));
+        assert!(relocated.grant_confirmed(false, Some(backend)));
 
-        let mut terminal = fixable.clone();
-        terminal.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::NoExec, None, false, true);
-        assert!(!grant_confirmed(
-            backend_ready,
+        let mut fixable = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(false),
+            true,
+        );
+        fixable.helper_path = report.helper_path.clone();
+        fixable.antidpi_path = report.antidpi_path.clone();
+        let fixable = Privileges::from_report(&fixable, RuntimeMode::User);
+        assert!(!fixable.grant_confirmed(false, Some(backend)));
+
+        let mut untargeted = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(false),
             false,
-            &helper_only,
-            &terminal
-        ));
+        );
+        untargeted.helper_path = report.helper_path.clone();
+        let untargeted = Privileges::from_report(&untargeted, RuntimeMode::User);
+        assert!(untargeted.grant_confirmed(false, Some(backend)));
+
+        let terminal = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::NoExec,
+            Ok(true),
+            true,
+        );
+        let terminal = Privileges::from_report(&terminal, RuntimeMode::User);
+        assert!(!terminal.grant_confirmed(false, Some(backend)));
     }
 
     #[test]
-    fn healthy_helper_elsewhere_does_not_confirm_the_receipt() {
-        let backend_ready = Some(&Ok::<bool, String>(true));
-        let targets = v2ray_rs_process::GrantedTargets {
-            backend: PathBuf::from("/usr/bin/xray"),
-            helper: PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-netctl"),
-            antidpi: Some(PathBuf::from("/usr/local/lib/v2ray-rs/v2ray-rs-antidpi")),
-        };
-
-        let mut wrong_helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(true)),
-            false,
+    fn missing_backend_or_unresolved_package_does_not_confirm() {
+        let backend = Path::new("/usr/bin/xray");
+        let report = sample_report(
+            HelperAccess::Ready,
+            Ok(true),
+            HelperAccess::Missing,
+            Ok(false),
             false,
         );
-        wrong_helper.helper = PathBuf::from("/usr/local/bin/v2ray-rs-netctl");
-        assert!(!grant_confirmed(
-            backend_ready,
+        let privileges = Privileges::from_report(&report, RuntimeMode::User);
+        assert!(!privileges.grant_confirmed(true, None));
+        assert!(privileges.grant_confirmed(false, Some(backend)));
+
+        let missing_helper = sample_report(
+            HelperAccess::Missing,
+            Ok(true),
+            HelperAccess::Ready,
+            Ok(true),
             true,
-            &targets,
-            &wrong_helper
-        ));
-        assert!(!grant_confirmed(
-            backend_ready,
-            false,
-            &targets,
-            &wrong_helper
-        ));
-
-        let mut wrong_antidpi = wrong_helper.clone();
-        wrong_antidpi.helper = targets.helper.clone();
-        wrong_antidpi.antidpi.path = PathBuf::from("/usr/local/bin/v2ray-rs-antidpi");
-        assert!(!grant_confirmed(
-            backend_ready,
-            true,
-            &targets,
-            &wrong_antidpi
-        ));
-
-        let mut unresolved = wrong_antidpi.clone();
-        unresolved.antidpi.path = PathBuf::from("v2ray-rs-antidpi");
-        assert!(!grant_confirmed(backend_ready, true, &targets, &unresolved));
-
-        let untargeted = v2ray_rs_process::GrantedTargets {
-            antidpi: None,
-            ..targets
-        };
-        assert!(grant_confirmed(
-            backend_ready,
-            false,
-            &untargeted,
-            &wrong_antidpi
-        ));
+        );
+        let missing_helper = Privileges::from_report(&missing_helper, RuntimeMode::User);
+        assert!(!missing_helper.grant_confirmed(true, Some(backend)));
     }
 
     #[test]
     fn route_helper_repair_keeps_unmanaged_antidpi_guidance_visible() {
-        let mut helper = probe(
-            v2ray_rs_process::HelperAccess::Ready,
-            Some(Ok(false)),
-            false,
-            false,
-        );
+        let mut helper = probe(HelperAccess::Ready, Some(Ok(false)), false, false);
         helper.antidpi = antidpi_probe(
-            v2ray_rs_process::HelperAccess::ProbeFailed("metadata unreadable".to_string()),
+            HelperAccess::ProbeFailed {
+                detail: "metadata unreadable".to_string(),
+            },
             None,
             false,
             false,
@@ -1007,8 +1368,8 @@ mod tests {
 
     #[test]
     fn first_time_relocating_grant_stays_offered_when_helpers_are_absent() {
-        let mut helper = probe(v2ray_rs_process::HelperAccess::Missing, None, false, true);
-        helper.antidpi = antidpi_probe(v2ray_rs_process::HelperAccess::Missing, None, false, true);
+        let mut helper = probe(HelperAccess::Missing, None, false, true);
+        helper.antidpi = antidpi_probe(HelperAccess::Missing, None, false, true);
         let backend_ready = Ok::<bool, String>(true);
         let (message, grant) = capability_status(Some(&backend_ready), true, &helper);
         assert!(message.contains("needs installing"), "{message}");

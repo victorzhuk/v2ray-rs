@@ -29,10 +29,10 @@ use v2ray_rs_core::persistence::{
 use v2ray_rs_core::profile::AppProfile;
 use v2ray_rs_core::resolve::LatencySnapshot;
 use v2ray_rs_protocol::{
-    AddResult, ClientConnection, Collection, DaemonStatus, DirectoryIdentity, ErrorCode, Event,
-    ExpectedIdentity, Frame, HelloRequest, LaunchedSession, MAX_FRAME_BYTES, Method,
-    MutationResult, PROTOCOL_VERSION, PrivilegesReport, ProcessState, ProtocolError, RawFrame,
-    Request, RoutingRulesUpdateResult, RuntimeMode, SessionStatus, SettingsUpdateResult,
+    AddResult, ClientConnection, Collection, ConfigPreviewResult, DaemonStatus, DirectoryIdentity,
+    ErrorCode, Event, ExpectedIdentity, Frame, HelloRequest, LaunchedSession, MAX_FRAME_BYTES,
+    Method, MutationResult, PROTOCOL_VERSION, PrivilegesReport, ProcessState, ProtocolError,
+    RawFrame, Request, RoutingRulesUpdateResult, RuntimeMode, SessionStatus, SettingsUpdateResult,
     SnapshotAssembler, SubscribeResult, SubscriptionImportResult, WorkspaceSnapshot,
     WorkspaceSnapshotResult, connect, encode_frame, hello, verify_identity,
 };
@@ -1359,6 +1359,211 @@ async fn privilege_probe_reports_fields_and_user_grant_fails_without_elevation()
     };
     assert_eq!(body.code, ErrorCode::ValidationFailed);
     assert!(!body.message.is_empty());
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_update_rejects_stale_edits_without_overwriting_newer_state() {
+    let subscription = make_subscription("sub", 1);
+    let subscription_id = subscription.id;
+    let h = Harness::start(move |paths| {
+        save_subscriptions(paths, &[subscription]).expect("save subscription fixture");
+    })
+    .await;
+    let mut client = connect_hello(&h.socket).await;
+    let initial = load_subscriptions(&h.paths).expect("load initial subscriptions");
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].id, subscription_id);
+    let mut stale = initial[0].clone();
+    stale.name = "stale-name".into();
+
+    let mut newer = initial[0].clone();
+    newer.name = "newer-name".into();
+    let updated: MutationResult = rpc_value(
+        &mut client,
+        Method::SubscriptionUpdate {
+            subscription: newer.clone(),
+            expected: 0,
+        },
+        "subscription_update",
+    )
+    .await
+    .expect("current subscription update");
+    assert_eq!(updated.revision, 1);
+
+    let err = rpc_value::<MutationResult>(
+        &mut client,
+        Method::SubscriptionUpdate {
+            subscription: stale,
+            expected: 0,
+        },
+        "subscription_update",
+    )
+    .await
+    .expect_err("stale subscription update must fail");
+    assert_eq!(
+        validation_message(err),
+        "stale subscription edit: workspace changed during update"
+    );
+    assert_eq!(
+        load_subscriptions(&h.paths).expect("load subscriptions after stale update"),
+        vec![newer.clone()],
+        "stale subscription update must not overwrite newer state"
+    );
+
+    let missing_expected = json!({
+        "type": "request",
+        "id": 501,
+        "method": "subscription_update",
+        "params": {"subscription": newer.clone()},
+    });
+    let mut line = serde_json::to_vec(&missing_expected).expect("encode missing expected request");
+    line.push(b'\n');
+    timeout(TIMEOUT, async {
+        client
+            .get_mut()
+            .write_all(&line)
+            .await
+            .expect("write missing expected request");
+        client
+            .get_mut()
+            .flush()
+            .await
+            .expect("flush missing expected request");
+    })
+    .await
+    .expect("missing expected request timed out");
+    let raw = timeout(TIMEOUT, client.read_raw())
+        .await
+        .expect("missing expected response timed out")
+        .expect("read missing expected response")
+        .expect("missing expected response frame");
+    let RawFrame::Response(response) = raw else {
+        panic!("expected missing expected error response");
+    };
+    assert_eq!(response.id, 501);
+    let body = response.error.expect("missing expected error body");
+    assert_eq!(body.code, ErrorCode::ValidationFailed);
+
+    let noop: MutationResult = rpc_value(
+        &mut client,
+        Method::SubscriptionUpdate {
+            subscription: newer,
+            expected: updated.revision,
+        },
+        "subscription_update",
+    )
+    .await
+    .expect("no-op subscription update");
+    assert_eq!(noop.revision, updated.revision);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_preview_redacts_node_credentials() {
+    const CREDENTIAL: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const INSECURE_MARKER: &str = "insecure-tls-marker-remark";
+
+    let node = make_manual_node("preview-node");
+    let node_id = node.id;
+    let h = Harness::start(move |paths| {
+        let settings = AppSettings {
+            backend: BackendConfig {
+                backend_type: BackendType::Xray,
+                ..BackendConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        save_settings(paths, &settings).expect("save explicit xray settings");
+        save_manual_nodes(paths, &[node]).expect("save manual node fixture");
+    })
+    .await;
+    let mut client = connect_hello(&h.socket).await;
+    let preview: ConfigPreviewResult = rpc_value(
+        &mut client,
+        Method::ConfigPreview {
+            node_ref: ConnectionNodeRef::Manual { node_id },
+        },
+        "config_preview",
+    )
+    .await
+    .expect("config preview");
+    assert!(
+        !preview.config.contains(CREDENTIAL),
+        "config preview leaked node credential: {}",
+        preview.config
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&preview.config).expect("parse config preview");
+    let outbound = &parsed["outbounds"][0];
+    assert_eq!(outbound["protocol"], json!("vless"));
+    assert_eq!(
+        outbound["settings"],
+        json!({
+            "address": "127.0.0.1",
+            "port": 443,
+            "id": "********",
+            "encryption": "none",
+        }),
+        "preview must use xray flat outbound settings: {outbound}"
+    );
+    assert!(
+        outbound["settings"].get("vnext").is_none(),
+        "xray outbound must not use vnext users: {outbound}"
+    );
+
+    h.shutdown().await;
+
+    let insecure = ManualNode::new(
+        serde_json::from_value(json!({
+            "protocol": "vless",
+            "address": "insecure.example.com",
+            "port": 443,
+            "uuid": CREDENTIAL,
+            "tls": {
+                "server_name": "insecure.example.com",
+                "verify": false,
+            },
+            "remark": INSECURE_MARKER,
+        }))
+        .expect("valid insecure proxy node fixture"),
+    );
+    let insecure_id = insecure.id;
+    let h = Harness::start(move |paths| {
+        let settings = AppSettings {
+            backend: BackendConfig {
+                backend_type: BackendType::Xray,
+                ..BackendConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        save_settings(paths, &settings).expect("save explicit xray settings");
+        save_manual_nodes(paths, &[insecure]).expect("save insecure manual node fixture");
+    })
+    .await;
+    let mut client = connect_hello(&h.socket).await;
+    let err = rpc_value::<ConfigPreviewResult>(
+        &mut client,
+        Method::ConfigPreview {
+            node_ref: ConnectionNodeRef::Manual {
+                node_id: insecure_id,
+            },
+        },
+        "config_preview",
+    )
+    .await
+    .expect_err("disabled TLS verification must fail xray preview");
+    let message = validation_message(err);
+    assert!(
+        !message.contains(INSECURE_MARKER),
+        "config preview error leaked node remark: {message}"
+    );
+    assert!(
+        !message.contains(CREDENTIAL),
+        "config preview error leaked node credential: {message}"
+    );
 
     h.shutdown().await;
 }

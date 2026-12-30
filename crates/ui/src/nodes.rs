@@ -11,11 +11,11 @@ use v2ray_rs_core::models::{
     TransportSettings, TrojanConfig, VlessConfig, VmessConfig, WsSettings, XhttpSettings,
 };
 
+use crate::desktop::bridge::DaemonBridge;
 use crate::i18n::tr;
-use crate::workspace::{PersistenceReceipt, WorkspaceStore};
 
 pub struct NodesPage {
-    store: WorkspaceStore,
+    bridge: Arc<DaemonBridge>,
     /// Ordered edits: the committed list plus the submitted tail.
     draft: NodeDraft,
     /// Displayed list: the committed snapshot plus every pending edit.
@@ -34,6 +34,7 @@ enum NodeOp {
     Delete(Uuid),
     Add(ManualNode),
     Update(Uuid, ProxyNode),
+    Import(String),
     Reset,
 }
 
@@ -54,9 +55,14 @@ impl NodeOp {
                     node.node = proxy;
                 }
             }
+            Self::Import(_) => {}
             Self::Reset => nodes.clear(),
         }
     }
+}
+
+fn snapshot_not_ready(error: &v2ray_rs_core::persistence::PersistenceError) -> bool {
+    error.to_string().contains("snapshot has not been received")
 }
 
 /// The receipt's outer error means the writer stopped without answering.
@@ -85,9 +91,6 @@ impl NodeDraft {
         self.submitted.push_back(op);
     }
 
-    /// Test-only: exposing the pending head lets the draft tests prove that
-    /// receipts settle strictly in submission order.
-    #[cfg(test)]
     fn front(&self) -> Option<NodeOp> {
         self.submitted.front().cloned()
     }
@@ -108,10 +111,6 @@ impl NodeDraft {
         self.submitted.is_empty()
     }
 
-    fn committed_active(&self) -> bool {
-        self.committed.iter().any(|node| node.enabled)
-    }
-
     fn display(&self) -> Vec<ManualNode> {
         let mut nodes = self.committed.clone();
         for op in &self.submitted {
@@ -121,18 +120,13 @@ impl NodeDraft {
     }
 }
 
-/// The receipt for either kind of node write, normalized to its committed list.
-enum NodeWrite {
-    Edit(PersistenceReceipt<((), Arc<Vec<ManualNode>>)>),
-    Reset(PersistenceReceipt<Arc<Vec<ManualNode>>>),
-}
-
 #[derive(Debug)]
 pub enum NodesOutput {
-    ActiveNodesChanged(bool),
+    ActiveNodesChanged,
     NodesChanged,
     ConnectNode(Uuid),
     Notice(String),
+    WritesSettled { pending: bool },
 }
 
 #[derive(Debug)]
@@ -797,7 +791,7 @@ impl NodeForm {
 
 #[relm4::component(pub)]
 impl Component for NodesPage {
-    type Init = (WorkspaceStore, v2ray_rs_core::models::AppSettings);
+    type Init = (Arc<DaemonBridge>, v2ray_rs_core::models::AppSettings);
     type Input = NodesMsg;
     type Output = NodesOutput;
     type CommandOutput = ();
@@ -882,12 +876,10 @@ impl Component for NodesPage {
         _root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let (store, _settings) = init;
-        // Warm bootstrap publishes the node list before the interactive app
-        // starts; this reads the shared snapshot instead of loading from disk
-        // on the GTK thread.
-        let (committed, load_error) = match store.manual_nodes_snapshot() {
+        let (bridge, _settings) = init;
+        let (committed, load_error) = match bridge.manual_nodes_snapshot() {
             Ok(nodes) => ((*nodes).clone(), None),
+            Err(err) if snapshot_not_ready(&err) => (Vec::new(), None),
             Err(err) => (
                 Vec::new(),
                 Some(format!("Manual nodes are read-only: {err}")),
@@ -906,7 +898,7 @@ impl Component for NodesPage {
         let mut draft = NodeDraft::default();
         draft.seed(committed.clone());
         let model = NodesPage {
-            store,
+            bridge,
             draft,
             nodes: committed,
             failure_reported: false,
@@ -935,16 +927,15 @@ impl Component for NodesPage {
         }
 
         match msg {
-            NodesMsg::Reload => match self.store.manual_nodes_snapshot() {
+            NodesMsg::Reload => match self.bridge.manual_nodes_snapshot() {
                 Ok(nodes) => {
-                    // A pending queue owns the base: its receipts publish the
-                    // durable list, so a reload never reseeds beneath it.
                     if self.draft.is_empty() {
                         self.draft.seed((*nodes).clone());
                         self.nodes = self.draft.display();
                     }
                     self.load_error = None;
                 }
+                Err(err) if snapshot_not_ready(&err) => {}
                 Err(err) => {
                     self.load_error = Some(format!("Manual nodes are read-only: {err}"));
                 }
@@ -985,19 +976,9 @@ impl Component for NodesPage {
                     self.stage(NodeOp::Update(id, node), &sender);
                 }
             }
-            NodesMsg::ImportFromUrl(uri) => match v2ray_rs_subscription::parse_uri(&uri) {
-                Ok(node) => {
-                    if let Err(err) = node.validate() {
-                        let _ = sender.output(NodesOutput::Notice(format!("Invalid node: {err}")));
-                        return;
-                    }
-                    self.stage(NodeOp::Add(ManualNode::new(node)), &sender);
-                }
-                Err(err) => {
-                    let _ =
-                        sender.output(NodesOutput::Notice(format!("Failed to parse URI: {err}")));
-                }
-            },
+            NodesMsg::ImportFromUrl(uri) => {
+                self.stage(NodeOp::Import(uri), &sender);
+            }
             NodesMsg::ResetStorage => {
                 self.stage(NodeOp::Reset, &sender);
             }
@@ -1024,7 +1005,12 @@ impl Component for NodesPage {
                 }
                 if self.draft.is_empty() {
                     self.failure_reported = false;
+                } else {
+                    self.start_next_write(&sender);
                 }
+                let _ = sender.output(NodesOutput::WritesSettled {
+                    pending: !self.draft.is_empty(),
+                });
             }
             NodesMsg::SetActiveNode(active) => {
                 if self.active_node == active {
@@ -1034,10 +1020,7 @@ impl Component for NodesPage {
             }
         }
 
-        // Only the durable list decides whether a connectable node exists:
-        // an in-flight edit must not flip the app's connected-state gate.
-        let has_active = self.draft.committed_active();
-        let _ = sender.output(NodesOutput::ActiveNodesChanged(has_active));
+        let _ = sender.output(NodesOutput::ActiveNodesChanged);
         if committed_changed {
             let _ = sender.output(NodesOutput::NodesChanged);
         }
@@ -1057,30 +1040,102 @@ impl NodesPage {
     /// FIFO would let that barrier overtake it.
     fn stage(&mut self, op: NodeOp, sender: &ComponentSender<Self>) {
         op.clone().apply(&mut self.nodes);
-        self.draft.stage(op.clone());
-        let write = match op {
-            NodeOp::Reset => NodeWrite::Reset(self.store.enqueue_reset_manual_nodes()),
-            edit => NodeWrite::Edit(
-                self.store
-                    .enqueue_update_manual_nodes(move |nodes| edit.apply(nodes)),
-            ),
+        let was_empty = self.draft.is_empty();
+        self.draft.stage(op);
+        if was_empty {
+            self.start_next_write(sender);
+        }
+        let _ = sender.output(NodesOutput::WritesSettled {
+            pending: !self.draft.is_empty(),
+        });
+    }
+
+    fn start_next_write(&mut self, sender: &ComponentSender<Self>) {
+        let Some(op) = self.draft.front() else {
+            return;
         };
+        let bridge = self.bridge.clone();
         let sender = sender.clone();
         relm4::gtk::glib::spawn_future_local(async move {
-            let result = match write {
-                NodeWrite::Edit(receipt) => match receipt.await {
-                    Ok(Ok(((), nodes))) => Ok(nodes),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(_) => Err(WRITER_STOPPED.to_string()),
-                },
-                NodeWrite::Reset(receipt) => match receipt.await {
-                    Ok(Ok(nodes)) => Ok(nodes),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(_) => Err(WRITER_STOPPED.to_string()),
-                },
-            };
+            let result = execute_node_write(&bridge, op).await;
             sender.input(NodesMsg::SaveFinished(result));
         });
+    }
+}
+
+async fn execute_node_write(
+    bridge: &Arc<DaemonBridge>,
+    op: NodeOp,
+) -> Result<Arc<Vec<ManualNode>>, String> {
+    match op {
+        NodeOp::Delete(id) => {
+            let receipt = bridge.manual_node_remove(id.to_string());
+            match receipt.await {
+                Ok(Ok(nodes)) => Ok(nodes),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err(WRITER_STOPPED.to_string()),
+            }
+        }
+        NodeOp::Reset => {
+            let receipt = bridge.enqueue_reset_manual_nodes();
+            match receipt.await {
+                Ok(Ok(nodes)) => Ok(nodes),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err(WRITER_STOPPED.to_string()),
+            }
+        }
+        NodeOp::Add(node) => {
+            let receipt = bridge.manual_node_add(node);
+            match receipt.await {
+                Ok(Ok(_)) => bridge
+                    .manual_nodes_snapshot()
+                    .map_err(|err| err.to_string()),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err(WRITER_STOPPED.to_string()),
+            }
+        }
+        NodeOp::Import(uri) => {
+            let receipt = bridge.manual_node_import(uri, None);
+            match receipt.await {
+                Ok(Ok(_)) => bridge
+                    .manual_nodes_snapshot()
+                    .map_err(|err| err.to_string()),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err(WRITER_STOPPED.to_string()),
+            }
+        }
+        NodeOp::Toggle(id) => {
+            let committed = match bridge.manual_nodes_snapshot() {
+                Ok(nodes) => nodes,
+                Err(err) => return Err(err.to_string()),
+            };
+            let Some(mut node) = committed.iter().find(|node| node.id == id).cloned() else {
+                return Ok(committed);
+            };
+            node.enabled = !node.enabled;
+            let receipt = bridge.manual_node_update(node);
+            match receipt.await {
+                Ok(Ok(nodes)) => Ok(nodes),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err(WRITER_STOPPED.to_string()),
+            }
+        }
+        NodeOp::Update(id, proxy) => {
+            let committed = match bridge.manual_nodes_snapshot() {
+                Ok(nodes) => nodes,
+                Err(err) => return Err(err.to_string()),
+            };
+            let Some(mut node) = committed.iter().find(|node| node.id == id).cloned() else {
+                return Ok(committed);
+            };
+            node.node = proxy;
+            let receipt = bridge.manual_node_update(node);
+            match receipt.await {
+                Ok(Ok(nodes)) => Ok(nodes),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err(WRITER_STOPPED.to_string()),
+            }
+        }
     }
 }
 
@@ -1473,7 +1528,6 @@ fn comma_separated_values(row: &adw::EntryRow) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use v2ray_rs_core::persistence;
 
     #[test]
     fn grpc_multi_mode_row_notes_sing_box_and_keeps_value() {
@@ -1660,11 +1714,12 @@ mod tests {
         let a = manual_node("a");
         let mut draft = NodeDraft::default();
         draft.seed(vec![a.clone()]);
-        assert!(draft.committed_active());
+        assert!(draft.committed[0].enabled);
 
         draft.stage(NodeOp::Toggle(a.id));
+        assert!(!draft.display()[0].enabled);
         assert!(
-            draft.committed_active(),
+            draft.committed[0].enabled,
             "an unacknowledged toggle does not change the durable active state"
         );
 
@@ -1672,7 +1727,7 @@ mod tests {
             enabled: false,
             ..a
         }]);
-        assert!(!draft.committed_active());
+        assert!(!draft.committed[0].enabled);
     }
 
     #[test]
@@ -1693,107 +1748,5 @@ mod tests {
         draft.complete(Vec::new());
         assert!(draft.is_empty());
         assert!(draft.display().is_empty());
-    }
-
-    #[tokio::test]
-    async fn queued_node_receipts_settle_in_submission_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = v2ray_rs_core::persistence::AppPaths::for_profile_in(
-            v2ray_rs_core::profile::AppProfile::Test,
-            tmp.path(),
-        );
-        paths.ensure_dirs().unwrap();
-        let store = WorkspaceStore::new(paths.clone());
-        let a = manual_node("a");
-        let b = manual_node("b");
-
-        store
-            .enqueue_save_manual_nodes(vec![a.clone()])
-            .await
-            .unwrap()
-            .unwrap();
-        // Both edits are enqueued before either receipt is consumed: this is
-        // the page's submission order, and a barrier queued behind them must
-        // observe both.
-        let first = store.enqueue_update_manual_nodes({
-            let id = a.id;
-            move |nodes| NodeOp::Toggle(id).apply(nodes)
-        });
-        let second = store.enqueue_update_manual_nodes({
-            let node = b.clone();
-            move |nodes| NodeOp::Add(node).apply(nodes)
-        });
-        let barrier = store.enqueue_barrier();
-
-        let (_, committed) = first.await.unwrap().unwrap();
-        assert_eq!(committed.len(), 1);
-        assert!(!committed[0].enabled);
-
-        let (_, committed) = second.await.unwrap().unwrap();
-        assert_eq!(committed.len(), 2);
-        assert!(!committed[0].enabled);
-        assert_eq!(committed[1].id, b.id);
-
-        barrier.await.unwrap().unwrap();
-        assert_eq!(persistence::load_manual_nodes(&paths).unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn desktop_barrier_reports_failed_node_edit_before_the_view_reads_its_receipt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = v2ray_rs_core::persistence::AppPaths::for_profile_in(
-            v2ray_rs_core::profile::AppProfile::Test,
-            tmp.path(),
-        );
-        paths.ensure_dirs().unwrap();
-        let store = WorkspaceStore::new(paths.clone());
-        assert!(store.manual_nodes_snapshot().unwrap().is_empty());
-        std::fs::create_dir(paths.custom_nodes_path()).unwrap();
-
-        let latch = store.test_writer_latch();
-        latch.arm();
-        let edit = store.enqueue_update_manual_nodes(|nodes| {
-            NodeOp::Add(manual_node("queued")).apply(nodes);
-        });
-        latch.wait_until_parked();
-        let quit_barrier = store.enqueue_barrier();
-        latch.release();
-
-        let error = quit_barrier.await.unwrap().unwrap_err().to_string();
-        assert!(error.contains("manual nodes"), "{error}");
-        assert!(edit.await.unwrap().is_err());
-        assert!(store.manual_nodes_snapshot().unwrap().is_empty());
-        store.enqueue_barrier().await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn node_write_receipts_deliver_the_durable_list() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = v2ray_rs_core::persistence::AppPaths::for_profile_in(
-            v2ray_rs_core::profile::AppProfile::Test,
-            tmp.path(),
-        );
-        paths.ensure_dirs().unwrap();
-        let store = WorkspaceStore::new(paths.clone());
-        let node = manual_node("durable");
-
-        store
-            .enqueue_save_manual_nodes(vec![node.clone()])
-            .await
-            .unwrap()
-            .unwrap();
-        let (_, committed) = store
-            .enqueue_update_manual_nodes({
-                let id = node.id;
-                move |nodes| NodeOp::Toggle(id).apply(nodes)
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!committed[0].enabled);
-
-        let committed = store.enqueue_reset_manual_nodes().await.unwrap().unwrap();
-        assert!(committed.is_empty());
-        assert!(!paths.custom_nodes_path().exists());
     }
 }

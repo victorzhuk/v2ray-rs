@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::net::IpAddr;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use v2ray_rs_core::config::effective_dns::{DnsSource, EffectiveDns, effective_dns};
 use v2ray_rs_core::models::{
@@ -13,9 +14,10 @@ use v2ray_rs_core::models::{
     DnsRuleMatch, DnsServerConfig, DnsStrategy, HostOverride, ManualNode, RoutingRuleSet,
     Subscription, builtin_dns_presets, validate_dns_rule_match,
 };
+use v2ray_rs_core::persistence::PersistenceError;
 
+use crate::desktop::bridge::DaemonBridge;
 use crate::i18n::tr;
-use crate::workspace::WorkspaceStore;
 
 use super::{
     RoutingObservers, SettingsCallback, SettingsObservers, clear_preferences_group, emit,
@@ -23,7 +25,7 @@ use super::{
 };
 
 pub(super) fn build_dns_page(
-    store: &WorkspaceStore,
+    bridge: Arc<DaemonBridge>,
     state: &Rc<RefCell<AppSettings>>,
     cb: &SettingsCallback,
     settings_observers: &SettingsObservers,
@@ -299,12 +301,14 @@ pub(super) fn build_dns_page(
         .build();
     {
         let rules = rules.clone();
-        let store = store.clone();
+        let bridge = bridge.clone();
         let effective_group = effective_group.clone();
         let render_effective: Rc<dyn Fn(&AppSettings)> = Rc::new(move |settings: &AppSettings| {
             clear_preferences_group(&effective_group);
-            let subscriptions = store.load_subscriptions().unwrap_or_default();
-            let manual_nodes = store.load_manual_nodes_or_default();
+            let subscriptions: Vec<Subscription> =
+                snapshot_or_default(bridge.subscriptions_snapshot(), "subscriptions");
+            let manual_nodes: Vec<ManualNode> =
+                snapshot_or_default(bridge.manual_nodes_snapshot(), "manual nodes");
             let profile_subscriptions = dns_profile_subscription_names(&subscriptions);
             let node_addrs = collect_enabled_node_addresses(&subscriptions, &manual_nodes);
             let node_addr_refs: Vec<&str> = node_addrs.iter().map(String::as_str).collect();
@@ -684,6 +688,20 @@ use effective::*;
 use hosts::*;
 use rules::*;
 use servers::*;
+
+fn snapshot_or_default<T: Default + Clone>(
+    result: Result<Arc<T>, PersistenceError>,
+    name: &str,
+) -> T {
+    match result {
+        Ok(value) => (*value).clone(),
+        Err(err) if err.to_string().contains("snapshot has not been received") => T::default(),
+        Err(err) => {
+            log::warn!("load {name} snapshot: {err}");
+            T::default()
+        }
+    }
+}
 
 #[derive(Clone)]
 struct DnsRenderCtx {

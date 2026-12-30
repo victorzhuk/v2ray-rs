@@ -351,7 +351,10 @@ async fn node_mutate(args: &Args, selector: &str, mutation: NodeMutation) -> Res
                     node.enabled = enabled;
                 }
             }
-            Method::SubscriptionUpdate { subscription }
+            Method::SubscriptionUpdate {
+                subscription,
+                expected: snapshot.revision,
+            }
         }
     };
     let result: MutationResult = client.call(method).await?;

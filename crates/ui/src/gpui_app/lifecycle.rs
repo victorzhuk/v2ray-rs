@@ -293,13 +293,8 @@ impl WindowLifecycle {
     }
 
     /// Evaluates whether the application may finally invoke `cx.quit()`.
-    pub fn evaluate_finish_quit(
-        &mut self,
-        desktop: &mut Desktop,
-        has_handle: bool,
-        marker_present: bool,
-    ) -> QuitEffect {
-        let effect = desktop.finish_quit(has_handle, marker_present);
+    pub fn evaluate_finish_quit(&mut self, desktop: &mut Desktop) -> QuitEffect {
+        let effect = desktop.finish_quit();
         if matches!(&effect, QuitEffect::Proceed(QuitPlan::Exit)) {
             self.phase = WindowPhase::Quitting;
         }
@@ -379,8 +374,8 @@ impl BoundedLogView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::{ProcessState, SessionStatus};
     use v2ray_rs_core::models::AppSettings;
-    use v2ray_rs_process::ProcessState;
 
     #[test]
     fn close_hides_only_when_minimize_tray_and_host_are_all_present() {
@@ -440,7 +435,13 @@ mod tests {
     #[test]
     fn host_loss_and_failed_reopen_during_cleanup_retain_recovery_for_renewed_activation() {
         let mut desktop = Desktop::new(AppSettings::default());
-        let generation = desktop.begin_session();
+        let status = SessionStatus {
+            generation: 1,
+            state: ProcessState::Running,
+            ..SessionStatus::default()
+        };
+        let _ = desktop.apply_session_status(&status);
+        let generation = desktop.connection_generation;
         assert!(desktop.accept_cleanup_failure(generation, "nft rule removal failed", false));
 
         let mut lc = WindowLifecycle::new(true, true, true);
@@ -485,43 +486,45 @@ mod tests {
     }
 
     #[test]
-    fn hidden_quit_with_cleanup_failure_reopens_window_and_waits_for_retry() {
+    fn hidden_quit_with_cleanup_failure_detaches_and_leaves_cleanup_with_daemon() {
         let mut desktop = Desktop::new(AppSettings::default());
-        let generation = desktop.begin_session();
-        let _ = desktop.session_state(generation, &ProcessState::Running, None);
-        let _ = desktop.project(&ProcessState::Running);
+        desktop.apply_bridge_event(crate::desktop::BridgeEvent::Phase(
+            crate::desktop::BridgePhase::Ready,
+        ));
+        let status = SessionStatus {
+            generation: 1,
+            state: ProcessState::Running,
+            ..SessionStatus::default()
+        };
+        let _ = desktop.apply_session_status(&status);
+        let generation = desktop.connection_generation;
+        assert!(desktop.accept_cleanup_failure(generation, "helper failed", false));
 
         let mut lc = WindowLifecycle::new(true, true, true);
         assert_eq!(lc.on_close_requested(&desktop, true), CloseDecision::Hide);
+        assert_eq!(lc.phase, WindowPhase::Hidden);
+
+        // Cleanup retry remains available while the GUI stays attached.
+        assert!(desktop.request_cleanup_retry());
+        let _ = desktop.recovery_finished(false);
+        assert!(desktop.cleanup_pending);
+        assert_eq!(desktop.cleanup_error.as_deref(), Some("helper failed"));
 
         assert_eq!(
             lc.on_quit_signal(&mut desktop, false),
             SignalOutcome::StartQuitFlush
         );
         assert_eq!(
-            lc.evaluate_finish_quit(&mut desktop, true, false),
-            QuitEffect::Proceed(QuitPlan::Stop)
-        );
-        assert!(desktop.accept_cleanup_failure(generation, "helper failed", false));
-        assert_eq!(
-            lc.evaluate_finish_quit(&mut desktop, true, false),
-            QuitEffect::PresentRecovery
-        );
-        assert_eq!(
-            lc.present_for_recovery(),
-            OpenDecision::SpawnOpenWindow(None)
-        );
-        assert_eq!(lc.phase, WindowPhase::Opening);
-        lc.on_window_opened();
-
-        assert!(desktop.request_cleanup_retry(true));
-        let _ = desktop.session_state(generation, &ProcessState::Stopped, None);
-        let _ = desktop.project(&ProcessState::Stopped);
-        assert_eq!(
-            lc.evaluate_finish_quit(&mut desktop, false, false),
+            lc.evaluate_finish_quit(&mut desktop),
             QuitEffect::Proceed(QuitPlan::Exit)
         );
+        assert_eq!(lc.phase, WindowPhase::Quitting);
+        // Quit detaches the GUI; cleanup stays pending with the daemon.
         assert!(desktop.exit_issued);
+        assert!(desktop.cleanup_pending);
+        assert_eq!(desktop.cleanup_error.as_deref(), Some("helper failed"));
+        assert!(desktop.runner_gate().1);
+        assert!(!desktop.request_cleanup_retry());
     }
 
     #[test]

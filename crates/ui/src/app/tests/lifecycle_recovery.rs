@@ -1,123 +1,253 @@
-//! Joined GTK proof for the quit/disconnect cleanup contract.
+//! GTK App lifecycle proof against an isolated `v2ray-rsd`.
 //!
-//! These tests launch the real `App` against an isolated profile and drive the
-//! real widget actions. Only the process manager's host probes and helper path
-//! are pinned through the test-only spawn hook in `crate::connection`; the
-//! session, its cleanup parking and the retry path are production code.
-//!
-//! The app's own fields stay private, so the proof reads the authoritative tray
-//! snapshot (state, connection, cleanup admission), the live widget tree and
-//! the helper call log. Session identity is proven by the ids the helper
-//! records for `install-rules` and `remove-rules`.
+//! These tests launch the real `App` with the daemon bridge and a private
+//! daemon fixture. They cover recovery gating, failed settings saves, stale
+//! dialog conflicts, and the quit barrier without any local store.
 
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use relm4::component::Connector;
-use v2ray_rs_core::models::{AppSettings, BackendType, ManualNode, ProxyNode, ShadowsocksConfig};
-use v2ray_rs_core::persistence::{AppPaths, load_settings, save_settings};
+use v2ray_rs_core::models::{
+    AppSettings, BackendConfig, BackendType, HealthCheckSettings, ManualNode, ProxyNode,
+    RealDelaySettings, TransportSettings, TunConfig, VlessConfig,
+};
+use v2ray_rs_core::persistence::{AppPaths, load_settings, save_manual_nodes, save_settings};
 use v2ray_rs_core::profile::AppProfile;
-use v2ray_rs_process::{HelperAccess, HostProbe, ProcessState};
-use v2ray_rs_tray::TraySnapshot;
+use v2ray_rs_protocol::{DaemonClient, ExpectedIdentity, Method, SettingsUpdateResult};
 
 use super::*;
 
 const STEP: Duration = Duration::from_secs(30);
+const FIXTURE_NODE_UUID: &str = "11111111-1111-4111-8111-111111111111";
+
+const FAKE_BACKEND: &str = r#"#!/bin/sh
+case "${1:-}" in
+  version)
+    printf 'Xray 26.6.27\n'
+    exit 0
+    ;;
+  check)
+    exit 0
+    ;;
+  run)
+    if [ "${2:-}" = "-test" ]; then
+      exit 0
+    fi
+    if [ -n "${FAKE_BACKEND_PID_FILE:-}" ]; then
+      printf '%s\n' "$$" > "$FAKE_BACKEND_PID_FILE"
+    fi
+    trap 'exit 0' TERM INT
+    while :; do
+      sleep 0.05
+    done
+    ;;
+esac
+exit 1
+"#;
 
 struct Fixture {
     _tmp: tempfile::TempDir,
+    root: PathBuf,
     paths: AppPaths,
-    helper: PathBuf,
-    calls: PathBuf,
+    socket: PathBuf,
+    target: crate::platform::DaemonTarget,
+    child: Child,
+    notify: UnixDatagram,
     _listener: TcpListener,
+    backend_pid_file: PathBuf,
 }
 
-fn write_executable(path: &Path, script: &str) {
-    std::fs::write(path, script).unwrap();
+fn write_executable(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, body).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn fixture(make_body: impl FnOnce(&Path) -> String) -> Fixture {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    let paths = AppPaths::for_profile_in(AppProfile::Test, &root);
-    paths.ensure_dirs().unwrap();
-
-    let calls = root.join("helper-calls");
-    let helper = root.join("v2ray-rs-antidpi");
-    let helper_body = make_body(&root);
-    write_executable(
-        &helper,
-        &format!(
-            "#!/bin/sh\necho \"$@\" >> {}\n{helper_body}\n",
-            calls.display()
-        ),
+fn daemon_binary_source() -> PathBuf {
+    let path = match std::env::var_os("V2RAY_RSD_PATH") {
+        Some(path) => PathBuf::from(path),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/v2ray-rsd"),
+    };
+    assert!(
+        path.is_file(),
+        "daemon binary missing at {}; run cargo build -p v2ray-rs-daemon",
+        path.display()
     );
+    path
+}
 
-    let backend = root.join("backend");
-    write_executable(
-        &backend,
-        "#!/bin/sh\n[ \"$1\" = version ] && { echo 'sing-box version 1.13.0'; exit 0; }\n[ \"$1\" = check ] && exit 0\nexec sleep 60\n",
-    );
+impl Fixture {
+    fn start(antidpi_journal: bool) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, &root);
+        paths.ensure_dirs().unwrap();
+        let socket = paths.daemon_socket_path().to_path_buf();
+        let pid_file = root.join("v2ray-rsd.pid");
+        let backend_pid_file = root.join("backend.pid");
+        let fake_backend = root.join("bin/fake-xray");
+        write_executable(&fake_backend, FAKE_BACKEND);
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut settings = AppSettings::default();
-    settings.backend.backend_type = BackendType::SingBox;
-    settings.backend.binary_path = Some(backend);
-    settings.socks_port = listener.local_addr().unwrap().port();
-    settings.onboarding_complete = true;
-    settings.minimize_to_tray = false;
-    settings.notifications_enabled = false;
-    settings.auto_update_geodata = false;
-    settings.auto_update_subscriptions = false;
-    settings.antidpi.enabled = true;
-    settings.antidpi.queue = 200;
-    save_settings(&paths, &settings).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let settings = AppSettings {
+            backend: BackendConfig {
+                backend_type: BackendType::Xray,
+                binary_path: Some(fake_backend),
+                ..BackendConfig::default()
+            },
+            socks_port,
+            http_port: if socks_port == 1081 { 1082 } else { 1081 },
+            onboarding_complete: true,
+            minimize_to_tray: false,
+            notifications_enabled: false,
+            auto_update_subscriptions: false,
+            auto_update_geodata: false,
+            health_check: HealthCheckSettings {
+                enabled: false,
+                ..HealthCheckSettings::default()
+            },
+            real_delay: RealDelaySettings {
+                enabled: false,
+                ..RealDelaySettings::default()
+            },
+            tun: TunConfig {
+                interface_name: "tun0".into(),
+                ..TunConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        save_settings(&paths, &settings).unwrap();
 
-    let node = ManualNode::new(ProxyNode::Shadowsocks(ShadowsocksConfig {
-        address: "203.0.113.1".into(),
-        port: 8388,
-        method: "aes-256-gcm".into(),
-        password: "secret".into(),
-        remark: None,
-    }));
-    WorkspaceStore::new(paths.clone())
-        .save_manual_nodes(&[node])
-        .unwrap();
+        let node = ProxyNode::Vless(VlessConfig {
+            address: "127.0.0.1".into(),
+            port: 443,
+            uuid: FIXTURE_NODE_UUID.into(),
+            encryption: None,
+            flow: None,
+            transport: TransportSettings::Tcp,
+            tls: None,
+            remark: Some("fixture-node".into()),
+        });
+        save_manual_nodes(&paths, &[ManualNode::new(node)]).unwrap();
 
-    Fixture {
-        _tmp: tmp,
-        paths,
-        helper,
-        calls,
-        _listener: listener,
+        if antidpi_journal {
+            std::fs::write(paths.state_dir().join("antidpi.v1.json"), b"{}").unwrap();
+        }
+
+        let notify = UnixDatagram::bind(root.join("notify.sock")).unwrap();
+        notify.set_nonblocking(true).unwrap();
+
+        let stderr_log = std::fs::File::create(root.join("daemon.stderr")).unwrap();
+        let mut command = Command::new(daemon_binary_source());
+        command
+            .arg("--profile")
+            .arg("test")
+            .arg("--config-dir")
+            .arg(paths.config_dir())
+            .arg("--data-dir")
+            .arg(paths.data_dir())
+            .arg("--cache-dir")
+            .arg(paths.cache_dir())
+            .arg("--runtime-dir")
+            .arg(paths.runtime_dir())
+            .arg("--state-dir")
+            .arg(paths.state_dir())
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--pid-file")
+            .arg(&pid_file)
+            .arg("--log-level")
+            .arg("info")
+            .env("NOTIFY_SOCKET", root.join("notify.sock"))
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("XDG_DATA_HOME", root.join("xdg-data"))
+            .env("XDG_CACHE_HOME", root.join("xdg-cache"))
+            .env("XDG_STATE_HOME", root.join("xdg-state"))
+            .env("XDG_RUNTIME_DIR", root.join("xdg-runtime"))
+            .env("FAKE_BACKEND_PID_FILE", &backend_pid_file)
+            .env_remove("V2RAY_RS_CONFIG_DIR")
+            .env_remove("V2RAY_RS_DATA_DIR")
+            .env_remove("V2RAY_RS_CACHE_DIR")
+            .env_remove("V2RAY_RS_RUNTIME_DIR")
+            .env_remove("V2RAY_RS_STATE_DIR")
+            .env_remove("V2RAY_RS_SOCKET")
+            .env_remove("V2RAY_RS_PROFILE")
+            .env_remove("V2RAY_RS_PEER_GROUP")
+            .env_remove("V2RAYRS_ANTIDPI_STATE")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .process_group(0);
+        let child = command.spawn().expect("spawn v2ray-rsd");
+        let target = crate::platform::DaemonTarget::for_socket(socket.clone(), &paths);
+        let mut fixture = Self {
+            _tmp: tmp,
+            root,
+            paths,
+            socket,
+            target,
+            child,
+            notify,
+            _listener: listener,
+            backend_pid_file,
+        };
+        fixture.wait_ready();
+        fixture
+    }
+
+    fn diagnostics(&self) -> String {
+        let stderr = std::fs::read_to_string(self.root.join("daemon.stderr")).unwrap_or_default();
+        let log = std::fs::read_to_string(self.paths.logs_dir().join("v2ray-rsd.log"))
+            .unwrap_or_default();
+        format!("stderr={stderr:?} log={log:?}")
+    }
+
+    fn wait_ready(&mut self) {
+        let deadline = Instant::now() + STEP;
+        let mut buf = [0u8; 64];
+        loop {
+            while let Ok(read) = self.notify.recv(&mut buf) {
+                if buf[..read].starts_with(b"READY=1") {
+                    return;
+                }
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!(
+                    "daemon exited before READY with {status}\n{}",
+                    self.diagnostics()
+                );
+            }
+            if Instant::now() >= deadline {
+                panic!("daemon did not become ready\n{}", self.diagnostics());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-/// The first removal fails and every later removal succeeds.
-fn fail_once() -> Fixture {
-    fixture(|root| {
-        let gate = root.join("remove-gate");
-        format!(
-            "case \"$1\" in \
-install-rules) exit 0 ;; \
-run) echo 'v2ray-rs-antidpi: ready queue=200'; while :; do sleep 1; done ;; \
-remove-rules) [ -f {gate} ] && exit 0; : > {gate}; echo 'cleanup failed' >&2; exit 1 ;; \
-esac\nexit 0",
-            gate = gate.display()
-        )
-    })
-}
-
-fn working_helper() -> Fixture {
-    fixture(|_| {
-        "case \"$1\" in \
-run) trap 'exit 0' TERM; echo 'v2ray-rs-antidpi: ready queue=200'; while :; do sleep 0.1; done ;; \
-esac\nexit 0"
-            .to_string()
-    })
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let pid = self.child.id();
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-(pid as i32)),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.backend_pid_file;
+    }
 }
 
 fn pump_until(timeout: Duration, predicate: impl Fn() -> bool) -> bool {
@@ -166,7 +296,8 @@ fn find_button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
 
 fn find_cleanup_banner(widget: &gtk::Widget) -> Option<adw::Banner> {
     if let Some(banner) = widget.downcast_ref::<adw::Banner>()
-        && banner.title().starts_with("Cleanup failed")
+        && (banner.title().starts_with("Cleanup failed")
+            || banner.title().starts_with("Manual recovery required"))
     {
         return Some(banner.clone());
     }
@@ -180,102 +311,6 @@ fn find_cleanup_banner(widget: &gtk::Widget) -> Option<adw::Banner> {
     None
 }
 
-fn call_lines(calls: &Path, verb: &str) -> Vec<String> {
-    let text = std::fs::read_to_string(calls).unwrap_or_default();
-    text.lines()
-        .filter(|line| line.starts_with(verb))
-        .map(str::to_owned)
-        .collect()
-}
-
-fn removals(fixture: &Fixture) -> Vec<String> {
-    call_lines(&fixture.calls, "remove-rules")
-}
-
-fn installs(fixture: &Fixture) -> Vec<String> {
-    call_lines(&fixture.calls, "install-rules")
-}
-
-fn session_id(line: &str) -> Option<&str> {
-    line.split("--session-id ").nth(1).map(str::trim)
-}
-
-fn flag_values<'a>(line: &'a str, flag: &str) -> Vec<&'a str> {
-    let args: Vec<_> = line.split_whitespace().collect();
-    args.windows(2)
-        .filter_map(|pair| (pair[0] == flag).then_some(pair[1]))
-        .collect()
-}
-
-/// The main action button is the only `gtk::Button` whose child is an
-/// `adw::ButtonContent`; its visible label lives on that child, not on the
-/// button's own (empty) `label` property. Per-node menus also say "Connect",
-/// so resolving by plain label would click the wrong control.
-fn action_button(window: &gtk::Window) -> gtk::Button {
-    fn scan(widget: &gtk::Widget) -> Option<gtk::Button> {
-        if let Some(button) = widget.downcast_ref::<gtk::Button>()
-            && button
-                .child()
-                .is_some_and(|child| child.downcast::<adw::ButtonContent>().is_ok())
-        {
-            return Some(button.clone());
-        }
-        let mut child = widget.first_child();
-        while let Some(current) = child {
-            if let Some(found) = scan(&current) {
-                return Some(found);
-            }
-            child = current.next_sibling();
-        }
-        None
-    }
-    scan(window.upcast_ref()).expect("main action button")
-}
-
-fn action_label(button: &gtk::Button) -> Option<String> {
-    button
-        .child()
-        .and_then(|child| child.downcast::<adw::ButtonContent>().ok())
-        .map(|content| content.label().to_string())
-}
-
-fn connect(window: &gtk::Window, fixture: &Fixture) {
-    // The test hook is one-shot by contract: re-arm it for the session this
-    // click starts (the retry path never spawns a second manager).
-    arm_manager(fixture);
-    let button = action_button(window);
-    assert_eq!(action_label(&button).as_deref(), Some("Connect"));
-    button.emit_clicked();
-}
-
-fn arm_manager(fixture: &Fixture) {
-    let helper = fixture.helper.clone();
-    crate::connection::inject_test_configure(Box::new(move |mgr| {
-        mgr.with_host_probe(HostProbe {
-            getcap: helper.clone(),
-            helper: helper.clone(),
-            helper_access: Some(HelperAccess::Ready),
-        })
-        .with_antidpi_helper_path(helper.clone())
-    }));
-}
-
-fn disconnect(window: &gtk::Window) {
-    let button = action_button(window);
-    assert_eq!(action_label(&button).as_deref(), Some("Disconnect"));
-    button.emit_clicked();
-}
-
-fn press(window: &gtk::Window, label: &str) {
-    let button = find_button(window.upcast_ref(), label).expect(label);
-    button.grab_focus();
-    button.activate();
-}
-
-/// `adw::PreferencesDialog` presents as a floating `AdwDialog`, so it is not
-/// a `gtk::Window` toplevel and not reliably a descendant of the main window.
-/// It is either embedded under the presenting window or owned by its own
-/// toplevel surface, so search both.
 fn find_preferences_dialog(widget: &gtk::Widget) -> Option<adw::PreferencesDialog> {
     if let Some(dialog) = widget.downcast_ref::<adw::PreferencesDialog>() {
         return Some(dialog.clone());
@@ -321,8 +356,6 @@ fn find_preferences_row(widget: &gtk::Widget, title: &str) -> Option<adw::Prefer
     None
 }
 
-/// Diagnoses a failed dialog search: names every toplevel and its first two
-/// levels of children.
 fn toplevel_dump() -> String {
     fn walk(widget: &gtk::Widget, depth: usize, out: &mut String) {
         out.push_str(&format!(
@@ -348,41 +381,66 @@ fn toplevel_dump() -> String {
     out
 }
 
-fn open_anti_dpi(controller: &Connector<App>, window: &gtk::Window) -> adw::SwitchRow {
-    let dialog = open_anti_dpi_dialog(controller, window);
-    find_preferences_row(dialog.upcast_ref(), "Enable anti-DPI")
-        .expect("anti-DPI switch")
-        .downcast()
-        .expect("switch row")
+fn action_button(window: &gtk::Window) -> gtk::Button {
+    fn scan(widget: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(button) = widget.downcast_ref::<gtk::Button>()
+            && button
+                .child()
+                .is_some_and(|child| child.downcast::<adw::ButtonContent>().is_ok())
+        {
+            return Some(button.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = scan(&current) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+    scan(window.upcast_ref()).expect("main action button")
 }
 
-fn open_anti_dpi_dialog(
-    controller: &Connector<App>,
-    window: &gtk::Window,
-) -> adw::PreferencesDialog {
-    // Drive the component's real input path instead of the window action
-    // proxy: the action is installed on the Relm4 root widget, and the
-    // direct message needs no window-action namespace lookup to succeed.
-    controller.sender().emit(AppMsg::OpenPreferences(Some(
-        crate::preferences::ANTIDPI_PAGE_NAME,
-    )));
-    assert!(
-        pump_until(STEP, || preferences_dialog(window).is_some()),
-        "the preferences dialog did not open: {}",
-        toplevel_dump()
-    );
-    let dialog = preferences_dialog(window).expect("preferences dialog");
-    dialog.set_visible_page_name(crate::preferences::ANTIDPI_PAGE_NAME);
-    pump_for(Duration::from_millis(50));
-    dialog
+fn action_label(button: &gtk::Button) -> Option<String> {
+    button
+        .child()
+        .and_then(|child| child.downcast::<adw::ButtonContent>().ok())
+        .map(|content| content.label().to_string())
 }
 
-/// Makes the settings write fail without changing the warmed snapshot: the
-/// atomic rename cannot replace a directory.
+fn visible_alert_dialog(window: &gtk::Window) -> Option<adw::AlertDialog> {
+    use adw::prelude::AdwApplicationWindowExt;
+
+    window
+        .downcast_ref::<adw::ApplicationWindow>()?
+        .visible_dialog()?
+        .downcast::<adw::AlertDialog>()
+        .ok()
+}
+
+fn keepalive_row(dialog: &adw::PreferencesDialog) -> adw::SpinRow {
+    let row = find_preferences_row(dialog.upcast_ref(), "TCP keepalive idle (seconds)")
+        .expect("keepalive preference row")
+        .downcast::<adw::SpinRow>()
+        .expect("keepalive spin row");
+    let page = row
+        .ancestor(adw::PreferencesPage::static_type())
+        .and_downcast::<adw::PreferencesPage>()
+        .expect("Network preferences page");
+    dialog.set_visible_page(&page);
+    row
+}
+
 fn block_settings_writes(paths: &AppPaths) {
     let path = paths.settings_path();
     let _ = std::fs::remove_file(&path);
     std::fs::create_dir(&path).unwrap();
+}
+
+fn unblock_settings_writes(paths: &AppPaths) {
+    let path = paths.settings_path();
+    let _ = std::fs::remove_dir(&path);
 }
 
 fn collect_labels(widget: &gtk::Widget, out: &mut Vec<String>) {
@@ -403,39 +461,72 @@ fn failure_toasts(window: &gtk::Window) -> Vec<String> {
     texts
 }
 
-/// Runs the real app on the GTK thread with an isolated profile, a private
-/// Tokio runtime and a snapshot receiver standing in for the tray.
+fn open_preferences(controller: &Connector<App>, window: &gtk::Window) -> adw::PreferencesDialog {
+    controller.sender().emit(AppMsg::OpenPreferences(None));
+    assert!(
+        pump_until(STEP, || preferences_dialog(window).is_some()),
+        "preferences dialog did not open:\n{}",
+        toplevel_dump()
+    );
+    preferences_dialog(window).expect("preferences dialog")
+}
+
+fn quit_app(window: &gtk::Window) {
+    window.close();
+    assert!(
+        pump_until(STEP, || !window.is_visible()),
+        "window did not close on quit:\n{}",
+        toplevel_dump()
+    );
+}
+
+async fn daemon_save_settings(
+    fixture: &Fixture,
+    mutate: impl FnOnce(&mut AppSettings),
+) -> AppSettings {
+    let current = load_settings(&fixture.paths).unwrap();
+    let mut next = current.clone();
+    mutate(&mut next);
+    let mut client = DaemonClient::connect(
+        &fixture.socket,
+        &ExpectedIdentity::from_paths(&fixture.paths),
+    )
+    .await
+    .expect("connect daemon client");
+    let result: SettingsUpdateResult = client
+        .call_with_timeout(
+            Method::SettingsUpdate {
+                expected: current,
+                next,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("update daemon settings");
+    result.settings
+}
+
 fn with_app(
     fixture: Fixture,
-    body: impl FnOnce(
-        Fixture,
-        &Connector<App>,
-        &gtk::Window,
-        &mut tokio::sync::watch::Receiver<TraySnapshot>,
-        &WorkspaceStore,
-    ) + Send
-    + 'static,
+    body: impl FnOnce(Fixture, &Connector<App>, &gtk::Window, &tokio::runtime::Handle) + Send + 'static,
 ) {
     crate::gtk_test::run(move || {
         let paths = fixture.paths.clone();
-        drive_app(&paths, |controller, window, snapshot, store| {
-            body(fixture, controller, window, snapshot, store);
-        });
+        drive_app(
+            &paths,
+            fixture.target.clone(),
+            |controller, window, handle| {
+                body(fixture, controller, window, handle);
+            },
+        );
     });
 }
 
 fn drive_app(
     paths: &AppPaths,
-    body: impl FnOnce(
-        &Connector<App>,
-        &gtk::Window,
-        &mut tokio::sync::watch::Receiver<TraySnapshot>,
-        &WorkspaceStore,
-    ),
+    target: crate::platform::DaemonTarget,
+    body: impl FnOnce(&Connector<App>, &gtk::Window, &tokio::runtime::Handle),
 ) {
-    // The production bootstrap installs the rustls provider before any
-    // HTTP client is built; these tests launch `App` directly, so they
-    // must repeat that one-time process initialization.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -443,250 +534,114 @@ fn drive_app(
         .build()
         .unwrap();
     let _guard = rt.enter();
-    let (snapshot_tx, mut snapshot_rx) = tokio::sync::watch::channel(TraySnapshot::initial());
+    let (snapshot_tx, _snapshot_rx) = tokio::sync::watch::channel(TraySnapshot::initial());
     *TRAY_SNAPSHOT_TX.lock().unwrap() = Some(snapshot_tx);
 
-    // The app no longer loads the workspace on the GTK thread: the store
-    // is warmed once here, after this test's fixture files exist, exactly
-    // as bootstrap does after the instance lock.
-    let store = WorkspaceStore::new(paths.clone());
-    let warm = store.warm().unwrap();
     let controller = App::builder().launch(AppInit {
         paths: paths.clone(),
-        store: store.clone(),
-        warm,
+        target,
         runner: ServiceRunner::default(),
     });
-    let window = controller.widget();
-    let window: &gtk::Window = window.upcast_ref();
-    // The production bootstrap presents the window from the application's
-    // `activate` handler; a directly launched `App` has no such handler,
-    // so the harness supplies the same activation step.
-    window.set_visible(true);
+    let window = controller.widget().clone();
     window.present();
-    body(&controller, window, &mut snapshot_rx, &store);
-
+    body(&controller, window.upcast_ref(), rt.handle());
     drop(controller);
     pump_for(Duration::from_millis(50));
     *TRAY_SNAPSHOT_TX.lock().unwrap() = None;
 }
 
-fn domain_entry(dialog: &adw::PreferencesDialog, title: &str) -> adw::EntryRow {
-    find_preferences_row(dialog.upcast_ref(), title)
-        .unwrap_or_else(|| panic!("missing {title}"))
-        .downcast()
-        .expect("entry row")
-}
-
-fn add_domain(entry: &adw::EntryRow, domain: &str) {
-    entry.set_text(domain);
-    find_button(entry.upcast_ref(), "Add")
-        .expect("add domain button")
-        .emit_clicked();
-}
-
-fn remove_domain(dialog: &adw::PreferencesDialog, domain: &str) {
-    let row = find_preferences_row(dialog.upcast_ref(), domain).expect("inline domain row");
-    find_button(row.upcast_ref(), "Remove")
-        .expect("remove domain button")
-        .emit_clicked();
-}
-
-fn restart_banner_revealed(widget: &gtk::Widget) -> bool {
-    if let Some(banner) = widget.downcast_ref::<adw::Banner>()
-        && banner.button_label().as_deref() == Some("Apply & Restart")
-    {
-        return banner.is_revealed();
-    }
-    let mut child = widget.first_child();
-    while let Some(current) = child {
-        if restart_banner_revealed(&current) {
-            return true;
-        }
-        child = current.next_sibling();
-    }
-    false
-}
-
-fn assert_helper_session(
-    fixture: &Fixture,
-    count: usize,
-    domains: &[&str],
-    hostlist: &[&str],
-) -> String {
-    let installs = installs(fixture);
-    let runs = call_lines(&fixture.calls, "run");
-    assert_eq!(installs.len(), count, "{installs:?}");
-    assert_eq!(runs.len(), count, "{runs:?}");
-    let install = &installs[count - 1];
-    let run = &runs[count - 1];
-    let id = session_id(install).expect("install session ID");
-    assert_eq!(session_id(run), Some(id));
-    for call in [install, run] {
-        assert_eq!(flag_values(call, "--host"), domains, "{call}");
-        assert_eq!(flag_values(call, "--hosts"), hostlist, "{call}");
-    }
-    id.to_string()
-}
-
-fn apply_and_restart(
-    fixture: &Fixture,
-    window: &gtk::Window,
-    dialog: &adw::PreferencesDialog,
-    snapshot: &tokio::sync::watch::Receiver<TraySnapshot>,
-) {
-    dialog.close();
-    assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
-    assert!(pump_until(STEP, || restart_banner_revealed(
-        window.upcast_ref()
-    )));
-    assert_eq!(installs(fixture).len(), 1);
-    assert!(removals(fixture).is_empty());
-    arm_manager(fixture);
-    press(window, "Apply & Restart");
-    assert!(pump_until(STEP, || {
-        installs(fixture).len() == 2 && matches!(snapshot.borrow().state, ProcessState::Running)
-    }));
-    assert!(!restart_banner_revealed(window.upcast_ref()));
-}
-
-fn quit_app(window: &gtk::Window) {
-    window.close();
-    assert!(pump_until(STEP, || !window.is_visible()));
-}
-
 #[test]
-fn inline_domains_persist_and_apply_on_restart_alongside_hostlist() {
-    let fixture = working_helper();
-    let hostlist = fixture.helper.with_file_name("hosts.txt");
-    let hostlist_text = b"# Local hostlist\nfile.example\n";
-    std::fs::write(&hostlist, hostlist_text).unwrap();
-    let hostlist_path = hostlist.to_str().unwrap().to_string();
-    let mut settings = load_settings(&fixture.paths).unwrap();
-    settings.antidpi.domains = vec!["old.example".into()];
-    settings.antidpi.hostlist_path = Some(hostlist_path.clone());
-    save_settings(&fixture.paths, &settings).unwrap();
+fn pending_daemon_recovery_blocks_connect_and_operator_recovery_clears_it() {
+    let fixture = Fixture::start(true);
+    with_app(fixture, |fixture, controller, window, _handle| {
+        assert!(
+            pump_until(STEP, || {
+                find_cleanup_banner(window.upcast_ref()).is_some_and(|banner| banner.is_revealed())
+            }),
+            "daemon recovery banner did not appear:\n{}",
+            toplevel_dump()
+        );
+        let button = action_button(window);
+        assert_eq!(action_label(&button).as_deref(), Some("Connect"));
+        assert!(!button.is_sensitive(), "pending recovery must gate connect");
+        assert_eq!(
+            find_cleanup_banner(window.upcast_ref())
+                .expect("cleanup banner")
+                .button_label()
+                .as_deref(),
+            Some("Operator recovery")
+        );
 
-    crate::gtk_test::run(move || {
-        let host_arg = [hostlist_path.as_str()];
-        drive_app(&fixture.paths, |controller, window, snapshot, _store| {
-            connect(window, &fixture);
-            assert!(pump_until(STEP, || matches!(
-                snapshot.borrow().state,
-                ProcessState::Running
-            )));
-            let first_id = assert_helper_session(&fixture, 1, &["old.example"], &host_arg);
-            let dialog = open_anti_dpi_dialog(controller, window);
-            let entry = domain_entry(&dialog, "Add a domain");
-            let hostlist_entry = domain_entry(&dialog, "Hostlist file");
-            assert_eq!(hostlist_entry.text(), hostlist_path);
+        std::fs::remove_file(fixture.paths.state_dir().join("antidpi.v1.json")).unwrap();
+        find_button(window.upcast_ref(), "Operator recovery")
+            .expect("Operator recovery button")
+            .emit_clicked();
+        assert!(
+            pump_until(STEP, || visible_alert_dialog(window).is_some()),
+            "operator recovery confirmation did not appear:\n{}",
+            toplevel_dump()
+        );
+        let alert = visible_alert_dialog(window).expect("recovery alert");
+        find_button(alert.upcast_ref(), "Recover")
+            .expect("Recover button")
+            .emit_clicked();
 
-            add_domain(&entry, " New.EXAMPLE. ");
-            assert!(pump_until(STEP, || {
-                load_settings(&fixture.paths).unwrap().antidpi.domains
-                    == ["old.example", "new.example"]
-                    && restart_banner_revealed(window.upcast_ref())
-            }));
-            assert!(find_preferences_row(dialog.upcast_ref(), "new.example").is_some());
-            let saved = std::fs::read(fixture.paths.settings_path()).unwrap();
-
-            for input in [" NEW.example. ", "https://invalid.example"] {
-                add_domain(&entry, input);
-                assert!(entry.has_css_class("error"), "{input}");
-                pump_for(Duration::from_millis(350));
-                assert_eq!(std::fs::read(fixture.paths.settings_path()).unwrap(), saved);
-                assert_eq!(hostlist_entry.text(), hostlist_path);
-            }
-
-            remove_domain(&dialog, "old.example");
-            assert!(pump_until(STEP, || {
-                load_settings(&fixture.paths).unwrap().antidpi.domains == ["new.example"]
-            }));
-            assert!(find_preferences_row(dialog.upcast_ref(), "old.example").is_none());
-            assert!(find_preferences_row(dialog.upcast_ref(), "new.example").is_some());
-            assert_helper_session(&fixture, 1, &["old.example"], &host_arg);
-
-            apply_and_restart(&fixture, window, &dialog, snapshot);
-            let second_id = assert_helper_session(&fixture, 2, &["new.example"], &host_arg);
-            assert_ne!(first_id, second_id);
-            assert_eq!(session_id(&removals(&fixture)[0]), Some(first_id.as_str()));
-            assert_eq!(std::fs::read(&hostlist).unwrap(), hostlist_text);
-            quit_app(window);
-        });
-
-        drive_app(&fixture.paths, |controller, window, _snapshot, _store| {
-            let dialog = open_anti_dpi_dialog(controller, window);
-            assert!(find_preferences_row(dialog.upcast_ref(), "new.example").is_some());
-            assert!(find_preferences_row(dialog.upcast_ref(), "old.example").is_none());
-            assert_eq!(domain_entry(&dialog, "Hostlist file").text(), hostlist_path);
-            assert_eq!(std::fs::read(&hostlist).unwrap(), hostlist_text);
-            dialog.close();
-            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
-            quit_app(window);
-        });
+        assert!(
+            pump_until(STEP, || {
+                !find_cleanup_banner(window.upcast_ref()).is_some_and(|banner| banner.is_revealed())
+                    && action_button(window).is_sensitive()
+            }),
+            "recovery did not clear the banner and unlock connect:\n{}",
+            toplevel_dump()
+        );
+        assert_eq!(
+            action_label(&action_button(window)).as_deref(),
+            Some("Connect")
+        );
+        quit_app(window);
+        let _ = controller;
     });
 }
 
 #[test]
-fn malformed_inline_domains_require_confirmation_to_replace() {
-    let fixture = working_helper();
-    let hostlist = fixture.helper.with_file_name("hosts.txt");
-    let hostlist_text = b"file.example\n";
-    std::fs::write(&hostlist, hostlist_text).unwrap();
-    let hostlist_path = hostlist.to_str().unwrap().to_string();
-    let mut settings = load_settings(&fixture.paths).unwrap();
-    settings.antidpi.hostlist_path = Some(hostlist_path.clone());
-    save_settings(&fixture.paths, &settings).unwrap();
-    let path = fixture.paths.settings_path();
-    let current = std::fs::read_to_string(&path).unwrap();
-    let (before, after) = current.split_once("[antidpi]\n").expect("Anti-DPI section");
-    let malformed = format!(
-        "{before}[antidpi]\ndomains = ['*.example.com', 'https://invalid.example']\n{after}"
-    );
-    std::fs::write(&path, &malformed).unwrap();
+fn failed_keepalive_save_retains_draft_until_reconciled() {
+    let fixture = Fixture::start(false);
+    with_app(fixture, |fixture, controller, window, _handle| {
+        let committed = load_settings(&fixture.paths).unwrap().tcp_keepalive_secs;
+        let target = committed.saturating_add(7);
+        let dialog = open_preferences(controller, window);
+        let row = keepalive_row(&dialog);
+        assert_eq!(row.value(), f64::from(committed));
 
-    with_app(fixture, move |fixture, controller, window, _, _| {
-        let dialog = open_anti_dpi_dialog(controller, window);
-        assert!(find_preferences_row(dialog.upcast_ref(), "Invalid inline domains").is_some());
-        let entry = domain_entry(&dialog, "Replace inline domains");
-        let replace = find_button(entry.upcast_ref(), "Replace…").expect("replace button");
-        let app_window = window.downcast_ref::<adw::ApplicationWindow>().unwrap();
-        let visible_alert = || {
-            app_window
-                .visible_dialog()
-                .and_downcast::<adw::AlertDialog>()
-        };
+        block_settings_writes(&fixture.paths);
+        row.set_text(&target.to_string());
+        row.update();
+        assert_eq!(row.value(), f64::from(target));
+        assert!(
+            pump_until(STEP, || !failure_toasts(window).is_empty()),
+            "the failed keepalive save was not reported"
+        );
+        assert_eq!(
+            row.value(),
+            f64::from(target),
+            "a rejected draft stays visible until reconciliation"
+        );
 
-        for response in ["Cancel", "Replace"] {
-            entry.set_text(" Repaired.EXAMPLE. ");
-            replace.emit_clicked();
-            assert!(pump_until(STEP, || visible_alert().is_some()));
-            let alert = visible_alert().expect("replace confirmation");
-            assert_eq!(
-                alert.heading().as_deref(),
-                Some("Replace all inline domains?")
-            );
-            find_button(alert.upcast_ref(), response)
-                .expect(response)
-                .emit_clicked();
-            assert!(pump_until(STEP, || visible_alert().is_none()));
-            if response == "Cancel" {
-                pump_for(Duration::from_millis(350));
-                assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
-                assert!(
-                    find_preferences_row(dialog.upcast_ref(), "Invalid inline domains").is_some()
-                );
-            }
-        }
-
-        assert!(pump_until(STEP, || {
-            load_settings(&fixture.paths)
-                .is_ok_and(|settings| settings.antidpi.domains == ["repaired.example"])
-        }));
-        let saved = load_settings(&fixture.paths).unwrap();
-        assert_eq!(saved.antidpi.hostlist_path, Some(hostlist_path));
-        assert_eq!(std::fs::read(hostlist).unwrap(), hostlist_text);
-        assert!(find_preferences_row(dialog.upcast_ref(), "repaired.example").is_some());
+        unblock_settings_writes(&fixture.paths);
+        dialog.close();
+        assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+        let dialog = open_preferences(controller, window);
+        let row = keepalive_row(&dialog);
+        assert_eq!(row.value(), f64::from(committed));
+        row.set_text(&target.to_string());
+        row.update();
+        assert!(
+            pump_until(STEP, || {
+                load_settings(&fixture.paths)
+                    .is_ok_and(|settings| settings.tcp_keepalive_secs == target)
+            }),
+            "retrying the keepalive value did not persist it"
+        );
         dialog.close();
         assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
         quit_app(window);
@@ -694,617 +649,140 @@ fn malformed_inline_domains_require_confirmation_to_replace() {
 }
 
 #[test]
-fn removing_last_inline_domain_restarts_without_domain_arguments() {
-    let fixture = working_helper();
-    let mut settings = load_settings(&fixture.paths).unwrap();
-    settings.antidpi.domains = vec!["only.example".into()];
-    save_settings(&fixture.paths, &settings).unwrap();
+fn external_settings_change_makes_stale_dialog_edit_conflict_and_retry() {
+    let fixture = Fixture::start(false);
+    with_app(fixture, |fixture, controller, window, handle| {
+        let initial = load_settings(&fixture.paths).unwrap().tcp_keepalive_secs;
+        let external = initial.saturating_add(11);
+        let target = initial.saturating_add(7);
+        let dialog = open_preferences(controller, window);
+        let row = keepalive_row(&dialog);
+        assert_eq!(row.value(), f64::from(initial));
 
-    with_app(fixture, |fixture, controller, window, snapshot, _store| {
-        connect(window, &fixture);
-        assert!(pump_until(STEP, || matches!(
-            snapshot.borrow().state,
-            ProcessState::Running
-        )));
-        let first_id = assert_helper_session(&fixture, 1, &["only.example"], &[]);
-        let dialog = open_anti_dpi_dialog(controller, window);
-        remove_domain(&dialog, "only.example");
-        assert!(pump_until(STEP, || load_settings(&fixture.paths)
-            .unwrap()
-            .antidpi
-            .domains
-            .is_empty()));
-        assert!(find_preferences_row(dialog.upcast_ref(), "only.example").is_none());
-        assert_helper_session(&fixture, 1, &["only.example"], &[]);
+        let saved = handle.block_on(daemon_save_settings(&fixture, |settings| {
+            settings.tcp_keepalive_secs = external;
+        }));
+        assert_eq!(saved.tcp_keepalive_secs, external);
+        assert!(
+            pump_until(STEP, || {
+                controller
+                    .model()
+                    .bridge
+                    .settings_snapshot()
+                    .is_ok_and(|settings| settings.tcp_keepalive_secs == external)
+                    && controller.model().desktop.settings.tcp_keepalive_secs == external
+            }),
+            "the app did not adopt the external daemon settings"
+        );
 
-        apply_and_restart(&fixture, window, &dialog, snapshot);
-        let second_id = assert_helper_session(&fixture, 2, &[], &[]);
-        assert_ne!(first_id, second_id);
-        assert_eq!(session_id(&removals(&fixture)[0]), Some(first_id.as_str()));
+        row.set_text(&target.to_string());
+        row.update();
+        assert!(
+            pump_until(STEP, || {
+                failure_toasts(window)
+                    .iter()
+                    .any(|toast| toast.contains("Settings changed"))
+            }),
+            "stale dialog edit did not report a conflict: {:?}",
+            failure_toasts(window)
+        );
+        assert_eq!(
+            row.value(),
+            f64::from(target),
+            "a rejected dialog draft stays visible until reconciliation"
+        );
+        assert_eq!(
+            load_settings(&fixture.paths).unwrap().tcp_keepalive_secs,
+            external,
+            "stale edit must not regress the committed external value"
+        );
+
+        dialog.close();
+        assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
+        let dialog = open_preferences(controller, window);
+        let row = keepalive_row(&dialog);
+        assert_eq!(row.value(), f64::from(external));
+        row.set_text(&target.to_string());
+        row.update();
+        assert!(
+            pump_until(STEP, || {
+                load_settings(&fixture.paths)
+                    .is_ok_and(|settings| settings.tcp_keepalive_secs == target)
+            }),
+            "retry after conflict reconciliation did not persist"
+        );
+        dialog.close();
+        assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
         quit_app(window);
     });
 }
 
 #[test]
-fn tray_stop_parks_cleanup_while_the_gtk_loop_is_paused() {
-    use crate::desktop::runner::TrayAdmission;
-    use v2ray_rs_tray::TrayAction;
+fn failed_settings_save_during_quit_reports_once_and_keeps_window() {
+    let fixture = Fixture::start(false);
+    with_app(fixture, |fixture, controller, window, _handle| {
+        let committed = load_settings(&fixture.paths).unwrap();
+        let mut next = committed.clone();
+        let target = committed.tcp_keepalive_secs.saturating_add(5);
+        next.tcp_keepalive_secs = target;
+        let baseline = SettingsBaseline::new(&committed);
+        block_settings_writes(&fixture.paths);
 
-    with_app(fail_once(), |fixture, controller, window, snapshot, _| {
-        let runner = controller.model().runner.clone();
-        connect(window, &fixture);
-        assert!(pump_until(STEP, || snapshot.borrow().state == ProcessState::Running));
-        window.set_visible(false);
-        assert_eq!(
-            runner.submit_tray(TrayAction::Disconnect),
-            TrayAdmission::Accepted
+        controller.sender().emit(AppMsg::SettingsChanged(
+            1,
+            1,
+            next.clone(),
+            baseline.clone(),
+        ));
+        controller.sender().emit(AppMsg::CloseRequested);
+
+        assert!(
+            pump_until(STEP, || {
+                let mut labels = Vec::new();
+                collect_labels(window.upcast_ref(), &mut labels);
+                labels
+                    .iter()
+                    .any(|label| label.contains("Your edits were not saved"))
+            }),
+            "failed save during quit was not reported:\n{}",
+            toplevel_dump()
         );
-        // Do not iterate the GTK context until the supervisor has reported cleanup.
-        let start = Instant::now();
-        while !runner.cleanup_blocks_connect() && start.elapsed() < STEP {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(runner.cleanup_blocks_connect());
+        assert!(window.is_visible(), "failed edit must keep the window");
+        let mut labels = Vec::new();
+        collect_labels(window.upcast_ref(), &mut labels);
         assert_eq!(
-            runner.submit_tray(TrayAction::Connect),
-            TrayAdmission::Blocked
+            labels
+                .iter()
+                .filter(|label| label.contains("Your edits were not saved"))
+                .count(),
+            1,
+            "unsaved edits must be reported once"
         );
-        assert_eq!(removals(&fixture).len(), 1);
-        assert_eq!(
-            runner.submit_tray(TrayAction::Quit),
-            TrayAdmission::Accepted
+
+        unblock_settings_writes(&fixture.paths);
+        controller.sender().emit(AppMsg::CloseRequested);
+        pump_for(Duration::from_millis(300));
+        assert!(
+            window.is_visible(),
+            "a retried quit before reconciliation must keep the window"
         );
-        assert!(pump_until(STEP, || snapshot.borrow().cleanup_pending
-            && window.is_visible()));
-        press(window, "Retry cleanup");
-        assert!(pump_until(STEP, || !window.is_visible()));
-        assert_eq!(removals(&fixture).len(), 2);
-        assert_eq!(installs(&fixture).len(), 1);
+        assert!(
+            controller.model().desktop.settings_save_error.is_some(),
+            "a retried quit must not clear the rejected edit marker"
+        );
+
+        controller
+            .sender()
+            .emit(AppMsg::SettingsChanged(1, 2, next, baseline));
+        assert!(
+            pump_until(STEP, || {
+                controller.model().desktop.settings_save_error.is_none()
+                    && load_settings(&fixture.paths)
+                        .is_ok_and(|settings| settings.tcp_keepalive_secs == target)
+            }),
+            "explicitly saving the rejected edit did not reconcile it:\n{}",
+            toplevel_dump()
+        );
+        quit_app(window);
     });
-}
-
-#[test]
-fn disconnect_cleanup_pending_retry_restores_then_quit_closes() {
-    with_app(
-        fail_once(),
-        |fixture, _controller, window, snapshot, _store| {
-            connect(window, &fixture);
-            assert!(
-                pump_until(STEP, || matches!(
-                    snapshot.borrow().state,
-                    ProcessState::Running
-                )),
-                "connect never reached Running: {:?}",
-                snapshot.borrow().state
-            );
-            assert!(!snapshot.borrow().cleanup_pending);
-
-            disconnect(window);
-            assert!(
-                pump_until(STEP, || snapshot.borrow().cleanup_pending),
-                "disconnect never parked the cleanup: {:?}",
-                snapshot.borrow().state
-            );
-            // The parked session stays the only one: no terminal Stopped, no new
-            // install, and the failure is presented as the banner's Error.
-            assert!(matches!(snapshot.borrow().state, ProcessState::Error(_)));
-            assert_eq!(installs(&fixture).len(), 1);
-            assert_eq!(removals(&fixture).len(), 1);
-            let banner = find_cleanup_banner(window.upcast_ref()).expect("cleanup banner");
-            assert!(banner.is_revealed(), "pending cleanup banner is revealed");
-            assert!(window.is_visible(), "the window stays open");
-
-            // Connect is refused while the retry owns the session: the control is
-            // insensitive and a synthesized click starts no second install.
-            let action = action_button(window);
-            assert!(
-                !action.is_sensitive(),
-                "Connect must be unavailable while cleanup is pending"
-            );
-            connect(window, &fixture);
-            pump_for(Duration::from_millis(300));
-            assert_eq!(installs(&fixture).len(), 1, "admission stayed closed");
-
-            // The recovery control must remain for the required interval.
-            pump_for(Duration::from_secs(5));
-            assert!(snapshot.borrow().cleanup_pending, "banner must survive 5s");
-            assert!(banner.is_revealed());
-            assert!(window.is_visible());
-            assert_eq!(removals(&fixture).len(), 1, "one failed removal");
-
-            press(window, "Retry cleanup");
-            assert!(
-                pump_until(STEP, || {
-                    matches!(snapshot.borrow().state, ProcessState::Stopped)
-                        && !snapshot.borrow().cleanup_pending
-                }),
-                "retry never completed: {:?}",
-                snapshot.borrow().state
-            );
-            assert!(
-                !banner.is_revealed(),
-                "the banner clears on verified cleanup"
-            );
-
-            let removes = removals(&fixture);
-            assert_eq!(removes.len(), 2, "failed attempt plus retry: {removes:?}");
-            let install = installs(&fixture);
-            assert_eq!(install.len(), 1, "the retry must not mint a new install");
-            let install_id = session_id(&install[0]).expect("install session id");
-            for removal in &removes {
-                assert_eq!(
-                    session_id(removal),
-                    Some(install_id),
-                    "the retried cleanup owns the same session"
-                );
-            }
-
-            // Controls are restored: a fresh Connect starts a new session.
-            connect(window, &fixture);
-            assert!(
-                pump_until(STEP, || installs(&fixture).len() == 2),
-                "controls were not restored after the retry"
-            );
-            assert!(pump_until(STEP, || matches!(
-                snapshot.borrow().state,
-                ProcessState::Running
-            )));
-            // Clean quit from Running: verified removal, then the window closes.
-            window.close();
-            assert!(
-                pump_until(STEP, || !window.is_visible()),
-                "quit never closed the window"
-            );
-        },
-    );
-}
-
-#[test]
-fn quit_during_pending_cleanup_waits_for_the_same_retry() {
-    with_app(
-        fail_once(),
-        |fixture, _controller, window, snapshot, _store| {
-            connect(window, &fixture);
-            assert!(pump_until(STEP, || matches!(
-                snapshot.borrow().state,
-                ProcessState::Running
-            )));
-            let install_id = session_id(&installs(&fixture)[0])
-                .expect("install session id")
-                .to_owned();
-
-            disconnect(window);
-            assert!(pump_until(STEP, || snapshot.borrow().cleanup_pending));
-            assert_eq!(removals(&fixture).len(), 1);
-
-            window.close();
-            pump_for(Duration::from_millis(300));
-            assert!(
-                snapshot.borrow().cleanup_pending,
-                "quit is deferred behind the parked cleanup"
-            );
-            assert!(
-                matches!(snapshot.borrow().state, ProcessState::Error(_)),
-                "no terminal state before the retry"
-            );
-            assert!(window.is_visible(), "pending quit keeps the window");
-            assert_eq!(
-                removals(&fixture).len(),
-                1,
-                "quit must not enqueue another removal"
-            );
-
-            // A second ordinary quit re-presents the same control, no new Stop.
-            window.close();
-            pump_for(Duration::from_millis(300));
-            assert!(window.is_visible());
-            assert_eq!(removals(&fixture).len(), 1);
-
-            press(window, "Retry cleanup");
-            assert!(
-                pump_until(STEP, || !window.is_visible()),
-                "pending quit did not close after verified cleanup"
-            );
-            let removes = removals(&fixture);
-            assert_eq!(removes.len(), 2);
-            assert_eq!(installs(&fixture).len(), 1);
-            for removal in &removes {
-                assert_eq!(session_id(removal), Some(install_id.as_str()));
-            }
-        },
-    );
-}
-
-#[test]
-fn quit_from_running_fail_once_keeps_the_window_until_retry() {
-    with_app(
-        fail_once(),
-        |fixture, _controller, window, snapshot, _store| {
-            connect(window, &fixture);
-            assert!(pump_until(STEP, || matches!(
-                snapshot.borrow().state,
-                ProcessState::Running
-            )));
-            let install_id = session_id(&installs(&fixture)[0])
-                .expect("install session id")
-                .to_owned();
-
-            // Ordinary quit from Running: the failed first removal must park the
-            // quit, not close the window and abandon the session's rules.
-            window.close();
-            assert!(
-                pump_until(STEP, || snapshot.borrow().cleanup_pending),
-                "quit did not park the failed cleanup: {:?}",
-                snapshot.borrow().state
-            );
-            assert!(matches!(snapshot.borrow().state, ProcessState::Error(_)));
-            assert!(window.is_visible(), "pending quit keeps the window");
-            let banner = find_cleanup_banner(window.upcast_ref()).expect("cleanup banner");
-            assert!(banner.is_revealed(), "the recovery control is presented");
-            assert_eq!(
-                installs(&fixture).len(),
-                1,
-                "quit must not mint a new session"
-            );
-            assert_eq!(removals(&fixture).len(), 1);
-            let removes = removals(&fixture);
-            assert_eq!(session_id(&removes[0]), Some(install_id.as_str()));
-            assert!(
-                !action_button(window).is_sensitive(),
-                "Connect must be unavailable while the quit waits"
-            );
-
-            // A click during recovery starts nothing, and a repeated ordinary
-            // quit re-presents the same control instead of enqueueing another
-            // Stop.
-            connect(window, &fixture);
-            pump_for(Duration::from_millis(300));
-            assert_eq!(installs(&fixture).len(), 1);
-            assert_eq!(removals(&fixture).len(), 1);
-            window.close();
-            pump_for(Duration::from_millis(300));
-            assert!(window.is_visible());
-            assert_eq!(removals(&fixture).len(), 1, "no second stop");
-
-            press(window, "Retry cleanup");
-            assert!(
-                pump_until(STEP, || !window.is_visible()),
-                "pending quit did not close after verified cleanup"
-            );
-            let removes = removals(&fixture);
-            assert_eq!(removes.len(), 2, "failed attempt plus retry: {removes:?}");
-            assert_eq!(installs(&fixture).len(), 1);
-            for removal in &removes {
-                assert_eq!(
-                    session_id(removal),
-                    Some(install_id.as_str()),
-                    "the retried cleanup owns the quit's session"
-                );
-            }
-        },
-    );
-}
-
-#[test]
-fn a_held_quit_barrier_keeps_the_gtk_loop_responsive() {
-    with_app(
-        fail_once(),
-        |_fixture, _controller, window, _snapshot, store| {
-            // The writer holds the quit's barrier transaction. The GTK loop
-            // must keep processing events and the window must stay open until
-            // the ordered write resolves.
-            store.test_writer_latch().arm();
-            window.close();
-            assert!(
-                pump_until(STEP, || store.test_writer_latch().is_parked()),
-                "the quit barrier never reached the writer"
-            );
-            assert!(window.is_visible(), "a pending quit keeps the window");
-            assert!(store.test_writer_latch().is_parked());
-
-            let idle_ran = std::rc::Rc::new(std::cell::Cell::new(false));
-            let flag = idle_ran.clone();
-            glib::idle_add_local_once(move || flag.set(true));
-            assert!(
-                pump_until(STEP, || idle_ran.get()),
-                "an unrelated idle event did not run while the quit was parked"
-            );
-            assert!(
-                store.test_writer_latch().is_parked(),
-                "the idle proof ran only after the latch was released"
-            );
-            assert!(window.is_visible());
-
-            store.test_writer_latch().release();
-            assert!(
-                pump_until(STEP, || !window.is_visible()),
-                "the quit did not close after the barrier resolved"
-            );
-        },
-    );
-}
-
-#[test]
-fn startup_error_after_successful_cleanup_stays_an_error() {
-    with_app(
-        fixture(|_root| {
-            "case \"$1\" in \
-install-rules) echo 'install interrupted' >&2; exit 1 ;; \
-remove-rules) exit 0 ;; \
-esac\nexit 0"
-                .to_string()
-        }),
-        |fixture, _controller, window, snapshot, _store| {
-            connect(window, &fixture);
-            assert!(
-                pump_until(STEP, || matches!(
-                    snapshot.borrow().state,
-                    ProcessState::Error(_)
-                )),
-                "startup failure never surfaced: {:?}",
-                snapshot.borrow().state
-            );
-            let ProcessState::Error(detail) = &snapshot.borrow().state else {
-                unreachable!()
-            };
-            assert!(detail.contains("install interrupted"), "{detail}");
-            assert!(
-                !snapshot.borrow().cleanup_pending,
-                "a completed cleanup arms no banner"
-            );
-            let banner = find_cleanup_banner(window.upcast_ref()).expect("cleanup banner");
-            assert!(!banner.is_revealed(), "banner must stay hidden");
-            assert_eq!(removals(&fixture).len(), 1);
-            assert_eq!(installs(&fixture).len(), 1);
-        },
-    );
-}
-
-fn keepalive_row(dialog: &adw::PreferencesDialog) -> adw::SpinRow {
-    let row = find_preferences_row(dialog.upcast_ref(), "TCP keepalive idle (seconds)")
-        .expect("keepalive preference row")
-        .downcast::<adw::SpinRow>()
-        .expect("keepalive spin row");
-    let page = row
-        .ancestor(adw::PreferencesPage::static_type())
-        .and_downcast::<adw::PreferencesPage>()
-        .expect("Network preferences page");
-    dialog.set_visible_page(&page);
-    row
-}
-
-#[test]
-fn rejected_keepalive_save_restores_network_row_and_allows_retry() {
-    with_app(
-        working_helper(),
-        |fixture, controller, window, _snapshot, _store| {
-            let committed = load_settings(&fixture.paths).unwrap().tcp_keepalive_secs;
-            controller.sender().emit(AppMsg::OpenPreferences(None));
-            assert!(pump_until(STEP, || preferences_dialog(window).is_some()));
-            let dialog = preferences_dialog(window).expect("preferences dialog");
-            let row = keepalive_row(&dialog);
-            assert_eq!(row.value(), f64::from(committed));
-
-            block_settings_writes(&fixture.paths);
-            row.set_text("60");
-            row.update();
-            assert_eq!(row.value(), 60.0);
-            assert!(
-                pump_until(STEP, || !failure_toasts(window).is_empty()),
-                "the failed keepalive save was not reported"
-            );
-            assert_eq!(row.value(), f64::from(committed));
-
-            std::fs::remove_dir(fixture.paths.settings_path()).unwrap();
-            row.set_text("60");
-            row.update();
-            assert!(
-                pump_until(STEP, || {
-                    load_settings(&fixture.paths)
-                        .is_ok_and(|settings| settings.tcp_keepalive_secs == 60)
-                }),
-                "retrying the same keepalive value did not persist it"
-            );
-            dialog.close();
-            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
-            quit_app(window);
-        },
-    );
-}
-
-#[test]
-fn stale_reopened_preferences_preserve_the_first_save_and_allow_retry() {
-    with_app(
-        working_helper(),
-        |fixture, controller, window, _snapshot, store| {
-            struct ReleaseLatch<'a>(&'a crate::workspace::WriterLatch);
-
-            impl Drop for ReleaseLatch<'_> {
-                fn drop(&mut self) {
-                    self.0.release();
-                }
-            }
-
-            let committed = load_settings(&fixture.paths).unwrap().tcp_keepalive_secs;
-            let first = open_anti_dpi(controller, window);
-            let latch = store.test_writer_latch();
-            latch.arm();
-            let release = ReleaseLatch(latch);
-            first.set_active(false);
-            assert!(pump_until(STEP, || latch.is_parked()));
-            preferences_dialog(window).expect("first dialog").close();
-            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
-
-            let reopened = open_anti_dpi(controller, window);
-            assert!(reopened.is_active());
-            let dialog = preferences_dialog(window).expect("reopened dialog");
-            let keepalive = keepalive_row(&dialog);
-            assert_eq!(keepalive.value(), f64::from(committed));
-            keepalive.set_text("60");
-            keepalive.update();
-            assert_eq!(keepalive.value(), 60.0);
-            drop(release);
-
-            assert!(
-                pump_until(STEP, || {
-                    failure_toasts(window)
-                        .iter()
-                        .any(|toast| toast.contains("Settings changed"))
-                }),
-                "reopened dialog did not report the save conflict"
-            );
-            let saved = load_settings(&fixture.paths).unwrap();
-            assert!(!saved.antidpi.enabled);
-            assert_eq!(saved.tcp_keepalive_secs, committed);
-            assert!(!reopened.is_active());
-            assert_eq!(keepalive.value(), f64::from(committed));
-
-            keepalive.set_text("60");
-            keepalive.update();
-            assert!(
-                pump_until(STEP, || load_settings(&fixture.paths).is_ok_and(
-                    |settings| !settings.antidpi.enabled && settings.tcp_keepalive_secs == 60
-                )),
-                "retry did not preserve the first edit alongside keepalive"
-            );
-            dialog.close();
-            assert!(pump_until(STEP, || preferences_dialog(window).is_none()));
-            quit_app(window);
-        },
-    );
-}
-
-#[test]
-fn held_save_failure_during_quit_reports_unsaved_edits_and_keeps_the_window() {
-    with_app(
-        fail_once(),
-        |fixture, controller, window, _snapshot, store| {
-            let switch = open_anti_dpi(controller, window);
-            assert!(switch.is_active());
-
-            // A user edit is accepted and its write reaches the writer, where it
-            // is held. The Quit barrier queued behind it is not evidence that the
-            // edit became durable.
-            store.test_writer_latch().arm();
-            switch.set_active(false);
-            assert!(
-                pump_until(STEP, || store.test_writer_latch().is_parked()),
-                "the user save never reached the writer"
-            );
-            block_settings_writes(&fixture.paths);
-
-            // The modal preferences dialog owns the window's close request, so
-            // the user dismisses it before quitting. The accepted edit is still
-            // held in the writer, so the quit barrier queues behind it.
-            preferences_dialog(window)
-                .expect("preferences dialog")
-                .close();
-            assert!(
-                pump_until(STEP, || preferences_dialog(window).is_none()),
-                "the preferences dialog did not close"
-            );
-
-            window.close();
-            pump_for(Duration::from_millis(50));
-            assert!(window.is_visible(), "the flush is still pending");
-
-            store.test_writer_latch().release();
-            assert!(
-                pump_until(STEP, || {
-                    failure_toasts(window)
-                        .iter()
-                        .any(|toast| toast.contains("Your edits were not saved"))
-                }),
-                "the failed save was not reported: {:?}",
-                failure_toasts(window)
-            );
-            assert!(
-                window.is_visible(),
-                "a failed save must keep the window and the pending quit"
-            );
-            let toasts = failure_toasts(window);
-            assert_eq!(
-                toasts.len(),
-                1,
-                "the unsaved edit is reported once, not once per receipt: {toasts:?}"
-            );
-
-            // The failure was reported once; the next ordinary quit is not
-            // blocked by it and closes without minting another removal.
-            window.close();
-            assert!(
-                pump_until(STEP, || !window.is_visible()),
-                "the next quit did not close"
-            );
-            assert_eq!(installs(&fixture).len(), 0);
-            assert_eq!(removals(&fixture).len(), 0);
-        },
-    );
-}
-
-#[test]
-fn stale_save_failure_does_not_roll_back_the_reopened_dialog() {
-    with_app(
-        fail_once(),
-        |fixture, controller, window, _snapshot, store| {
-            let first = open_anti_dpi(controller, window);
-            store.test_writer_latch().arm();
-            first.set_active(false);
-            assert!(
-                pump_until(STEP, || store.test_writer_latch().is_parked()),
-                "the first user save never reached the writer"
-            );
-            block_settings_writes(&fixture.paths);
-
-            // Close the dialog that owns the held save, then reopen. The new
-            // dialog has a new identity and its revision counter restarts at 0.
-            preferences_dialog(window)
-                .expect("preferences dialog")
-                .close();
-            assert!(
-                pump_until(STEP, || preferences_dialog(window).is_none()),
-                "the preferences dialog did not close"
-            );
-            let reopened = open_anti_dpi(controller, window);
-            assert!(
-                reopened.is_active(),
-                "the reopened dialog renders the committed settings"
-            );
-            // The same revision the stale write carries, from the new dialog.
-            reopened.set_active(false);
-
-            // Release the failed write and hold the reopened dialog's own save so
-            // the stale receipt is the only completion that can run.
-            store.test_writer_latch().release();
-            store.test_writer_latch().arm();
-            assert!(
-                pump_until(STEP, || {
-                    failure_toasts(window)
-                        .iter()
-                        .any(|toast| toast.contains("Failed to save settings"))
-                }),
-                "the stale save failure was not reported"
-            );
-            assert!(
-                !reopened.is_active(),
-                "a stale rollback must not touch the reopened dialog"
-            );
-
-            // Positive control: the same revision from the current dialog does
-            // reconcile to the last committed snapshot.
-            assert!(
-                pump_until(STEP, || store.test_writer_latch().is_parked()),
-                "the reopened dialog's save never reached the writer"
-            );
-            assert!(
-                !reopened.is_active(),
-                "the held save must not have been applied"
-            );
-            store.test_writer_latch().release();
-            assert!(
-                pump_until(STEP, || reopened.is_active()),
-                "the same-revision failure did not restore the committed settings"
-            );
-        },
-    );
 }

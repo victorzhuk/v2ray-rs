@@ -1,17 +1,15 @@
 # Architecture
 
-v2ray-rs is a Linux desktop GUI wrapper for v2ray/xray/sing-box. It manages
-subscriptions, generates backend config files, handles process lifecycle,
-geo-routing, DNS, TUN mode, and anti-DPI orchestration. No protocol logic lives
-here — all of that is delegated to the system-installed CLI binary. The app's
-job is orchestration.
+`v2ray-rsd` manages subscriptions, routing, DNS, backend sessions, TUN and
+anti-DPI. The Linux desktop and CLI control the same daemon over a Unix socket.
+The installed v2ray, xray or sing-box binary implements the proxy protocols.
 
 ## Crate dependency graph
 
 Direct workspace Cargo dependencies:
 
 ```text
-ui           -> core, process, subscription, tray
+ui           -> core, protocol, tray
 cli          -> core, protocol
 protocol     -> core
 daemon       -> core, process, protocol, subscription
@@ -40,8 +38,8 @@ Subscription URL / File / JSON
   → WorkspaceStore serialized writer → subscriptions.json (and data_dir/subscriptions/ blobs)
 
 GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
-  ↔ desktop::Desktop + desktop::runner::ServiceRunner + WorkspaceStore
-  → desktop::preflight (binary present, kernel IPv6 for TUN, geodata for v2ray/xray)
+  ↔ desktop::Desktop + ServiceRunner ↔ DaemonBridge
+  ↔ DaemonClient ↔ v2ray-rsd (WorkspaceStore, connection planning and preflight)
   → ConfigWriter::write_config()
   → ConfigGenerator::generate() [v2ray / xray / sing-box] → atomic_write() → <runtime_dir>/generated/{v2ray,xray,sing-box}.json
   → process::session::spawn() → ProcessManager::start()
@@ -49,18 +47,19 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
       ├─ [Anti-DPI] v2ray-rs-antidpi install-rules → engine child → remove-rules on stop
       ├─ tokio::process::Command::new(backend_binary) args ["run", "-c", config]
       └─ stdout/stderr → strip_ansi + credential mask → RotatingFileWriter (backend.log) + LogBuffer (10K) + EventSender (control lane + bounded lossy log lane, cap 32)
-  → SessionEvent → desktop::runner (LogDelivery 10K tail) → Desktop / UI / TraySnapshot (watch) + TrayHandle::notify_state_change()
+  → SessionEvent → daemon → IPC events and logs → Desktop / UI / TraySnapshot
 ```
 
 ## Crates
 
 ### Headless daemon and CLI
 
-`v2ray-rsctl` connects to `v2ray-rsd` over an authorized Unix socket. It checks
-the daemon's protocol version and workspace identity before sending requests.
-The daemon owns the headless workspace, subscription fetches, proxy URI
-parsing, and backend lifecycle. The desktop frontends keep their independent
-controllers.
+The daemon and clients require IPC version 2. Upgrade all three binaries
+together and restart the daemon before reconnecting.
+
+`v2ray-rsctl` and both desktop frontends verify the daemon's protocol version
+and workspace identity before sending requests. The daemon owns the workspace
+writer, scheduled refreshes, URI parsing, probes and backend lifecycle.
 
 The CLI uses versioned JSON requests and typed replies. Live backend logs use
 a separate bounded stream that reports dropped lines. `logs --tail` reads the
@@ -116,9 +115,8 @@ backends and TUN-off ignore it; every other caller passes `&[]`.
 geodata downloads and metadata: `.dat` whole-file for v2ray/xray, per-tag `.srs`
 rule-sets for sing-box. `GeodataIndexManager` builds a searchable tag index (proto
 parse for `.dat`, rule-set enumeration for `.srs`). `instance.rs` enforces
-single-instance via `InstanceLock` (exclusive non-blocking `flock` on
-`runtime_dir/v2ray-rs.lock`) and persists `InstanceStamp` (`state_dir/instance.json`)
-for cross-version compatibility checks.
+one daemon and one desktop per profile with separate non-blocking `flock`
+locks. `InstanceStamp` (`state_dir/instance.json`) records compatibility data.
 
 ### `subscription` (`v2ray-rs-subscription`)
 
@@ -347,7 +345,7 @@ the coalescing snapshot.
 
 ### `ui` (`v2ray-rs-ui`)
 
-Depends directly on `core`, `process`, `subscription`, and `tray`. Optional
+Depends directly on `core`, `protocol`, and `tray`. Optional
 deps: `relm4` + `glib-build-tools` + `ipnet` (`gtk-ui`), `gpui-kit` + `zbus`
 (`gpui-ui`), and `gpui-test-support = ["gpui-kit?/test-support"]` (dev-only).
 `build.rs` compiles `icons.gresource` under `gtk-ui`. Default features:
@@ -358,133 +356,43 @@ GTK4/Relm4 remains an optional source build selected with
 `--no-default-features --features gtk-ui,geodata-fetch`. Builds without either
 UI feature can run the headless controller tests but cannot open a window.
 
-Module map (production vs test-only):
-- **Always compiled (shared / headless-capable, `src/lib.rs`)**: `cli.rs`,
-  `desktop/` (`mod.rs`, `import_link.rs`, `intents.rs`, `persistence.rs`,
-  `preflight.rs`, `probes.rs`, `projection.rs`, `recovery.rs`, `runner.rs`,
-  `session.rs`, `tun_recovery.rs`, plus `privileges.rs` under
-  `#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]`), `failure_streak.rs`, `geodata_service.rs`,
-  `i18n.rs`, `logging.rs`, `platform.rs` (`dbus_activation` under `gpui-ui`,
-  `gtk_activation` under `gtk-ui && !gpui-ui`), `workspace.rs`; plus
-  `qual_workload.rs` (`#[cfg(any(feature = "gtk-ui", feature = "gpui-ui"))]`).
-- **GPUI frontend (`#[cfg(feature = "gpui-ui")]`)**: production `gpui_app/`
-  (`mod.rs`, `fixture.rs`, `lifecycle.rs`, `live.rs`, `preferences.rs`, `shell.rs`,
-  `theme.rs`, `workflows.rs`); test-only (`#[cfg(test)]`):
-  `gpui_app/preferences_bounds.rs`; example: `examples/gpui_shell.rs`.
-- **GTK frontend (`#[cfg(feature = "gtk-ui")]`)**: production `app/{mod,bootstrap,config_regen,dialogs}.rs`,
-  `config_preview.rs`, `connection.rs` (with `#[cfg(test)]` hook), `logs.rs`,
-  `nodes.rs`, `preferences/{mod,antidpi,network,routing,system,tun}.rs`,
-  `preferences/dns/{mod,effective,hosts,rules,servers}.rs`,
-  `subscriptions/{mod,dialogs,probes,rows}.rs`, `wizard.rs`; test-only
-  (`#[cfg(test)]`): `app/tests/{desktop_reference,lifecycle_recovery}.rs`; test-only
-  (`#[cfg(all(test, feature = "gtk-ui"))]`): `gtk_test.rs`.
-- **Integration tests (`tests/`)**: `frontend_roundtrip.rs`.
+#### Startup and socket selection
 
-`WorkspaceStore` (`crates/ui/src/workspace.rs`) is the public authoritative
-store holding `Arc` snapshots of settings, subscriptions, manual nodes, routing
-rules, and latency data with a single serialized background writer thread and
-`SettingsBaseline` stale-edit detection.
+`platform.rs` holds the UI lock for the lifetime of the desktop. A second
+launch activates the existing window over D-Bus. An offline user reset must
+hold both the UI and daemon locks, even if the socket is missing. The desktop
+cannot reset system storage.
 
-Each Preferences dialog tracks its last committed settings. The writer
-compares that snapshot to the latest settings before saving, including
-during quit and restart. Connection history always comes from the writer.
-If another dialog saved different preferences, the writer rejects the stale
-edit. The current dialog restores the saved values and offers a retry.
+`--socket` and `V2RAY_RS_SOCKET` select an explicit endpoint. The desktop
+never starts a daemon for an explicit endpoint or a system socket. A system
+socket permission error requires group access, not a second workspace.
 
-#### Desktop controller and data flows
+If the discovered user socket is missing or refuses connections, the desktop
+can start `v2ray-rsd` at launch or on manual retry. It prefers the installed
+user service for the default production profile. Otherwise it starts the
+sibling executable with matching profile and directory overrides.
 
-One `desktop::Desktop` belongs to the running instance, including while its
-window is hidden. Both frontends drive the same controller, store, and runner:
-in GPUI, `gpui_app/live.rs` wires `Desktop` to the Tokio runtime, `ServiceRunner`,
-`GeodataRefreshService`, `TrayService`, `PrimaryActivationService`, and the GPUI
-shell; in the optional GTK frontend, `app/mod.rs` wires `Desktop` to Relm4,
-`connection.rs`, `GeodataRefreshService`, `TrayService`, and GTK widgets.
+#### Desktop state and edits
 
-The private modules in `crates/ui/src/desktop/` hold all toolkit-independent
-decisions:
+GPUI (`gpui_app/live.rs`) and GTK (`app/mod.rs`) share `desktop::Desktop`,
+`ServiceRunner` and `DaemonBridge`. The bridge subscribes to workspace events
+and logs on one connection. Requests use separate connections so a slow probe
+does not block Disconnect. `LogDelivery` retains 10,000 lines and coalesces
+paint requests.
 
-- `mod.rs` — `Desktop` aggregates `AppSettings`, active node/session state,
-  lifecycle flags, pending settings/routing/probe workspaces, and recovery state.
-- `import_link.rs` — Strips and decodes `v2raytun://import/` deep-link prefixes
-  shared by onboarding and subscription import.
-- `intents.rs` — Validates direct targets before stopping a session, preserves
-  targets across restarts, schedules up to three 5s reconnect timers, and
-  discards stale timers and superseded session reports via connection generation.
-- `persistence.rs` — Orders editor receipts by submission sequence, checks
-  dialog and revision identity before reconciling rejected drafts, and enforces
-  writer barriers across settings, routing, manual-node, and subscription writes.
-- `preflight.rs` — `check_connect_prerequisites()` validates backend binary
-  presence, kernel IPv6 availability when `tun.address_v6` is configured, and
-  required geodata files before config generation.
-- `probes.rs` — Bounds active probe jobs (`MAX_PROBE_JOBS = 32`), binds results
-  to `(source, node, connection)` identity, and returns transactional `ProbeResults`.
-- `projection.rs` — Projects `ProcessState`, health, DNS-pin, and last-success
-  updates into `Desktop`, emits one transition notification per accepted state
-  change, and synthesizes `TraySnapshot`.
-- `recovery.rs` — Gives quit priority over restart; failed cleanup keeps the
-  session available for retry or explicit operator recovery; ordinary exit
-  waits for both durable edits and verified TUN cleanup.
-- `runner.rs` — `ServiceRunner` owns `LogDelivery` (retains the last 10,000 log
-  lines behind one coalesced paint request), session event demultiplexing, tray
-  admission even under queue pressure, and orderly shutdown (tray stops before
-  the Tokio runtime).
-- `session.rs` — Maps connect origins/strategies to diagnostic fields and
-  coordinates session spawning through `process::session::spawn`.
-- `tun_recovery.rs` — Pure TUN session journal recovery helpers (startup,
-  release, operator escape hatch) shared across GTK and GPUI.
+The desktop reads committed snapshots and keeps editor drafts separate.
+Preferences saves include the last committed settings as a baseline. A
+conflict requires reconciliation rather than silently replacing another
+client's changes. After connection loss, the bridge reconnects with bounded
+backoff and waits for a new snapshot. It does not replay unacknowledged
+mutations. Manual retry remains available when automatic retries end.
 
-Startup and frontend handoff flow:
-1. `cli.rs` parses flags (`--profile`, `--config-dir`, `--data-dir`,
-   `--cache-dir`, `--runtime-dir`, `--state-dir`, `--reset-instance`,
-   `--install-icons`, `--i-understand`); `logging.rs` initializes `v2ray-rs.log`.
-2. `platform.rs` resolves `AppPaths`, initializes `i18n::init_process_locale`,
-   acquires `InstanceLock` (`flock`), validates `InstanceStamp` compatibility
-   (prompting or resetting on `--reset-instance`), checks display availability
-   (preferring `WAYLAND_DISPLAY` over `DISPLAY`, rejecting `GPUI_HEADLESS` under
-   GPUI), and claims D-Bus (`dbus_activation` under `gpui-ui`, `gtk_activation`
-   under `gtk-ui && !gpui-ui`).
-3. Frontend startup builds `WorkspaceStore` (loading settings, subscriptions,
-   manual nodes, routing rules, latency), runs startup TUN recovery via
-   `desktop/tun_recovery.rs`, initializes `Desktop` and `ServiceRunner`, spawns
-   `GeodataRefreshService`, `TrayService`, and activation watcher, and enters the
-   toolkit event loop.
-4. Connect intent flows: UI action → `Desktop` / `intents.rs` → `preflight.rs`
-   → `resolve_effective_config()` + `ConnectionPlanner` → `ConfigWriter` →
-   `desktop/session.rs` → `process::session::spawn()` → `EventSender` control +
-   log lanes → `desktop/runner.rs` (`LogDelivery`) → `desktop/projection.rs` →
-   frontend UI + `TraySnapshot` + `TrayHandle::notify_state_change()`.
+The daemon returns redacted configuration previews. Only a user daemon can
+request a privilege grant. System installations require administrator setup.
 
-The GPUI entry validates the display before starting the renderer. It prefers
-native Wayland over X11 and rejects an invisible headless launch. `shell.rs`
-renders the desktop, `lifecycle.rs` owns window, tray, activation, and quit
-decisions, `preferences.rs` renders all six Preferences pages, `theme.rs` applies
-`AppearanceSettings` and watches `<config_dir>/themes`, and `workflows.rs` holds
-shell-free workflow controllers. Closing the window can leave the instance in
-the tray. Both frontends use `WorkspaceStore`, `desktop::Desktop`, the session
-supervisor, `geodata_service.rs`, `i18n.rs`, and `TrayService`.
-
-In the optional GTK frontend, `app/bootstrap.rs` creates the Tokio runtime
-before starting the tray and entering Relm4. `connection.rs` attaches the event
-consumer to that runtime before spawning the process supervisor. The runner
-retains the last 10,000 log lines behind one pending paint request. The process
-layer writes durable logs independently. Probe jobs share a bounded queue and
-one pending view wake. Results match the source, node and connection that
-launched the job. Stop and quit retain tray admission even when ordinary requests
-fill the queue. After ordinary exit the tray listener shuts down before the
-runtime.
-
-The GTK adapter owns its dialogs, focus, selection, and translated text.
-`app/config_regen.rs` coalesces requests for generated configuration. The main
-window uses a `gtk::Paned` (subscriptions/nodes above, logs below); routing and
-settings live in an `adw::PreferencesDialog` (`crates/ui/src/preferences/`
-covering `system.rs`, `network.rs`, `routing.rs`, `dns/`, `tun.rs`, and
-`antidpi.rs`) off the hamburger menu. `subscriptions/` is split into `mod.rs`,
-`rows.rs`, `dialogs.rs`, and `probes.rs`; `ToastOverlay` wraps content; a bottom
-`gtk::ActionBar` shows connection status. `geodata_service.rs` drives async
-geodata downloads off the UI thread. `wizard.rs` handles first-run onboarding,
-`config_preview.rs` shows redacted config JSON, `nodes.rs` edits manual nodes,
-`logs.rs` renders backend logs, and `i18n.rs` initializes `LC_MESSAGES` gettext
-translations shared by both GPUI and GTK.
+Hiding the window keeps the subscription and drafts alive. Quit, closing
+without tray retention and termination signals flush pending edits and
+detach the GUI. Disconnect stops the session. Quitting the GUI does not.
 
 The session supervisor subscribes to backend log lines before `start()`
 returns, so lines printed during startup reach the logs page.
@@ -653,14 +561,9 @@ partial `xray-up`, and the crash give-up all leave routing in place, so with
 `strict_route` the host stays fail-closed until the session is stopped or
 released.
 
-Releasing the kill-switch when no stop follows is the app's job. When an Error
-is not followed by a reconnect — the retry budget is spent, the Error arrived
-while a stop was in progress, or a Quit is pending — the app runs the
-marker-driven route-recovery pass under the connection lock and clears the
-marker only after successful cleanup. Failed or timed-out recovery remains pending
-across launches. Cleanup errors are reported rather than treated as success. Disconnect with no live connection but a marker present, and Quit with a
-leftover marker, take the same path. Quit while Stopping waits for Stopped, and
-Connect is refused while a release runs.
+The daemon owns route recovery. Failed or timed-out recovery stays pending
+across launches. The desktop reports the failure and requests recovery over
+IPC. Quitting the GUI neither releases the kill switch nor clears the journal.
 
 `tun_session.v1.json` in `state_dir` is prepared before config generation and
 backend start. The process layer reserves xray state before spawn, then records
@@ -875,7 +778,8 @@ $XDG_CACHE_HOME/v2ray-rs/
   geodata-index/             — searchable index over geodata
 
 $XDG_RUNTIME_DIR/v2ray-rs/     (else ~/.local/share/v2ray-rs/runtime/)
-  v2ray-rs.lock              — exclusive flock for single-instance
+  v2ray-rs.lock              — daemon workspace lock
+  v2ray-rs-ui.lock           — desktop window lock
   backend.pid                — PID + ownership record
   generated/
     {v2ray,xray,sing-box}.json  — generated backend config (0o600)
@@ -989,9 +893,8 @@ directory and appended to across runs.
   notifications from accepted state transitions via
   `TrayHandle::notify_state_change()`.
 
-- **Blocking work off the UI thread.** The GPUI adapter sends blocking work
-  such as privilege grants to the Tokio runtime. The GTK adapter uses
-  `glib::MainContext::spawn_local` with `tokio::task::spawn_blocking`.
+- **Blocking work off the UI thread.** The desktop submits asynchronous
+  requests. The daemon runs privilege grants outside its mutation lock.
 
 - **No protocol logic.** The app generates a JSON config file and hands it to
   the backend via `binary run -c config.json`. Everything else — handshakes,

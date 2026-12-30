@@ -20,6 +20,7 @@ pub struct TraySnapshot {
     pub state: ProcessState,
     pub connection: Option<ConnectionMetadata>,
     pub cleanup_pending: bool,
+    pub daemon_ready: bool,
 }
 
 impl TraySnapshot {
@@ -28,6 +29,7 @@ impl TraySnapshot {
             state: ProcessState::Stopped,
             connection: None,
             cleanup_pending: false,
+            daemon_ready: false,
         }
     }
 }
@@ -85,6 +87,7 @@ struct AppTray {
     process_state: ProcessState,
     connection: Option<ConnectionMetadata>,
     cleanup_pending: bool,
+    daemon_ready: bool,
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
 }
 
@@ -99,6 +102,7 @@ impl AppTray {
             process_state: snapshot.state,
             connection: snapshot.connection,
             cleanup_pending: snapshot.cleanup_pending,
+            daemon_ready: snapshot.daemon_ready,
             on_action,
         }
     }
@@ -171,7 +175,8 @@ impl Tray for AppTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let toggle = {
-            let (action, enabled) = toggle_action(&self.process_state, self.cleanup_pending);
+            let (action, enabled) =
+                toggle_action(&self.process_state, self.cleanup_pending, self.daemon_ready);
             let label = match action {
                 TrayAction::Disconnect => "Disconnect",
                 _ => "Connect",
@@ -212,16 +217,7 @@ impl Tray for AppTray {
             }
         };
 
-        let quit = {
-            let cb = Arc::clone(&self.on_action);
-            StandardItem {
-                label: "Quit".into(),
-                activate: Box::new(move |_| {
-                    (cb)(TrayAction::Quit);
-                }),
-                ..Default::default()
-            }
-        };
+        let quit = self.quit_item();
 
         vec![
             toggle.into(),
@@ -241,14 +237,19 @@ impl Tray for AppTray {
 
 /// `Starting` offers Disconnect so a slow connect can be cancelled;
 /// `Stopping` has nothing left to cancel. A pending cleanup blocks every
-/// connect: the recovery control in the window owns the outcome.
-fn toggle_action(state: &ProcessState, cleanup_pending: bool) -> (TrayAction, bool) {
+/// connect: the recovery control in the window owns the outcome. A detached
+/// daemon blocks both connect and disconnect.
+fn toggle_action(
+    state: &ProcessState,
+    cleanup_pending: bool,
+    daemon_ready: bool,
+) -> (TrayAction, bool) {
     let (action, enabled) = match state {
         ProcessState::Running | ProcessState::Starting => (TrayAction::Disconnect, true),
         ProcessState::Stopping => (TrayAction::Connect, false),
         ProcessState::Stopped | ProcessState::Error(_) => (TrayAction::Connect, true),
     };
-    if cleanup_pending && matches!(action, TrayAction::Connect) {
+    if !daemon_ready || (cleanup_pending && matches!(action, TrayAction::Connect)) {
         return (action, false);
     }
     (action, enabled)
@@ -275,6 +276,22 @@ fn tooltip_description(meta: &ConnectionMetadata) -> String {
 }
 
 impl AppTray {
+    fn quit_item(&self) -> StandardItem<Self> {
+        let label = if matches!(self.process_state, ProcessState::Running) {
+            "Quit GUI (keep tunnel)"
+        } else {
+            "Quit"
+        };
+        let cb = Arc::clone(&self.on_action);
+        StandardItem {
+            label: label.into(),
+            activate: Box::new(move |_| {
+                (cb)(TrayAction::Quit);
+            }),
+            ..Default::default()
+        }
+    }
+
     fn menu_with_error(&self, toggle: StandardItem<Self>, msg: &str) -> Vec<MenuItem<Self>> {
         let show_window = {
             let cb = Arc::clone(&self.on_action);
@@ -287,16 +304,7 @@ impl AppTray {
             }
         };
 
-        let quit = {
-            let cb = Arc::clone(&self.on_action);
-            StandardItem {
-                label: "Quit".into(),
-                activate: Box::new(move |_| {
-                    (cb)(TrayAction::Quit);
-                }),
-                ..Default::default()
-            }
-        };
+        let quit = self.quit_item();
 
         let truncated = if msg.len() > 50 {
             let boundary = msg
@@ -334,11 +342,13 @@ async fn apply_snapshot(handle: &Handle<AppTray>, snapshot: &TraySnapshot) -> bo
     let state = snapshot.state.clone();
     let connection = snapshot.connection.clone();
     let cleanup_pending = snapshot.cleanup_pending;
+    let daemon_ready = snapshot.daemon_ready;
     handle
         .update(move |tray| {
             tray.process_state = state;
             tray.connection = connection;
             tray.cleanup_pending = cleanup_pending;
+            tray.daemon_ready = daemon_ready;
         })
         .await
         .is_some()
@@ -444,6 +454,7 @@ mod tests {
             state: ProcessState::Running,
             connection: Some(sample_metadata()),
             cleanup_pending: true,
+            daemon_ready: true,
         };
         let tray = AppTray::from_snapshot(
             "com.github.v2ray-rs.test".into(),
@@ -453,6 +464,7 @@ mod tests {
         assert_eq!(tray.process_state, ProcessState::Running);
         assert!(tray.connection.is_some());
         assert!(tray.cleanup_pending);
+        assert!(tray.daemon_ready);
     }
 
     #[test]
@@ -466,6 +478,7 @@ mod tests {
                 state: ProcessState::Running,
                 connection: Some(meta),
                 cleanup_pending: false,
+                daemon_ready: true,
             },
             Arc::new(|_| {}),
         );
@@ -480,6 +493,7 @@ mod tests {
                 state: ProcessState::Error("<b>fail</b> & retry".into()),
                 connection: None,
                 cleanup_pending: false,
+                daemon_ready: true,
             },
             Arc::new(|_| {}),
         );
@@ -490,42 +504,61 @@ mod tests {
     #[test]
     fn toggle_is_enabled_disconnect_while_starting() {
         assert!(matches!(
-            toggle_action(&ProcessState::Starting, false),
+            toggle_action(&ProcessState::Starting, false, true),
             (TrayAction::Disconnect, true)
         ));
         assert!(matches!(
-            toggle_action(&ProcessState::Running, false),
+            toggle_action(&ProcessState::Running, false, true),
             (TrayAction::Disconnect, true)
         ));
         assert!(matches!(
-            toggle_action(&ProcessState::Stopped, false),
+            toggle_action(&ProcessState::Stopped, false, true),
             (TrayAction::Connect, true)
         ));
         assert!(matches!(
-            toggle_action(&ProcessState::Error("boom".into()), false),
+            toggle_action(&ProcessState::Error("boom".into()), false, true),
             (TrayAction::Connect, true)
         ));
     }
 
     #[test]
     fn toggle_disabled_while_stopping() {
-        let (_, enabled) = toggle_action(&ProcessState::Stopping, false);
+        let (_, enabled) = toggle_action(&ProcessState::Stopping, false, true);
         assert!(!enabled);
+    }
+
+    #[test]
+    fn detached_daemon_disables_connect_and_disconnect() {
+        for (state, action) in [
+            (ProcessState::Stopped, TrayAction::Connect),
+            (ProcessState::Error("boom".into()), TrayAction::Connect),
+            (ProcessState::Starting, TrayAction::Disconnect),
+            (ProcessState::Running, TrayAction::Disconnect),
+            (ProcessState::Stopping, TrayAction::Connect),
+        ] {
+            let (actual, enabled) = toggle_action(&state, false, false);
+            assert!(matches!(
+                (actual, action),
+                (TrayAction::Connect, TrayAction::Connect)
+                    | (TrayAction::Disconnect, TrayAction::Disconnect)
+            ));
+            assert!(!enabled, "detached daemon must disable the toggle");
+        }
     }
 
     #[test]
     fn cleanup_pending_disables_connect_only() {
         assert!(matches!(
-            toggle_action(&ProcessState::Stopped, true),
+            toggle_action(&ProcessState::Stopped, true, true),
             (TrayAction::Connect, false)
         ));
         assert!(matches!(
-            toggle_action(&ProcessState::Error("boom".into()), true),
+            toggle_action(&ProcessState::Error("boom".into()), true, true),
             (TrayAction::Connect, false)
         ));
         // A live session still offers Disconnect while its cleanup reports.
         assert!(matches!(
-            toggle_action(&ProcessState::Running, true),
+            toggle_action(&ProcessState::Running, true, true),
             (TrayAction::Disconnect, true)
         ));
     }
@@ -536,6 +569,16 @@ mod tests {
         assert_eq!(snapshot.state, ProcessState::Stopped);
         assert!(snapshot.connection.is_none());
         assert!(!snapshot.cleanup_pending);
+        assert!(!snapshot.daemon_ready);
+    }
+
+    fn standard_item<'a>(menu: &'a [MenuItem<AppTray>], label: &str) -> &'a StandardItem<AppTray> {
+        menu.iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == label => Some(item),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the menu has {label}"))
     }
 
     #[test]
@@ -545,27 +588,56 @@ mod tests {
             process_state: ProcessState::Stopped,
             connection: None,
             cleanup_pending: true,
+            daemon_ready: true,
             on_action: Arc::new(|_action: TrayAction| {}),
         };
         let menu = Tray::menu(&tray);
-        let toggle = menu.iter().find_map(|item| match item {
-            MenuItem::Standard(item) if item.label == "Connect" || item.label == "Disconnect" => {
-                Some(item)
-            }
-            _ => None,
-        });
-        let toggle = toggle.expect("the menu offers the connect toggle");
-        assert_eq!(toggle.label, "Connect");
+        let toggle = standard_item(&menu, "Connect");
         assert!(!toggle.enabled, "cleanup pending must block Connect");
         for expected in ["Open Main Window", "Quit"] {
-            let item = menu
-                .iter()
-                .find_map(|item| match item {
-                    MenuItem::Standard(item) if item.label == expected => Some(item),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("the menu keeps {expected}"));
+            let item = standard_item(&menu, expected);
             assert!(item.enabled, "{expected} must stay usable");
+        }
+    }
+
+    #[test]
+    fn connected_quit_labels_keep_tunnel_and_detached_disables_disconnect() {
+        for daemon_ready in [true, false] {
+            let tray = AppTray {
+                tray_id: "com.github.v2ray-rs.dev".into(),
+                process_state: ProcessState::Running,
+                connection: Some(sample_metadata()),
+                cleanup_pending: false,
+                daemon_ready,
+                on_action: Arc::new(|_action: TrayAction| {}),
+            };
+            let menu = Tray::menu(&tray);
+            let toggle = standard_item(&menu, "Disconnect");
+            assert_eq!(toggle.enabled, daemon_ready);
+            assert!(standard_item(&menu, "Open Main Window").enabled);
+            assert!(standard_item(&menu, "Quit GUI (keep tunnel)").enabled);
+        }
+    }
+
+    #[test]
+    fn detached_menu_disables_connect_in_normal_and_error_paths() {
+        for state in [
+            ProcessState::Stopped,
+            ProcessState::Error("engine lost".into()),
+        ] {
+            let tray = AppTray {
+                tray_id: "com.github.v2ray-rs.dev".into(),
+                process_state: state,
+                connection: None,
+                cleanup_pending: false,
+                daemon_ready: false,
+                on_action: Arc::new(|_action: TrayAction| {}),
+            };
+            let menu = Tray::menu(&tray);
+            let toggle = standard_item(&menu, "Connect");
+            assert!(!toggle.enabled, "detached daemon must block Connect");
+            assert!(standard_item(&menu, "Open Main Window").enabled);
+            assert!(standard_item(&menu, "Quit").enabled);
         }
     }
 
@@ -576,6 +648,7 @@ mod tests {
             process_state: ProcessState::Stopped,
             connection: None,
             cleanup_pending: false,
+            daemon_ready: true,
             on_action: Arc::new(|_action: TrayAction| {}),
         };
         assert_eq!(Tray::id(&tray), "com.github.v2ray-rs.dev");
@@ -653,13 +726,14 @@ mod tests {
         }
 
         let watcher = spawn_fake_watcher().await;
-        let (snapshot_tx, snapshot_rx) = watch::channel(TraySnapshot::initial());
+        let (snapshot_tx, snapshot_rx) = watch::channel(stopped_ready_snapshot());
         let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel();
         let tray = AppTray {
             tray_id: format!("org.v2ray-rs.tray-test.{}", std::process::id()),
             process_state: ProcessState::Stopped,
             connection: None,
             cleanup_pending: false,
+            daemon_ready: true,
             on_action: Arc::new(move |action: TrayAction| {
                 let _ = action_tx.send(action);
             }),
@@ -702,17 +776,20 @@ mod tests {
                     state: ProcessState::Starting,
                     connection: None,
                     cleanup_pending: false,
+                    daemon_ready: true,
                 },
                 1 => running_snapshot(),
                 2 => TraySnapshot {
                     state: ProcessState::Stopping,
                     connection: None,
                     cleanup_pending: false,
+                    daemon_ready: true,
                 },
                 _ => TraySnapshot {
                     state: ProcessState::Error("engine lost".into()),
                     connection: None,
                     cleanup_pending: false,
+                    daemon_ready: true,
                 },
             };
             snapshot_tx
@@ -724,6 +801,7 @@ mod tests {
                 state: ProcessState::Stopped,
                 connection: None,
                 cleanup_pending: true,
+                daemon_ready: true,
             })
             .expect("tray listener stays alive");
 
@@ -765,11 +843,12 @@ mod tests {
         // latest snapshot instead of replaying an intermediate one.
         for step in 0..24 {
             let snapshot = match step % 3 {
-                0 => TraySnapshot::initial(),
+                0 => stopped_ready_snapshot(),
                 1 => TraySnapshot {
                     state: ProcessState::Starting,
                     connection: None,
                     cleanup_pending: false,
+                    daemon_ready: true,
                 },
                 _ => running_snapshot(),
             };
@@ -790,6 +869,7 @@ mod tests {
             status_label(&connected),
             "Status: Connected (Manual · Test Node)"
         );
+        assert!(menu_item(&connected, "Quit GUI (keep tunnel)").enabled);
         let connected_icon = item_property(&item, "IconPixmap").await;
         assert_ne!(
             connected_icon, initial_icon,
@@ -801,6 +881,20 @@ mod tests {
             "tooltip follows the snapshot: {tooltip}"
         );
 
+        // A detached daemon disables the connected toggle through the watch.
+        snapshot_tx
+            .send(TraySnapshot {
+                daemon_ready: false,
+                ..running_snapshot()
+            })
+            .expect("tray listener stays alive");
+        let detached = await_menu(&item, Duration::from_secs(10), |items| {
+            let toggle = toggle(items);
+            toggle.label == "Disconnect" && !toggle.enabled
+        })
+        .await;
+        assert!(menu_item(&detached, "Quit GUI (keep tunnel)").enabled);
+
         // A third burst returns to disconnected: the latest menu and icon are
         // restored exactly, with Connect usable again.
         for step in 0..24 {
@@ -810,15 +904,16 @@ mod tests {
                     state: ProcessState::Stopping,
                     connection: None,
                     cleanup_pending: false,
+                    daemon_ready: true,
                 },
-                _ => TraySnapshot::initial(),
+                _ => stopped_ready_snapshot(),
             };
             snapshot_tx
                 .send(snapshot)
                 .expect("tray listener stays alive");
         }
         snapshot_tx
-            .send(TraySnapshot::initial())
+            .send(stopped_ready_snapshot())
             .expect("tray listener stays alive");
 
         let restored = await_menu(&item, Duration::from_secs(10), |items| {
@@ -901,6 +996,7 @@ mod tests {
             process_state: ProcessState::Stopped,
             connection: None,
             cleanup_pending: false,
+            daemon_ready: true,
             on_action: Arc::new(move |action: TrayAction| {
                 let _ = action_tx.send(action);
             }),
@@ -959,6 +1055,16 @@ mod tests {
             state: ProcessState::Running,
             connection: Some(sample_metadata()),
             cleanup_pending: false,
+            daemon_ready: true,
+        }
+    }
+
+    fn stopped_ready_snapshot() -> TraySnapshot {
+        TraySnapshot {
+            state: ProcessState::Stopped,
+            connection: None,
+            cleanup_pending: false,
+            daemon_ready: true,
         }
     }
 

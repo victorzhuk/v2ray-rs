@@ -1125,10 +1125,57 @@ impl WorkspaceStore {
         subscriptions: Vec<Subscription>,
     ) -> PersistenceReceipt<()> {
         self.writer.enqueue(move |paths, snapshot| {
-            persistence::save_settings(paths, &settings)?;
-            persistence::save_routing_rules(paths, &routing_rules)?;
-            persistence::save_manual_nodes(paths, &manual_nodes)?;
-            persistence::save_subscriptions(paths, &subscriptions)?;
+            let targets = [
+                paths.settings_path(),
+                paths.routing_rules_path(),
+                paths.custom_nodes_path(),
+                paths.subscriptions_path(),
+            ];
+            let mut originals = Vec::with_capacity(targets.len());
+            for path in targets {
+                let original = match std::fs::read(&path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(PersistenceError::Io(error)),
+                };
+                originals.push((path, original));
+            }
+            let mut completed = 0;
+            let result: TransactionResult<()> = (|| {
+                persistence::save_settings(paths, &settings)?;
+                completed = 1;
+                persistence::save_routing_rules(paths, &routing_rules)?;
+                completed = 2;
+                persistence::save_manual_nodes(paths, &manual_nodes)?;
+                completed = 3;
+                persistence::save_subscriptions(paths, &subscriptions)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let mut rollback_errors = Vec::new();
+                for (path, original) in originals.into_iter().take(completed) {
+                    let restored = match original {
+                        Some(bytes) => {
+                            crate::fs::atomic_write(&path, &bytes).map_err(PersistenceError::Io)
+                        }
+                        None => match std::fs::remove_file(&path) {
+                            Ok(()) => Ok(()),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(error) => Err(PersistenceError::Io(error)),
+                        },
+                    };
+                    if let Err(error) = restored {
+                        rollback_errors.push(format!("{}: {error}", path.display()));
+                    }
+                }
+                if !rollback_errors.is_empty() {
+                    return Err(PersistenceError::Io(std::io::Error::other(format!(
+                        "{error}; rollback failed: {}",
+                        rollback_errors.join(", ")
+                    ))));
+                }
+                return Err(error);
+            }
             let settings = Arc::new(settings);
             let routing_rules = Arc::new(routing_rules);
             let manual_nodes = Arc::new(manual_nodes);
@@ -1928,6 +1975,114 @@ mod tests {
                 .http_port,
             2093
         );
+    }
+
+    #[test]
+    fn failed_restore_launch_state_restores_earlier_files_and_snapshot() {
+        use crate::models::{
+            ProxyNode, RoutingRule, RuleAction, RuleMatch, TransportSettings, VlessConfig,
+        };
+
+        let (_tmp, store) = store();
+        let paths = store.paths().clone();
+        let original_settings = AppSettings {
+            http_port: 2091,
+            ..Default::default()
+        };
+        persistence::save_settings(&paths, &original_settings).unwrap();
+        let original_nodes = vec![ManualNode::new(ProxyNode::Vless(VlessConfig {
+            address: "example.com".into(),
+            port: 443,
+            uuid: "test-uuid".into(),
+            encryption: None,
+            flow: None,
+            transport: TransportSettings::Tcp,
+            tls: None,
+            remark: Some("Original".into()),
+        }))];
+        persistence::save_manual_nodes(&paths, &original_nodes).unwrap();
+        persistence::save_subscriptions(
+            &paths,
+            &[Subscription::new_from_url(
+                "Original",
+                "https://example.com/original",
+            )],
+        )
+        .unwrap();
+
+        let settings_before = store.settings_snapshot().unwrap();
+        let rules_before = store.routing_rules_snapshot().unwrap();
+        let nodes_before = store.manual_nodes_snapshot().unwrap();
+        let subscriptions_before = store.subscriptions_snapshot().unwrap();
+        let revision_before = store.revisioned().0;
+        let settings_bytes = std::fs::read(paths.settings_path()).unwrap();
+        let nodes_bytes = std::fs::read(paths.custom_nodes_path()).unwrap();
+        let subscriptions_bytes = std::fs::read(paths.subscriptions_path()).unwrap();
+        assert!(!paths.routing_rules_path().exists());
+
+        let restored_settings = AppSettings {
+            http_port: 2092,
+            ..Default::default()
+        };
+        let mut restored_rules = RoutingRuleSet::new();
+        restored_rules
+            .add_validated(RoutingRule {
+                id: Uuid::new_v4(),
+                match_condition: RuleMatch::GeoIp {
+                    country_code: "RU".into(),
+                },
+                action: RuleAction::Direct,
+                enabled: true,
+                group: None,
+                via_node: None,
+            })
+            .unwrap();
+        let mut broken_subscription =
+            Subscription::new_from_url("Broken", "https://example.com/broken");
+        broken_subscription.auto_update_interval_secs = Some(0);
+
+        let error = wait_for_receipt(store.enqueue_restore_launch_state(
+            restored_settings,
+            restored_rules,
+            Vec::new(),
+            vec![broken_subscription],
+        ))
+        .expect_err("restore should fail");
+        assert!(
+            matches!(error, PersistenceError::InvalidSettings(_)),
+            "{error}"
+        );
+
+        assert_eq!(
+            std::fs::read(paths.settings_path()).unwrap(),
+            settings_bytes
+        );
+        assert!(!paths.routing_rules_path().exists());
+        assert_eq!(
+            std::fs::read(paths.custom_nodes_path()).unwrap(),
+            nodes_bytes
+        );
+        assert_eq!(
+            std::fs::read(paths.subscriptions_path()).unwrap(),
+            subscriptions_bytes
+        );
+        assert!(Arc::ptr_eq(
+            &settings_before,
+            &store.settings_snapshot().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &rules_before,
+            &store.routing_rules_snapshot().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &nodes_before,
+            &store.manual_nodes_snapshot().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &subscriptions_before,
+            &store.subscriptions_snapshot().unwrap()
+        ));
+        assert_eq!(store.revisioned().0, revision_before);
     }
 
     #[tokio::test]

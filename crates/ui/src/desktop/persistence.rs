@@ -92,6 +92,24 @@ impl Desktop {
         }
     }
 
+    /// Clears a rejected settings write after the user explicitly discards the
+    /// draft by closing the preferences dialog. Only the marker for `seq` is
+    /// cleared so a newer failure is untouched; advancing the saved floor
+    /// keeps a late duplicate failure from marking the workspace dirty again.
+    #[cfg(feature = "gtk-ui")]
+    pub(crate) fn discard_settings_failure(&mut self, seq: u64) -> bool {
+        if self
+            .settings_save_error
+            .as_ref()
+            .is_none_or(|(failed, _)| *failed != seq)
+        {
+            return false;
+        }
+        self.settings_save_error = None;
+        self.settings_saved_seq = self.settings_saved_seq.max(seq);
+        true
+    }
+
     pub(crate) fn adopt_committed_settings(&mut self, seq: u64, committed: &AppSettings) -> bool {
         if seq <= self.settings_applied_seq {
             return false;
@@ -101,7 +119,7 @@ impl Desktop {
         true
     }
 
-    #[cfg(any(test, feature = "gtk-ui"))]
+    #[cfg(test)]
     pub(crate) fn rejected_edit_revision(&self, dialog: Option<(u64, u64)>) -> Option<u64> {
         let (dialog_id, revision) = dialog?;
         (self.preferences_dialog_id == dialog_id).then_some(revision)
@@ -159,6 +177,11 @@ impl Desktop {
         self.resume_flush(wait.kind, wait.error)
     }
 
+    /// An accepted settings or routing write whose receipt has not landed.
+    pub(crate) fn has_unresolved_writes(&self) -> bool {
+        !self.settings_writes_in_flight.is_empty() || !self.routing_writes_in_flight.is_empty()
+    }
+
     fn has_covered_write(&self, through: u64) -> bool {
         self.settings_writes_in_flight
             .range(..=through)
@@ -176,8 +199,11 @@ impl Desktop {
         kind: PersistenceKind,
         error: Option<String>,
     ) -> FlushDecision {
-        let settings = self.settings_save_error.take().map(|(_, error)| error);
-        let routing = self.routing_save_error.take();
+        let settings = self
+            .settings_save_error
+            .as_ref()
+            .map(|(_, error)| error.clone());
+        let routing = self.routing_save_error.clone();
         if settings.is_some() || routing.is_some() || error.is_some() {
             self.pending_exit = false;
             return FlushDecision::Unsaved {
@@ -203,8 +229,6 @@ impl Desktop {
         if kind == PersistenceKind::Connect {
             return FlushDecision::Connect;
         }
-        self.restart_required = false;
-        self.reconnect_pending = true;
         FlushDecision::Restart
     }
 
@@ -214,6 +238,18 @@ impl Desktop {
             || self.pending_routing.is_some()
             || !self.settings_writes_in_flight.is_empty()
             || !self.routing_writes_in_flight.is_empty()
+    }
+
+    pub(crate) fn has_dirty_drafts(&self) -> bool {
+        #[cfg(any(test, feature = "gtk-ui"))]
+        if self.pending_settings.is_some() {
+            return true;
+        }
+        self.pending_routing.is_some()
+            || !self.settings_writes_in_flight.is_empty()
+            || !self.routing_writes_in_flight.is_empty()
+            || self.settings_save_error.is_some()
+            || self.routing_save_error.is_some()
     }
 
     pub(crate) fn routing_write_allowed(&self) -> bool {
@@ -344,7 +380,6 @@ mod tests {
             }
         );
         assert!(!desktop.pending_exit);
-        assert!(!desktop.reconnect_pending);
         assert_eq!(desktop.resume_deferred_flush(), FlushDecision::Wait);
     }
 
@@ -460,5 +495,85 @@ mod tests {
                 routing: Some("routing write failed".into()),
             }
         );
+    }
+
+    #[test]
+    fn dirty_drafts_and_failed_writes_block_unsolicited_snapshot_settings() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let committed = AppSettings {
+            notifications_enabled: !desktop.settings.notifications_enabled,
+            ..desktop.settings.clone()
+        };
+
+        desktop.pending_routing = Some(RoutingDraft {
+            #[cfg(feature = "gtk-ui")]
+            dialog_id: 1,
+            revision: 1,
+            rules: RoutingRuleSet::default(),
+        });
+        assert!(!desktop.apply_snapshot_settings(&committed));
+        assert_eq!(desktop.settings, AppSettings::default());
+        desktop.pending_routing = None;
+
+        desktop.stage_settings(PendingSettings {
+            dialog_id: 2,
+            revision: 1,
+            #[cfg(feature = "gtk-ui")]
+            settings: desktop.settings.clone(),
+            #[cfg(feature = "gtk-ui")]
+            baseline: SettingsBaseline::new(&desktop.settings),
+        });
+        assert!(!desktop.apply_snapshot_settings(&committed));
+        assert_eq!(desktop.settings, AppSettings::default());
+        desktop.pending_settings = None;
+
+        let seq = desktop.begin_settings_write();
+        desktop.finish_settings_write(seq);
+        assert!(desktop.note_settings_failed(seq, "disk full"));
+        assert!(!desktop.apply_snapshot_settings(&committed));
+        assert_eq!(desktop.settings, AppSettings::default());
+
+        let retry = desktop.begin_settings_write();
+        desktop.finish_settings_write(retry);
+        desktop.note_settings_saved(retry);
+        assert!(desktop.apply_snapshot_settings(&committed));
+        assert_eq!(desktop.settings, committed);
+    }
+
+    #[test]
+    fn flush_reports_failed_edits_without_consuming_markers() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let settings = desktop.begin_settings_write();
+        desktop.finish_settings_write(settings);
+        assert!(desktop.note_settings_failed(settings, "settings failed"));
+        let routing = desktop.begin_routing_write();
+        assert!(desktop.finish_routing_write(routing, Some("routing failed")));
+
+        assert_eq!(
+            desktop.resume_flush(PersistenceKind::Quit, None),
+            FlushDecision::Unsaved {
+                workspace: None,
+                settings: Some("settings failed".into()),
+                routing: Some("routing failed".into()),
+            }
+        );
+        assert!(desktop.settings_save_error.is_some());
+        assert_eq!(
+            desktop.routing_save_error.as_deref(),
+            Some("routing failed")
+        );
+
+        let routing_retry = desktop.begin_routing_write();
+        assert!(desktop.finish_routing_write(routing_retry, None));
+        assert_eq!(desktop.routing_save_error, None);
+        assert_eq!(
+            desktop.resume_flush(PersistenceKind::Quit, None),
+            FlushDecision::Unsaved {
+                workspace: None,
+                settings: Some("settings failed".into()),
+                routing: None,
+            }
+        );
+        assert!(desktop.settings_save_error.is_some());
     }
 }

@@ -7,6 +7,14 @@ pub(crate) enum QuitRequest {
     Force,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuitPlan {
+    /// Persistence or cleanup recovery is still resolving; do not exit yet.
+    Wait,
+    /// Close IPC and exit. The daemon and tunnel keep running.
+    Exit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QuitEffect {
     PresentRecovery,
@@ -19,37 +27,9 @@ pub(crate) enum RecoveryContinuation {
     Await,
     PresentRecovery,
     FinishQuit,
-    Replay(DeferredConnect),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum RecoveryKind {
-    Startup,
-    Release,
-    Operator,
 }
 
 impl Desktop {
-    pub(crate) fn tun_recovery_busy(&self) -> bool {
-        self.startup_recovery_pending || self.tun_release_in_flight || self.tun_operator_in_flight
-    }
-
-    pub(crate) fn begin_tun_release(&mut self) -> bool {
-        if self.tun_recovery_busy() {
-            return false;
-        }
-        self.tun_release_in_flight = true;
-        true
-    }
-
-    pub(crate) fn begin_tun_operator_recovery(&mut self) -> bool {
-        if self.tun_recovery_busy() {
-            return false;
-        }
-        self.tun_operator_in_flight = true;
-        true
-    }
-
     pub(crate) fn request_quit(&mut self, signal: bool) -> QuitRequest {
         if self.exit_issued {
             return QuitRequest::Await;
@@ -58,30 +38,29 @@ impl Desktop {
             return QuitRequest::Force;
         }
         self.pending_exit = true;
-        self.reconnect_pending = false;
         self.pending_direct_target = None;
-        self.deferred_connect = None;
-        self.health_failover.cancel();
-        self.cancel_auto_reconnect();
         if self.waiting_for_persistence() {
             return QuitRequest::Await;
         }
-
         self.quit_flush_abandoned = false;
         QuitRequest::Flush
     }
 
-    pub(crate) fn finish_quit(&mut self, has_handle: bool, marker_present: bool) -> QuitEffect {
-        if self.exit_issued || self.waiting_for_persistence() {
-            return QuitEffect::Proceed(QuitPlan::AwaitStopped);
+    /// GUI quit never stops the daemon session or releases TUN. It resolves
+    /// pending edits and local save failures, then closes IPC and exits.
+    /// Daemon cleanup recovery stays pending with the daemon.
+    pub(crate) fn finish_quit(&mut self) -> QuitEffect {
+        // An unresolved settings or routing write still has a receipt coming;
+        // exiting now would drop the edit. The receipt path resumes the quit.
+        if self.exit_issued || self.waiting_for_persistence() || self.has_unresolved_writes() {
+            return QuitEffect::Proceed(QuitPlan::Wait);
         }
-        self.reconcile_foreign_journal_cleanup();
-        if std::mem::take(&mut self.quit_flush_abandoned) || self.cleanup_pending {
+        if std::mem::take(&mut self.quit_flush_abandoned) {
             return QuitEffect::PresentRecovery;
         }
         match (
-            self.settings_save_error.take(),
-            self.routing_save_error.take(),
+            self.settings_save_error.clone(),
+            self.routing_save_error.clone(),
         ) {
             (Some((_, settings)), Some(routing)) => {
                 self.pending_exit = false;
@@ -99,35 +78,29 @@ impl Desktop {
             }
             (None, None) => {}
         }
-        if self.quit_stop_in_flight {
-            return QuitEffect::Proceed(QuitPlan::AwaitStopped);
+        self.exit_issued = true;
+        self.refresh_controls();
+        QuitEffect::Proceed(QuitPlan::Exit)
+    }
+
+    /// Daemon-reported recovery state. `Clean` clears the cleanup banner and
+    /// retry gate; `Pending` arms the recovery action.
+    pub(crate) fn apply_recovery(&mut self, state: RecoveryState) {
+        match &state {
+            RecoveryState::Clean => {
+                self.cleanup_pending = false;
+                self.cleanup_recovery = false;
+                self.cleanup_error = None;
+                self.cleanup_retry_in_flight = false;
+            }
+            RecoveryState::Pending { detail, .. } => {
+                self.cleanup_pending = true;
+                self.cleanup_recovery = true;
+                self.cleanup_error = Some(detail.clone());
+                self.cleanup_retry_in_flight = false;
+            }
         }
-
-        let plan = quit_plan_with_recovery(
-            has_handle,
-            &self.process_state,
-            marker_present && self.foreign_tun_owner.is_none(),
-            self.tun_recovery_busy(),
-        );
-        match plan {
-            QuitPlan::Stop => self.quit_stop_in_flight = true,
-            QuitPlan::Exit => self.exit_issued = true,
-            QuitPlan::AwaitStopped | QuitPlan::Release => {}
-        }
-        QuitEffect::Proceed(plan)
-    }
-
-    pub(crate) fn park_recovery(&mut self, detail: &str) {
-        self.record_cleanup_failure(detail, true, true);
-    }
-
-    pub(crate) fn park_local_cleanup(&mut self, detail: &str) {
-        self.record_cleanup_failure(detail, true, false);
-    }
-
-    pub(crate) fn confirm_foreign_owner(&mut self, pid: u32) {
-        self.foreign_tun_owner = Some(pid);
-        self.reconcile_foreign_journal_cleanup();
+        self.recovery = state;
     }
 
     pub(crate) fn accept_cleanup_failure(
@@ -136,22 +109,24 @@ impl Desktop {
         detail: &str,
         recovery_required: bool,
     ) -> bool {
-        if self.exit_issued || generation != self.connection_generation {
+        if self.exit_issued || !is_current_generation(generation, self.connection_generation) {
             return false;
         }
-        self.record_cleanup_failure(detail, recovery_required, false);
+        self.cleanup_retry_in_flight = false;
+        self.cleanup_pending = true;
+        self.cleanup_recovery = recovery_required;
+        self.cleanup_error = Some(detail.to_owned());
         true
     }
 
-    pub(crate) fn request_cleanup_retry(&mut self, has_handle: bool) -> bool {
-        if self.exit_issued
+    /// Retry is available only through a daemon RPC while the daemon is
+    /// reachable and no recovery RPC is already in flight.
+    pub(crate) fn request_cleanup_retry(&mut self) -> bool {
+        if !self.daemon_ready
+            || self.exit_issued
             || self.cleanup_retry_in_flight
-            || !cleanup_retry_available(
-                self.cleanup_pending,
-                has_handle,
-                self.cleanup_recovery,
-                self.foreign_tun_owner.is_some(),
-            )
+            || self.recovery_in_flight
+            || !self.cleanup_pending
         {
             return false;
         }
@@ -159,446 +134,245 @@ impl Desktop {
         true
     }
 
-    pub(crate) fn record_session_terminal(&mut self, state: &ProcessState) {
-        self.quit_stop_in_flight = false;
-        self.cleanup_retry_in_flight = false;
-        if let ProcessState::Error(detail) = state
-            && self.cleanup_pending
-            && (self.cleanup_recovery || self.cleanup_error.as_deref() == Some(detail.as_str()))
+    pub(crate) fn pending_recovery_kind(&self) -> Option<RecoveryKind> {
+        match &self.recovery {
+            RecoveryState::Clean => None,
+            RecoveryState::Pending { kind, .. } => Some(kind.clone()),
+        }
+    }
+
+    pub(crate) fn begin_recovery(&mut self) -> bool {
+        if !self.daemon_ready
+            || self.recovery_in_flight
+            || self.cleanup_retry_in_flight
+            || self.exit_issued
         {
-            // The supervisor repeats the parked cleanup failure when its command
-            // channel closes. A distinct terminal error can follow verified cleanup.
-            let journal_only = self.cleanup_journal_only;
-            self.record_cleanup_failure(detail, true, journal_only);
-        } else {
-            self.clear_cleanup_failure();
+            return false;
+        }
+        self.recovery_in_flight = true;
+        true
+    }
+
+    pub(crate) fn recovery_retry_failed(&mut self) {
+        self.recovery_in_flight = false;
+        self.cleanup_retry_in_flight = false;
+    }
+
+    pub(crate) fn record_session_terminal(&mut self, state: &ProcessState) {
+        self.cleanup_retry_in_flight = false;
+        let keeps_cleanup = matches!(
+            state,
+            ProcessState::Error { message }
+                if self.cleanup_pending
+                    && self.cleanup_error.as_deref() == Some(message.as_str())
+        );
+        if !keeps_cleanup && matches!(self.recovery, RecoveryState::Clean) {
+            self.cleanup_pending = false;
+            self.cleanup_recovery = false;
+            self.cleanup_error = None;
         }
     }
 
     pub(crate) fn after_session_terminal(&self) -> RecoveryContinuation {
         if self.exit_issued || self.waiting_for_persistence() {
             RecoveryContinuation::Await
-        } else if self.cleanup_pending
-            && !(self.foreign_tun_owner.is_some() && self.cleanup_journal_only)
-        {
+        } else if self.cleanup_pending {
             RecoveryContinuation::PresentRecovery
         } else {
             RecoveryContinuation::FinishQuit
         }
     }
 
-    pub(crate) fn recovery_finished(
-        &mut self,
-        kind: RecoveryKind,
-        recovered: bool,
-    ) -> RecoveryContinuation {
-        let in_flight = match kind {
-            RecoveryKind::Startup => &mut self.startup_recovery_pending,
-            RecoveryKind::Release => &mut self.tun_release_in_flight,
-            RecoveryKind::Operator => &mut self.tun_operator_in_flight,
-        };
-        if !std::mem::take(in_flight) || self.exit_issued {
+    pub(crate) fn recovery_finished(&mut self, recovered: bool) -> RecoveryContinuation {
+        let in_flight = std::mem::take(&mut self.recovery_in_flight)
+            | std::mem::take(&mut self.cleanup_retry_in_flight);
+        if !in_flight || self.exit_issued {
             return RecoveryContinuation::Await;
         }
         if recovered {
-            self.clear_cleanup_failure();
-            self.foreign_tun_owner = None;
-        } else {
-            self.deferred_connect = None;
-            self.reconcile_foreign_journal_cleanup();
+            self.apply_recovery(RecoveryState::Clean);
         }
-
         if self.pending_exit {
-            if recovered || self.foreign_tun_owner.is_some() {
+            if recovered || !self.cleanup_pending {
                 self.after_session_terminal()
             } else {
                 self.quit_flush_abandoned = self.waiting_for_persistence();
                 RecoveryContinuation::PresentRecovery
             }
-        } else if let Some(deferred) = self.deferred_connect.take() {
-            RecoveryContinuation::Replay(deferred)
         } else {
             RecoveryContinuation::Await
         }
     }
 
     pub(crate) fn runner_gate(&self) -> (bool, bool, bool) {
-        let may_stop = self.may_stop_from_tray();
-        let cleanup_blocked = self.cleanup_pending || self.foreign_tun_owner.is_some();
-        let shutting_down = self.pending_exit || self.exit_issued;
-        (may_stop, cleanup_blocked, shutting_down)
+        (
+            self.may_stop_from_tray(),
+            self.cleanup_pending,
+            self.pending_exit || self.exit_issued,
+        )
     }
 
     fn waiting_for_persistence(&self) -> bool {
         self.persistence_flush.is_some() || self.settings_flush_wait.is_some()
-    }
-
-    fn reconcile_foreign_journal_cleanup(&mut self) {
-        if self.foreign_tun_owner.is_some() && self.cleanup_journal_only {
-            self.clear_cleanup_failure();
-        }
-    }
-
-    fn record_cleanup_failure(
-        &mut self,
-        detail: &str,
-        recovery_required: bool,
-        journal_only: bool,
-    ) {
-        self.quit_stop_in_flight = false;
-        self.cleanup_retry_in_flight = false;
-        if journal_only && self.cleanup_pending && !self.cleanup_journal_only {
-            return;
-        }
-        self.cleanup_pending = true;
-        self.cleanup_recovery = recovery_required;
-        self.cleanup_journal_only = journal_only;
-        self.cleanup_error = Some(detail.to_owned());
-    }
-
-    fn clear_cleanup_failure(&mut self) {
-        self.cleanup_pending = false;
-        self.cleanup_recovery = false;
-        self.cleanup_journal_only = false;
-        self.cleanup_error = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v2ray_rs_protocol::RecoveryKind;
+
+    fn ready(desktop: &mut Desktop) {
+        desktop.apply_bridge_event(BridgeEvent::Phase(BridgePhase::Ready));
+        desktop.project(&ProcessState::Running);
+    }
 
     #[test]
-    fn quit_overtakes_restart_and_waits_for_cleanup_retry() {
+    fn clean_quit_closes_ipc_without_stopping_session() {
         let mut desktop = Desktop::new(AppSettings::default());
-        desktop.process_state = ProcessState::Running;
-        desktop.persistence_flush = Some(PersistenceKind::Restart);
-        desktop.reconnect_pending = true;
-        desktop.deferred_connect = Some(DeferredConnect::Plan(ConnectOrigin::Restart));
+        ready(&mut desktop);
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+        assert_eq!(desktop.finish_quit(), QuitEffect::Proceed(QuitPlan::Exit));
+        assert!(desktop.exit_issued);
+        assert_eq!(desktop.process_state, ProcessState::Running);
+    }
 
-        assert_eq!(desktop.request_quit(false), QuitRequest::Await);
-        assert!(desktop.pending_exit);
-        assert!(!desktop.reconnect_pending);
-        assert!(desktop.deferred_connect.is_none());
-
+    #[test]
+    fn quit_waits_for_persistence_then_reports_failed_edit() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        let seq = desktop.begin_settings_write();
+        desktop.pending_exit = true;
+        desktop.persistence_flush = Some(PersistenceKind::Quit);
+        assert_eq!(desktop.finish_quit(), QuitEffect::Proceed(QuitPlan::Wait));
+        desktop.finish_settings_write(seq);
+        desktop.note_settings_failed(seq, "write failed");
         desktop.persistence_flush = None;
         assert_eq!(
-            desktop.finish_quit(true, false),
-            QuitEffect::Proceed(QuitPlan::Stop)
-        );
-        assert_eq!(
-            desktop.finish_quit(true, false),
-            QuitEffect::Proceed(QuitPlan::AwaitStopped)
-        );
-
-        let generation = desktop.connection_generation;
-        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
-        assert_eq!(desktop.finish_quit(true, true), QuitEffect::PresentRecovery);
-        assert!(desktop.request_cleanup_retry(true));
-        assert!(!desktop.request_cleanup_retry(true));
-        assert!(desktop.accept_cleanup_failure(generation, "cleanup still blocked", false));
-        assert!(desktop.request_cleanup_retry(true));
-
-        desktop.record_session_terminal(&ProcessState::Stopped);
-        desktop.process_state = ProcessState::Stopped;
-        assert!(matches!(
-            desktop.after_session_terminal(),
-            RecoveryContinuation::FinishQuit
-        ));
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::Proceed(QuitPlan::Exit)
-        );
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::Proceed(QuitPlan::AwaitStopped)
-        );
-    }
-
-    #[test]
-    fn failed_operator_recovery_and_terminal_cleanup_keep_quit_open() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
-        let failure = ProcessState::Error("cleanup failed".into());
-        let generation = desktop.connection_generation;
-        desktop.accept_cleanup_failure(generation, "cleanup failed", false);
-        desktop.record_session_terminal(&failure);
-        desktop.process_state = failure;
-
-        assert_eq!(desktop.cleanup_error.as_deref(), Some("cleanup failed"));
-        assert!(desktop.cleanup_recovery);
-        assert!(!desktop.request_cleanup_retry(false));
-        assert!(matches!(
-            desktop.after_session_terminal(),
-            RecoveryContinuation::PresentRecovery
-        ));
-
-        desktop.tun_operator_in_flight = true;
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Operator, false),
-            RecoveryContinuation::PresentRecovery
-        ));
-        assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::PresentRecovery
-        );
-        assert!(!desktop.exit_issued);
-
-        desktop.tun_operator_in_flight = true;
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Operator, true),
-            RecoveryContinuation::FinishQuit
-        ));
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::Proceed(QuitPlan::Exit)
-        );
-    }
-
-    #[test]
-    fn late_settings_failure_surfaces_before_exit() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        desktop.request_quit(false);
-        desktop.settings_flush_wait = Some(SettingsFlushWait {
-            kind: PersistenceKind::Quit,
-            through: 1,
-            error: None,
-        });
-        assert!(matches!(
-            desktop.after_session_terminal(),
-            RecoveryContinuation::Await
-        ));
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::Proceed(QuitPlan::AwaitStopped)
-        );
-
-        desktop.settings_flush_wait = None;
-        desktop.settings_save_error = Some((1, "write failed".into()));
-        assert_eq!(
-            desktop.finish_quit(false, false),
+            desktop.finish_quit(),
             QuitEffect::ReportUnsavedSettings("write failed".into())
         );
         assert!(!desktop.pending_exit);
-        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::Proceed(QuitPlan::Exit)
-        );
+        assert!(!desktop.exit_issued);
     }
 
     #[test]
-    fn runner_gate_follows_cleanup_and_quit_state() {
+    fn clean_detach_leaves_daemon_recovery_pending() {
         let mut desktop = Desktop::new(AppSettings::default());
-        desktop.process_state = ProcessState::Running;
-        assert_eq!(desktop.runner_gate(), (true, false, false));
-
-        let generation = desktop.connection_generation;
-        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
-        assert_eq!(desktop.runner_gate(), (false, true, false));
-
-        desktop.cleanup_pending = false;
-        desktop.cleanup_recovery = false;
-        desktop.cleanup_error = None;
-        desktop.foreign_tun_owner = Some(42);
-        assert_eq!(desktop.runner_gate(), (true, true, false));
-
-        desktop.foreign_tun_owner = None;
-        desktop.tun_operator_in_flight = true;
-        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", true));
-        let _ = desktop.recovery_finished(RecoveryKind::Operator, true);
-        assert_eq!(desktop.runner_gate(), (true, false, false));
-
-        desktop.persistence_flush = Some(PersistenceKind::Restart);
-        assert!(!desktop.runner_gate().0);
-        desktop.persistence_flush = None;
-        desktop.reconnect_pending = true;
-        assert!(!desktop.runner_gate().0);
-        desktop.reconnect_pending = false;
-        desktop.health_failover.reconnect_pending = true;
-        assert!(!desktop.runner_gate().0);
-        desktop.health_failover.reconnect_pending = false;
-        desktop.pending_direct_target = Some(ConnectionNodeRef::Manual {
-            node_id: uuid::Uuid::nil(),
+        ready(&mut desktop);
+        desktop.project(&ProcessState::Stopped);
+        desktop.apply_recovery(RecoveryState::Pending {
+            kind: RecoveryKind::Tun,
+            detail: "cleanup failed".into(),
+            operator_action: "retry cleanup".into(),
         });
-        assert!(!desktop.runner_gate().0);
-        desktop.pending_direct_target = None;
-        desktop.deferred_connect = Some(DeferredConnect::Plan(ConnectOrigin::User));
-        assert!(!desktop.runner_gate().0);
-        desktop.deferred_connect = None;
-        assert!(desktop.runner_gate().0);
+        assert!(desktop.cleanup_pending);
+        assert!(desktop.cleanup_recovery);
+        assert_eq!(
+            desktop.recovery_message().unwrap(),
+            "cleanup failed\nretry cleanup"
+        );
+        assert_eq!(desktop.toggle_effect(), None);
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+        assert_eq!(desktop.finish_quit(), QuitEffect::Proceed(QuitPlan::Exit));
+        assert!(desktop.exit_issued);
+        assert!(desktop.cleanup_pending);
+        assert_eq!(desktop.runner_gate(), (false, true, true));
+        assert_eq!(desktop.pending_recovery_kind(), Some(RecoveryKind::Tun));
+        assert_eq!(desktop.toggle_effect(), None);
+        assert!(!desktop.request_cleanup_retry());
+    }
 
+    #[test]
+    fn failure_during_cleanup_retry_keeps_recovery_surface() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        ready(&mut desktop);
+        desktop.project(&ProcessState::Stopped);
+        desktop.apply_recovery(RecoveryState::Pending {
+            kind: RecoveryKind::AntiDpi,
+            detail: "antidpi busy".into(),
+            operator_action: "release".into(),
+        });
+        assert!(desktop.can_mutate());
+        assert_eq!(desktop.toggle_effect(), None);
         desktop.pending_exit = true;
-        assert_eq!(desktop.runner_gate(), (false, false, true));
-    }
-
-    #[test]
-    fn quit_plan_waits_for_startup_recovery_and_resumes_on_completion() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        desktop.startup_recovery_pending = true;
-        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
-        assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::Proceed(QuitPlan::AwaitStopped)
-        );
+        assert!(desktop.request_cleanup_retry());
         assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Startup, true),
-            RecoveryContinuation::FinishQuit
-        ));
-        assert!(!desktop.startup_recovery_pending);
-        assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::Proceed(QuitPlan::Release)
-        );
-    }
-
-    #[test]
-    fn tun_recovery_blocks_duplicate_release_and_operator() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        assert!(desktop.begin_tun_release());
-        assert!(!desktop.begin_tun_release());
-        assert!(!desktop.begin_tun_operator_recovery());
-
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Release, true),
-            RecoveryContinuation::Await
-        ));
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Release, true),
-            RecoveryContinuation::Await
-        ));
-        assert!(desktop.begin_tun_operator_recovery());
-        assert!(!desktop.begin_tun_operator_recovery());
-        assert!(!desktop.begin_tun_release());
-
-        let mut startup = Desktop::new(AppSettings::default());
-        startup.startup_recovery_pending = true;
-        assert!(!startup.begin_tun_release());
-        assert!(!startup.begin_tun_operator_recovery());
-    }
-
-    #[test]
-    fn foreign_owner_quit_exits_without_releasing_or_presenting_recovery() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        desktop.startup_recovery_pending = true;
-        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
-        assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::Proceed(QuitPlan::AwaitStopped)
-        );
-
-        desktop.foreign_tun_owner = Some(42);
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Startup, false),
-            RecoveryContinuation::FinishQuit
-        ));
-        assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::Proceed(QuitPlan::Exit)
-        );
-        assert!(desktop.exit_issued);
-        assert_eq!(desktop.foreign_tun_owner, Some(42));
-    }
-
-    #[test]
-    fn foreign_owner_still_presents_a_live_local_cleanup_failure_on_quit() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        desktop.request_quit(false);
-        let generation = desktop.connection_generation;
-        assert!(desktop.accept_cleanup_failure(generation, "cleanup failed", false));
-        desktop.confirm_foreign_owner(42);
-        desktop.begin_tun_release();
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Release, false),
+            desktop.recovery_finished(false),
             RecoveryContinuation::PresentRecovery
         ));
         assert!(desktop.cleanup_pending);
-        assert_eq!(desktop.cleanup_error.as_deref(), Some("cleanup failed"));
-        assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::PresentRecovery
-        );
-        assert!(!desktop.exit_issued);
     }
 
     #[test]
-    fn foreign_owner_reconciles_a_parked_journal_cleanup_on_quit() {
+    fn abandoned_flush_still_blocks_quit() {
         let mut desktop = Desktop::new(AppSettings::default());
-        desktop.request_quit(false);
-        desktop.park_recovery("helper exited 1");
-        desktop.confirm_foreign_owner(42);
+        ready(&mut desktop);
+        desktop.pending_exit = true;
+        desktop.quit_flush_abandoned = true;
+        assert_eq!(desktop.finish_quit(), QuitEffect::PresentRecovery);
+        assert!(!desktop.exit_issued);
+        assert_eq!(desktop.finish_quit(), QuitEffect::Proceed(QuitPlan::Exit));
+    }
 
-        assert_eq!(desktop.foreign_tun_owner, Some(42));
+    #[test]
+    fn recovery_event_clean_clears_local_cleanup() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        ready(&mut desktop);
+        desktop.apply_recovery(RecoveryState::Pending {
+            kind: RecoveryKind::Import,
+            detail: "import busy".into(),
+            operator_action: "finish import".into(),
+        });
+        let effects = desktop.apply_bridge_event(BridgeEvent::Daemon(Event::Recovery {
+            state: RecoveryState::Clean,
+        }));
+        assert!(effects.recovery_changed);
         assert!(!desktop.cleanup_pending);
-        assert!(desktop.cleanup_error.is_none());
+        assert!(desktop.recovery_message().is_none());
+    }
+
+    #[test]
+    fn repeated_quit_keeps_failed_markers_until_a_write_succeeds() {
+        let mut desktop = Desktop::new(AppSettings::default());
+        ready(&mut desktop);
+        let settings = desktop.begin_settings_write();
+        desktop.finish_settings_write(settings);
+        assert!(desktop.note_settings_failed(settings, "settings failed"));
+        let routing = desktop.begin_routing_write();
+        assert!(desktop.finish_routing_write(routing, Some("routing failed")));
+
+        for _ in 0..2 {
+            assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
+            assert_eq!(
+                desktop.finish_quit(),
+                QuitEffect::ReportUnsavedSettings(
+                    "settings failed; routing rules: routing failed".into()
+                )
+            );
+            assert!(!desktop.exit_issued);
+            assert!(desktop.settings_save_error.is_some());
+            assert_eq!(
+                desktop.routing_save_error.as_deref(),
+                Some("routing failed")
+            );
+        }
+
+        let routing_retry = desktop.begin_routing_write();
+        assert!(desktop.finish_routing_write(routing_retry, None));
+        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
         assert_eq!(
-            desktop.finish_quit(false, true),
-            QuitEffect::Proceed(QuitPlan::Exit)
+            desktop.finish_quit(),
+            QuitEffect::ReportUnsavedSettings("settings failed".into())
         );
-        assert!(desktop.exit_issued);
-        assert_eq!(desktop.foreign_tun_owner, Some(42));
-    }
-
-    #[test]
-    fn verified_clean_recovery_clears_stale_foreign_owner() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        let request = DeferredConnect::Plan(ConnectOrigin::User);
-        desktop.foreign_tun_owner = Some(9);
-        assert!(!desktop.admit_connect(&request, false));
-
-        assert!(desktop.begin_tun_release());
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Release, true),
-            RecoveryContinuation::Await
-        ));
-        assert_eq!(desktop.foreign_tun_owner, None);
-        assert!(desktop.admit_connect(&request, false));
-    }
-
-    #[test]
-    fn local_recovery_failure_keeps_presenting_cleanup_on_quit() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        desktop.request_quit(false);
-        desktop.tun_release_in_flight = true;
-        desktop.park_recovery("helper exited 1");
-
-        assert!(matches!(
-            desktop.recovery_finished(RecoveryKind::Release, false),
-            RecoveryContinuation::PresentRecovery
-        ));
-        assert!(desktop.cleanup_pending);
-        assert_eq!(desktop.finish_quit(true, true), QuitEffect::PresentRecovery);
+        assert_eq!(desktop.routing_save_error, None);
+        assert!(desktop.settings_save_error.is_some());
         assert!(!desktop.exit_issued);
-    }
 
-    #[test]
-    fn signal_during_restart_becomes_quit_and_repeated_signal_forces() {
-        let mut desktop = Desktop::new(AppSettings::default());
-        desktop.persistence_flush = Some(PersistenceKind::Restart);
-        assert_eq!(desktop.request_quit(true), QuitRequest::Await);
-        assert_eq!(desktop.request_quit(true), QuitRequest::Force);
-    }
-
-    #[test]
-    fn finish_quit_reports_unsaved_routing_error() {
-        let mut desktop = Desktop::new(AppSettings::default());
+        let settings_retry = desktop.begin_settings_write();
+        desktop.finish_settings_write(settings_retry);
+        desktop.note_settings_saved(settings_retry);
         assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
-        desktop.routing_save_error = Some("routing write failed".into());
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::ReportUnsavedRouting("routing write failed".into())
-        );
-        assert!(!desktop.pending_exit);
-
-        assert_eq!(desktop.request_quit(false), QuitRequest::Flush);
-        desktop.settings_save_error = Some((1, "settings failed".into()));
-        desktop.routing_save_error = Some("routing failed".into());
-        assert_eq!(
-            desktop.finish_quit(false, false),
-            QuitEffect::ReportUnsavedSettings(
-                "settings failed; routing rules: routing failed".into()
-            )
-        );
-        assert!(!desktop.pending_exit);
+        assert_eq!(desktop.finish_quit(), QuitEffect::Proceed(QuitPlan::Exit));
+        assert!(desktop.exit_issued);
     }
 }

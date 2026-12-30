@@ -1,86 +1,141 @@
 use super::*;
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn origin_field(origin: ConnectOrigin, direct: bool) -> &'static str {
-    match origin {
-        ConnectOrigin::User if direct => "node",
-        ConnectOrigin::User => "user",
-        ConnectOrigin::AutoReconnect => "auto-reconnect",
-        ConnectOrigin::Restart => "restart",
+use uuid::Uuid;
+use v2ray_rs_protocol::{Event, GeodataStatus, HealthView, RecoveryState, ShutdownReason};
+
+/// UI-local health view. Protocol health events carry `healthy` + `detail`;
+/// this keeps the variant shape the frontends render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Health {
+    Healthy,
+    Unhealthy(String),
+}
+
+impl From<HealthView> for Health {
+    fn from(view: HealthView) -> Self {
+        if view.healthy {
+            Self::Healthy
+        } else {
+            Self::Unhealthy(view.detail.unwrap_or_default())
+        }
     }
 }
 
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn strategy_field(strategy: AutoResolveStrategy) -> &'static str {
-    match strategy {
-        AutoResolveStrategy::ListOrder => "list-order",
-        AutoResolveStrategy::LowestLatency => "lowest-latency",
-        AutoResolveStrategy::Random => "random",
-        AutoResolveStrategy::LastSuccessful => "last-successful",
+/// Everything the UI needs to hear from the daemon session / workspace stream.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SessionEvent {
+    State(u64, ProcessState, Option<ConnectionMetadata>),
+    Toast(String),
+    Health(u64, Health),
+    DnsHealth(u64, bool),
+    TunGrantRequired(u64),
+    CleanupPending(u64, String),
+    CleanupRecoveryRequired(u64, String),
+    EngineDegraded {
+        generation: u64,
+        detail: String,
+    },
+    NodePins(u64, Vec<HostOverride>),
+    OfferSubscriptionRefresh {
+        subscription_id: Uuid,
+        message: String,
+    },
+}
+
+/// Protocol events either map into a session event or are handled by the
+/// desktop bridge projection directly.
+#[derive(Debug, Clone)]
+pub(crate) enum DaemonEvent {
+    Session(SessionEvent),
+    Recovery(RecoveryState),
+    Geodata(GeodataStatus),
+    Shutdown(ShutdownReason),
+    Snapshot,
+    Ignored,
+}
+
+pub(crate) fn map_daemon_event(event: Event) -> DaemonEvent {
+    match event {
+        Event::SessionState {
+            generation,
+            state,
+            metadata,
+        } => DaemonEvent::Session(SessionEvent::State(generation, state, metadata)),
+        Event::Health {
+            generation,
+            healthy,
+            detail,
+        } => {
+            let health = if healthy {
+                Health::Healthy
+            } else {
+                Health::Unhealthy(detail.unwrap_or_default())
+            };
+            DaemonEvent::Session(SessionEvent::Health(generation, health))
+        }
+        Event::DnsHealth { generation, ok } => {
+            DaemonEvent::Session(SessionEvent::DnsHealth(generation, !ok))
+        }
+        Event::TunGrantRequired { generation } => {
+            DaemonEvent::Session(SessionEvent::TunGrantRequired(generation))
+        }
+        Event::CleanupPending { generation, detail } => {
+            DaemonEvent::Session(SessionEvent::CleanupPending(generation, detail))
+        }
+        Event::CleanupRecoveryRequired { generation, detail } => {
+            DaemonEvent::Session(SessionEvent::CleanupRecoveryRequired(generation, detail))
+        }
+        Event::EngineDegraded { generation, detail } => {
+            DaemonEvent::Session(SessionEvent::EngineDegraded { generation, detail })
+        }
+        Event::NodePins { generation, pins } => {
+            DaemonEvent::Session(SessionEvent::NodePins(generation, pins))
+        }
+        Event::Advisory {
+            message,
+            subscription_id: None,
+        } => DaemonEvent::Session(SessionEvent::Toast(message)),
+        Event::Advisory {
+            message,
+            subscription_id: Some(id),
+        } => match Uuid::parse_str(&id) {
+            Ok(subscription_id) => DaemonEvent::Session(SessionEvent::OfferSubscriptionRefresh {
+                subscription_id,
+                message,
+            }),
+            Err(error) => {
+                log::warn!("ignoring subscription advisory with invalid id {id:?}: {error}");
+                DaemonEvent::Ignored
+            }
+        },
+        Event::SnapshotPart { .. } | Event::SnapshotCommit { .. } => DaemonEvent::Snapshot,
+        Event::Recovery { state } => DaemonEvent::Recovery(state),
+        Event::Geodata { status } => DaemonEvent::Geodata(status),
+        Event::Shutdown { reason } => DaemonEvent::Shutdown(reason),
     }
 }
 
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn connect_line(
-    origin: ConnectOrigin,
-    direct: bool,
-    strategy: AutoResolveStrategy,
-    candidates: usize,
-    profile_override: bool,
-) -> String {
-    format!(
-        "connect origin={} strategy={} candidates={candidates} profile_override={profile_override}",
-        origin_field(origin, direct),
-        strategy_field(strategy),
-    )
-}
-
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn auto_reconnect_line(attempt: u32, max: u32) -> String {
-    format!(
-        "auto-reconnect scheduled attempt={attempt}/{max} delay={}s",
-        AUTO_RECONNECT_DELAY.as_secs()
-    )
-}
-
-pub(crate) fn auto_reconnect_exhausted_line() -> String {
-    format!("auto-reconnect exhausted max={MAX_AUTO_RECONNECTS}")
-}
-
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn health_failover_line(node: &str, count: u32, max: u32) -> String {
-    format!("health failover node={node} count={count}/{max}")
+#[cfg(test)]
+pub(crate) fn map_session_event(event: Event) -> Option<SessionEvent> {
+    match map_daemon_event(event) {
+        DaemonEvent::Session(event) => Some(event),
+        _ => None,
+    }
 }
 
 /// Returns `(shows_disconnect, sensitive)`. `Starting` offers Disconnect so a
 /// slow connect can be cancelled; `Stopping` has nothing left to cancel.
 pub(crate) fn connect_toggle(state: &ProcessState) -> (bool, bool) {
     match state {
-        ProcessState::Stopped | ProcessState::Error(_) => (false, true),
+        ProcessState::Stopped | ProcessState::Error { .. } => (false, true),
         ProcessState::Starting | ProcessState::Running => (true, true),
         ProcessState::Stopping => (true, false),
     }
 }
 
-pub(crate) fn auto_reconnect_allowed(pending_exit: bool, attempts: u32) -> bool {
-    !pending_exit && attempts < MAX_AUTO_RECONNECTS
-}
-
-/// While a failed cleanup holds the old manager, neither manual connects nor
-/// automatic failover may start: the host may still hold that session's
-/// rules, and the retry action owns it.
+/// While a failed cleanup holds the daemon session, neither manual connects
+/// nor automatic retries may start: the recovery action owns it.
 pub(crate) fn cleanup_blocks_new_session(cleanup_pending: bool) -> bool {
     cleanup_pending
-}
-
-/// Retry needs the pending flag, the retained session handle, and a failure
-/// a retry can actually reach; an unverified engine exit has none.
-pub(crate) fn cleanup_retry_available(
-    cleanup_pending: bool,
-    has_handle: bool,
-    recovery_required: bool,
-    foreign_owner: bool,
-) -> bool {
-    cleanup_pending && has_handle && !recovery_required && !foreign_owner
 }
 
 /// While a failed cleanup owns the UI, its error text is the banner's
@@ -94,25 +149,6 @@ pub(crate) fn cleanup_error_toast_suppressed(
     cleanup_pending && cleanup_message == Some(error)
 }
 
-/// Only user- and restart-initiated connects invalidate a pending
-/// auto-reconnect; the timer's own connect must leave the attempt budget
-/// counting toward MAX_AUTO_RECONNECTS.
-pub(crate) fn cancels_auto_reconnect(origin: ConnectOrigin) -> bool {
-    origin != ConnectOrigin::AutoReconnect
-}
-
-/// A lost node surfaces to the user only when the user picked it; restarts
-/// and auto-reconnects fall back to the configured strategy instead.
-pub(crate) fn falls_back_to_planner(origin: ConnectOrigin) -> bool {
-    origin != ConnectOrigin::User
-}
-
-/// The scheduled timer fires only for the generation it was armed with and
-/// only while no connection is up.
-pub(crate) fn auto_reconnect_fires(message: u32, current: u32, has_handle: bool) -> bool {
-    message == current && !has_handle
-}
-
 /// Log and state messages carry the generation of the connection that
 /// produced them; only the app's current one is live.
 pub(crate) fn is_current_generation(message: u64, current: u64) -> bool {
@@ -122,8 +158,7 @@ pub(crate) fn is_current_generation(message: u64, current: u64) -> bool {
 /// One degraded-DPI notice per generation, only while that generation is the
 /// live connection and its session is actually `Running`: a superseded
 /// session's report, a repeated report, and a queued notice arriving during
-/// teardown or after Disconnect all stay silent — the proxy no longer stays
-/// up for a stopped session.
+/// teardown or after Disconnect all stay silent.
 pub(crate) fn engine_degraded_notice_fires(
     seen: Option<u64>,
     message: u64,
@@ -150,86 +185,6 @@ pub(crate) fn apply_node_pins(
     store.extend(pins);
 }
 
-/// Only sessions picked by the configured strategy fail over for health, only
-/// when another node is left to try, and only within a budget that a
-/// successful probe or a user action refills.
-pub(crate) fn health_failover_allowed(
-    enabled: bool,
-    session_target: Option<SessionTarget>,
-    failover: &HealthFailover,
-) -> bool {
-    enabled
-        && session_target.is_none()
-        && failover.candidates > 1
-        && failover.count < MAX_AUTO_RECONNECTS
-}
-
-pub(crate) fn exclude_candidate(
-    candidates: Vec<ConnectionCandidate>,
-    excluded: Option<ConnectionNodeRef>,
-) -> Vec<ConnectionCandidate> {
-    let Some(excluded) = excluded else {
-        return candidates;
-    };
-    candidates
-        .into_iter()
-        .filter(|candidate| candidate.node_ref != excluded)
-        .collect()
-}
-
-/// A direct connect starts unestablished; only the reconnect timer re-enters
-/// a session that had already been established.
-pub(crate) fn direct_session(node: ConnectionNodeRef, origin: ConnectOrigin) -> SessionTarget {
-    SessionTarget {
-        node,
-        established: origin == ConnectOrigin::AutoReconnect,
-    }
-}
-
-/// `Running` anchors the session: its target becomes established.
-pub(crate) fn session_target_after_running(target: Option<SessionTarget>) -> Option<SessionTarget> {
-    target.map(|mut session| {
-        session.established = true;
-        session
-    })
-}
-
-/// A stop keeps the target only while a restart will follow; a session the
-/// user ended drops it.
-pub(crate) fn session_target_after_stop(
-    target: Option<SessionTarget>,
-    reconnect_pending: bool,
-) -> Option<SessionTarget> {
-    if reconnect_pending { target } else { None }
-}
-
-/// An unestablished direct target must surface its failure instead of
-/// retrying; established and planned sessions follow the normal release
-/// decision.
-pub(crate) fn retry_after_error(
-    target: Option<SessionTarget>,
-    app_state_stopping: bool,
-    reconnects_left: u32,
-) -> bool {
-    match target {
-        Some(session) if !session.established => false,
-        _ => !release_on_error(app_state_stopping, reconnects_left),
-    }
-}
-
-/// Pure helper for terminal-state direct-connect bookkeeping: a terminal
-/// `Stopped` or `Error` replays a pending direct target exactly once, so the
-/// revalidation path decides the next state.
-pub(crate) fn consume_terminal_direct_state(
-    state: &ProcessState,
-    pending_direct_target: &mut Option<ConnectionNodeRef>,
-) -> Option<ConnectionNodeRef> {
-    match state {
-        ProcessState::Stopped | ProcessState::Error(_) => pending_direct_target.take(),
-        _ => None,
-    }
-}
-
 /// Only a backend that became ready counts as a success; `Starting` and
 /// `Stopping` relays carry metadata for display alone.
 pub(crate) fn records_last_success(
@@ -241,7 +196,6 @@ pub(crate) fn records_last_success(
 
 /// A session that reached `Running` records which node last served traffic,
 /// seeding the `LastSuccessful` auto-resolve strategy.
-#[cfg(feature = "gtk-ui")]
 pub(crate) fn last_success_settings(
     current: &AppSettings,
     meta: &ConnectionMetadata,
@@ -269,60 +223,10 @@ pub(crate) fn active_nodes_available(
         || manual_nodes.iter().any(|node| node.enabled)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum QuitPlan {
-    Stop,
-    AwaitStopped,
-    Release,
-    Exit,
-}
-
-/// A Disconnect already took the handle while the app is `Stopping`; the
-/// window must outlive that stop so its teardown and marker clear finish.
-/// A handle present during `Stopping` means that stop is already in flight,
-/// so a quit waits for it instead of enqueueing a second stop.
-pub(crate) fn quit_plan(has_handle: bool, state: &ProcessState, marker_present: bool) -> QuitPlan {
-    if matches!(state, ProcessState::Stopping) {
-        QuitPlan::AwaitStopped
-    } else if has_handle {
-        QuitPlan::Stop
-    } else if marker_present {
-        QuitPlan::Release
-    } else {
-        QuitPlan::Exit
-    }
-}
-
-/// A quit waits for an in-flight TUN recovery instead of starting a second
-/// helper pass; the recovery completion resumes the pending quit.
-pub(crate) fn quit_plan_with_recovery(
-    has_handle: bool,
-    state: &ProcessState,
-    marker_present: bool,
-    recovery_busy: bool,
-) -> QuitPlan {
-    if recovery_busy {
-        QuitPlan::AwaitStopped
-    } else {
-        quit_plan(has_handle, state, marker_present)
-    }
-}
-
-/// A quit signal arriving while a stop is still pending exits at once, so a
-/// wedged stop cannot make the app unkillable. UI quits keep waiting.
+/// A quit signal arriving while a flush is still pending exits at once, so a
+/// wedged daemon cannot make the GUI unkillable. UI quits keep waiting.
 pub(crate) fn force_exit(pending_exit: bool, signal: bool) -> bool {
     pending_exit && signal
-}
-
-#[cfg(feature = "gtk-ui")]
-pub(crate) fn quit_line(plan: &QuitPlan) -> String {
-    let plan = match plan {
-        QuitPlan::Stop => "stop",
-        QuitPlan::AwaitStopped => "await-stopped",
-        QuitPlan::Release => "release",
-        QuitPlan::Exit => "exit",
-    };
-    format!("quit requested plan={plan}")
 }
 
 /// The extra affordance an Error toast can carry.
@@ -340,115 +244,117 @@ pub(crate) fn error_toast_action(
     (grant_generation == Some(generation)).then_some(ToastAction::GrantTun)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum DisconnectPlan {
-    Stop,
-    Release,
-    Nothing,
-}
-
-pub(crate) fn disconnect_plan(has_handle: bool, marker_present: bool) -> DisconnectPlan {
-    if has_handle {
-        DisconnectPlan::Stop
-    } else if marker_present {
-        DisconnectPlan::Release
-    } else {
-        DisconnectPlan::Nothing
-    }
-}
-
-pub(crate) fn disconnect_plan_with_recovery(
-    has_handle: bool,
-    marker_present: bool,
-    recovery_busy: bool,
-) -> DisconnectPlan {
-    if recovery_busy && !has_handle {
-        DisconnectPlan::Nothing
-    } else {
-        disconnect_plan(has_handle, marker_present)
-    }
-}
-
-pub(crate) fn stop_reason_for(
-    pending_exit: bool,
-    health_failover: bool,
-    reconnect_pending: bool,
-    direct_target: bool,
-) -> StopReason {
-    if pending_exit {
-        StopReason::AppQuit
-    } else if health_failover {
-        StopReason::HealthFailover
-    } else if reconnect_pending {
-        StopReason::ApplyRestart
-    } else if direct_target {
-        StopReason::NodeSwitch
-    } else {
-        StopReason::UserStop
-    }
-}
-
-/// An Error that arrives while the user is disconnecting, or after the
-/// automatic reconnect budget is spent, gets no retry, so the kill-switch
-/// routes must be released.
-pub(crate) fn release_on_error(app_state_stopping: bool, reconnects_left: u32) -> bool {
-    app_state_stopping || reconnects_left == 0
-}
-
-pub(crate) fn reconnect_after_stop(state: &ProcessState, reconnect_pending: bool) -> bool {
-    reconnect_pending && matches!(state, ProcessState::Stopped | ProcessState::Error(_))
-}
-
-/// Whether the requested TUN session would fight the parked journal: a
-/// different backend or interface cannot reuse the recorded session, so the
-/// parked routes must release before that connect starts. No journal means
-/// nothing is parked to conflict with.
-pub(crate) fn parked_tun_conflicts(
-    settings: &AppSettings,
-    journal: Option<&v2ray_rs_core::persistence::TunSession>,
-) -> bool {
-    let Some(journal) = journal else {
-        return false;
-    };
-    journal.backend != settings.backend.backend_type || journal.iface != settings.tun.interface_name
-}
-
-/// Whether a session launched from these settings carries TUN. Mirrors the
-/// backend restriction of `tun_active_for`: only v2ray cannot do TUN.
-pub(crate) fn connect_carries_tun(settings: &AppSettings) -> bool {
-    settings.tun.enabled
-        && settings.backend.backend_type != v2ray_rs_core::models::BackendType::V2ray
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v2ray_rs_protocol::RecoveryKind;
 
     #[test]
-    fn quit_plan_waits_while_tun_recovery_is_busy() {
+    fn daemon_events_map_to_session_events() {
+        let generation = 7;
+        let metadata = ConnectionMetadata {
+            node_ref: ConnectionNodeRef::Manual {
+                node_id: Uuid::nil(),
+            },
+            source: "manual".into(),
+            source_id: Uuid::nil().to_string(),
+            node_name: "Test".into(),
+            node_address: "127.0.0.1".into(),
+            node_port: 443,
+            backend: v2ray_rs_core::models::BackendType::Xray,
+            strategy: v2ray_rs_core::models::AutoResolveStrategy::ListOrder,
+            latency_ms: None,
+            connected_since: chrono::DateTime::UNIX_EPOCH,
+        };
+        let mapped = map_session_event(Event::SessionState {
+            generation,
+            state: ProcessState::Running,
+            metadata: Some(metadata.clone()),
+        });
+        assert!(matches!(
+            mapped,
+            Some(SessionEvent::State(7, ProcessState::Running, Some(meta))) if meta == metadata
+        ));
+
         assert_eq!(
-            quit_plan_with_recovery(false, &ProcessState::Stopped, true, true),
-            QuitPlan::AwaitStopped
+            map_session_event(Event::Health {
+                generation,
+                healthy: false,
+                detail: Some("timeout".into()),
+            }),
+            Some(SessionEvent::Health(
+                generation,
+                Health::Unhealthy("timeout".into())
+            ))
         );
         assert_eq!(
-            quit_plan_with_recovery(false, &ProcessState::Stopped, true, false),
-            QuitPlan::Release
+            map_session_event(Event::DnsHealth {
+                generation,
+                ok: false,
+            }),
+            Some(SessionEvent::DnsHealth(generation, true))
+        );
+        assert_eq!(
+            map_session_event(Event::Advisory {
+                message: "updated".into(),
+                subscription_id: None,
+            }),
+            Some(SessionEvent::Toast("updated".into()))
+        );
+        let id = Uuid::from_u128(42);
+        assert_eq!(
+            map_session_event(Event::Advisory {
+                message: "refresh".into(),
+                subscription_id: Some(id.to_string()),
+            }),
+            Some(SessionEvent::OfferSubscriptionRefresh {
+                subscription_id: id,
+                message: "refresh".into(),
+            })
+        );
+        assert!(
+            map_session_event(Event::Advisory {
+                message: "bad".into(),
+                subscription_id: Some("not-a-uuid".into()),
+            })
+            .is_none()
         );
     }
 
     #[test]
-    fn disconnect_plan_waits_while_tun_recovery_is_busy() {
-        assert_eq!(
-            disconnect_plan_with_recovery(false, true, true),
-            DisconnectPlan::Nothing
-        );
-        assert_eq!(
-            disconnect_plan_with_recovery(true, true, true),
-            DisconnectPlan::Stop
-        );
-        assert_eq!(
-            disconnect_plan_with_recovery(false, true, false),
-            DisconnectPlan::Release
-        );
+    fn snapshot_recovery_and_geodata_stay_out_of_session_events() {
+        assert!(matches!(
+            map_daemon_event(Event::Recovery {
+                state: RecoveryState::Pending {
+                    kind: RecoveryKind::Tun,
+                    detail: "helper failed".into(),
+                    operator_action: "retry".into(),
+                },
+            }),
+            DaemonEvent::Recovery(RecoveryState::Pending {
+                kind: RecoveryKind::Tun,
+                detail,
+                ..
+            }) if detail == "helper failed"
+        ));
+        assert!(map_session_event(Event::SnapshotCommit { revision: 4 }).is_none());
+    }
+
+    #[test]
+    fn stale_generation_helpers_reject_superseded_events() {
+        assert!(!is_current_generation(2, 3));
+        assert!(is_current_generation(3, 3));
+        assert!(!engine_degraded_notice_fires(
+            None,
+            2,
+            3,
+            &ProcessState::Running
+        ));
+        assert!(engine_degraded_notice_fires(
+            None,
+            3,
+            3,
+            &ProcessState::Running
+        ));
     }
 }

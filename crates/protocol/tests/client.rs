@@ -28,7 +28,7 @@ fn expected_identity() -> ExpectedIdentity {
 fn hello_for(expected: &ExpectedIdentity) -> HelloResponse {
     HelloResponse {
         server_version: "0.23.1".into(),
-        protocol_version: 1,
+        protocol_version: 2,
         capabilities: vec!["events".into(), "logs".into()],
         runtime_mode: expected.runtime_mode,
         profile: expected.profile.clone(),

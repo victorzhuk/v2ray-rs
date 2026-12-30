@@ -1,13 +1,12 @@
 # workspace-architecture Specification
 
 ## Purpose
-Defines crate dependency boundaries, headless session supervision ownership, shared DNS and node config contracts, and centralized state persistence across the eleven-crate workspace.
+Defines crate dependency boundaries, headless session supervision ownership, shared DNS and node config contracts, and centralized state persistence across the twelve-crate workspace.
 
 ## Requirements
 
-### Requirement: Eleven-crate workspace DAG and pure core state types
-The workspace SHALL maintain eleven crates: `core`, `tun-session`, `netctl`, `run`, `antidpi`, `subscription`, `process`, `tray`, `ui`, `protocol`, and `daemon`. Direct normal Cargo dependencies SHALL match the workspace graph below. Executing a helper SHALL NOT imply a Cargo dependency on its crate.
-`netctl` SHALL depend on `core` only for tests. The `subscription` dependency on `process` supports real-delay probing. Root `Cargo.toml` SHALL NOT force `tokio` `full` onto privileged or minimal crates (`netctl`, `tray`); `subscription` and `process` SHALL omit unused/duplicate manifest entries; `ipnet` in `ui` SHALL be gated under `gtk-ui`; `gpui-kit` dev-dependencies SHALL NOT build on GTK-only or headless tests; `v2ray-rs-core` integration tests SHALL run under `cargo test -p v2ray-rs-core` without requiring `test-utils`; and CI SHALL run `--locked` per-feature Clippy and `--all-targets` checks across default, `gtk-ui`, and `--no-default-features` combinations.
+### Requirement: Workspace crate DAG and pure core state types
+The workspace SHALL maintain twelve crates: `core`, `tun-session`, `netctl`, `run`, `antidpi`, `subscription`, `process`, `tray`, `protocol`, `daemon`, `cli`, and `ui`. Direct normal Cargo dependencies SHALL match the table below. Executing a helper SHALL NOT imply a Cargo dependency on it. `netctl` SHALL depend on `core` only for tests, `ui` SHALL talk to `daemon` solely via `protocol` without `process` or `subscription` deps, and minimal crates SHALL avoid `tokio` `full`.
 
 #### Scenario: Direct workspace dependencies match the graph
 - **WHEN** the workspace Cargo dependencies are inspected
@@ -15,13 +14,25 @@ The workspace SHALL maintain eleven crates: `core`, `tun-session`, `netctl`, `ru
 
 | Crate | Direct normal workspace dependencies |
 |---|---|
+| `ui` | `core`, `protocol`, `tray` |
+| `cli` | `core`, `protocol` |
 | `daemon` | `core`, `process`, `subscription`, `protocol` |
-| `protocol` | `core` |
-| `ui` | `core`, `process`, `subscription`, `tray` |
 | `subscription` | `core`, `process` |
-| `process`, `tray` | `core` |
+| `process`, `tray`, `protocol` | `core` |
 | `core`, `netctl`, `antidpi` | `tun-session` |
 | `run`, `tun-session` | none |
+
+#### Scenario: UI crate compiles without process or subscription runtime dependencies
+- **WHEN** `cargo metadata --no-deps` is inspected for `v2ray-rs-ui`
+- **THEN** `v2ray-rs-ui` SHALL depend on `v2ray-rs-core`, `v2ray-rs-protocol`, and `v2ray-rs-tray`
+- **AND** it SHALL NOT list `v2ray-rs-process` or `v2ray-rs-subscription` as normal dependencies
+
+#### Scenario: Feature isolation survives the daemon migration
+- **WHEN** CI checks default, GTK-only and headless builds
+- **THEN** it SHALL run locked Clippy and all-target checks for each selection
+- **AND** GTK-only and headless tests SHALL exclude GPUI development dependencies
+- **AND** only GTK builds SHALL enable the direct UI dependency on `ipnet`
+- **AND** process and subscription manifests SHALL omit unused and duplicate dependencies
 
 #### Scenario: Core integration tests execute without test-utils
 - **WHEN** `cargo test -p v2ray-rs-core` runs
@@ -124,11 +135,11 @@ Monolithic modules in `crates/process/src/` (`session/mod.rs`, `manager.rs`, `pr
 - **THEN** all existing public types and functions SHALL remain re-exported at their current crate paths and all process tests SHALL pass
 
 ### Requirement: One desktop decision owner per running instance
-One ordered desktop decision layer SHALL own window, tray, signal, timer, writer, and session inputs across both GPUI and GTK frontends, including when views are hidden. It SHALL reject superseded session, grant, and timer events before side effects. Snapshot refresh SHALL NOT repeat actions or notifications. Startup recovery SHALL gate every session start. Both frontends SHALL use shared prerequisites, import decoding, bootstrap helpers, and helper-access checks. Logs, probes, and queued activation SHALL stay bounded, and aborted or panicked probe jobs SHALL release their slot.
+One ordered controller in `v2ray-rsd` SHALL own workspace, session, probe, timer, and recovery decisions across GPUI, GTK4, and CLI clients, while one thin UI adapter in `v2ray-rs` SHALL project daemon snapshots and own local window, tray, theme, and activation inputs. Stale events SHALL be rejected, startup recovery SHALL gate connects, and logs, probes, and queued activation SHALL stay bounded.
 
 #### Scenario: GPUI node switch stops the running session before spawning a replacement
-- **WHEN** the user clicks Connect on another node while a GPUI session is active
-- **THEN** the controller SHALL stop the active session first via `prepare_connect` and spawn the replacement only after the active session reports a terminal state
+- **WHEN** the user clicks Connect on another node while a session is active in `v2ray-rsd`
+- **THEN** `v2ray-rsd` SHALL stop the active session first and spawn the replacement only after the active session reports a terminal state
 - **AND** dropping a `SessionHandle` without sending `Stop` SHALL NOT occur
 
 #### Scenario: Queued connect during Stopping clears stale targets and cancels on Disconnect
@@ -142,28 +153,25 @@ One ordered desktop decision layer SHALL own window, tray, signal, timer, writer
 
 #### Scenario: Tray stop obeys the same gate as desktop stop
 - **WHEN** a tray Disconnect arrives during a restart flush, pending cleanup, or pending target switch
-- **THEN** `runner_gate()` SHALL match `may_stop_from_tray()` and refuse premature stop
-- **AND** `Desktop::tray_snapshot()` SHALL mark `cleanup_pending` whenever a foreign TUN owner blocks start
+- **THEN** the client SHALL forward Disconnect under the same daemon gate and refuse premature stop
+- **AND** `TraySnapshot` SHALL mark `cleanup_pending` whenever a foreign TUN owner blocks start
 
 #### Scenario: Panicked or aborted probe releases its slot
-- **WHEN** a probe job admitted under `ProbeResults` panics or is cancelled before calling `finish`
+- **WHEN** a probe job admitted under `ProbeResults` in `v2ray-rsd` panics or is cancelled before calling `finish`
 - **THEN** its slot and `(source, kind)` lock SHALL be released so future probes are not wedged
 
 #### Scenario: Recovery is pending before the first input
-- **WHEN** a window, tray, deferred, or direct start arrives during startup recovery
-- **THEN** it SHALL NOT start a session
+- **WHEN** a window, tray, CLI, deferred, or direct start arrives during daemon startup recovery
+- **THEN** `v2ray-rsd` SHALL NOT start a session
 - **AND** live-owner and failure outcomes SHALL remain visible with recovery access
-- **AND** the controller SHALL mark recovery pending before admitting input
-- **AND** it SHALL process success, failure, and live-foreign-owner outcomes
-- **AND** it SHALL identify a live foreign controller and keep every start path blocked until recovery succeeds or ownership release is verified
 
 #### Scenario: Both frontends evaluate a connection
-- **WHEN** GTK and GPUI receive the same committed inputs
-- **THEN** they SHALL render the same prerequisites decision
+- **WHEN** GTK and GPUI connect to `v2ray-rsd` with the same committed inputs
+- **THEN** both SHALL render the same prerequisites decision reported by the daemon
 
 #### Scenario: A view is slow or closed
-- **WHEN** a hidden or slow view falls behind and a cleanup failure arrives
-- **THEN** the controller SHALL retain the cleanup state and bounded tail without queuing an unbounded log history
+- **WHEN** a hidden or slow GUI client falls behind and a cleanup failure arrives
+- **THEN** `v2ray-rsd` and the client SHALL retain cleanup state and bounded log tail without queuing an unbounded log history
 - **AND** saturation SHALL NOT block control events
 
 #### Scenario: Notifications survive coalesced snapshots
@@ -172,47 +180,50 @@ One ordered desktop decision layer SHALL own window, tray, signal, timer, writer
 - **AND** redundant activation requests SHALL NOT accumulate
 
 #### Scenario: The desktop shuts down
-- **WHEN** desktop shutdown begins
-- **THEN** the controller SHALL stop the subscription ticker
+- **WHEN** GUI shutdown begins
+- **THEN** the GUI SHALL detach from `v2ray-rsd` and shut down local tray/window tasks without stopping the daemon's background subscription ticker or active tunnel
 
 #### Scenario: Shared platform bootstrap covers icon installation and SNW lookup
 - **WHEN** GTK or GPUI installs icons for a non-production profile or probes `StatusNotifierWatcher`
 - **THEN** both SHALL call `platform.rs` helpers using the queried bus name as the D-Bus interface and reaping spawned `gtk-update-icon-cache` children
 
 ### Requirement: Durable edits precede restart and ordinary exit
-Connect and restart SHALL await earlier accepted edits and receipts asynchronously. Connect SHALL replan from committed inputs. Restart SHALL verify teardown before relaunch. Ordinary exit SHALL use one controller action after draining accepted writes and verifying stop or journal release. Failed settings and routing edits SHALL stay visible. Stale completions SHALL NOT replace newer state or reopened editors.
+Connect and Apply & Restart SHALL await earlier accepted edits inside `v2ray-rsd` and verify teardown before relaunch. Ordinary GUI exit SHALL flush pending client edits to `v2ray-rsd` before detaching, while daemon shutdown SHALL drain writes and verify stop or journal release before exiting. Failed edits SHALL stay visible and stale completions SHALL NOT overwrite newer state.
 
 #### Scenario: Ordinary exit uses the controller action
-- **WHEN** the user requests ordinary exit or the first termination signal arrives
-- **THEN** the same controller action SHALL drain accepted writes and await verified stop or journal release before exiting
-- **AND** the controller SHALL process every quit and recovery outcome
+- **WHEN** `v2ray-rsd` receives a shutdown signal or `daemon stop` RPC
+- **THEN** the daemon controller SHALL drain accepted writes and await verified stop or journal release before exiting
+
+#### Scenario: Ordinary GUI exit flushes pending edits and detaches
+- **WHEN** the user quits the GUI with a pending debounced preference edit while a tunnel is running
+- **THEN** the GUI SHALL submit and await the edit receipt from `v2ray-rsd` before detaching
+- **AND** `v2ray-rsd` SHALL keep the active tunnel running
 
 #### Scenario: Quit preserves an unsaved routing error
-- **WHEN** `finish_quit()` runs while `routing_save_error` is recorded
+- **WHEN** GUI quit runs while a client-side routing save failure is unresolved
 - **THEN** exit SHALL report the unsaved routing failure instead of silently discarding it
 
 #### Scenario: A barrier completes before a failed receipt
-- **WHEN** a quit barrier completes before the controller handles an earlier save failure
+- **WHEN** a quit barrier completes before the client handles an earlier save failure
 - **THEN** the client SHALL report the failure and stay responsive with editing and retry available
 
 #### Scenario: Connect follows an accepted edit
-- **WHEN** GTK or GPUI Connect arrives while an accepted edit is pending
-- **THEN** it SHALL wait for the edit and plan again from committed inputs before launch
+- **WHEN** GTK, GPUI, or CLI Connect arrives while an accepted edit is pending in `v2ray-rsd`
+- **THEN** `v2ray-rsd` SHALL wait for the edit and plan again from committed inputs before launch
 
 #### Scenario: Preferences is closed and reopened
-- **WHEN** a reopened dialog submits a change that conflicts with a prior dialog's commit
-- **THEN** the app SHALL preserve the committed edit, reconcile the stale draft visibly, and permit retry
+- **WHEN** a reopened dialog submits a change that conflicts with a prior dialog's or CLI's commit
+- **THEN** `v2ray-rsd` SHALL preserve the committed edit, return `settings_conflict`, and the GUI SHALL reconcile the stale draft visibly and permit retry
 
 #### Scenario: Quit overtakes a restart
-- **WHEN** ordinary quit or a termination signal arrives during a restart flush and cleanup fails
+- **WHEN** daemon shutdown arrives during a restart flush and cleanup fails
 - **THEN** no reconnect SHALL start and recovery SHALL remain actionable
 - **AND** session admission SHALL stay closed until cleanup succeeds
 
 #### Scenario: Retry fails and later succeeds
-- **WHEN** cleanup fails during a pending quit and a later retry succeeds
+- **WHEN** cleanup fails during a pending daemon shutdown and a later retry succeeds
 - **THEN** each failed retry SHALL restore retry access without allowing Connect
-- **AND** a failed retry SHALL clear its in-flight state and resynchronize the runner gate
-- **AND** the successful retry SHALL resume quit after accepted edits are reconciled
+- **AND** the successful retry SHALL resume shutdown after accepted edits are reconciled
 
 ### Requirement: Protocol and daemon crates extend the workspace without GUI dependencies
 The workspace SHALL add `v2ray-rs-protocol` (`crates/protocol`) and `v2ray-rs-daemon` (`crates/daemon`, binary `v2ray-rsd`). `v2ray-rs-protocol` SHALL depend only on `v2ray-rs-core` among workspace crates. `v2ray-rs-daemon` SHALL depend only on `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, and `v2ray-rs-protocol`. Neither crate SHALL depend on `v2ray-rs-tray`, `v2ray-rs-ui`, `gpui-kit`, `relm4`, `zbus`, or any privileged helper crate (`netctl`, `antidpi`, `run`).

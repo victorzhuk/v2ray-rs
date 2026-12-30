@@ -2,12 +2,15 @@ use adw::prelude::*;
 use relm4::adw;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use v2ray_rs_core::backend::{DetectedBackend, backend_name};
 use v2ray_rs_core::models::{AppSettings, RoutingRuleSet};
+use v2ray_rs_core::persistence::AppPaths;
 
+use crate::desktop::bridge::DaemonBridge;
 use crate::i18n::tr;
-use crate::workspace::{SettingsBaseline, WorkspaceStore};
+use crate::workspace::SettingsBaseline;
 
 mod antidpi;
 mod dns;
@@ -29,7 +32,7 @@ pub(crate) use tun::TUN_PAGE_NAME;
 use tun::build_tun_page;
 
 pub(crate) type SettingsCallback = Rc<dyn Fn(AppSettings)>;
-pub(crate) type RoutingCallback = Rc<dyn Fn(u64, RoutingRuleSet)>;
+pub(crate) type RoutingCallback = Rc<dyn Fn(u64, RoutingRuleSet, RoutingRuleSet)>;
 pub(crate) type RoutingResetReply = tokio::sync::oneshot::Sender<Result<(), String>>;
 pub(crate) type RoutingResetReceipt = tokio::sync::oneshot::Receiver<Result<(), String>>;
 pub(crate) type RoutingResetCallback = Rc<dyn Fn() -> RoutingResetReceipt>;
@@ -41,28 +44,23 @@ pub(crate) type RoutingObservers = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
 pub struct PreferencesHandle {
     pub dialog: adw::PreferencesDialog,
     settings_state: Rc<RefCell<AppSettings>>,
-    baseline: SettingsBaseline,
     /// Strong owner of the pages' observers: the settings callback holds only
     /// a weak reference, so dropping the handle releases every page.
     settings_observers: SettingsObservers,
     nodes_observers: RoutingObservers,
     routing_editor: Rc<RoutingEditor>,
-    /// Monotonic revision of accepted edits, bumped once per settings emit.
-    settings_revision: Rc<Cell<u64>>,
 }
 
 impl PreferencesHandle {
-    /// Restores the dialog's settings to the last committed snapshot and
-    /// re-renders the rows through the observers, but only when `rejected`
-    /// is still the dialog's latest accepted edit revision: a newer pending
-    /// edit is never overwritten. Returns whether the reconciliation ran.
-    pub fn reconcile_settings_if_current(&self, committed: &AppSettings, rejected: u64) -> bool {
-        if !rejected_write_reconciles(self.settings_revision.get(), rejected) {
-            return false;
-        }
-        self.baseline.restore(committed);
+    /// Restores the dialog's rows to the daemon's committed settings. Called
+    /// when the user closes the dialog after a rejected save, which discards
+    /// the local draft instead of leaving an unrecoverable failure marker.
+    pub(crate) fn reconcile_settings(&self, committed: &AppSettings) {
         reconcile_settings(&self.settings_state, &self.settings_observers, committed);
-        true
+    }
+
+    pub(crate) fn reject_routing_edit(&self, revision: u64) -> bool {
+        self.routing_editor.reject(revision)
     }
 
     pub fn refresh_nodes(&self) {
@@ -78,7 +76,6 @@ impl PreferencesHandle {
     /// committed set. The app reports the write error itself; this only
     /// settles the rows and the committed preview, so a draft is never
     /// presented as persisted.
-    #[allow(dead_code)] // Wired by the app's routing receipt handler.
     pub fn apply_committed_routing(&self, rules: &RoutingRuleSet) {
         self.routing_editor.apply_committed(rules);
     }
@@ -88,24 +85,35 @@ impl PreferencesHandle {
     }
 }
 
+pub(crate) struct PreferencesCallbacks {
+    pub(crate) on_settings_changed: Rc<dyn Fn(u64, AppSettings, SettingsBaseline)>,
+    pub(crate) on_routing_changed: RoutingCallback,
+    pub(crate) on_routing_reset: RoutingResetCallback,
+    pub(crate) on_toast: ToastCallback,
+}
+
 pub fn show_preferences(
     parent: &adw::ApplicationWindow,
-    store: &WorkspaceStore,
+    bridge: Arc<DaemonBridge>,
+    paths: &AppPaths,
     settings: &AppSettings,
-    on_settings_changed: impl Fn(u64, AppSettings, SettingsBaseline) + 'static,
-    on_routing_changed: impl Fn(u64, RoutingRuleSet) + 'static,
-    on_routing_reset: impl Fn() -> RoutingResetReceipt + 'static,
-    on_toast: impl Fn(&str) + 'static,
+    callbacks: PreferencesCallbacks,
 ) -> PreferencesHandle {
+    let PreferencesCallbacks {
+        on_settings_changed,
+        on_routing_changed,
+        on_routing_reset,
+        on_toast,
+    } = callbacks;
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title(&tr("Preferences"));
 
     let settings_state = Rc::new(RefCell::new(settings.clone()));
     let settings_observers: SettingsObservers = Rc::new(RefCell::new(Vec::new()));
     let settings_revision = Rc::new(Cell::new(0_u64));
-    // Warm bootstrap publishes routing rules before the dialog opens, so this
-    // reads the shared snapshot instead of loading from disk on the GTK thread.
-    let routing_result = store.routing_rules_snapshot();
+    // The daemon publishes routing rules into the bridge snapshot before the
+    // dialog opens, so this reads that snapshot instead of touching disk.
+    let routing_result = bridge.routing_rules_snapshot();
     let routing_state = Rc::new(RefCell::new(
         routing_result
             .as_ref()
@@ -123,14 +131,14 @@ pub fn show_preferences(
         Rc::downgrade(&settings_observers),
     );
     let routing_observers: RoutingObservers = Rc::new(RefCell::new(Vec::new()));
-    let routing_cb: RoutingCallback = Rc::new(on_routing_changed);
-    let routing_reset_cb: RoutingResetCallback = Rc::new(on_routing_reset);
+    let routing_cb: RoutingCallback = on_routing_changed;
+    let routing_reset_cb: RoutingResetCallback = on_routing_reset;
     let routing_editor = RoutingEditor::new(
         routing_state.clone(),
         routing_cb.clone(),
         routing_observers.clone(),
     );
-    let toast_cb: ToastCallback = Rc::new(on_toast);
+    let toast_cb: ToastCallback = on_toast;
 
     let system_page = build_system_page(
         &settings_state,
@@ -144,20 +152,21 @@ pub fn show_preferences(
         &settings_state,
         &settings_cb,
         &settings_observers,
-        store.paths(),
+        bridge.clone(),
+        paths,
         &toast_cb,
     );
     dialog.add(&network_page);
 
     let routing_page = match routing_result {
-        Ok(_) => build_routing_page(store, &settings_state, &routing_editor),
+        Ok(_) => build_routing_page(bridge.clone(), paths, &settings_state, &routing_editor),
         Err(err) => build_routing_error_page(&routing_reset_cb, err.to_string()),
     };
     dialog.add(&routing_page);
 
     let nodes_observers: RoutingObservers = Rc::new(RefCell::new(Vec::new()));
     let dns_page = build_dns_page(
-        store,
+        bridge.clone(),
         &settings_state,
         &settings_cb,
         &settings_observers,
@@ -168,6 +177,7 @@ pub fn show_preferences(
     dialog.add(&dns_page);
 
     let tun_page = build_tun_page(
+        bridge,
         &settings_state,
         &settings_cb,
         &settings_observers,
@@ -187,11 +197,9 @@ pub fn show_preferences(
     PreferencesHandle {
         dialog,
         settings_state,
-        baseline,
         settings_observers,
         nodes_observers,
         routing_editor,
-        settings_revision,
     }
 }
 
@@ -230,13 +238,6 @@ fn notify_settings_observers(
     for observer in list {
         observer(settings);
     }
-}
-
-/// Whether a failed write may reconcile the dialog's rows: the rejected
-/// write's revision must still be the dialog's latest accepted edit, so a
-/// newer pending edit is never overwritten and no second error is reported.
-pub(crate) fn rejected_write_reconciles(latest_accepted: u64, rejected: u64) -> bool {
-    latest_accepted == rejected
 }
 
 /// Restores the dialog's settings state to the last committed snapshot and
@@ -457,17 +458,5 @@ mod tests {
         assert_eq!(*saved.borrow(), vec![(1, true), (2, false)]);
         assert_eq!(*rendered.borrow(), vec![true]);
         assert_eq!(revision.get(), 2);
-    }
-
-    #[test]
-    fn rejected_older_write_with_newer_edit_pending_is_skipped() {
-        // Flush A (revision 2) failed after the dialog already accepted
-        // edit B (revision 3): the dialog must keep B, and no second error
-        // toast is due for the skipped reconciliation.
-        assert!(!rejected_write_reconciles(3, 2));
-        // The rejected write is still the latest accepted edit: reconcile.
-        assert!(rejected_write_reconciles(3, 3));
-        // A failure before any edit is accepted reconciles too.
-        assert!(rejected_write_reconciles(0, 0));
     }
 }

@@ -22,7 +22,7 @@ The system SHALL display a system tray icon that reflects the current proxy conn
 - **THEN** the tray icon SHALL display a red/error icon
 
 ### Requirement: Tray context menu
-The system SHALL display a context menu when the tray icon is activated.
+The system SHALL display a context menu when the tray icon is activated. Clicking "Disconnect" SHALL stop the active session on `v2ray-rsd`, whereas clicking "Quit" SHALL detach and exit the GUI/tray client while leaving `v2ray-rsd` and any active tunnel running.
 
 #### Scenario: Menu when disconnected
 - **WHEN** the user activates the tray icon while disconnected
@@ -38,10 +38,10 @@ The system SHALL display a context menu when the tray icon is activated.
 
 #### Scenario: Disconnect enabled while starting
 - **WHEN** the state is Starting
-- **THEN** the menu SHALL show an enabled "Disconnect" item that cancels the connection attempt
+- **THEN** the menu SHALL show an enabled "Disconnect" item that cancels the connection attempt on `v2ray-rsd`
 
 #### Scenario: Connect/Disconnect disabled during transitions
-- **WHEN** the state is Stopping
+- **WHEN** the state is Stopping or disconnected from `v2ray-rsd`
 - **THEN** the Connect/Disconnect menu item SHALL be disabled (not clickable)
 
 #### Scenario: Cleanup is pending
@@ -76,15 +76,15 @@ The system SHALL allow connecting and disconnecting via the tray menu.
 - **THEN** the system SHALL gracefully stop the backend process
 
 ### Requirement: Minimize to tray
-The system SHALL minimize on close only when the preference is enabled, the tray service is active and a host is confirmed on the session bus. Otherwise it SHALL start normal shutdown. A hidden application SHALL retain its controller, active session and editable state independently of the window.
+The system SHALL minimize on close only when the preference is enabled, the tray service is active and a host is confirmed on the session bus. Otherwise it SHALL detach and exit the GUI client while leaving `v2ray-rsd` running. A hidden GUI client SHALL retain its daemon subscription and editable state independently of the window.
 
 #### Scenario: Close button minimizes
 - **WHEN** the user clicks the window close button, minimize-to-tray is enabled, the tray service is active and `StatusNotifierWatcher.IsStatusNotifierHostRegistered` is `true` on session D-Bus
-- **THEN** the main window SHALL be hidden and the app SHALL continue running in the tray
+- **THEN** the main window SHALL be hidden and the GUI client SHALL continue running in the tray
 
 #### Scenario: Close button quits when no tray host is registered
 - **WHEN** the user clicks the window close button, minimize-to-tray is enabled, and no `StatusNotifierHost` is registered on session D-Bus (or D-Bus query fails)
-- **THEN** the application SHALL run its normal quit path instead of hiding the window
+- **THEN** the GUI client SHALL flush pending edits and exit cleanly while leaving `v2ray-rsd` and any active tunnel running
 
 #### Scenario: Restore from tray
 - **WHEN** the user clicks "Open Main Window" in the tray menu
@@ -101,11 +101,11 @@ The system SHALL minimize on close only when the preference is enabled, the tray
 
 #### Scenario: Activation and restore overlap
 - **WHEN** a tray restore and a second launch request the window before it finishes opening
-- **THEN** exactly one main window SHALL be presented using the same controller and writer
+- **THEN** exactly one main window SHALL be presented using the same daemon client adapter
 
 #### Scenario: Hidden quit needs attention
-- **WHEN** a normal quit from the tray encounters an unresolved write or cleanup failure and the display is available
-- **THEN** the client SHALL present the window with the failure and recovery actions and remain available for retry
+- **WHEN** a normal GUI quit from the tray encounters an unresolved preference write failure and the display is available
+- **THEN** the client SHALL present the window with the failure and retry actions
 
 ### Requirement: Tray notifications
 The system SHALL offer optional desktop notifications based on accepted connection state transitions, independent of coalesced tray snapshots. It SHALL suppress the duplicate pending-cleanup error while retaining ordinary error notifications. Delivery SHALL run on one dedicated worker thread backed by a bounded queue (capacity 8) with a D-Bus timeout so rapid transitions are not dropped by a 2-second guard and slow daemons never spawn unbounded threads. Markup escaping SHALL apply only to `body` (leaving plain-text `summary` unescaped). Desktop shutdown SHALL cancel pending delivery without waiting for the notification service.

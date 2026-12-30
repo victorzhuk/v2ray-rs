@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use adw::prelude::*;
 use relm4::gtk::glib;
@@ -9,8 +11,10 @@ use v2ray_rs_core::models::{
     AppSettings, BackendType, DnsHijackMode, TunStack, validate_domain_pattern,
     validate_exclude_route, validate_ip_cidr, validate_tun_interface_name,
 };
+use v2ray_rs_protocol::{PrivilegesReport, RuntimeMode};
 
-use crate::desktop::privileges::{capability_status, grant_confirmed, probe_helper};
+use crate::desktop::bridge::DaemonBridge;
+use crate::desktop::privileges::Privileges;
 use crate::i18n::tr;
 
 use super::{SettingsCallback, SettingsObservers, ToastCallback, subscribe_settings};
@@ -19,35 +23,59 @@ type RenderFn = Rc<dyn Fn()>;
 
 pub(crate) const TUN_PAGE_NAME: &str = "tun";
 
+const RUN_WRAPPER: &str = "v2ray-rs-run";
+const RELOCATE_DIR: &str = "/usr/local/lib/v2ray-rs";
+
+/// Resolves the bypass wrapper without touching privileged process internals:
+/// a bundled sibling first, then the relocated install, then absolute PATH
+/// entries, and finally the package path.
+fn bypass_wrapper_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(candidate) = exe.parent().map(|dir| dir.join(RUN_WRAPPER))
+        && candidate.is_file()
+    {
+        return candidate;
+    }
+    let relocated = Path::new(RELOCATE_DIR).join(RUN_WRAPPER);
+    if relocated.is_file() {
+        return relocated;
+    }
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(candidate) = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(RUN_WRAPPER))
+            .find(|candidate| candidate.is_file())
+    {
+        return candidate;
+    }
+    Path::new("/usr/bin").join(RUN_WRAPPER)
+}
+
 /// Turns the elevation result into the single toast the grant click shows.
-/// Only a verified receipt reaches the post-grant probe; a refusal carries no
-/// destinations and can never be reported as a granted repair.
+/// Only a verified report after elevation reaches the confirmation check; a
+/// refusal carries no report and can never be reported as a granted repair.
 async fn grant_toast(
-    result: Result<v2ray_rs_process::GrantedTargets, String>,
+    result: Result<PrivilegesReport, String>,
+    runtime_mode: RuntimeMode,
     helper_needed: bool,
+    backend_path: Option<PathBuf>,
 ) -> String {
-    let targets = match result {
-        Ok(targets) => targets,
+    let report = match result {
+        Ok(report) => report,
         Err(err) => return format!("Grant failed: {err}"),
     };
-    let verified = tokio::task::spawn_blocking(move || {
-        let backend_caps =
-            v2ray_rs_process::has_net_admin(&targets.backend).map_err(|err| err.to_string());
-        let probe = probe_helper();
-        let confirmed = grant_confirmed(Some(&backend_caps), helper_needed, &targets, &probe);
-        let (message, _) = capability_status(Some(&backend_caps), helper_needed, &probe);
-        (confirmed, message)
-    })
-    .await
-    .unwrap_or_else(|_| (false, "capability verification task aborted".to_string()));
-    if verified.0 {
+    let privileges = Privileges::from_report(&report, runtime_mode);
+    let backend = backend_path.as_deref();
+    if privileges.grant_confirmed(helper_needed, backend) {
         "TUN privileges granted.".to_string()
     } else {
-        format!("Grant did not fully verify: {}", verified.1)
+        let status = privileges.status(helper_needed, backend);
+        format!("Grant did not fully verify: {}", status.message)
     }
 }
 
 pub(super) fn build_tun_page(
+    bridge: Arc<DaemonBridge>,
     state: &Rc<RefCell<AppSettings>>,
     cb: &SettingsCallback,
     observers: &SettingsObservers,
@@ -477,34 +505,37 @@ pub(super) fn build_tun_page(
         let run_note = run_note.clone();
         let run_entry = run_entry.clone();
         let launch_button = launch_button.clone();
+        let bridge = bridge.clone();
         glib::MainContext::default().spawn_local(async move {
-            let probe = tokio::task::spawn_blocking(|| {
-                let run_bin = v2ray_rs_process::run_path();
-                let wrapper_on_disk = run_bin.is_file()
-                    || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                        .any(|dir| dir.join(&run_bin).is_file());
-                let bypass_user_exists = wrapper_on_disk
-                    && nix::unistd::User::from_name(v2ray_rs_process::BYPASS_USER)
-                        .ok()
-                        .flatten()
-                        .is_some();
-                (wrapper_on_disk, bypass_user_exists)
-            })
-            .await;
+            let probe = match bridge.probe_privileges().await {
+                Ok(report) => {
+                    let runtime_mode = bridge
+                        .hello()
+                        .map(|hello| hello.runtime_mode)
+                        .unwrap_or(RuntimeMode::User);
+                    let bypass = Privileges::from_report(&report, runtime_mode).bypass();
+                    match (bypass.wrapper_on_disk, bypass.bypass_user_exists) {
+                        (true, true) => Ok(true),
+                        (true, false) => Ok(false),
+                        (false, _) => Err(()),
+                    }
+                }
+                Err(_) => Err(()),
+            };
 
             match probe {
-                Ok((_, true)) => {
+                Ok(true) => {
                     run_note.set_visible(false);
                     run_entry.set_sensitive(true);
                     launch_button.set_sensitive(true);
                 }
-                Ok((true, false)) => {
+                Ok(false) => {
                     run_note.set_subtitle(
                         "The v2ray-rs-bypass system user is missing; install the distribution package",
                     );
                     run_note.set_visible(true);
                 }
-                _ => {
+                Err(()) => {
                     run_note.set_subtitle("Install v2ray-rs-run and grant privileges first");
                     run_note.set_visible(true);
                 }
@@ -530,8 +561,8 @@ pub(super) fn build_tun_page(
             if args.is_empty() {
                 return;
             }
-            // run_path() stats the filesystem; resolve it off the GTK thread.
-            let run_bin = tokio::task::spawn_blocking(v2ray_rs_process::run_path);
+            // Resolving the wrapper stats the filesystem; keep it off the GTK thread.
+            let run_bin = tokio::task::spawn_blocking(bypass_wrapper_path);
             let toast_cb = toast_cb.clone();
             glib::MainContext::default().spawn_local(async move {
                 let run_bin = match run_bin.await {
@@ -576,6 +607,7 @@ pub(super) fn build_tun_page(
 
     let refresh_caps: RenderFn = {
         let state = state.clone();
+        let bridge = bridge.clone();
         // The button's click handler strongly owns this closure, so the widget
         // edges stay weak: a strong capture would cycle through the handler,
         // and through the row that owns the button, and leak the page.
@@ -604,19 +636,12 @@ pub(super) fn build_tun_page(
             let cap_row = cap_row.clone();
             let grant_button = grant_button.clone();
             let state = state.clone();
+            let bridge = bridge.clone();
             let spawn_refresh = spawn_refresh_ref.clone();
             glib::MainContext::default().spawn_local(async move {
                 let helper_needed = state.borrow().backend.backend_type == BackendType::Xray;
                 let backend_path = state.borrow().backend.binary_path.clone();
-                let probed = tokio::task::spawn_blocking(move || {
-                    let backend_caps = backend_path.as_ref().map(|path| {
-                        v2ray_rs_process::has_net_admin(path).map_err(|err| err.to_string())
-                    });
-                    let helper = probe_helper();
-                    (backend_caps, helper)
-                })
-                .await
-                .ok();
+                let report = bridge.probe_privileges().await;
                 // An obsolete response: a newer refresh superseded this one.
                 if generation.get() != request {
                     return;
@@ -632,13 +657,16 @@ pub(super) fn build_tun_page(
                     }
                     return;
                 }
-                let (message, grant) = match probed {
-                    None => (
-                        "Cannot read TUN capability state: probe task aborted".to_string(),
-                        false,
-                    ),
-                    Some((backend_caps, helper)) => {
-                        capability_status(backend_caps.as_ref(), helper_needed, &helper)
+                let (message, grant) = match report {
+                    Err(err) => (format!("Cannot read TUN capability state: {err}"), false),
+                    Ok(report) => {
+                        let runtime_mode = bridge
+                            .hello()
+                            .map(|hello| hello.runtime_mode)
+                            .unwrap_or(RuntimeMode::User);
+                        let privileges = Privileges::from_report(&report, runtime_mode);
+                        let status = privileges.status(helper_needed, backend_path.as_deref());
+                        (status.message, status.grant_visible)
                     }
                 };
                 let (Some(cap_row), Some(grant_button)) =
@@ -659,6 +687,7 @@ pub(super) fn build_tun_page(
         let state = state.clone();
         let refresh = refresh_caps.clone();
         let toast_cb = toast_cb.clone();
+        let bridge = bridge.clone();
         grant_button.connect_clicked(move |btn| {
             let backend_path = state.borrow().backend.binary_path.clone();
             let Some(backend_path) = backend_path else {
@@ -668,46 +697,24 @@ pub(super) fn build_tun_page(
             // later editor change must not retarget the elevation or the
             // verdict that follows it.
             let helper_needed = state.borrow().backend.backend_type == BackendType::Xray;
-            // grant() blocks on the polkit dialog; run it off the GTK thread so
-            // the whole app doesn't freeze until the prompt is answered.
             btn.set_sensitive(false);
             let btn = btn.clone();
             let refresh = refresh.clone();
             let toast_cb = toast_cb.clone();
+            let bridge = bridge.clone();
             glib::MainContext::default().spawn_local(async move {
-                // Resolving the helpers hits the filesystem, so it runs beside
-                // the elevation itself. The elevation's receipt, not a local
-                // prediction, names the destinations checked afterwards.
-                let prepared = tokio::task::spawn_blocking(move || {
-                    let helper = v2ray_rs_process::helper_path();
-                    // The anti-DPI helper rides along in the same elevation
-                    // when it is installed; grant() skips absent targets
-                    // itself.
-                    let antidpi = v2ray_rs_process::antidpi_path();
-                    (backend_path, helper, antidpi)
-                })
-                .await;
-                let (backend_path, helper, antidpi) = match prepared {
-                    Ok(prepared) => prepared,
-                    // Fail closed if the capture probe cannot run.
-                    Err(_) => {
-                        btn.set_sensitive(true);
-                        toast_cb("Cannot probe helpers: task aborted");
-                        refresh();
-                        return;
-                    }
-                };
-                let result = tokio::task::spawn_blocking(move || {
-                    v2ray_rs_process::grant(&backend_path, &helper, Some(&antidpi))
-                        .map_err(|e| e.to_string())
-                })
-                .await;
+                let runtime_mode = bridge
+                    .hello()
+                    .map(|hello| hello.runtime_mode)
+                    .unwrap_or(RuntimeMode::User);
+                let result = bridge
+                    .privilege_grant()
+                    .await
+                    .map_err(|err| err.to_string());
                 btn.set_sensitive(true);
-                let result = match result {
-                    Ok(result) => result,
-                    Err(_) => Err("elevation task aborted".to_string()),
-                };
-                toast_cb(&grant_toast(result, helper_needed).await);
+                toast_cb(
+                    &grant_toast(result, runtime_mode, helper_needed, Some(backend_path)).await,
+                );
                 refresh();
             });
         });
@@ -1240,7 +1247,13 @@ mod tests {
     /// failure -- never a partially applied repair.
     #[tokio::test]
     async fn refusal_without_receipt_is_reported_as_failure() {
-        let message = grant_toast(Err("polkit authorization denied".into()), true).await;
+        let message = grant_toast(
+            Err("polkit authorization denied".into()),
+            RuntimeMode::User,
+            true,
+            None,
+        )
+        .await;
         assert_eq!(message, "Grant failed: polkit authorization denied");
     }
 }

@@ -117,23 +117,27 @@ The system SHALL expose current process state and active connection metadata to 
 - **THEN** the system SHALL emit an event that includes connection metadata for the UI and tray to update their display
 
 ### Requirement: Cleanup on app exit
-The system SHALL ensure the backend process is terminated when the application exits, using a profile-scoped PID file. When an orphaned process does not exit after SIGTERM, the system SHALL escalate to SIGKILL. When the prior run used xray TUN mode with verified ownership evidence, the system SHALL run automatic journaled recovery; for sing-box or unverified/legacy state, the system SHALL retain the journal and require explicit operator recovery rather than flushing routes automatically.
+`v2ray-rsd` SHALL terminate the backend on daemon exit using `runtime_dir/backend.pid`, escalating from SIGTERM to SIGKILL if needed. It SHALL run automatic journaled recovery for verified xray TUN sessions and retain unverified sing-box or legacy markers for operator recovery. Exiting `v2ray-rs` GUI SHALL detach without stopping the daemon or backend.
 
 #### Scenario: Normal app exit
-- **WHEN** the user quits the application
-- **THEN** the system SHALL send SIGTERM to the backend process and wait for it to exit before completing shutdown
+- **WHEN** `v2ray-rsd` exits via `SIGTERM` or `daemon stop` while a backend is running
+- **THEN** `v2ray-rsd` SHALL send SIGTERM to the backend process and wait for verified exit and route teardown before completing shutdown
+
+#### Scenario: Normal GUI exit leaves daemon and backend running
+- **WHEN** the user quits the `v2ray-rs` GUI while connected
+- **THEN** the GUI SHALL close its IPC connection and exit without sending SIGTERM to the backend process
 
 #### Scenario: PID file for crash recovery
-- **WHEN** the app starts and finds a PID file from a previous run at `runtime_dir/backend.pid`
-- **THEN** the system SHALL check if that process is still running and kill it if so, escalating from SIGTERM to SIGKILL if it does not exit within the timeout
+- **WHEN** `v2ray-rsd` starts and finds a PID file from a previous run at `runtime_dir/backend.pid`
+- **THEN** `v2ray-rsd` SHALL verify the recorded backend identity and signal only the pinned matching process, escalating from SIGTERM to SIGKILL if it does not exit within the timeout
 
 #### Scenario: PID file does not leak across profiles
-- **WHEN** the app launches with one profile while a backend from a different profile is running
-- **THEN** the system SHALL only inspect the PID file under the active profile's `runtime_dir` and SHALL NOT touch other profiles' processes
+- **WHEN** `v2ray-rsd` launches with one profile while a backend from a different profile is running
+- **THEN** it SHALL only inspect the PID file under the active profile's `runtime_dir` and SHALL NOT touch other profiles' processes
 
 #### Scenario: TUN route recovery after unclean shutdown
-- **WHEN** the app starts and the versioned journal shows a dead prior xray TUN session with verified ownership
-- **THEN** the system SHALL run automatic journaled recovery for xray, while refusing automatic destructive cleanup for unverified sing-box or legacy markers
+- **WHEN** `v2ray-rsd` starts and the versioned journal shows a dead prior xray TUN session with verified ownership
+- **THEN** `v2ray-rsd` SHALL run automatic journaled recovery for xray, while refusing automatic destructive cleanup for unverified sing-box or legacy markers
 
 ### Requirement: Capture launched runtime snapshot
 The system SHALL capture an immutable snapshot of the restart-relevant settings and routing rules that were actually used for the current connection attempt. Restart-relevant settings SHALL include every setting that changes the generated backend config or the session's helper processes, including the TUN settings, the anti-DPI settings, and the connection idle-timeout and WebSocket-heartbeat settings. While connected, UI state derived from those settings SHALL follow the snapshot rather than the edited settings.
@@ -174,18 +178,22 @@ Apply & Restart SHALL drain earlier accepted writes and reconcile their receipts
 - **THEN** the restart-required banner SHALL appear
 
 ### Requirement: Single-instance lock per profile
-The app SHALL hold an exclusive advisory lock on `runtime_dir/v2ray-rs.lock` through runtime and writer shutdown. It SHALL verify or create an owned `0700` runtime directory first. It SHALL open an owned regular `0600` lock without following symlinks and verify the opened file. It SHALL NOT truncate the lock or stamp before acquiring the lock. It SHALL atomically write the PID sidecar and expose the acquired path to reset.
+`v2ray-rsd` SHALL hold an exclusive advisory lock on `runtime_dir/v2ray-rs.lock` (owned `0700` dir, regular `0600` non-symlink file, atomic PID sidecar) through daemon shutdown. `v2ray-rs` GUI SHALL use a separate `runtime_dir/v2ray-rs-ui.lock` and session D-Bus activation so GUI launches never contend with `v2ray-rsd`'s runtime lock.
+
+#### Scenario: GUI launch coexists with running daemon lock
+- **WHEN** `v2ray-rsd` already holds `runtime_dir/v2ray-rs.lock` and the user launches `v2ray-rs` GUI
+- **THEN** `v2ray-rs` SHALL connect to `v2ray-rsd` without contending on `v2ray-rs.lock`
 
 #### Scenario: Second instance on default paths focuses primary window
-- **WHEN** a second ordinary graphical launch targets the same default profile
-- **THEN** it SHALL activate the primary, leave the stamp untouched, and exit with code `0`
+- **WHEN** a second ordinary graphical launch targets the same default profile while the first GUI window is open
+- **THEN** it SHALL activate the primary window, leave the stamp untouched, and exit with code `0`
 
 #### Scenario: Second instance of the same profile is refused
-- **WHEN** the runtime lock is held, activation is unavailable or bypassed, and the stamp is readable
-- **THEN** the caller SHALL exit with code `75`, report the holder PID from `instance.json`, and leave the stamp unchanged
+- **WHEN** the daemon runtime lock or GUI lock is held, activation is unavailable or bypassed, and the holder PID is readable
+- **THEN** the caller SHALL exit with code `75`, report the holder PID, and leave the stamp unchanged
 
 #### Scenario: Lock contention without readable stamp does not report caller PID
-- **WHEN** activation cannot proceed and the contended lock has no readable stamp
+- **WHEN** activation cannot proceed and the contended lock has no readable holder PID or stamp
 - **THEN** the caller SHALL exit with code `75` and report an unknown holder, not its own PID
 - **AND** it SHALL leave the stamp unchanged
 
@@ -195,11 +203,11 @@ The app SHALL hold an exclusive advisory lock on `runtime_dir/v2ray-rs.lock` thr
 
 #### Scenario: Different profiles run side-by-side
 - **WHEN** profiles use distinct runtime directories
-- **THEN** they SHALL lock independently
+- **THEN** their daemons and GUIs SHALL lock independently
 
 #### Scenario: Lock is released on shutdown
-- **WHEN** the runtime and writer stop or the process exits
-- **THEN** the lock SHALL become available to the next launch, but not before
+- **WHEN** `v2ray-rsd` or `v2ray-rs` stops or exits
+- **THEN** its respective lock SHALL become available to the next launch, but not before
 
 ### Requirement: TUN-aware connection start and stop
 The system SHALL make connection start and stop TUN-aware. For xray with TUN enabled, after spawning the backend the system SHALL wait for the TUN device to appear (retrying transient `ifindex` misses until the deadline and failing immediately with `ExitedBeforeReady` if the backend exits), then invoke the route helper to program the address and routes before reporting `Running`; if the device does not appear or the helper fails, the system SHALL stop the backend and transition to `Error`. For sing-box with TUN enabled, the backend programs its own routes via `auto_route` and the system SHALL NOT run the route helper; the attached-network prefixes sing-box must not capture are merged into the generated config as `route_exclude_address` before the backend is spawned, so no privileged helper is introduced for them and a sing-box TUN start still succeeds without any route helper installed. Stop SHALL remain SIGTERM-first so the backend can tear down its own routes before any SIGKILL. Every route-helper invocation SHALL be bounded by a timeout, abort its pipe readers on cancellation, and terminate on timeout, and its output SHALL reach the process log stream. The TUN recovery marker SHALL be persisted before the route helper first changes routes, naming the backend and the interface the session actually uses. Version checks SHALL accept prerelease semver suffixes on the first stdout line only.
@@ -338,15 +346,19 @@ When a TUN route-recovery pass fails or times out, the system SHALL notify the u
 - **THEN** the system SHALL stop the backend and report `Stopped` only after routing cleanup succeeds
 
 ### Requirement: Termination signals and panics leave a record
-The application SHALL handle SIGTERM, SIGINT, and SIGHUP by running the same quit path as a user quit, so a running backend is stopped, its exit record is written with reason `app-quit`, and TUN state is released before the process exits. A panic in the application SHALL be written to the application log with its message and location before the default panic behavior continues.
+`v2ray-rsd` SHALL handle SIGTERM, SIGINT, and SIGHUP by gracefully stopping any running backend (`app-quit` log record) and releasing TUN state before exiting. `v2ray-rs` GUI SHALL handle those signals by flushing client edits and detaching without stopping `v2ray-rsd`. Panics in either binary SHALL log message and location before continuing.
 
 #### Scenario: SIGTERM while connected
-- **WHEN** the application receives SIGTERM while a backend is running
-- **THEN** the app log SHALL record the signal, the backend SHALL be stopped gracefully, and `backend.log` SHALL contain an exit record with reason `app-quit`
+- **WHEN** `v2ray-rsd` receives SIGTERM while a backend is running
+- **THEN** the daemon log SHALL record the signal, the backend SHALL be stopped gracefully, and `backend.log` SHALL contain an exit record with reason `app-quit`
+
+#### Scenario: SIGTERM to GUI while connected
+- **WHEN** `v2ray-rs` GUI receives SIGTERM while a backend is running under `v2ray-rsd`
+- **THEN** the GUI SHALL detach cleanly without stopping the backend or tearing down TUN routes
 
 #### Scenario: Panic is logged
-- **WHEN** code on any thread panics
-- **THEN** the app log file SHALL contain an `error` record with the panic message and source location
+- **WHEN** code on any thread in `v2ray-rsd` or `v2ray-rs` panics
+- **THEN** the process log file SHALL contain an `error` record with the panic message and source location
 
 ### Requirement: Orphan PID verification handles setcap procfs restrictions and atomic writes
 `PidFile` SHALL atomically write `runtime_dir/backend.pid` with mode `0600`, start ticks, binary, and config path. The reader SHALL refuse symlinks and verify the file's type, mode (`0600`), and owner (`uid == getuid()`). Orphan cleanup SHALL verify the owner of `/proc/<pid>` and process identity (stripping trailing `" (deleted)"` from `/proc/<pid>/exe` when the upgraded binary path no longer exists) before signaling. `PinnedProcess::wait_exit` SHALL clamp poll timeout within `1..=i32::MAX`. Managed children SHALL use null stdin and kill-on-drop. A departing manager SHALL remove only its own PID record and `ProcessManager::drop` SHALL NOT remove the PID file before confirmed exit.

@@ -396,6 +396,7 @@ impl Global for PrefFocusState {}
 
 struct RoutingPrefsState {
     workflow: PreferencesWorkflow,
+    save_error: Option<String>,
 }
 
 impl Global for RoutingPrefsState {}
@@ -507,7 +508,7 @@ thread_local! {
 
 pub(crate) struct RoutingSaveCompletion {
     pub(crate) error: Option<String>,
-    pub(crate) restored_routing: Option<RoutingRuleSet>,
+    pub(crate) cleared_error: Option<String>,
 }
 
 fn set_routing_save_request(request: (u64, RoutingRuleSet)) {
@@ -526,15 +527,20 @@ pub(crate) fn complete_routing_save(
     if !cx.has_global::<RoutingPrefsState>() {
         return RoutingSaveCompletion {
             error: result.err(),
-            restored_routing: None,
+            cleared_error: None,
         };
     }
-    let workflow = &mut cx.global_mut::<RoutingPrefsState>().workflow;
-    let outcome = workflow.on_routing_saved(revision, result);
-    let restored_routing = outcome.rolled_back.then(|| workflow.routing.clone());
+    let state = cx.global_mut::<RoutingPrefsState>();
+    let outcome = state.workflow.on_routing_saved(revision, result);
+    let cleared_error = if outcome.error.is_none() {
+        state.save_error.take()
+    } else {
+        state.save_error = outcome.error.clone();
+        None
+    };
     RoutingSaveCompletion {
         error: outcome.error,
-        restored_routing,
+        cleared_error,
     }
 }
 
@@ -542,7 +548,9 @@ pub(crate) fn invalidate_routing_saves(cx: &mut App, routing: &RoutingRuleSet) {
     if !cx.has_global::<RoutingPrefsState>() {
         return;
     }
-    let workflow = &mut cx.global_mut::<RoutingPrefsState>().workflow;
+    let state = cx.global_mut::<RoutingPrefsState>();
+    state.save_error = None;
+    let workflow = &mut state.workflow;
     workflow.routing = routing.clone();
     workflow.committed_routing = routing.clone();
     workflow.pending_routing_saves.clear();
@@ -551,6 +559,11 @@ pub(crate) fn invalidate_routing_saves(cx: &mut App, routing: &RoutingRuleSet) {
 }
 
 fn save_routing_rules(view: &mut ShellView, cx: &mut Context<ShellView>) {
+    if !view.state.mutations_enabled() {
+        view.state.preferences_error = Some(tr("Daemon unavailable; changes are disabled"));
+        cx.notify();
+        return;
+    }
     sync_routing_prefs(cx, &view.state.routing_rules);
     let (revision, snapshot) = cx
         .global_mut::<RoutingPrefsState>()
@@ -595,6 +608,7 @@ fn sync_routing_prefs(cx: &mut App, routing: &RoutingRuleSet) {
     if !cx.has_global::<RoutingPrefsState>() {
         cx.set_global(RoutingPrefsState {
             workflow: PreferencesWorkflow::open(AppSettings::default(), routing.clone(), 0),
+            save_error: None,
         });
         return;
     }
@@ -1087,6 +1101,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                             .small()
                             .when(pref == theme_mode, |b| b.primary())
                             .when(pref != theme_mode, |b| b.ghost())
+                            .disabled(!view.state.mutations_enabled())
                             .label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let mut next = this.state.desktop.settings.clone();
@@ -1108,6 +1123,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                 .xsmall()
                                 .when(selected, |b| b.primary())
                                 .when(!selected, |b| b.ghost())
+                                .disabled(!view.state.mutations_enabled())
                                 .child(
                                     h_flex()
                                         .gap_1()
@@ -1155,6 +1171,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                 .xsmall()
                                 .when(selected, |b| b.primary())
                                 .when(!selected, |b| b.ghost())
+                                .disabled(!view.state.mutations_enabled())
                                 .child(
                                     h_flex()
                                         .gap_1()
@@ -1248,6 +1265,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                 .small()
                                 .when(lang == language, |b| b.primary())
                                 .when(lang != language, |b| b.ghost())
+                                .disabled(!view.state.mutations_enabled())
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
@@ -1286,6 +1304,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                 .small()
                                 .when(bt == selected_backend, |b| b.primary())
                                 .when(bt != selected_backend, |b| b.ghost())
+                                .disabled(!view.state.mutations_enabled())
                                 .label(caption)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
@@ -1338,6 +1357,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                         .child(
                             Button::new("pref-apply-binary-path")
                                 .small()
+                                .disabled(!view.state.mutations_enabled())
                                 .label(tr("Save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let raw = this
@@ -1375,6 +1395,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                         .child(
                             Button::new("pref-apply-config-dir")
                                 .small()
+                                .disabled(!view.state.mutations_enabled())
                                 .label(tr("Save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let raw = this
@@ -1406,6 +1427,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                     Some("Closing the window hides it when a StatusNotifier tray host is active"),
                     Switch::new("pref-minimize-tray")
                         .checked(settings.minimize_to_tray)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.minimize_to_tray = !next.minimize_to_tray;
@@ -1419,6 +1441,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                     Some("Notify on connect, disconnect, and error state transitions"),
                     Switch::new("pref-notifications")
                         .checked(settings.notifications_enabled)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.notifications_enabled = !next.notifications_enabled;
@@ -1449,6 +1472,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                     .xsmall()
                                     .when(sub_interval == secs, |b| b.primary())
                                     .when(sub_interval != secs, |b| b.ghost())
+                                    .disabled(!view.state.mutations_enabled())
                                     .label(lbl)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let mut next = this.state.desktop.settings.clone();
@@ -1460,6 +1484,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                         .child(
                             Switch::new("pref-auto-update-subs")
                                 .checked(settings.auto_update_subscriptions)
+                                .disabled(!view.state.mutations_enabled())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
                                     next.auto_update_subscriptions =
@@ -1487,6 +1512,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                         .xsmall()
                                         .when(geo_interval == secs, |b| b.primary())
                                         .when(geo_interval != secs, |b| b.ghost())
+                                        .disabled(!view.state.mutations_enabled())
                                         .label(lbl)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let mut next = this.state.desktop.settings.clone();
@@ -1498,6 +1524,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                         .child(
                             Switch::new("pref-auto-update-geo")
                                 .checked(settings.auto_update_geodata)
+                                .disabled(!view.state.mutations_enabled())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
                                     next.auto_update_geodata = !next.auto_update_geodata;
@@ -1522,6 +1549,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                                     .small()
                                     .when(lvl == log_level, |b| b.primary())
                                     .when(lvl != log_level, |b| b.ghost())
+                                    .disabled(!view.state.mutations_enabled())
                                     .label(lvl.as_str())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let mut next = this.state.desktop.settings.clone();
@@ -1537,7 +1565,7 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                     Some(conn_log_note),
                     Switch::new("pref-conn-log")
                         .checked(conn_log_enabled)
-                        .disabled(conn_log_disabled)
+                        .disabled(conn_log_disabled || !view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.logging.connection_log = !next.logging.connection_log;
@@ -1551,8 +1579,12 @@ fn render_system_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl Int
                     Button::new("pref-reset-defaults")
                         .danger()
                         .small()
+                        .disabled(!view.state.mutations_enabled())
                         .label(tr("Reset to Defaults"))
                         .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.state.mutations_enabled() {
+                                return;
+                            }
                             let fresh = AppSettings {
                                 onboarding_complete: true,
                                 ..Default::default()
@@ -1615,6 +1647,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                         Button::new("pref-apply-network")
                             .primary()
                             .small()
+                            .disabled(!view.state.mutations_enabled())
                             .label(tr("Apply Network Settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let listen = this
@@ -1738,6 +1771,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                 .xsmall()
                                 .when(st == strategy, |b| b.primary())
                                 .when(st != strategy, |b| b.ghost())
+                                .disabled(!view.state.mutations_enabled())
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let mut next = this.state.desktop.settings.clone();
@@ -1753,6 +1787,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                     Some("Periodically probe proxy liveness while connected"),
                     Switch::new("pref-health-enabled")
                         .checked(settings.health_check.enabled)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.health_check.enabled = !next.health_check.enabled;
@@ -1765,6 +1800,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                     Some("Switch to the next candidate node when health checks fail"),
                     Switch::new("pref-health-failover")
                         .checked(settings.health_check.failover)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.health_check.failover = !next.health_check.failover;
@@ -1780,6 +1816,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                     Some("Measure end-to-end HTTP delay through an ephemeral backend"),
                     Switch::new("pref-real-delay-enabled")
                         .checked(settings.real_delay.enabled)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.real_delay.enabled = !next.real_delay.enabled;
@@ -1792,6 +1829,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                     None,
                     Switch::new("pref-real-delay-lowest")
                         .checked(settings.real_delay.use_for_lowest_latency)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.real_delay.use_for_lowest_latency =
@@ -1817,6 +1855,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                         .child(
                             Button::new("pref-apply-real-delay")
                                 .small()
+                                .disabled(!view.state.mutations_enabled())
                                 .label(tr("Save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let url = this
@@ -1872,6 +1911,7 @@ fn render_network_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
 
 fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoElement {
     sync_routing_prefs(cx, &view.state.routing_rules);
+    let online = view.state.mutations_enabled();
     let border = cx.theme().border;
     let accent = cx.theme().primary;
     let muted = cx.theme().muted_foreground;
@@ -1906,8 +1946,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                 Button::new("routing-clear-confirm")
                     .danger()
                     .small()
+                    .disabled(!online)
                     .label(tr("Confirm Clear All"))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.state.mutations_enabled() {
+                            return;
+                        }
                         sync_routing_prefs(cx, &this.state.routing_rules);
                         let result = cx
                             .global_mut::<RoutingPrefsState>()
@@ -1945,9 +1989,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
             Button::new("routing-clear-all")
                 .danger()
                 .small()
-                .disabled(rule_count == 0)
+                .disabled(rule_count == 0 || !online)
                 .label(tr("Clear All"))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.state.mutations_enabled() {
+                        return;
+                    }
                     sync_routing_prefs(cx, &this.state.routing_rules);
                     let begun = cx
                         .global_mut::<RoutingPrefsState>()
@@ -2042,6 +2089,9 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                 .gap_2()
                 .on_drop(
                     cx.listener(move |this, drag: &RoutingDragPayload, window, cx| {
+                        if !this.state.mutations_enabled() {
+                            return;
+                        }
                         let RoutingDragKind::Run { source } = &drag.kind else {
                             return;
                         };
@@ -2096,8 +2146,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                 Button::new(("routing-group-remove", first_id.as_u128() as u64))
                                     .ghost()
                                     .xsmall()
+                                    .disabled(!online)
                                     .label(format!("{} ({})", tr("Remove"), total))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         sync_routing_prefs(cx, &this.state.routing_rules);
                                         let removed = cx
                                             .global_mut::<RoutingPrefsState>()
@@ -2149,8 +2203,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                     .xsmall()
                                     .icon(IconName::ArrowUp)
                                     .track_focus(&pref_focus_handle(&button_focus_key, cx))
-                                    .disabled(target.is_none())
+                                    .disabled(target.is_none() || !online)
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         let Some(target) = target.as_ref() else {
                                             return;
                                         };
@@ -2209,8 +2266,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                     .xsmall()
                                     .icon(IconName::ArrowDown)
                                     .track_focus(&pref_focus_handle(&button_focus_key, cx))
-                                    .disabled(target.is_none())
+                                    .disabled(target.is_none() || !online)
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         let Some(target) = target.as_ref() else {
                                             return;
                                         };
@@ -2306,6 +2366,9 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                         .gap_2()
                         .on_drop(
                             cx.listener(move |this, drag: &RoutingDragPayload, window, cx| {
+                                if !this.state.mutations_enabled() {
+                                    return;
+                                }
                                 let RoutingDragKind::Row { row, run } = &drag.kind else {
                                     return;
                                 };
@@ -2361,8 +2424,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                     Button::new(("rule-action-cycle", rule_id.as_u128() as u64))
                                         .ghost()
                                         .xsmall()
+                                        .disabled(!online)
                                         .label(action_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.state.mutations_enabled() {
+                                                return;
+                                            }
                                             if let Some(r) = this
                                                 .state
                                                 .routing_rules
@@ -2403,8 +2470,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 .ghost()
                                                 .xsmall()
                                                 .flex_none()
+                                                .disabled(!online)
                                                 .label(tr("Set Detour"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.state.mutations_enabled() {
+                                                        return;
+                                                    }
                                                     if let Some(r) = this
                                                         .state
                                                         .routing_rules
@@ -2454,8 +2525,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                             .xsmall()
                                             .icon(IconName::ArrowUp)
                                             .track_focus(&pref_focus_handle(&button_focus_key, cx))
-                                            .disabled(target.is_none())
+                                            .disabled(target.is_none() || !online)
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if !this.state.mutations_enabled() {
+                                                    return;
+                                                }
                                                 let Some(target) = target else {
                                                     return;
                                                 };
@@ -2500,8 +2574,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                             .xsmall()
                                             .icon(IconName::ArrowDown)
                                             .track_focus(&pref_focus_handle(&button_focus_key, cx))
-                                            .disabled(target.is_none())
+                                            .disabled(target.is_none() || !online)
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if !this.state.mutations_enabled() {
+                                                    return;
+                                                }
                                                 let Some(target) = target else {
                                                     return;
                                                 };
@@ -2536,7 +2613,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                     format!("routing:rule-enable:{}", rule_id.as_u128()),
                                     Switch::new(("rule-enable", rule_id.as_u128() as u64))
                                         .checked(rule.enabled)
+                                        .disabled(!online)
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.state.mutations_enabled() {
+                                                return;
+                                            }
                                             if let Some(r) = this
                                                 .state
                                                 .routing_rules
@@ -2557,7 +2638,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Delete)
+                                        .disabled(!online)
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.state.mutations_enabled() {
+                                                return;
+                                            }
                                             if this.state.routing_rules.remove(&rule_id).is_some() {
                                                 save_routing_rules(this, cx);
                                                 cx.notify();
@@ -2596,8 +2681,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                             Button::new(("routing-preset", idx))
                                                 .small()
                                                 .ghost()
+                                                .disabled(!online)
                                                 .label(name.clone())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.state.mutations_enabled() {
+                                                        return;
+                                                    }
                                                     if let Err(err) = this
                                                         .state
                                                         .routing_rules
@@ -2631,13 +2720,16 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                         .ghost()
                                         .small()
                                         .icon(IconName::RefreshCw)
-                                        .disabled(view.state.downloading_geodata)
+                                        .disabled(view.state.downloading_geodata || !online)
                                         .label(if view.state.downloading_geodata {
                                             tr("Updating Geodata...")
                                         } else {
                                             tr("Update Geodata")
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.state.mutations_enabled() {
+                                                return;
+                                            }
                                             (this.callbacks.on_download_geodata)(&mut this.state);
                                             cx.notify();
                                         })),
@@ -2669,8 +2761,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                             Button::new(("custom-preset-apply", idx))
                                                 .ghost()
                                                 .xsmall()
+                                                .disabled(!online)
                                                 .label(apply_name.clone())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.state.mutations_enabled() {
+                                                        return;
+                                                    }
                                                     if let Err(err) = this
                                                         .state
                                                         .routing_rules
@@ -2698,7 +2794,11 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::Delete)
+                                                .disabled(!online)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.state.mutations_enabled() {
+                                                        return;
+                                                    }
                                                     (this.callbacks.on_delete_custom_preset)(
                                                         &mut this.state,
                                                         del_name.clone(),
@@ -2732,9 +2832,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                             Button::new("routing-save-custom-preset")
                                 .small()
                                 .ghost()
-                                .disabled(rule_count == 0)
+                                .disabled(rule_count == 0 || !online)
                                 .label(tr("Save Current as Preset"))
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.state.mutations_enabled() {
+                                        return;
+                                    }
                                     let name = this
                                         .inputs
                                         .custom_preset_name
@@ -2830,8 +2933,12 @@ fn render_routing_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                                 .primary()
                                 .small()
                                 .icon(IconName::Plus)
+                                .disabled(!online)
                                 .label(tr("Add Rule"))
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.state.mutations_enabled() {
+                                        return;
+                                    }
                                     let val =
                                         this.inputs.rule_value.read(cx).value().trim().to_string();
                                     if val.is_empty() {
@@ -3102,6 +3209,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                             Button::new(("pref-dns-provider", idx))
                                 .ghost()
                                 .xsmall()
+                                .disabled(!view.state.mutations_enabled())
                                 .label(tr("Apply"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.dns_pending_provider = Some(idx);
@@ -3161,6 +3269,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                 Button::new("pref-dns-provider-apply")
                                     .primary()
                                     .xsmall()
+                                    .disabled(!view.state.mutations_enabled())
                                     .label(tr("Confirm Apply"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let mut next = this.state.desktop.settings.clone();
@@ -3279,6 +3388,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                     .track_focus(edit_focus)
                                     .ghost()
                                     .xsmall()
+                                    .disabled(!view.state.mutations_enabled())
                                     .label(tr("Edit"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.inputs.dns_server_tag.update(cx, |s, cx| {
@@ -3315,6 +3425,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                 Button::new(("dns-server-del", idx))
                                     .ghost()
                                     .xsmall()
+                                    .disabled(!view.state.mutations_enabled())
                                     .icon(IconName::Delete)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let refs = dns_server_rule_reference_count(
@@ -3368,6 +3479,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                         Button::new(("dns-server-delete-confirm", idx))
                             .danger()
                             .xsmall()
+                            .disabled(!view.state.mutations_enabled())
                             .label(tr("Confirm"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let mut next = this.state.desktop.settings.clone();
@@ -3413,6 +3525,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                     .track_focus(&add_server_focus)
                     .ghost()
                     .small()
+                    .disabled(!view.state.mutations_enabled())
                     .icon(IconName::Plus)
                     .label(tr("Add DNS Server"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3599,6 +3712,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                             Button::new("dns-submit-server")
                                 .primary()
                                 .small()
+                                .disabled(!view.state.mutations_enabled())
                                 .when(!editing_server, |b| b.icon(IconName::Plus))
                                 .label(tr(if editing_server { "Save" } else { "Add" }))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3716,6 +3830,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
         Some("When off, automatic split-horizon DNS routing is used"),
         Switch::new("pref-dns-custom-rules")
             .checked(dns.use_custom_rules)
+            .disabled(!view.state.mutations_enabled())
             .on_click(cx.listener(|this, _, window, cx| {
                 let mut next = this.state.desktop.settings.clone();
                 next.dns.use_custom_rules = !next.dns.use_custom_rules;
@@ -3794,6 +3909,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                         .track_focus(edit_focus)
                                         .ghost()
                                         .xsmall()
+                                        .disabled(!view.state.mutations_enabled())
                                         .label(tr("Edit"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.state.add_dns_rule_kind = rule_kind;
@@ -3820,6 +3936,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                     Button::new(("dns-rule-del", idx))
                                         .ghost()
                                         .xsmall()
+                                        .disabled(!view.state.mutations_enabled())
                                         .icon(IconName::Delete)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let mut next = this.state.desktop.settings.clone();
@@ -4020,7 +4137,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                             Button::new("dns-add-rule")
                                 .primary()
                                 .small()
-                                .disabled(!draft_valid)
+                                .disabled(!draft_valid || !view.state.mutations_enabled())
                                 .when(!editing_rule, |b| b.icon(IconName::Plus))
                                 .label(tr(if editing_rule { "Save" } else { "Add" }))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -4129,6 +4246,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
             None,
             Switch::new("pref-dns-nocache")
                 .checked(dns.disable_cache)
+                .disabled(!view.state.mutations_enabled())
                 .on_click(cx.listener(|this, _, window, cx| {
                     let mut next = this.state.desktop.settings.clone();
                     next.dns.disable_cache = !next.dns.disable_cache;
@@ -4148,6 +4266,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                 Some("Synthetic IP pool for TUN/transparent DNS routing"),
                 Switch::new("pref-dns-fakeip")
                     .checked(dns.fakeip.enabled)
+                    .disabled(!view.state.mutations_enabled())
                     .on_click(cx.listener(|this, _, window, cx| {
                         let mut next = this.state.desktop.settings.clone();
                         next.dns.fakeip.enabled = !next.dns.fakeip.enabled;
@@ -4203,6 +4322,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                     Button::new("dns-save-advanced")
                         .primary()
                         .small()
+                        .disabled(!view.state.mutations_enabled())
                         .label(tr("Save DNS Advanced"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let ecs = this
@@ -4293,6 +4413,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                     .track_focus(edit_focus)
                                     .ghost()
                                     .xsmall()
+                                    .disabled(!view.state.mutations_enabled())
                                     .label(tr("Edit"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.inputs.dns_host_domain.update(cx, |s, cx| {
@@ -4321,6 +4442,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                                 Button::new(("dns-host-del", idx))
                                     .ghost()
                                     .xsmall()
+                                    .disabled(!view.state.mutations_enabled())
                                     .icon(IconName::Delete)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let mut next = this.state.desktop.settings.clone();
@@ -4395,6 +4517,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                         Button::new("dns-add-host")
                             .primary()
                             .small()
+                            .disabled(!view.state.mutations_enabled())
                             .when(!editing_host, |b| b.icon(IconName::Plus))
                             .label(tr(if editing_host { "Save" } else { "Add" }))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -4585,6 +4708,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                     None,
                     Switch::new("pref-dns-enabled")
                         .checked(dns.enabled)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.dns.enabled = !next.dns.enabled;
@@ -4615,7 +4739,7 @@ fn render_dns_page(view: &mut ShellView, cx: &mut Context<ShellView>) -> impl In
                         .map(|(idx, (st, lbl))| {
                             Button::new(("pref-dns-strategy", idx))
                                 .xsmall()
-                                .disabled(!dns.enabled)
+                                .disabled(!dns.enabled || !view.state.mutations_enabled())
                                 .when(st == dns.strategy, |b| b.primary())
                                 .when(st != dns.strategy, |b| b.ghost())
                                 .label(lbl)
@@ -4705,7 +4829,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     Button::new(("tun-ex-route-del", idx))
                         .ghost()
                         .xsmall()
-                        .disabled(!tun_supported)
+                        .disabled(!tun_supported || !view.state.mutations_enabled())
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -4735,7 +4859,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 "tun:exclude-route-add".to_string(),
                 Button::new("tun-add-exclude-route")
                     .small()
-                    .disabled(!tun_supported)
+                    .disabled(!tun_supported || !view.state.mutations_enabled())
                     .label(tr("Add Route"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let val = this
@@ -4787,7 +4911,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     Button::new(("tun-ex-dom-del", idx))
                         .ghost()
                         .xsmall()
-                        .disabled(!tun_supported)
+                        .disabled(!tun_supported || !view.state.mutations_enabled())
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -4817,7 +4941,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                 "tun:exclude-domain-add".to_string(),
                 Button::new("tun-add-exclude-domain")
                     .small()
-                    .disabled(!tun_supported)
+                    .disabled(!tun_supported || !view.state.mutations_enabled())
                     .label(tr("Add Domain"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let val = this
@@ -4870,7 +4994,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     Button::new(("tun-ex-proc-del", idx))
                         .ghost()
                         .xsmall()
-                        .disabled(!is_singbox)
+                        .disabled(!is_singbox || !view.state.mutations_enabled())
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -4906,7 +5030,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     "tun:exclude-process-add".to_string(),
                     Button::new("tun-add-exclude-process")
                         .small()
-                        .disabled(!is_singbox)
+                        .disabled(!is_singbox || !view.state.mutations_enabled())
                         .label(tr("Add Process"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let val = this
@@ -4948,13 +5072,16 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         .when(!ready, |b| b.primary())
                         .when(ready, |b| b.ghost())
                         .small()
-                        .disabled(!grant_visible)
+                        .disabled(!grant_visible || !view.state.mutations_enabled())
                         .label(if ready {
                             tr("Re-grant Privileges")
                         } else {
                             tr("Grant TUN Privileges")
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.state.mutations_enabled() {
+                                return;
+                            }
                             (this.callbacks.on_grant_privileges)(&mut this.state);
                             cx.notify();
                         })),
@@ -4969,7 +5096,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     }),
                     Switch::new("pref-tun-enabled")
                         .checked(tun.enabled)
-                        .disabled(!tun_supported)
+                        .disabled(!tun_supported || !view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.tun.enabled = !next.tun.enabled;
@@ -4986,7 +5113,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                     }),
                     Switch::new("pref-tun-strict")
                         .checked(tun.strict_route)
-                        .disabled(!tun_supported)
+                        .disabled(!tun_supported || !view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.tun.strict_route = !next.tun.strict_route;
@@ -5008,7 +5135,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         .map(|(idx, (st, lbl))| {
                             Button::new(("pref-tun-stack", idx))
                                 .xsmall()
-                                .disabled(!is_singbox)
+                                .disabled(!is_singbox || !view.state.mutations_enabled())
                                 .when(st == tun.stack, |b| b.primary())
                                 .when(st != tun.stack, |b| b.ghost())
                                 .label(lbl)
@@ -5035,7 +5162,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         .map(|(idx, (mode, lbl))| {
                             Button::new(("pref-tun-dns-hijack", idx))
                                 .xsmall()
-                                .disabled(!tun_supported)
+                                .disabled(!tun_supported || !view.state.mutations_enabled())
                                 .when(mode == tun.dns_hijack, |b| b.primary())
                                 .when(mode != tun.dns_hijack, |b| b.ghost())
                                 .label(lbl)
@@ -5081,7 +5208,7 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         Button::new("pref-apply-tun")
                             .primary()
                             .small()
-                            .disabled(!tun_supported)
+                            .disabled(!tun_supported || !view.state.mutations_enabled())
                             .label(tr("Apply TUN Interface"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let iface =
@@ -5135,10 +5262,13 @@ fn render_tun_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl IntoEl
                         "tun:bypass-run".to_string(),
                         Button::new("tun-run-bypass")
                             .small()
-                            .disabled(!bypass_enabled)
+                            .disabled(!bypass_enabled || !view.state.mutations_enabled())
                             .icon(IconName::SquareTerminal)
                             .label(tr("Run"))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.state.mutations_enabled() {
+                                    return;
+                                }
                                 let cmd = this
                                     .inputs
                                     .bypass_command
@@ -5205,6 +5335,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                         Button::new(("antidpi-strat-del", idx))
                             .ghost()
                             .xsmall()
+                            .disabled(!view.state.mutations_enabled())
                             .icon(IconName::Delete)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let mut next = this.state.desktop.settings.clone();
@@ -5235,6 +5366,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                 "antidpi:strategy-add".to_string(),
                 Button::new("antidpi-add-strategy")
                     .small()
+                    .disabled(!view.state.mutations_enabled())
                     .icon(IconName::Plus)
                     .label(tr("Add Chain"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -5284,6 +5416,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
             .child(
                 Button::new("antidpi-save-hostlist")
                     .small()
+                    .disabled(!view.state.mutations_enabled())
                     .label(tr("Save"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let raw = this
@@ -5330,6 +5463,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                     Button::new(("antidpi-dom-del", idx))
                         .ghost()
                         .xsmall()
+                        .disabled(!view.state.mutations_enabled())
                         .icon(IconName::Delete)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
@@ -5359,6 +5493,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                 "antidpi:domain-add".to_string(),
                 Button::new("antidpi-add-domain")
                     .small()
+                    .disabled(!view.state.mutations_enabled())
                     .icon(IconName::Plus)
                     .label(tr("Add Domain"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -5409,8 +5544,12 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                         .when(!ready, |b| b.primary())
                         .when(ready, |b| b.ghost())
                         .small()
+                        .disabled(!view.state.mutations_enabled())
                         .label(tr("Grant Privileges"))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.state.mutations_enabled() {
+                                return;
+                            }
                             (this.callbacks.on_grant_privileges)(&mut this.state);
                             cx.notify();
                         })),
@@ -5421,6 +5560,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                     Some("Run NFQUEUE DPI circumvention alongside the proxy"),
                     Switch::new("pref-antidpi-enabled")
                         .checked(antidpi.enabled)
+                        .disabled(!view.state.mutations_enabled())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let mut next = this.state.desktop.settings.clone();
                             next.antidpi.enabled = !next.antidpi.enabled;
@@ -5440,6 +5580,7 @@ fn render_antidpi_page(view: &ShellView, cx: &mut Context<ShellView>) -> impl In
                         .child(
                             Button::new("antidpi-save-queue")
                                 .small()
+                                .disabled(!view.state.mutations_enabled())
                                 .label(tr("Save"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let Ok(q) = this

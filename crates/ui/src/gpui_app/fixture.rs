@@ -1,17 +1,37 @@
 //! Deterministic fixture driver for the Stage 3 GPUI shell and integration
 //! verification across lifecycle, D-Bus activation, tray recovery, and logs.
 
+use crate::desktop::{ProcessState, SessionStatus};
 use uuid::Uuid;
 use v2ray_rs_core::models::{
     AppSettings, AutoResolveStrategy, ConnectionMetadata, ConnectionNodeRef, ManualNode, ProxyNode,
     Subscription, SubscriptionNode, VlessConfig,
 };
-use v2ray_rs_process::ProcessState;
 
 use crate::gpui_app::shell::{ShellCallbacks, ShellState};
 
+fn fixture_session(
+    state: &mut ShellState,
+    process_state: ProcessState,
+    metadata: Option<ConnectionMetadata>,
+) {
+    let status = SessionStatus {
+        generation: state.desktop.connection_generation.max(1),
+        state: process_state,
+        metadata,
+        health: None,
+        launched: None,
+    };
+    let _ = state.desktop.apply_session_status(&status);
+}
+
 pub fn build_fixture_state() -> ShellState {
     let mut state = ShellState::new(AppSettings::default());
+    let _ = state
+        .desktop
+        .apply_bridge_event(crate::desktop::BridgeEvent::Phase(
+            crate::desktop::BridgePhase::Ready,
+        ));
     let sub_id = Uuid::from_u128(1);
     let node_id = Uuid::from_u128(2);
     let mut sub = Subscription::new_from_file("Fixture Source", "/fixture-only.txt");
@@ -60,13 +80,9 @@ pub fn build_fixture_state() -> ShellState {
 
 pub fn fixture_callbacks() -> ShellCallbacks {
     ShellCallbacks {
-        on_toggle_connect: Box::new(|state| match state.desktop.process_state {
-            ProcessState::Stopped | ProcessState::Error(_) => {
-                let generation = state.desktop.begin_session();
-                let _ = state
-                    .desktop
-                    .session_state(generation, &ProcessState::Starting, None);
-                let _ = state.desktop.project(&ProcessState::Starting);
+        on_toggle_connect: Box::new(|state| match state.desktop.process_state.clone() {
+            ProcessState::Stopped | ProcessState::Error { .. } => {
+                fixture_session(state, ProcessState::Starting, None);
                 let meta = ConnectionMetadata {
                     node_ref: ConnectionNodeRef::Subscription {
                         subscription_id: Uuid::from_u128(1),
@@ -82,30 +98,19 @@ pub fn fixture_callbacks() -> ShellCallbacks {
                     latency_ms: Some(42),
                     connected_since: chrono::Utc::now(),
                 };
-                let _ = state
-                    .desktop
-                    .session_state(generation, &ProcessState::Running, Some(meta));
-                let _ = state.desktop.project(&ProcessState::Running);
+                fixture_session(state, ProcessState::Running, Some(meta));
                 state.logs.set_running(true);
                 state.append_log_batch(vec!["fixture: connected".to_string()]);
             }
             ProcessState::Starting | ProcessState::Running => {
-                let generation = state.desktop.connection_generation;
-                let _ = state
-                    .desktop
-                    .session_state(generation, &ProcessState::Stopping, None);
-                let _ = state.desktop.project(&ProcessState::Stopping);
-                let _ = state
-                    .desktop
-                    .session_state(generation, &ProcessState::Stopped, None);
-                let _ = state.desktop.project(&ProcessState::Stopped);
+                fixture_session(state, ProcessState::Stopping, None);
+                fixture_session(state, ProcessState::Stopped, None);
                 state.logs.set_running(false);
                 state.append_log_batch(vec!["fixture: disconnected".to_string()]);
             }
             ProcessState::Stopping => {}
         }),
-        on_connect_node: Box::new(|state, node_ref, _origin| {
-            let generation = state.desktop.begin_session();
+        on_connect_node: Box::new(|state, node_ref| {
             let meta = ConnectionMetadata {
                 node_ref,
                 source: "Manual Nodes".to_string(),
@@ -118,10 +123,7 @@ pub fn fixture_callbacks() -> ShellCallbacks {
                 latency_ms: Some(64),
                 connected_since: chrono::Utc::now(),
             };
-            let _ = state
-                .desktop
-                .session_state(generation, &ProcessState::Running, Some(meta));
-            let _ = state.desktop.project(&ProcessState::Running);
+            fixture_session(state, ProcessState::Running, Some(meta));
             state.logs.set_running(true);
         }),
         on_apply_restart: Box::new(|state| {
@@ -134,11 +136,11 @@ pub fn fixture_callbacks() -> ShellCallbacks {
         }),
         on_retry_cleanup: Box::new(|state| {
             let generation = state.desktop.connection_generation;
-            let _ = state.desktop.request_cleanup_retry(true);
-            let _ = state
-                .desktop
-                .session_state(generation, &ProcessState::Stopped, None);
-            let _ = state.desktop.project(&ProcessState::Stopped);
+            if state.desktop.request_cleanup_retry() {
+                fixture_session(state, ProcessState::Stopped, None);
+                let _ = generation;
+                state.desktop.recovery_finished(true);
+            }
             state.logs.set_running(false);
         }),
         on_reset_settings: Box::new(|state| {
@@ -233,28 +235,25 @@ mod tests {
     #[test]
     fn shell_binds_starting_cancel_stopping_cleanup_restart_and_discard_to_desktop() {
         let mut state = build_fixture_state();
-        let generation = state.desktop.begin_session();
+        state
+            .desktop
+            .apply_bridge_event(crate::desktop::BridgeEvent::Phase(
+                crate::desktop::BridgePhase::Ready,
+            ));
+        let generation = state.desktop.connection_generation;
 
         // Starting keeps Disconnect actionable so user can cancel.
-        let _ = state
-            .desktop
-            .session_state(generation, &ProcessState::Starting, None);
-        let _ = state.desktop.project(&ProcessState::Starting);
+        fixture_session(&mut state, ProcessState::Starting, None);
         assert!(state.connect_button_enabled());
         assert!(state.connect_button_is_destructive());
 
         // Stopping disables connect/disconnect until next accepted state.
-        let _ = state
-            .desktop
-            .session_state(generation, &ProcessState::Stopping, None);
-        let _ = state.desktop.project(&ProcessState::Stopping);
+        fixture_session(&mut state, ProcessState::Stopping, None);
         assert!(!state.connect_button_enabled());
 
         // Running + restart_required supports Discard.
-        let _ = state
-            .desktop
-            .session_state(generation, &ProcessState::Running, None);
-        let _ = state.desktop.project(&ProcessState::Running);
+        fixture_session(&mut state, ProcessState::Running, None);
+        let _ = generation;
         state.desktop.restart_required = true;
         state.request_discard_restart();
         assert!(state.desktop.restart_required);
@@ -265,6 +264,7 @@ mod tests {
         assert!(!state.discard_in_flight);
 
         // CleanupPending disables Connect and surfaces retry.
+        let generation = state.desktop.connection_generation;
         assert!(
             state
                 .desktop

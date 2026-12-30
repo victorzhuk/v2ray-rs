@@ -22,6 +22,7 @@ mod scheduler;
 pub const MAX_CONTROL_SUBSCRIBERS: usize = 256;
 pub const MAX_PROBE_JOBS: usize = 32;
 pub const LOG_QUEUE_CAPACITY: usize = 64;
+pub const LOG_HISTORY_LINES: usize = 10_000;
 
 #[derive(Debug, Clone)]
 #[expect(
@@ -55,30 +56,72 @@ pub struct SessionSlot {
 struct LogQueue {
     batches: VecDeque<(u64, Vec<String>)>,
     dropped: u64,
+    lines: usize,
+    generation: Option<u64>,
 }
 
 impl LogQueue {
-    fn push(&mut self, batch: LogBatch) {
+    fn push(&mut self, mut batch: LogBatch) {
         self.dropped = self.dropped.saturating_add(batch.dropped);
         if batch.lines.is_empty() {
             return;
         }
-        while self.batches.len() >= LOG_QUEUE_CAPACITY {
+        if batch.lines.len() > LOG_HISTORY_LINES {
+            let excess = batch.lines.len() - LOG_HISTORY_LINES;
+            batch.lines.drain(..excess);
+            self.dropped = self.dropped.saturating_add(excess as u64);
+        }
+        while !self.batches.is_empty()
+            && (self.batches.len() >= LOG_QUEUE_CAPACITY
+                || self.lines + batch.lines.len() > LOG_HISTORY_LINES)
+        {
             if let Some((_, evicted)) = self.batches.pop_front() {
+                self.lines = self.lines.saturating_sub(evicted.len());
                 self.dropped = self.dropped.saturating_add(evicted.len() as u64);
             }
         }
+        self.lines += batch.lines.len();
         self.batches.push_back((batch.generation, batch.lines));
     }
 
     fn pop(&mut self) -> Option<LogBatch> {
         let (generation, lines) = self.batches.pop_front()?;
+        self.lines = self.lines.saturating_sub(lines.len());
         let dropped = std::mem::take(&mut self.dropped);
         Some(LogBatch {
             generation,
             lines,
             dropped,
         })
+    }
+
+    fn clear(&mut self) {
+        self.batches.clear();
+        self.dropped = 0;
+        self.lines = 0;
+    }
+
+    fn ensure_generation(&mut self, generation: u64) {
+        if self.generation != Some(generation) {
+            self.clear();
+            self.generation = Some(generation);
+        }
+    }
+
+    fn sync_session_generation(&mut self, generation: u64) {
+        if generation != 0 && self.generation != Some(generation) {
+            self.clear();
+            self.generation = Some(generation);
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            batches: self.batches.clone(),
+            dropped: self.dropped,
+            lines: self.lines,
+            generation: self.generation,
+        }
     }
 }
 
@@ -91,6 +134,13 @@ impl LogSubscription {
     fn new() -> Self {
         Self {
             queue: StdMutex::new(LogQueue::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn from_history(history: &LogQueue) -> Self {
+        Self {
+            queue: StdMutex::new(history.snapshot()),
             notify: Notify::new(),
         }
     }
@@ -121,6 +171,12 @@ impl LogSubscription {
     }
 }
 
+#[derive(Default)]
+struct LogState {
+    subscribers: Vec<Weak<LogSubscription>>,
+    history: LogQueue,
+}
+
 #[derive(Clone)]
 pub struct Controller {
     pub paths: AppPaths,
@@ -129,7 +185,7 @@ pub struct Controller {
     pub recovery: watch::Sender<RecoveryState>,
     pub geodata: watch::Sender<GeodataStatus>,
     pub subscribers: broadcast::Sender<ControlMessage>,
-    log_subscribers: Arc<StdMutex<Vec<Weak<LogSubscription>>>>,
+    log_state: Arc<StdMutex<LogState>>,
     pub mutation: Arc<Mutex<()>>,
     pub probes: Arc<Semaphore>,
     pub session: Arc<Mutex<SessionSlot>>,
@@ -154,7 +210,7 @@ impl Controller {
             recovery: recovery_tx,
             geodata: geodata_tx,
             subscribers,
-            log_subscribers: Arc::new(StdMutex::new(Vec::new())),
+            log_state: Arc::new(StdMutex::new(LogState::default())),
             mutation: Arc::new(Mutex::new(())),
             probes: Arc::new(Semaphore::new(MAX_PROBE_JOBS)),
             session: Arc::new(Mutex::new(SessionSlot::default())),
@@ -173,6 +229,11 @@ impl Controller {
     }
 
     pub fn publish_event(&self, event: Event) {
+        if let Event::SessionState { generation, .. } = &event
+            && let Ok(mut state) = self.log_state.lock()
+        {
+            state.history.sync_session_generation(*generation);
+        }
         let _ = self.subscribers.send(ControlMessage::Event(event));
     }
 
@@ -182,20 +243,36 @@ impl Controller {
         }
     }
 
+    #[cfg(test)]
     pub fn subscribe_logs(&self) -> Arc<LogSubscription> {
-        let subscription = Arc::new(LogSubscription::new());
-        if let Ok(mut subscribers) = self.log_subscribers.lock() {
-            subscribers.retain(|weak| weak.strong_count() > 0);
-            subscribers.push(Arc::downgrade(&subscription));
+        self.subscribe_logs_seeded(true)
+    }
+
+    pub fn subscribe_logs_seeded(&self, seed: bool) -> Arc<LogSubscription> {
+        let Ok(mut state) = self.log_state.lock() else {
+            return Arc::new(LogSubscription::new());
+        };
+        let session_generation = self.session.try_lock().ok().map(|slot| slot.generation);
+        if let Some(generation) = session_generation {
+            state.history.sync_session_generation(generation);
         }
+        let subscription = if seed {
+            Arc::new(LogSubscription::from_history(&state.history))
+        } else {
+            Arc::new(LogSubscription::new())
+        };
+        state.subscribers.retain(|weak| weak.strong_count() > 0);
+        state.subscribers.push(Arc::downgrade(&subscription));
         subscription
     }
 
     pub fn publish_logs(&self, batch: LogBatch) {
-        let Ok(mut subscribers) = self.log_subscribers.lock() else {
+        let Ok(mut state) = self.log_state.lock() else {
             return;
         };
-        subscribers.retain(|weak| {
+        state.history.ensure_generation(batch.generation);
+        state.history.push(batch.clone());
+        state.subscribers.retain(|weak| {
             if let Some(subscription) = weak.upgrade() {
                 subscription.push(batch.clone());
                 true
@@ -522,6 +599,18 @@ fn geodata_status_matches(left: &GeodataStatus, right: &GeodataStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v2ray_rs_core::persistence::AppPaths;
+    use v2ray_rs_core::profile::AppProfile;
+    use v2ray_rs_core::workspace::WorkspaceStore;
+    use v2ray_rs_protocol::RecoveryState;
+
+    fn test_controller() -> (tempfile::TempDir, Controller) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let store = Arc::new(WorkspaceStore::new(paths.clone()));
+        let controller = Controller::new(paths, store, RecoveryState::Clean);
+        (tmp, controller)
+    }
 
     #[test]
     fn mixed_size_log_loss_is_exact() {
@@ -560,5 +649,121 @@ mod tests {
         queue.push(LogBatch::new(1, vec!["c".into()], 1));
         let popped = queue.pop().expect("queue has batches");
         assert_eq!(popped.dropped, 6);
+    }
+
+    #[test]
+    fn subscribe_logs_seeds_history_before_live_batches() {
+        let (_tmp, controller) = test_controller();
+        for line in ["one", "two", "three"] {
+            controller.publish_logs(LogBatch::new(1, vec![line.to_owned()], 0));
+        }
+        let subscription = controller.subscribe_logs();
+        controller.publish_logs(LogBatch::new(1, vec!["live".to_owned()], 0));
+
+        let mut batches = Vec::new();
+        while let Some(batch) = subscription.pop() {
+            batches.push((batch.generation, batch.lines, batch.dropped));
+        }
+        assert_eq!(
+            batches,
+            vec![
+                (1, vec!["one".to_owned()], 0),
+                (1, vec!["two".to_owned()], 0),
+                (1, vec!["three".to_owned()], 0),
+                (1, vec!["live".to_owned()], 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn subscribe_logs_without_history_skips_seed() {
+        let (_tmp, controller) = test_controller();
+        controller.publish_logs(LogBatch::new(1, vec!["history".to_owned()], 0));
+        let subscription = controller.subscribe_logs_seeded(false);
+        assert!(subscription.pop().is_none());
+        controller.publish_logs(LogBatch::new(1, vec!["live".to_owned()], 0));
+        let batch = subscription.pop().expect("live batch");
+        assert_eq!(batch.generation, 1);
+        assert_eq!(batch.lines, ["live"]);
+    }
+
+    #[test]
+    fn publish_logs_new_generation_replaces_history() {
+        let (_tmp, controller) = test_controller();
+        controller.publish_logs(LogBatch::new(1, vec!["old".to_owned()], 0));
+        controller.publish_logs(LogBatch::new(2, vec!["new".to_owned()], 0));
+        let subscription = controller.subscribe_logs();
+        let batch = subscription.pop().expect("new generation seed");
+        assert_eq!(batch.generation, 2);
+        assert_eq!(batch.lines, ["new"]);
+        assert!(subscription.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn subscribe_logs_clears_history_on_generation_change_before_first_log() {
+        let (_tmp, controller) = test_controller();
+        controller.session.lock().await.generation = 1;
+        controller.publish_logs(LogBatch::new(1, vec!["old".to_owned()], 0));
+        controller.session.lock().await.generation = 2;
+        let subscription = controller.subscribe_logs();
+        assert!(subscription.pop().is_none());
+
+        controller.publish_logs(LogBatch::new(2, vec!["new".to_owned()], 0));
+        let batch = controller
+            .subscribe_logs()
+            .pop()
+            .expect("current generation seed");
+        assert_eq!(batch.generation, 2);
+        assert_eq!(batch.lines, ["new"]);
+    }
+
+    #[test]
+    fn subscribe_logs_bounds_seeded_history_and_reports_drops() {
+        let (_tmp, controller) = test_controller();
+        let total = LOG_HISTORY_LINES + 1;
+        let mut emitted = 0usize;
+        while emitted < total {
+            let count = (total - emitted).min(256);
+            let lines = (0..count)
+                .map(|offset| format!("line-{}", emitted + offset))
+                .collect();
+            controller.publish_logs(LogBatch::new(1, lines, 0));
+            emitted += count;
+        }
+        let subscription = controller.subscribe_logs();
+        let mut seeded_lines = 0usize;
+        let mut dropped = 0u64;
+        let mut last = None;
+        while let Some(batch) = subscription.pop() {
+            assert_eq!(batch.generation, 1);
+            seeded_lines += batch.lines.len();
+            dropped += batch.dropped;
+            if let Some(line) = batch.lines.last() {
+                last = Some(line.clone());
+            }
+        }
+        assert!(seeded_lines <= LOG_HISTORY_LINES);
+        assert!(seeded_lines > 0);
+        assert!(dropped > 0);
+        assert_eq!(last.as_deref(), Some("line-10000"));
+    }
+
+    #[test]
+    fn live_subscription_keeps_batch_bound_after_history_seed() {
+        let (_tmp, controller) = test_controller();
+        for index in 0..LOG_QUEUE_CAPACITY {
+            controller.publish_logs(LogBatch::new(1, vec![format!("seed-{index}")], 0));
+        }
+        let subscription = controller.subscribe_logs();
+        controller.publish_logs(LogBatch::new(1, vec!["live".to_owned()], 0));
+        let first = subscription.pop().expect("first seeded batch");
+        assert_eq!(first.dropped, 1);
+        assert_eq!(first.lines, ["seed-1"]);
+        let mut batches_seen = 1usize;
+        while let Some(batch) = subscription.pop() {
+            batches_seen += 1;
+            assert_eq!(batch.generation, 1);
+        }
+        assert_eq!(batches_seen, LOG_QUEUE_CAPACITY);
     }
 }

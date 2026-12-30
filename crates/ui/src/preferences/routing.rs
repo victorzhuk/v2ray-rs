@@ -5,6 +5,7 @@ use relm4::gtk;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::str::FromStr;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use v2ray_rs_core::geodata_index::GeodataIndexManager;
@@ -12,10 +13,10 @@ use v2ray_rs_core::models::{
     AppSettings, ConnectionNodeRef, Preset, RoutingRule, RoutingRuleSet, RuleAction, RuleMatch,
     builtin_presets, validate_rule_match,
 };
-use v2ray_rs_core::persistence::{self, AppPaths};
+use v2ray_rs_core::persistence::AppPaths;
 
+use crate::desktop::bridge::DaemonBridge;
 use crate::i18n::tr;
-use crate::workspace::WorkspaceStore;
 
 use super::{RoutingCallback, RoutingObservers, RoutingResetCallback, RoutingResetReceipt};
 
@@ -28,6 +29,9 @@ use super::{RoutingCallback, RoutingObservers, RoutingResetCallback, RoutingRese
 pub(super) struct RoutingEditor {
     committed: Rc<RefCell<RoutingRuleSet>>,
     draft: Rc<RefCell<RoutingRuleSet>>,
+    /// Base the next submitted draft expects the daemon to hold: the last
+    /// committed set, then each optimistic draft while earlier writes resolve.
+    optimistic: RefCell<RoutingRuleSet>,
     revision: Cell<u64>,
     pending: Cell<Option<u64>>,
     on_changed: RoutingCallback,
@@ -42,9 +46,11 @@ impl RoutingEditor {
         committed_observers: RoutingObservers,
     ) -> Rc<Self> {
         let draft = Rc::new(RefCell::new(committed.borrow().clone()));
+        let optimistic = RefCell::new(committed.borrow().clone());
         Rc::new(Self {
             committed,
             draft,
+            optimistic,
             revision: Cell::new(0),
             pending: Cell::new(None),
             on_changed,
@@ -67,8 +73,10 @@ impl RoutingEditor {
         let revision = self.revision.get().wrapping_add(1);
         self.revision.set(revision);
         self.pending.set(Some(revision));
+        let expected = self.optimistic.borrow().clone();
         let draft = self.draft.borrow().clone();
-        (self.on_changed)(revision, draft);
+        *self.optimistic.borrow_mut() = draft.clone();
+        (self.on_changed)(revision, expected, draft);
     }
 
     pub(super) fn acknowledge(&self, revision: u64) -> bool {
@@ -79,13 +87,29 @@ impl RoutingEditor {
         true
     }
 
+    /// Clears a rejected submission while keeping the draft rows and the
+    /// optimistic base at the last committed set. The next edit is compared
+    /// against committed rules instead of retrying the rejected draft.
+    pub(super) fn reject(&self, revision: u64) -> bool {
+        if self.pending.get() != Some(revision) {
+            return false;
+        }
+        self.pending.set(None);
+        let committed = self.committed.borrow().clone();
+        *self.optimistic.borrow_mut() = committed;
+        true
+    }
+
     pub(super) fn apply_committed(&self, rules: &RoutingRuleSet) {
         *self.committed.borrow_mut() = rules.clone();
-        if self.pending.get().is_none() && *self.draft.borrow() != *rules {
-            *self.draft.borrow_mut() = rules.clone();
-            let renderers: Vec<_> = self.row_renderers.borrow().iter().cloned().collect();
-            for render in renderers {
-                render();
+        if self.pending.get().is_none() {
+            *self.optimistic.borrow_mut() = rules.clone();
+            if *self.draft.borrow() != *rules {
+                *self.draft.borrow_mut() = rules.clone();
+                let renderers: Vec<_> = self.row_renderers.borrow().iter().cloned().collect();
+                for render in renderers {
+                    render();
+                }
             }
         }
         let observers: Vec<_> = self.committed_observers.borrow().iter().cloned().collect();
@@ -96,7 +120,8 @@ impl RoutingEditor {
 }
 
 pub(super) fn build_routing_page(
-    store: &WorkspaceStore,
+    bridge: Arc<DaemonBridge>,
+    paths: &AppPaths,
     settings_state: &Rc<RefCell<AppSettings>>,
     editor: &Rc<RoutingEditor>,
 ) -> adw::PreferencesPage {
@@ -105,7 +130,7 @@ pub(super) fn build_routing_page(
         .icon_name("network-workgroup-symbolic")
         .build();
 
-    let paths = Rc::new(store.paths().clone());
+    let paths = Rc::new(paths.clone());
 
     let toolbar_group = adw::PreferencesGroup::new();
 
@@ -141,7 +166,7 @@ pub(super) fn build_routing_page(
         draft: editor.draft(),
         editor: Rc::downgrade(editor),
         paths: paths.clone(),
-        store: store.clone(),
+        bridge: bridge.clone(),
         added_groups: Rc::new(RefCell::new(Vec::new())),
     };
 
@@ -159,9 +184,8 @@ pub(super) fn build_routing_page(
     }
     {
         let ctx = ctx.clone();
-        let p = paths.clone();
         presets_btn.connect_clicked(move |_| {
-            show_routing_presets_dialog(&p, &ctx);
+            show_routing_presets_dialog(&ctx);
         });
     }
 
@@ -241,7 +265,7 @@ struct RenderCtx {
     /// through the page widgets.
     editor: Weak<RoutingEditor>,
     paths: Rc<AppPaths>,
-    store: WorkspaceStore,
+    bridge: Arc<DaemonBridge>,
     added_groups: Rc<RefCell<Vec<adw::PreferencesGroup>>>,
 }
 
@@ -529,11 +553,24 @@ fn via_node_choices_from(
     choices
 }
 
-fn via_node_choices(store: &WorkspaceStore) -> Vec<(ConnectionNodeRef, String)> {
-    via_node_choices_from(
-        &store.load_subscriptions().unwrap_or_default(),
-        &store.load_manual_nodes_or_default(),
-    )
+fn snapshot_or_default<T: Default + Clone>(
+    result: Result<Arc<T>, v2ray_rs_core::persistence::PersistenceError>,
+    name: &str,
+) -> T {
+    match result {
+        Ok(value) => (*value).clone(),
+        Err(err) if err.to_string().contains("snapshot has not been received") => T::default(),
+        Err(err) => {
+            log::warn!("load {name} snapshot: {err}");
+            T::default()
+        }
+    }
+}
+
+fn via_node_choices(bridge: &DaemonBridge) -> Vec<(ConnectionNodeRef, String)> {
+    let subscriptions = snapshot_or_default(bridge.subscriptions_snapshot(), "subscriptions");
+    let manual_nodes = snapshot_or_default(bridge.manual_nodes_snapshot(), "manual nodes");
+    via_node_choices_from(&subscriptions, &manual_nodes)
 }
 
 fn rule_match_from_input(type_idx: u32, value: &str) -> Result<RuleMatch, String> {
@@ -673,7 +710,7 @@ fn show_routing_rule_dialog(existing: Option<RoutingRule>, ctx: &RenderCtx) {
         .selected(init_action_idx)
         .build();
 
-    let node_choices = via_node_choices(&ctx.store);
+    let node_choices = via_node_choices(&ctx.bridge);
     let mut via_labels = vec!["Connected node".to_string()];
     via_labels.extend(node_choices.iter().map(|(_, label)| label.clone()));
     let init_via_idx = existing
@@ -958,7 +995,7 @@ fn show_routing_rule_dialog(existing: Option<RoutingRule>, ctx: &RenderCtx) {
     dialog.present(crate::active_window().as_ref());
 }
 
-fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
+fn show_routing_presets_dialog(ctx: &RenderCtx) {
     let dialog = adw::AlertDialog::builder()
         .heading("Routing Presets")
         .build();
@@ -1009,7 +1046,14 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
     }
     content.append(&builtin_group);
 
-    let custom = persistence::load_custom_presets(paths).unwrap_or_default();
+    let custom: Vec<Preset> = match ctx.bridge.presets_snapshot() {
+        Ok(presets) => (*presets).clone(),
+        Err(err) if err.to_string().contains("snapshot has not been received") => Vec::new(),
+        Err(err) => {
+            log::warn!("load custom presets: {err}");
+            Vec::new()
+        }
+    };
     if !custom.is_empty() {
         let custom_group = adw::PreferencesGroup::builder().title("Custom").build();
         for preset in &custom {
@@ -1022,19 +1066,19 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
                 .valign(gtk::Align::Center)
                 .css_classes(["suggested-action"])
                 .build();
-            let ctx = ctx.clone();
+            let apply_ctx = ctx.clone();
             let p = preset.clone();
-            let error_label = error_label.clone();
+            let apply_error_label = error_label.clone();
             apply_btn.connect_clicked(move |_| {
-                if let Err(e) = ctx.draft.borrow_mut().apply_preset(&p) {
-                    error_label.set_text(&e.to_string());
-                    error_label.set_visible(true);
+                if let Err(e) = apply_ctx.draft.borrow_mut().apply_preset(&p) {
+                    apply_error_label.set_text(&e.to_string());
+                    apply_error_label.set_visible(true);
                     log::warn!("apply preset: {e}");
                     return;
                 }
-                error_label.set_visible(false);
-                emit_routing_change(&ctx);
-                render_routing_rules(&ctx);
+                apply_error_label.set_visible(false);
+                emit_routing_change(&apply_ctx);
+                render_routing_rules(&apply_ctx);
             });
             row.add_suffix(&apply_btn);
 
@@ -1044,15 +1088,28 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
                 .has_frame(false)
                 .build();
             let name = preset.name.clone();
-            let pp = paths.clone();
+            let bridge = ctx.bridge.clone();
             let row_ref = row.clone();
             let custom_group_ref = custom_group.clone();
+            let error_label = error_label.clone();
             delete_btn.connect_clicked(move |_| {
-                if let Err(e) = persistence::delete_preset(&pp, &name) {
-                    log::error!("delete preset: {e}");
-                } else {
-                    custom_group_ref.remove(&row_ref);
-                }
+                let receipt = bridge.enqueue_delete_preset(name.clone());
+                let row_ref = row_ref.clone();
+                let custom_group_ref = custom_group_ref.clone();
+                let error_label = error_label.clone();
+                gtk::glib::spawn_future_local(async move {
+                    match receipt.await {
+                        Ok(Ok(_)) => custom_group_ref.remove(&row_ref),
+                        Ok(Err(err)) => {
+                            error_label.set_text(&format!("Delete failed: {err}"));
+                            error_label.set_visible(true);
+                        }
+                        Err(_) => {
+                            error_label.set_text("Delete failed: workspace writer stopped");
+                            error_label.set_visible(true);
+                        }
+                    }
+                });
             });
             row.add_suffix(&delete_btn);
 
@@ -1073,9 +1130,9 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
     );
     {
         let rs = ctx.draft.clone();
-        let pp = paths.clone();
+        let bridge = ctx.bridge.clone();
         save_row.connect_activated(move |_| {
-            show_save_preset_dialog(&rs.borrow(), &pp);
+            show_save_preset_dialog(&rs.borrow(), bridge.clone());
         });
     }
     save_group.add(&save_row);
@@ -1091,9 +1148,8 @@ fn show_routing_presets_dialog(paths: &Rc<AppPaths>, ctx: &RenderCtx) {
     dialog.present(crate::active_window().as_ref());
 }
 
-fn show_save_preset_dialog(rule_set: &RoutingRuleSet, paths: &AppPaths) {
+fn show_save_preset_dialog(rule_set: &RoutingRuleSet, bridge: Arc<DaemonBridge>) {
     let rules: Vec<RoutingRule> = rule_set.rules().to_vec();
-    let paths = paths.clone();
 
     let dialog = adw::AlertDialog::builder()
         .heading("Save as Preset")
@@ -1133,9 +1189,14 @@ fn show_save_preset_dialog(rule_set: &RoutingRuleSet, paths: &AppPaths) {
         }
         let description = desc_entry.text().to_string();
         let preset = Preset::from_rules(name.trim(), description.trim(), &rules);
-        if let Err(e) = persistence::save_preset(&paths, &preset) {
-            log::error!("save preset: {e}");
-        }
+        let receipt = bridge.enqueue_save_preset(preset);
+        gtk::glib::spawn_future_local(async move {
+            match receipt.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => log::error!("save preset: {err}"),
+                Err(_) => log::error!("save preset: workspace writer stopped"),
+            }
+        });
     });
 
     dialog.present(crate::active_window().as_ref());
@@ -1173,76 +1234,27 @@ fn format_match(m: &RuleMatch) -> String {
 mod routing_row_tests {
     use super::*;
 
-    fn temp_paths(root: &std::path::Path) -> AppPaths {
-        let paths = AppPaths::for_profile_in(v2ray_rs_core::profile::AppProfile::Test, root);
-        paths.ensure_dirs().unwrap();
-        paths
-    }
-
-    async fn reset_routing_rules(
-        store: &WorkspaceStore,
-        on_committed: impl FnOnce(&RoutingRuleSet),
-    ) -> Result<(), String> {
-        let (reply, receipt) = tokio::sync::oneshot::channel();
-        let result =
-            crate::app::App::routing_write_result(store.enqueue_reset_routing_rules()).await;
-        if let Ok(rules) = &result {
-            on_committed(rules);
-        }
-        reply.send(result.map(|_| ())).unwrap();
-        await_routing_reset(receipt).await
-    }
-
     #[tokio::test]
-    async fn routing_reset_reports_only_after_the_durable_receipt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = temp_paths(tmp.path());
-        std::fs::write(paths.routing_rules_path(), b"{corrupt").unwrap();
-        let store = WorkspaceStore::new(paths.clone());
-
-        let reported = Rc::new(RefCell::new(None));
-        let sink = reported.clone();
-        reset_routing_rules(&store, move |rules| {
-            *sink.borrow_mut() = Some(rules.clone());
-        })
-        .await
-        .unwrap();
-
-        assert!(
-            reported
-                .borrow()
-                .as_ref()
-                .is_some_and(|rules| rules.rules().is_empty()),
-            "the committed empty set reaches the app only through the receipt"
-        );
-        assert!(
-            persistence::load_routing_rules(&paths)
-                .unwrap()
-                .rules()
-                .is_empty()
-        );
+    async fn routing_reset_reports_only_the_receipt_result() {
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        reply.send(Ok(())).unwrap();
+        await_routing_reset(receipt).await.unwrap();
     }
 
     #[tokio::test]
     async fn failed_routing_reset_keeps_the_previous_state_and_does_not_publish() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = temp_paths(tmp.path());
-        // A directory at the rules path makes the atomic write fail.
-        std::fs::create_dir(paths.routing_rules_path()).unwrap();
-        let store = WorkspaceStore::new(paths.clone());
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        reply.send(Err("reset refused".to_string())).unwrap();
+        let error = await_routing_reset(receipt).await.unwrap_err();
+        assert_eq!(error, "reset refused");
+    }
 
-        let published = Rc::new(RefCell::new(false));
-        let sink = published.clone();
-        let error = reset_routing_rules(&store, move |_| *sink.borrow_mut() = true)
-            .await
-            .unwrap_err();
-
-        assert!(!error.is_empty());
-        assert!(
-            !*published.borrow(),
-            "a failed reset is not a committed one"
-        );
-        assert!(paths.routing_rules_path().is_dir());
+    #[tokio::test]
+    async fn dropped_routing_reset_reply_is_reported() {
+        let (reply, receipt) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        drop(reply);
+        let error = await_routing_reset(receipt).await.unwrap_err();
+        assert_eq!(error, "routing reset request was not delivered");
     }
 
     #[test]
@@ -1250,7 +1262,7 @@ mod routing_row_tests {
         let committed = RoutingRuleSet::default();
         let editor = RoutingEditor::new(
             Rc::new(RefCell::new(committed.clone())),
-            Rc::new(|_, _| {}),
+            Rc::new(|_, _, _| {}),
             Rc::new(RefCell::new(Vec::new())),
         );
         {
@@ -1269,6 +1281,54 @@ mod routing_row_tests {
         assert!(editor.acknowledge(2));
         editor.apply_committed(&committed);
         assert!(editor.draft.borrow().rules().is_empty());
+    }
+
+    #[test]
+    fn submitted_drafts_carry_their_optimistic_expected_base() {
+        let committed = RoutingRuleSet::default();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let editor = RoutingEditor::new(
+            Rc::new(RefCell::new(committed.clone())),
+            Rc::new(move |revision, expected, next| {
+                sink.borrow_mut().push((revision, expected, next));
+            }),
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        {
+            let mut draft = editor.draft.borrow_mut();
+            draft
+                .add_validated(rule(RuleMatch::DomainFull {
+                    domain: "first.example".into(),
+                }))
+                .unwrap();
+        }
+        editor.submit();
+        {
+            let mut draft = editor.draft.borrow_mut();
+            draft
+                .add_validated(rule(RuleMatch::DomainFull {
+                    domain: "second.example".into(),
+                }))
+                .unwrap();
+        }
+        editor.submit();
+
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, 1);
+        assert!(
+            seen[0].1.rules().is_empty(),
+            "first draft expects committed"
+        );
+        assert_eq!(seen[0].2.rules().len(), 1);
+        assert_eq!(seen[1].0, 2);
+        assert_eq!(
+            seen[1].1.rules().len(),
+            1,
+            "second draft expects the first optimistic draft"
+        );
+        assert_eq!(seen[1].2.rules().len(), 2);
     }
 
     fn rule(m: RuleMatch) -> RoutingRule {

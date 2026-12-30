@@ -1,16 +1,20 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use v2ray_rs_core::cli::PathOverrides;
 use v2ray_rs_core::instance::{InstanceError, InstanceLock};
 use v2ray_rs_core::models::AppSettings;
-use v2ray_rs_core::persistence::AppPaths;
+use v2ray_rs_core::persistence::{
+    AppPaths, DAEMON_SOCKET_FILE, RuntimeMode, SYSTEM_SOCKET_PARENT_DIR,
+};
 use v2ray_rs_core::profile::{AppProfile, StdEnv};
-use v2ray_rs_core::rotating_log::{DEFAULT_MAX_BYTES, RotatingFileWriter};
-use v2ray_rs_process::PidFile;
+use v2ray_rs_protocol::{
+    ClientError, DaemonClient, ErrorCode, ExpectedIdentity, ProtocolError, SocketDiscovery,
+    resolve_socket,
+};
 
 use crate::cli::CliArgs;
 
@@ -33,38 +37,6 @@ pub(crate) fn status_notifier_watcher_queries() -> [(&'static str, &'static str)
             "org.freedesktop.StatusNotifierWatcher",
         ),
     ]
-}
-
-#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
-pub(crate) fn cleanup_orphaned_backend(paths: &AppPaths) -> std::io::Result<bool> {
-    let pid_file = PidFile::new(paths.pid_file_path());
-    pid_file.check_and_kill_orphaned()
-}
-
-/// The PID file is removed on every clean stop and crash exit, so finding one
-/// at startup means the previous run ended without cleaning up.
-#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
-pub(crate) fn record_unclean_previous_run(paths: &AppPaths) -> bool {
-    let pid_file = PidFile::new(paths.pid_file_path());
-    if !paths.pid_file_path().exists() {
-        return false;
-    }
-    let pid = match pid_file.read() {
-        Ok(Some(record)) => record.pid.to_string(),
-        _ => "unknown".to_string(),
-    };
-    let killed = cleanup_orphaned_backend(paths).unwrap_or_else(|err| {
-        log::warn!("failed to clean orphaned backend process: {err}");
-        false
-    });
-    match RotatingFileWriter::open(paths.logs_dir().join("backend.log"), DEFAULT_MAX_BYTES) {
-        Ok(log) => log.append_line(
-            "notice",
-            &format!("unclean previous run left backend pid={pid} killed={killed}"),
-        ),
-        Err(err) => log::warn!("open backend log: {err}"),
-    }
-    killed
 }
 
 pub(crate) struct EarlyContext {
@@ -140,6 +112,429 @@ pub(crate) enum LockOutcome {
     Activated,
 }
 
+const SPAWN_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+const SPAWN_READINESS_INTERVAL: Duration = Duration::from_millis(50);
+const SYSTEMD_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const SYSTEMD_START_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoSpawn {
+    Disabled,
+    Sibling,
+    SystemdUserOrSibling,
+}
+
+#[derive(Clone, Debug)]
+pub struct DaemonTarget {
+    pub(crate) socket: PathBuf,
+    pub(crate) expected: ExpectedIdentity,
+    spawn: AutoSpawn,
+    spawn_args: Vec<OsString>,
+    #[cfg(test)]
+    sibling_binary: Option<PathBuf>,
+}
+
+impl DaemonTarget {
+    pub fn for_socket(socket: PathBuf, paths: &AppPaths) -> Self {
+        Self {
+            socket,
+            expected: ExpectedIdentity::from_paths(paths),
+            spawn: AutoSpawn::Disabled,
+            spawn_args: Vec::new(),
+            #[cfg(test)]
+            sibling_binary: None,
+        }
+    }
+
+    pub(crate) fn resolve(ctx: &EarlyContext) -> Result<Self, String> {
+        let system_socket = Path::new(SYSTEM_SOCKET_PARENT_DIR).join(DAEMON_SOCKET_FILE);
+        Self::resolve_with(ctx, std::env::var_os("V2RAY_RS_SOCKET"), system_socket)
+    }
+
+    fn resolve_with(
+        ctx: &EarlyContext,
+        env_socket: Option<OsString>,
+        system_socket: PathBuf,
+    ) -> Result<Self, String> {
+        let socket = resolve_socket(&SocketDiscovery {
+            explicit: ctx.cli_args.socket.clone(),
+            env: env_socket.clone(),
+            system_socket: system_socket.clone(),
+            production_profile: ctx.profile == AppProfile::Production,
+            directory_overrides: ctx.overrides.has_directory_overrides(),
+            user_socket: ctx.paths.daemon_socket_path().to_path_buf(),
+        });
+        let explicit = ctx.cli_args.socket.is_some()
+            || env_socket.as_deref().is_some_and(|value| !value.is_empty());
+        let is_system_socket = socket == system_socket;
+        let paths = if is_system_socket {
+            AppPaths::for_system(&PathOverrides::default())
+                .map_err(|err| format!("resolve system paths: {err}"))?
+        } else {
+            ctx.paths.clone()
+        };
+        if explicit || is_system_socket || paths.runtime_mode() == RuntimeMode::System {
+            return Ok(Self::for_socket(socket, &paths));
+        }
+        let spawn =
+            if ctx.profile == AppProfile::Production && !ctx.overrides.has_directory_overrides() {
+                AutoSpawn::SystemdUserOrSibling
+            } else {
+                AutoSpawn::Sibling
+            };
+        Ok(Self {
+            socket,
+            expected: ExpectedIdentity::from_paths(&paths),
+            spawn,
+            spawn_args: daemon_args(&ctx.profile, &ctx.overrides),
+            #[cfg(test)]
+            sibling_binary: None,
+        })
+    }
+
+    pub(crate) async fn connect(&self, allow_spawn: bool) -> Result<DaemonClient, String> {
+        let first_error = match DaemonClient::connect(&self.socket, &self.expected).await {
+            Ok(client) => return Ok(client),
+            Err(error) => error,
+        };
+        if is_auth_failure(&first_error) {
+            return Err(format_client_error(&first_error));
+        }
+        if !allow_spawn || self.spawn == AutoSpawn::Disabled || !is_socket_miss(&first_error) {
+            return Err(format_client_error(&first_error));
+        }
+        match self.spawn {
+            AutoSpawn::Disabled => Err(format_client_error(&first_error)),
+            AutoSpawn::Sibling => self.spawn_sibling().await,
+            AutoSpawn::SystemdUserOrSibling => {
+                if systemd_user_unit_loaded().await {
+                    start_systemd_user().await?;
+                    let deadline = Instant::now() + SPAWN_READINESS_TIMEOUT;
+                    await_ready(
+                        &self.socket,
+                        &self.expected,
+                        deadline,
+                        None,
+                        "systemd user unit v2ray-rsd.service",
+                    )
+                    .await
+                } else {
+                    self.spawn_sibling().await
+                }
+            }
+        }
+    }
+
+    async fn spawn_sibling(&self) -> Result<DaemonClient, String> {
+        #[cfg(test)]
+        let binary = match &self.sibling_binary {
+            Some(binary) => binary.clone(),
+            None => sibling_daemon_binary()?,
+        };
+        #[cfg(not(test))]
+        let binary = sibling_daemon_binary()?;
+        if !binary.is_file() {
+            return Err(format!(
+                "v2ray-rsd binary not found at {}; install v2ray-rsd or start it manually",
+                binary.display()
+            ));
+        }
+        let child = spawn_detached_daemon(&binary, &self.spawn_args)?;
+        let deadline = Instant::now() + SPAWN_READINESS_TIMEOUT;
+        let subject = format!("v2ray-rsd at {}", binary.display());
+        await_detached_daemon(&self.socket, &self.expected, deadline, child, &subject).await
+    }
+}
+
+fn is_socket_miss(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Unreachable { source, .. }
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+    )
+}
+
+fn is_auth_failure(error: &ClientError) -> bool {
+    match error {
+        ClientError::Unauthorized { .. } => true,
+        ClientError::Unreachable { source, .. } => {
+            source.kind() == std::io::ErrorKind::PermissionDenied
+        }
+        ClientError::Protocol(ProtocolError::Io(error)) => {
+            error.kind() == std::io::ErrorKind::PermissionDenied
+        }
+        ClientError::Protocol(ProtocolError::Remote(body)) => matches!(
+            body.code,
+            ErrorCode::Unauthorized | ErrorCode::VersionMismatch
+        ),
+        ClientError::Timeout { .. } | ClientError::Protocol(_) => false,
+    }
+}
+
+fn format_client_error(error: &ClientError) -> String {
+    match error {
+        ClientError::Unreachable { path, source } => match source.kind() {
+            std::io::ErrorKind::NotFound => format!(
+                "cannot reach daemon at {}: socket not found; start v2ray-rsd or pass --socket {}",
+                path.display(),
+                path.display()
+            ),
+            std::io::ErrorKind::ConnectionRefused => format!(
+                "cannot reach daemon at {}: connection refused; start v2ray-rsd or pass --socket {}",
+                path.display(),
+                path.display()
+            ),
+            std::io::ErrorKind::PermissionDenied => format!(
+                "permission denied accessing daemon socket {}: join the v2ray-rs group \
+                 (`sudo usermod -aG v2ray-rs $USER`) and log in again, or pass --socket {}",
+                path.display(),
+                path.display()
+            ),
+            _ => format!(
+                "cannot reach daemon at {}: {source}; verify v2ray-rsd is running or pass --socket {}",
+                path.display(),
+                path.display()
+            ),
+        },
+        ClientError::Unauthorized { path, reason } => format!(
+            "daemon rejected authorization at {}: {reason}; join the v2ray-rs group \
+             (`sudo usermod -aG v2ray-rs $USER`) and log in again, or check the daemon and GUI versions",
+            path.display()
+        ),
+        ClientError::Timeout { .. } | ClientError::Protocol(_) => error.to_string(),
+    }
+}
+
+fn sibling_daemon_binary() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to resolve current executable: {err}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_string())?;
+    Ok(dir.join("v2ray-rsd"))
+}
+
+fn profile_cli_name(profile: &AppProfile) -> String {
+    match profile {
+        AppProfile::Production => "production".to_string(),
+        AppProfile::Development => "development".to_string(),
+        AppProfile::Test => "test".to_string(),
+        AppProfile::Custom(name) => name.clone(),
+    }
+}
+
+fn daemon_args(profile: &AppProfile, overrides: &PathOverrides) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--profile"),
+        OsString::from(profile_cli_name(profile)),
+    ];
+    for (flag, value) in [
+        ("--config-dir", &overrides.config_dir),
+        ("--data-dir", &overrides.data_dir),
+        ("--cache-dir", &overrides.cache_dir),
+        ("--runtime-dir", &overrides.runtime_dir),
+        ("--state-dir", &overrides.state_dir),
+    ] {
+        if let Some(path) = value {
+            args.push(OsString::from(flag));
+            args.push(path.clone().into_os_string());
+        }
+    }
+    args
+}
+
+fn spawn_detached_daemon(binary: &Path, args: &[OsString]) -> Result<Child, String> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: pre_exec runs in the forked child before exec. setsid is
+    // async-signal-safe and only detaches the daemon from the GUI session.
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(|err| std::io::Error::from_raw_os_error(err as i32))
+        });
+    }
+    command
+        .spawn()
+        .map_err(|err| format!("failed to start v2ray-rsd at {}: {err}", binary.display()))
+}
+
+fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("failed to run command: {err}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|err| format!("collect command output: {err}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "command timed out after {}s",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait for command: {err}"));
+            }
+        }
+    }
+}
+
+async fn systemd_user_unit_loaded() -> bool {
+    tokio::task::spawn_blocking(|| {
+        let mut command = Command::new("systemctl");
+        command.args([
+            "--user",
+            "show",
+            "--property=LoadState",
+            "--value",
+            "v2ray-rsd.service",
+        ]);
+        match run_command_with_timeout(command, SYSTEMD_QUERY_TIMEOUT) {
+            Ok(output) if output.status.success() => {
+                String::from_utf8_lossy(&output.stdout).trim() == "loaded"
+            }
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn start_systemd_user() -> Result<(), String> {
+    let result = tokio::task::spawn_blocking(|| {
+        let mut command = Command::new("systemctl");
+        command.args(["--user", "start", "v2ray-rsd.service"]);
+        run_command_with_timeout(command, SYSTEMD_START_TIMEOUT)
+    })
+    .await
+    .map_err(|err| format!("join systemctl task: {err}"))?;
+    match result {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            Err(format!(
+                "systemctl --user start v2ray-rsd.service failed ({}): {detail}",
+                output.status
+            ))
+        }
+        Err(err) => Err(format!(
+            "systemctl --user start v2ray-rsd.service failed: {err}"
+        )),
+    }
+}
+
+fn reap_detached_daemon(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("reap-v2ray-rsd".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+async fn await_detached_daemon(
+    socket: &Path,
+    expected: &ExpectedIdentity,
+    deadline: Instant,
+    mut child: Child,
+    subject: &str,
+) -> Result<DaemonClient, String> {
+    match await_ready(socket, expected, deadline, Some(&mut child), subject).await {
+        Ok(client) => {
+            reap_detached_daemon(child);
+            Ok(client)
+        }
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(err)
+        }
+    }
+}
+
+async fn await_ready(
+    socket: &Path,
+    expected: &ExpectedIdentity,
+    deadline: Instant,
+    mut child: Option<&mut Child>,
+    subject: &str,
+) -> Result<DaemonClient, String> {
+    let mut last_error = None;
+    loop {
+        if let Some(child) = child.as_deref_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(format!(
+                        "{subject} exited with {status} before daemon socket {} became ready",
+                        socket.display()
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => return Err(format!("wait for {subject}: {err}")),
+            }
+        }
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(readiness_timeout(subject, socket, last_error.as_ref()));
+        }
+        match tokio::time::timeout(remaining, DaemonClient::connect(socket, expected)).await {
+            Ok(Ok(client)) => return Ok(client),
+            Ok(Err(err)) => {
+                if !is_socket_miss(&err) {
+                    return Err(format_client_error(&err));
+                }
+                last_error = Some(err);
+            }
+            Err(_) => {
+                return Err(readiness_timeout(subject, socket, last_error.as_ref()));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(readiness_timeout(subject, socket, last_error.as_ref()));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(SPAWN_READINESS_INTERVAL.min(remaining)).await;
+    }
+}
+
+fn readiness_timeout(subject: &str, socket: &Path, last_error: Option<&ClientError>) -> String {
+    let detail = last_error
+        .map(format_client_error)
+        .unwrap_or_else(|| "no connection attempt completed".to_string());
+    format!(
+        "timed out waiting for {subject} to create daemon socket {}: {detail}",
+        socket.display()
+    )
+}
+
 #[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
 const ACTIVATION_ATTEMPTS: usize = 5;
 #[cfg(any(feature = "gpui-ui", feature = "gtk-ui", test))]
@@ -168,11 +563,11 @@ fn exit_lock_held(pid: Option<u32>, profile: &str) -> ! {
 }
 
 pub(crate) fn acquire_lock_or_exit(paths: &AppPaths) -> Result<InstanceLock, String> {
-    InstanceLock::acquire_daemon(paths).map_err(|e| {
+    InstanceLock::acquire_ui(paths).map_err(|e| {
         if let InstanceError::LockHeld { pid, profile } = e {
             exit_lock_held(pid, &profile);
         }
-        format!("failed to acquire instance lock: {e}")
+        format!("failed to acquire UI lock: {e}")
     })
 }
 
@@ -213,7 +608,7 @@ fn acquire_lock_with_activation(
     paths: &AppPaths,
     mut activate: impl FnMut(Option<u32>) -> bool,
 ) -> Result<LockOutcome, String> {
-    match InstanceLock::acquire_daemon(paths) {
+    match InstanceLock::acquire_ui(paths) {
         Ok(lock) => Ok(LockOutcome::Acquired(lock)),
         Err(InstanceError::LockHeld { pid, profile }) => {
             for attempt in 0..ACTIVATION_ATTEMPTS {
@@ -231,9 +626,34 @@ fn acquire_lock_with_activation(
 }
 
 pub(crate) fn handle_reset_if_requested(ctx: &EarlyContext) -> Result<bool, String> {
+    let system_socket = Path::new(SYSTEM_SOCKET_PARENT_DIR).join(DAEMON_SOCKET_FILE);
+    handle_reset_if_requested_with(ctx, std::env::var_os("V2RAY_RS_SOCKET"), system_socket)
+}
+
+fn handle_reset_if_requested_with(
+    ctx: &EarlyContext,
+    env_socket: Option<OsString>,
+    system_socket: PathBuf,
+) -> Result<bool, String> {
     if !ctx.cli_args.reset_instance {
         return Ok(false);
     }
+    if ctx.paths.runtime_mode() == RuntimeMode::System {
+        return Err("refusing to reset system storage through the GUI".to_string());
+    }
+    let target = DaemonTarget::resolve_with(ctx, env_socket, system_socket)?;
+    if target.expected.runtime_mode == RuntimeMode::System {
+        return Err("refusing to reset system storage through the GUI".to_string());
+    }
+    let _daemon_lock = InstanceLock::acquire_daemon(&ctx.paths).map_err(|err| match err {
+        InstanceError::LockHeld { pid, profile } => {
+            let pid_label = pid.map_or_else(|| "unknown".to_string(), |pid| pid.to_string());
+            format!(
+                "refusing to reset while v2ray-rsd is running (PID {pid_label}, profile '{profile}'); stop the daemon first"
+            )
+        }
+        other => format!("failed to acquire daemon lock for reset: {other}"),
+    })?;
     reset_instance_preserving_lock(&ctx.paths, &ctx.profile, ctx.cli_args.i_understand)
         .map_err(|e| format!("failed to reset instance: {e}"))?;
     println!("Instance reset successfully.");
@@ -268,6 +688,9 @@ pub(crate) fn reset_instance_preserving_lock(
 
     paths.ensure_dirs()?;
     v2ray_rs_core::instance::record_lock_holder(paths)?;
+    if paths.ui_lock_path().exists() {
+        v2ray_rs_core::instance::record_ui_lock_holder(paths)?;
+    }
     Ok(())
 }
 
@@ -1112,7 +1535,8 @@ mod tests {
         )
         .unwrap();
         paths.ensure_dirs().unwrap();
-        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
+        let _daemon_lock = InstanceLock::acquire_daemon(&paths).unwrap();
+        let _ui_lock = InstanceLock::acquire_ui(&paths).unwrap();
 
         let data_file = data.join("custom_nodes.json");
         std::fs::write(&data_file, b"{}").unwrap();
@@ -1439,7 +1863,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder_paths = paths.clone();
         let holder = std::thread::spawn(move || {
-            let _lock = InstanceLock::acquire_daemon(&holder_paths).expect("holder acquires lock");
+            let _lock = InstanceLock::acquire_ui(&holder_paths).expect("holder acquires lock");
             ready_tx.send(()).unwrap();
             let _ = release_rx.recv();
         });
@@ -1457,7 +1881,7 @@ mod tests {
         holder.join().unwrap();
         assert!(matches!(outcome, LockOutcome::Activated));
         assert_eq!(activations.load(std::sync::atomic::Ordering::SeqCst), 2);
-        let _lock = InstanceLock::acquire_daemon(&paths).unwrap();
+        let _lock = InstanceLock::acquire_ui(&paths).unwrap();
     }
 
     #[cfg(all(feature = "gtk-ui", not(feature = "gpui-ui")))]
@@ -1544,6 +1968,529 @@ mod tests {
         assert_ne!(
             tray_id(&AppProfile::Production, true, a),
             tray_id(&AppProfile::Production, true, b)
+        );
+    }
+
+    fn test_cli_args() -> CliArgs {
+        CliArgs {
+            profile: None,
+            config_dir: None,
+            data_dir: None,
+            cache_dir: None,
+            runtime_dir: None,
+            state_dir: None,
+            socket: None,
+            reset_instance: false,
+            install_icons: false,
+            i_understand: false,
+        }
+    }
+
+    fn test_early_context(
+        paths: AppPaths,
+        profile: AppProfile,
+        overrides: PathOverrides,
+        cli_args: CliArgs,
+    ) -> EarlyContext {
+        EarlyContext {
+            cli_args,
+            profile: profile.clone(),
+            overrides,
+            paths,
+            #[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]
+            app_id: profile.app_id(),
+        }
+    }
+
+    #[test]
+    fn for_socket_builds_disabled_target_from_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let socket = paths.daemon_socket_path().to_path_buf();
+        let target = DaemonTarget::for_socket(socket.clone(), &paths);
+        assert_eq!(target.socket, socket);
+        assert_eq!(target.expected, ExpectedIdentity::from_paths(&paths));
+        assert_eq!(target.spawn, AutoSpawn::Disabled);
+        assert!(target.spawn_args.is_empty());
+    }
+
+    #[test]
+    fn daemon_target_explicit_flag_and_env_disable_autospawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let system_socket = tmp.path().join("system.sock");
+
+        let mut cli = test_cli_args();
+        cli.socket = Some(PathBuf::from("/tmp/explicit.sock"));
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Test,
+            PathOverrides::default(),
+            cli,
+        );
+        let target = DaemonTarget::resolve_with(
+            &ctx,
+            Some(OsString::from("/tmp/env.sock")),
+            system_socket.clone(),
+        )
+        .unwrap();
+        assert_eq!(target.socket, PathBuf::from("/tmp/explicit.sock"));
+        assert_eq!(target.spawn, AutoSpawn::Disabled);
+        assert_eq!(target.expected.runtime_mode, RuntimeMode::User);
+        assert!(target.spawn_args.is_empty());
+
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Test,
+            PathOverrides::default(),
+            test_cli_args(),
+        );
+        let target = DaemonTarget::resolve_with(
+            &ctx,
+            Some(OsString::from("/tmp/env.sock")),
+            system_socket.clone(),
+        )
+        .unwrap();
+        assert_eq!(target.socket, PathBuf::from("/tmp/env.sock"));
+        assert_eq!(target.spawn, AutoSpawn::Disabled);
+
+        let target =
+            DaemonTarget::resolve_with(&ctx, Some(OsString::new()), system_socket).unwrap();
+        assert_eq!(target.socket, paths.daemon_socket_path().to_path_buf());
+        assert_eq!(target.spawn, AutoSpawn::Sibling);
+    }
+
+    #[test]
+    fn daemon_target_production_default_prefers_systemd_and_overrides_use_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Production, tmp.path());
+        let missing_system_socket = tmp.path().join("missing-system.sock");
+
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Production,
+            PathOverrides::default(),
+            test_cli_args(),
+        );
+        let target = DaemonTarget::resolve_with(&ctx, None, missing_system_socket.clone()).unwrap();
+        assert_eq!(target.socket, paths.daemon_socket_path().to_path_buf());
+        assert_eq!(target.spawn, AutoSpawn::SystemdUserOrSibling);
+
+        let overrides = PathOverrides {
+            runtime_dir: Some(tmp.path().join("custom-runtime")),
+            ..PathOverrides::default()
+        };
+        let ctx = test_early_context(paths, AppProfile::Production, overrides, test_cli_args());
+        let target = DaemonTarget::resolve_with(&ctx, None, missing_system_socket).unwrap();
+        assert_eq!(target.spawn, AutoSpawn::Sibling);
+    }
+
+    #[test]
+    fn daemon_target_system_socket_disables_autospawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system_socket = tmp.path().join("run/v2ray-rs/v2ray-rsd.sock");
+        std::fs::create_dir_all(system_socket.parent().unwrap()).unwrap();
+        std::fs::write(&system_socket, b"").unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Production, tmp.path());
+        let ctx = test_early_context(
+            paths,
+            AppProfile::Production,
+            PathOverrides::default(),
+            test_cli_args(),
+        );
+        let target = DaemonTarget::resolve_with(&ctx, None, system_socket.clone()).unwrap();
+        assert_eq!(target.socket, system_socket);
+        assert_eq!(target.expected.runtime_mode, RuntimeMode::System);
+        assert_eq!(target.spawn, AutoSpawn::Disabled);
+    }
+
+    #[test]
+    fn daemon_args_forward_profile_and_directory_overrides() {
+        let overrides = PathOverrides {
+            config_dir: Some(PathBuf::from("/tmp/c")),
+            data_dir: None,
+            cache_dir: Some(PathBuf::from("/tmp/cache")),
+            runtime_dir: Some(PathBuf::from("/tmp/run")),
+            state_dir: None,
+            install_icons: Some(true),
+        };
+        let args = daemon_args(&AppProfile::Custom("work".into()), &overrides);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--profile"),
+                OsString::from("work"),
+                OsString::from("--config-dir"),
+                OsString::from("/tmp/c"),
+                OsString::from("--cache-dir"),
+                OsString::from("/tmp/cache"),
+                OsString::from("--runtime-dir"),
+                OsString::from("/tmp/run"),
+            ]
+        );
+        assert_eq!(
+            daemon_args(&AppProfile::Production, &PathOverrides::default()),
+            vec![OsString::from("--profile"), OsString::from("production")]
+        );
+    }
+
+    #[test]
+    fn gui_lock_is_independent_of_running_daemon_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        paths.ensure_dirs().unwrap();
+        let _daemon_lock = InstanceLock::acquire_daemon(&paths).unwrap();
+        let outcome = acquire_lock_with_activation(&paths, |_| {
+            panic!("daemon lock must not block the GUI UI lock")
+        })
+        .unwrap();
+        assert!(matches!(outcome, LockOutcome::Acquired(_)));
+    }
+
+    #[test]
+    fn reset_refuses_active_daemon_even_without_socket_then_resets_with_both_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        paths.ensure_dirs().unwrap();
+        let sentinel = paths.config_dir().join("settings.toml");
+        std::fs::write(&sentinel, b"keep = true\n").unwrap();
+        let ui_lock = InstanceLock::acquire_ui(&paths).unwrap();
+        let daemon_lock = InstanceLock::acquire_daemon(&paths).unwrap();
+        let mut cli = test_cli_args();
+        cli.reset_instance = true;
+        cli.i_understand = true;
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Test,
+            PathOverrides::default(),
+            cli,
+        );
+        let system_socket = tmp.path().join("missing-system.sock");
+        let err = handle_reset_if_requested_with(&ctx, None, system_socket.clone())
+            .expect_err("active daemon lock must refuse reset");
+        assert!(
+            err.contains("refusing to reset while v2ray-rsd is running"),
+            "{err}"
+        );
+        assert!(sentinel.exists());
+
+        drop(daemon_lock);
+        assert!(
+            handle_reset_if_requested_with(&ctx, None, system_socket)
+                .expect("reset with UI lock held and daemon lock free")
+        );
+        assert!(!sentinel.exists());
+        assert!(paths.instance_lock_path().exists());
+        assert!(paths.ui_lock_path().exists());
+        drop(ui_lock);
+    }
+
+    #[test]
+    fn reset_refuses_system_socket_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system_socket = tmp.path().join("run/v2ray-rs/v2ray-rsd.sock");
+        std::fs::create_dir_all(system_socket.parent().unwrap()).unwrap();
+        std::fs::write(&system_socket, b"").unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Production, tmp.path());
+        paths.ensure_dirs().unwrap();
+        let sentinel = paths.config_dir().join("settings.toml");
+        std::fs::write(&sentinel, b"keep = true\n").unwrap();
+        let mut cli = test_cli_args();
+        cli.reset_instance = true;
+        cli.i_understand = true;
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Production,
+            PathOverrides::default(),
+            cli,
+        );
+        let _ui_lock = InstanceLock::acquire_ui(&paths).unwrap();
+        let err = handle_reset_if_requested_with(&ctx, None, system_socket).unwrap_err();
+        assert!(
+            err.contains("refusing to reset system storage through the GUI"),
+            "{err}"
+        );
+        assert!(sentinel.exists());
+    }
+
+    #[tokio::test]
+    async fn auth_failure_reports_group_remediation_without_autospawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        paths.ensure_dirs().unwrap();
+        let socket = paths.daemon_socket_path().to_path_buf();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Test,
+            PathOverrides::default(),
+            test_cli_args(),
+        );
+        let target =
+            DaemonTarget::resolve_with(&ctx, None, tmp.path().join("system.sock")).unwrap();
+        assert_eq!(target.spawn, AutoSpawn::Sibling);
+        let err = match target.connect(true).await {
+            Ok(_) => panic!("closed hello must not connect"),
+            Err(err) => err,
+        };
+        assert!(err.contains("daemon rejected authorization"), "{err}");
+        assert!(err.contains("v2ray-rs group"), "{err}");
+        assert!(err.contains("log in again"), "{err}");
+        server.join().unwrap();
+
+        let other = tmp.path().join("other.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&other).unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let mut cli = test_cli_args();
+        cli.socket = Some(other);
+        let ctx = test_early_context(paths, AppProfile::Test, PathOverrides::default(), cli);
+        let target =
+            DaemonTarget::resolve_with(&ctx, None, tmp.path().join("system.sock")).unwrap();
+        assert_eq!(target.spawn, AutoSpawn::Disabled);
+        let err = match target.connect(true).await {
+            Ok(_) => panic!("closed hello must not connect"),
+            Err(err) => err,
+        };
+        assert!(err.contains("v2ray-rs group"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_auth_failure_reports_remediation_without_fallback_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system_socket = tmp.path().join("run/v2ray-rs/v2ray-rsd.sock");
+        std::fs::create_dir_all(system_socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&system_socket).unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let paths = AppPaths::for_profile_in(AppProfile::Production, tmp.path());
+        let ctx = test_early_context(
+            paths,
+            AppProfile::Production,
+            PathOverrides::default(),
+            test_cli_args(),
+        );
+        let target = DaemonTarget::resolve_with(&ctx, None, system_socket).unwrap();
+        assert_eq!(target.expected.runtime_mode, RuntimeMode::System);
+        assert_eq!(target.spawn, AutoSpawn::Disabled);
+        assert!(target.spawn_args.is_empty());
+        let err = match target.connect(true).await {
+            Ok(_) => panic!("closed hello must not connect"),
+            Err(err) => err,
+        };
+        assert!(err.contains("daemon rejected authorization"), "{err}");
+        assert!(err.contains("v2ray-rs group"), "{err}");
+        assert!(!err.contains("binary not found"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_sibling_auto_start_connects_to_isolated_fixture() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        paths.ensure_dirs().unwrap();
+        let ctx = test_early_context(
+            paths.clone(),
+            AppProfile::Test,
+            PathOverrides::default(),
+            test_cli_args(),
+        );
+        let mut target =
+            DaemonTarget::resolve_with(&ctx, None, tmp.path().join("system.sock")).unwrap();
+        assert_eq!(target.spawn, AutoSpawn::Sibling);
+        assert!(!target.socket.exists());
+
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let exe = std::env::current_exe().unwrap();
+        let script = tmp.path().join("v2ray-rsd");
+        let body = format!(
+            "#!/bin/sh\n\
+             V2RAY_RS_FIXTURE_SOCKET={socket} \\\n\
+             V2RAY_RS_FIXTURE_PROFILE={profile} \\\n\
+             V2RAY_RS_FIXTURE_CONFIG_DIR={config} \\\n\
+             V2RAY_RS_FIXTURE_DATA_DIR={data} \\\n\
+             V2RAY_RS_FIXTURE_CACHE_DIR={cache} \\\n\
+             V2RAY_RS_FIXTURE_RUNTIME_DIR={runtime} \\\n\
+             V2RAY_RS_FIXTURE_STATE_DIR={state} \\\n\
+             exec {exe} platform::tests::fixture_daemon_server --exact --ignored --nocapture\n",
+            socket = quote(target.socket.to_str().unwrap()),
+            profile = quote(&paths.profile().qualifier()),
+            config = quote(paths.config_dir().to_str().unwrap()),
+            data = quote(paths.data_dir().to_str().unwrap()),
+            cache = quote(paths.cache_dir().to_str().unwrap()),
+            runtime = quote(paths.runtime_dir().to_str().unwrap()),
+            state = quote(paths.state_dir().to_str().unwrap()),
+            exe = quote(exe.to_str().unwrap()),
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        target.sibling_binary = Some(script);
+
+        let client = target
+            .connect(true)
+            .await
+            .expect("fixture sibling daemon must auto-start");
+        assert_eq!(client.socket(), target.socket.as_path());
+    }
+
+    #[tokio::test]
+    #[ignore = "fixture daemon server launched by user_sibling_auto_start test"]
+    async fn fixture_daemon_server() {
+        let Some(socket) = std::env::var_os("V2RAY_RS_FIXTURE_SOCKET") else {
+            return;
+        };
+        let socket = PathBuf::from(socket);
+        let expected = ExpectedIdentity {
+            runtime_mode: RuntimeMode::User,
+            profile: std::env::var("V2RAY_RS_FIXTURE_PROFILE").unwrap(),
+            directories: Some(v2ray_rs_protocol::DirectoryIdentity {
+                config_dir: PathBuf::from(std::env::var_os("V2RAY_RS_FIXTURE_CONFIG_DIR").unwrap()),
+                data_dir: PathBuf::from(std::env::var_os("V2RAY_RS_FIXTURE_DATA_DIR").unwrap()),
+                cache_dir: PathBuf::from(std::env::var_os("V2RAY_RS_FIXTURE_CACHE_DIR").unwrap()),
+                runtime_dir: PathBuf::from(
+                    std::env::var_os("V2RAY_RS_FIXTURE_RUNTIME_DIR").unwrap(),
+                ),
+                state_dir: PathBuf::from(std::env::var_os("V2RAY_RS_FIXTURE_STATE_DIR").unwrap()),
+            }),
+        };
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = v2ray_rs_protocol::FrameReader::new(read_half);
+        let mut writer = v2ray_rs_protocol::FrameWriter::new(write_half);
+        let request = match reader.read_frame().await.unwrap() {
+            Some(v2ray_rs_protocol::Frame::Request(request)) => request,
+            other => panic!("expected hello request, got {other:?}"),
+        };
+        let hello = v2ray_rs_protocol::HelloResponse {
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: v2ray_rs_protocol::PROTOCOL_VERSION,
+            capabilities: Vec::new(),
+            runtime_mode: expected.runtime_mode,
+            profile: expected.profile,
+            directories: expected.directories,
+            daemon_uid: nix::unistd::geteuid().as_raw(),
+        };
+        let response = v2ray_rs_protocol::Response::success(
+            request.id,
+            v2ray_rs_protocol::Success::Hello(hello),
+        )
+        .unwrap();
+        writer
+            .write_frame(&v2ray_rs_protocol::Frame::Response(response))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawned_child_early_exit_is_reported_and_reaped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let expected = ExpectedIdentity::from_paths(&paths);
+        let child = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let err = match await_detached_daemon(
+            paths.daemon_socket_path(),
+            &expected,
+            deadline,
+            child,
+            "v2ray-rsd at /test/bin/v2ray-rsd",
+        )
+        .await
+        {
+            Ok(_) => panic!("exited child must fail readiness"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("v2ray-rsd at /test/bin/v2ray-rsd exited with"),
+            "{err}"
+        );
+        assert!(err.contains('7'), "{err}");
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "exited child must be reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_timeout_is_bounded_and_reaps_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let expected = ExpectedIdentity::from_paths(&paths);
+        let child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        let err = match await_detached_daemon(
+            paths.daemon_socket_path(),
+            &expected,
+            deadline,
+            child,
+            "v2ray-rsd at /test/bin/v2ray-rsd",
+        )
+        .await
+        {
+            Ok(_) => panic!("missing socket must time out"),
+            Err(err) => err,
+        };
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(err.contains("timed out waiting for"), "{err}");
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "timed-out child must be killed and reaped"
+        );
+    }
+
+    #[test]
+    fn command_timeout_kills_and_reaps_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("child.pid");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("echo $$ > \"$1\"; exec sleep 30")
+            .arg("sh")
+            .arg(&pid_file);
+        let start = Instant::now();
+        let err = run_command_with_timeout(command, Duration::from_millis(500))
+            .expect_err("hung command must time out");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(err.contains("timed out"), "{err}");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "timed-out command child must be killed and reaped"
         );
     }
 }

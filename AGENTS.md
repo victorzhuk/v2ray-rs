@@ -6,7 +6,7 @@ This file provides guidance to coding agents working in this repository.
 
 A Linux desktop GUI and a headless daemon for v2ray/xray/sing-box CLI proxy tools. They manage subscriptions, generate config files, and coordinate backend lifecycle. The system-installed CLI binaries implement the proxy protocols.
 
-UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend. Both run their own desktop controller and do not connect to `v2ray-rsd`.
+UI: GPUI by default. GTK4/Relm4 remains an optional source-build frontend. Both use `DaemonBridge` to control `v2ray-rsd`. Quit detaches the GUI. Disconnect stops the session.
 Crates: core, subscription, process, protocol, daemon, cli, netctl, tray, ui, run, tun-session, antidpi.
 
 ## Commands
@@ -173,24 +173,20 @@ Production modules (`src/`):
 
 ### `crates/ui` (`v2ray-rs-ui`)
 
-Normal deps: `v2ray-rs-core`, `v2ray-rs-process`, `v2ray-rs-subscription`, `v2ray-rs-tray`. Optional deps: `relm4` + `glib-build-tools` + `ipnet` (`gtk-ui`), `gpui-kit` + `zbus` (`gpui-ui`), and `gpui-test-support = ["gpui-kit?/test-support"]` (dev-only). `build.rs` compiles `icons.gresource` under `gtk-ui`.
+Normal deps: `v2ray-rs-core`, `v2ray-rs-protocol`, `v2ray-rs-tray`. Optional deps: `relm4` + `glib-build-tools` + `ipnet` (`gtk-ui`), `gpui-kit` + `zbus` (`gpui-ui`), and `gpui-test-support = ["gpui-kit?/test-support"]` (dev-only). `build.rs` compiles `icons.gresource` under `gtk-ui`.
 Features: `default = ["gpui-ui", "geodata-fetch"]`; `run()` starts GPUI. Use `--no-default-features --features gtk-ui,geodata-fetch` to select the optional GTK frontend. Without either UI feature, headless/shared modules compile but the binary cannot open a window.
 
 Always-compiled shared / headless-capable production modules (`src/lib.rs`, plus `qual_workload.rs` when `gtk-ui` or `gpui-ui` is enabled):
 
-- `cli.rs` — `CliArgs` (`--profile`, `--config-dir`, `--data-dir`, `--cache-dir`, `--runtime-dir`, `--state-dir`, `--reset-instance`, `--install-icons`, `--i-understand`).
+- `cli.rs` — `CliArgs` (`--socket`, `--profile`, `--config-dir`, `--data-dir`, `--cache-dir`, `--runtime-dir`, `--state-dir`, `--reset-instance`, `--install-icons`, `--i-understand`).
 - `desktop/` (production) — Shared toolkit-independent desktop controller:
   - `mod.rs` — `Desktop` state machine, active node/session/lifecycle/probe/draft coordination shared by GPUI and GTK.
   - `import_link.rs` — `decode_import_link()` stripping `v2raytun://import/` deep links.
-  - `intents.rs` — Connect/disconnect/stop intent validation, direct-target preservation, 3×5s reconnect timers, generation gating.
+  - `bridge.rs` — `DaemonBridge` owns the daemon subscription, reconnect policy, snapshots and RPC receipts.
   - `persistence.rs` — Settings/routing draft reconciliation, revision/sequence ordering, quit/restart writer barriers.
-  - `preflight.rs` — Re-exports the connect prerequisite checks from `v2ray-rs-process`.
-  - `probes.rs` — Bounded probe admission (`MAX_PROBE_JOBS = 32`), source/node/connection matching, transactional `ProbeResults`.
-  - `projection.rs` — Session state/health projection, transition notifications, `TraySnapshot` synthesis, last-success updates.
-  - `recovery.rs` — Quit/restart priority and recovery continuation orchestration.
+  - `projection.rs` — Session state, health, transition notifications and `TraySnapshot`.
   - `runner.rs` — `ServiceRunner`, `LogDelivery` (10,000-line tail behind coalesced paint wake), tray admission, runtime shutdown order.
-  - `session.rs` — Connect-origin/strategy logging and session spawn adapter.
-  - `tun_recovery.rs` — Desktop recovery messages and re-exports of TUN journal recovery helpers from `v2ray-rs-process`.
+  - `session.rs` — Projects daemon events into local session events.
   - `privileges.rs` (`#[cfg(any(feature = "gpui-ui", feature = "gtk-ui"))]`) — Shared TUN/Anti-DPI privilege grant coordination.
 - `i18n.rs` — Shared `gettextrs` (`LC_MESSAGES` + `locale/{en_US,ru_RU}`) initialization and `tr()` used by both GPUI and GTK.
 - `logging.rs` — App logger initialization (`v2ray-rs.log` + stderr, `V2RAY_RS_LOG`).
@@ -206,27 +202,26 @@ GPUI frontend (`#[cfg(feature = "gpui-ui")]`):
 GTK frontend (`#[cfg(feature = "gtk-ui")]`):
 
 - Production:
-  - `app/` — `mod.rs` (Relm4 root component & `Desktop` adapter), `bootstrap.rs` (runtime/tray/StatusNotifier host setup), `config_regen.rs` (coalesced config regeneration), `dialogs.rs` (TUN recovery dialog).
-  - `config_preview.rs` — Redacted generated-config preview dialog.
-  - `connection.rs` — Session supervisor spawn & `SessionEvent` → `AppMsg` bridge (contains `#[cfg(test)]` test hook).
+  - `app/` — `mod.rs` (Relm4 root component and `Desktop` adapter), `bootstrap.rs` (runtime, tray and daemon target), `config_regen.rs` (restart banner), `dialogs.rs` (recovery dialog).
+  - `config_preview.rs` — Displays the daemon's redacted config preview.
   - `logs.rs` — Process log viewer backed by `LogDelivery`.
   - `nodes.rs` — Manual proxy node editor page.
   - `preferences/` — `mod.rs`, `antidpi.rs`, `network.rs`, `routing.rs`, `system.rs`, `tun.rs`, and `dns/{mod.rs,effective.rs,hosts.rs,rules.rs,servers.rs}`.
-  - `subscriptions/` — `mod.rs`, `rows.rs`, `dialogs.rs`, `probes.rs`.
+  - `subscriptions/` — `mod.rs`, `rows.rs`, `dialogs.rs`.
   - `wizard.rs` — First-run onboarding wizard.
 - Test-only: `#[cfg(test)]` `app/tests/{desktop_reference.rs,lifecycle_recovery.rs}`; `#[cfg(all(test, feature = "gtk-ui"))]` `gtk_test.rs` (dedicated GTK thread harness).
 
-Integration tests (`tests/`): `frontend_roundtrip.rs` (sequential GTK → GPUI → GTK on-disk roundtrip and lock release).
+Integration tests (`tests/`): `frontend_roundtrip.rs` (workspace handoff through an isolated daemon).
 
 ### Data flow
 
 ```
 Subscription URL/File/JSON → fetch → decode (base64/plaintext/JSON) → parse → reconcile → subscriptions.json
-Manual Node Editor → WorkspaceStore (single writer thread) → custom_nodes.json
+Manual Node Editor → DaemonBridge → daemon WorkspaceStore → custom_nodes.json
 
 GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
-  ↔ desktop::Desktop + desktop::runner::ServiceRunner + WorkspaceStore
-      ↓ (connect intent + preflight)
+  ↔ desktop::Desktop + ServiceRunner ↔ DaemonBridge ↔ DaemonClient
+      ↓ (Unix socket → v2ray-rsd → connect preflight)
     ConfigWriter → ConfigGenerator (v2ray/xray/sing-box) → runtime_dir/generated/<backend>.json
       ↓
     process::session::spawn → ProcessManager
@@ -235,7 +230,7 @@ GPUI (gpui_app/live.rs) or GTK (app/mod.rs)
       ├─ spawn backend binary (run -c <config>)
       └─ stdout/stderr → strip_ansi + credential mask → LogBuffer + RotatingFileWriter + EventSender
       ↓
-    SessionEvent (reliable control lane + bounded lossy log lane) → desktop::runner → Desktop + UI + TraySnapshot/notify_state_change
+    SessionEvent → daemon IPC (reliable control lane + bounded lossy log lane) → DaemonBridge → Desktop + UI + tray
 
 v2ray-rsctl (crates/cli) → DaemonClient → Unix socket → v2ray-rsd rpc.rs → controller / WorkspaceStore / session
 ```

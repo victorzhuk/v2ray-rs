@@ -8,8 +8,6 @@ pub(crate) mod app;
 mod cli;
 #[cfg(feature = "gtk-ui")]
 mod config_preview;
-#[cfg(feature = "gtk-ui")]
-mod connection;
 pub(crate) mod desktop;
 #[cfg(feature = "gpui-ui")]
 pub mod gpui_app;
@@ -31,10 +29,10 @@ mod subscriptions;
 #[cfg(feature = "gtk-ui")]
 mod wizard;
 
-#[allow(unused_imports)]
-pub(crate) use v2ray_rs_core::failure_streak;
-pub use v2ray_rs_core::workspace::WorkspaceStore;
-pub(crate) use v2ray_rs_core::{geodata_service, workspace};
+pub use crate::desktop::bridge::{BridgeEvent, BridgePhase, DaemonBridge};
+pub use crate::desktop::runner::ServiceRunner;
+pub use crate::platform::DaemonTarget;
+pub(crate) use v2ray_rs_core::workspace;
 
 #[cfg(feature = "gpui-ui")]
 pub fn run() {

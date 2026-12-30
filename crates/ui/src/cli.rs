@@ -24,6 +24,9 @@ pub struct CliArgs {
     #[arg(long = "state-dir")]
     pub state_dir: Option<PathBuf>,
 
+    #[arg(long = "socket")]
+    pub socket: Option<PathBuf>,
+
     #[arg(long = "reset-instance")]
     pub reset_instance: bool,
 
@@ -44,5 +47,17 @@ impl CliArgs {
             state_dir: self.state_dir.clone(),
             install_icons: self.install_icons,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_explicit_socket_flag() {
+        let args = CliArgs::try_parse_from(["v2ray-rs", "--socket", "/tmp/custom.sock"]).unwrap();
+        assert_eq!(args.socket, Some(PathBuf::from("/tmp/custom.sock")));
+        assert!(args.paths().runtime_dir.is_none());
     }
 }

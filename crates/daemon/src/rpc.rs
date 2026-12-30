@@ -48,7 +48,7 @@ pub async fn dispatch(
                 None
             };
             let control_rx = events.then(|| controller.subscribers.subscribe());
-            let log_subscription = logs.then(|| controller.subscribe_logs());
+            let log_subscription = logs.then(|| controller.subscribe_logs_seeded(events));
             let initial_events = if events {
                 Some(
                     controller
@@ -242,25 +242,36 @@ pub async fn dispatch(
             .await
             .map(Success::SubscriptionAdd)
         }
-        Method::SubscriptionUpdate { subscription } => {
+        Method::SubscriptionUpdate {
+            subscription,
+            expected,
+        } => {
             let _guard = controller.lock_mutations().await;
             if subscription.name.trim().is_empty() {
                 return Err(ErrorBody::validation_failed("subscription name is empty"));
             }
-            let current = controller
-                .store
-                .subscriptions_snapshot()
+            let (revision, snapshot) = controller.store.revisioned();
+            let current = snapshot
+                .subscriptions()
                 .map_err(|e| ErrorBody::internal(e.to_string()))?;
             let existing = current
                 .iter()
                 .find(|sub| sub.id == subscription.id)
                 .ok_or_else(|| ErrorBody::validation_failed("unknown subscription id"))?;
+            if expected != revision {
+                return Err(ErrorBody::validation_failed(
+                    "stale subscription edit: workspace changed during update",
+                ));
+            }
             check_subscription_source_update_permission(
                 controller,
                 conn.peer_uid,
                 &existing.source,
                 &subscription.source,
             )?;
+            if *existing == subscription {
+                return Ok(Success::SubscriptionUpdate(MutationResult { revision }));
+            }
             controller
                 .store
                 .enqueue_update_subscriptions(move |subs| {
@@ -1102,19 +1113,19 @@ fn config_preview(
     let settings = controller
         .store
         .settings_snapshot()
-        .map_err(|e| ErrorBody::internal(e.to_string()))?;
+        .map_err(|_| ErrorBody::internal("failed to load settings for config preview"))?;
     let rules = controller
         .store
         .routing_rules_snapshot()
-        .map_err(|e| ErrorBody::internal(e.to_string()))?;
+        .map_err(|_| ErrorBody::internal("failed to load routing rules for config preview"))?;
     let manual_nodes = controller
         .store
         .manual_nodes_snapshot()
-        .map_err(|e| ErrorBody::internal(e.to_string()))?;
+        .map_err(|_| ErrorBody::internal("failed to load manual nodes for config preview"))?;
     let subscriptions = controller
         .store
         .subscriptions_snapshot()
-        .map_err(|e| ErrorBody::internal(e.to_string()))?;
+        .map_err(|_| ErrorBody::internal("failed to load subscriptions for config preview"))?;
     let primary = resolve_node(&manual_nodes, &subscriptions, &node_ref)?;
     let mut all: Vec<_> = manual_nodes.iter().map(|node| node.node.clone()).collect();
     for sub in subscriptions.iter() {
@@ -1125,17 +1136,19 @@ fn config_preview(
     for node in all {
         nodes.push(node);
     }
-    let resolved = ResolvedNodeSet::from_nodes(&nodes)
-        .map_err(|err| ErrorBody::validation_failed(err.to_string()))?;
+    let resolved = ResolvedNodeSet::from_nodes(&nodes).map_err(config_preview_error)?;
     let rules_slice = rules.rules();
-    validate_runtime_inputs(&resolved, rules_slice, &settings)
-        .map_err(|err| ErrorBody::validation_failed(err.to_string()))?;
+    validate_runtime_inputs(&resolved, rules_slice, &settings).map_err(config_preview_error)?;
     let generated = generator_for(settings.backend.backend_type)
         .generate(&resolved, rules_slice, &settings)
-        .map_err(|err| ErrorBody::validation_failed(err.to_string()))?;
+        .map_err(config_preview_error)?;
     let text = serde_json::to_string_pretty(&generated)
-        .map_err(|err| ErrorBody::internal(err.to_string()))?;
+        .map_err(|_| ErrorBody::internal("failed to serialize config preview"))?;
     redact_json(&text).ok_or_else(|| ErrorBody::internal("config preview redaction failed"))
+}
+
+fn config_preview_error(err: v2ray_rs_core::config::ConfigError) -> ErrorBody {
+    ErrorBody::validation_failed(err.redacted_message())
 }
 
 #[cfg(test)]

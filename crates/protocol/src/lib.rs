@@ -29,7 +29,7 @@ pub use types::{
 };
 pub use v2ray_rs_core::persistence::RuntimeMode;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOG_BATCH_BYTES: usize = 64 * 1024;
 pub const MAX_SNAPSHOT_NODES_PER_PART: usize = 256;

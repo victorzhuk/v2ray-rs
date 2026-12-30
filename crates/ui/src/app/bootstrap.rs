@@ -1,4 +1,6 @@
 use super::*;
+use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
+
 pub(super) fn tray_available() -> bool {
     TRAY_HANDLE
         .lock()
@@ -7,10 +9,7 @@ pub(super) fn tray_available() -> bool {
         .is_some()
 }
 
-pub(super) use crate::platform::{
-    record_unclean_previous_run,
-    status_notifier_host_registered_gtk as status_notifier_host_registered,
-};
+pub(super) use crate::platform::status_notifier_host_registered_gtk as status_notifier_host_registered;
 
 pub(super) fn update_tray_notification_setting(enabled: bool) {
     if let Ok(mut guard) = TRAY_HANDLE.lock()
@@ -27,11 +26,6 @@ pub(super) fn notify_tray(summary: &str, body: &str) {
         handle.notify(summary, body);
     }
 }
-
-pub(super) use crate::desktop::tun_recovery::{
-    RecoveryFailure, finish_operator_recovery, recover_tun_session, recovery_hint,
-    retire_stopped_tun_journal,
-};
 
 pub(super) fn onboarding_persist_error_message(err: &str) -> String {
     format!("Failed to save settings: {err}")
@@ -132,20 +126,8 @@ pub(super) fn try_run() -> Result<(), String> {
         .update_started(&paths)
         .map_err(|e| format!("failed to update instance stamp: {e}"))?;
 
-    // The store's writer owns the only migration writeback and publishes the
-    // snapshot every later read uses. Only the lock holder reaches this point,
-    // so a second launch handed off above never loads or rewrites the store.
-    let store = WorkspaceStore::new(paths.clone());
-    let warm = store
-        .warm()
-        .map_err(|err| format!("failed to load the workspace store: {err}"))?;
-    let startup_settings = match &warm.settings {
-        Ok(settings) => (**settings).clone(),
-        Err(err) => {
-            log::warn!("load settings during startup: {err}");
-            AppSettings::default()
-        }
-    };
+    let target = crate::platform::DaemonTarget::resolve(&ctx)?;
+    let startup_settings = v2ray_rs_core::persistence::load_settings_or_default(&paths);
 
     if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
         log::debug!("rustls crypto provider already installed or unavailable: {err:?}");
@@ -245,6 +227,14 @@ pub(super) fn try_run() -> Result<(), String> {
         Some("PATH"),
     );
     app.add_main_option(
+        "socket",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::String,
+        "Override daemon socket path",
+        Some("PATH"),
+    );
+    app.add_main_option(
         "reset-instance",
         glib::Char(0),
         glib::OptionFlags::NONE,
@@ -292,8 +282,7 @@ pub(super) fn try_run() -> Result<(), String> {
     let relm_app = RelmApp::from_app(app);
     relm_app.run::<App>(AppInit {
         paths,
-        store,
-        warm,
+        target,
         runner,
     });
 
@@ -313,6 +302,7 @@ pub(super) fn try_run() -> Result<(), String> {
 mod tests {
     use super::*;
     use v2ray_rs_core::instance::InstanceLock;
+    use v2ray_rs_core::profile::AppProfile;
 
     #[test]
     fn application_flags_non_unique_only_for_directory_overrides() {

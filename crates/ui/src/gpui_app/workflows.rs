@@ -4,44 +4,10 @@
 use std::collections::HashSet;
 
 use uuid::Uuid;
-use v2ray_rs_core::config::{
-    ConfigError, ResolvedNodeSet, generator_for, redact_json, validate_runtime_inputs,
-};
 use v2ray_rs_core::models::{
     AppSettings, BackendType, DnsConfig, DnsProtocol, DnsRule, DnsServerConfig, HostOverride,
-    RoutingRule, RoutingRuleSet, Subscription, validate_dns_rule_match, validate_domain_full,
+    RoutingRuleSet, Subscription, validate_dns_rule_match, validate_domain_full,
 };
-use v2ray_rs_core::runtime_snapshot::RuntimeConfigSnapshot;
-
-use crate::workspace::{SettingsBaseline, WorkspaceStore};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GeneratedConfigPreview {
-    pub raw: String,
-    pub redacted: String,
-}
-
-/// Builds the generated config preview for either GPUI surface. Runtime inputs
-/// are validated before generation, and the masked text never contains a raw
-/// error value.
-pub fn generate_config_preview(
-    nodes: &ResolvedNodeSet<'_>,
-    rules: &[RoutingRule],
-    settings: &AppSettings,
-) -> Result<GeneratedConfigPreview, ConfigError> {
-    validate_runtime_inputs(nodes, rules, settings)?;
-    let value = generator_for(settings.backend.backend_type).generate(nodes, rules, settings)?;
-    let raw = format!("{value:#}");
-    let redacted = redact_json(&raw).unwrap_or_else(|| "********".to_string());
-    Ok(GeneratedConfigPreview { raw, redacted })
-}
-
-pub fn preview_error_messages(err: &ConfigError, label: &str) -> (String, String) {
-    (
-        format!("{label}: {err}"),
-        format!("{label}: {}", err.redacted_message()),
-    )
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgvParseError {
@@ -647,7 +613,6 @@ impl PreferencesWorkflow {
             };
         };
         let (_, snapshot) = self.pending_routing_saves.remove(index);
-        let latest = index == self.pending_routing_saves.len();
         match result {
             Ok(()) => {
                 self.committed_routing = snapshot;
@@ -656,22 +621,10 @@ impl PreferencesWorkflow {
                     error: None,
                 }
             }
-            Err(err) => {
-                if latest {
-                    self.routing = self.committed_routing.clone();
-                    self.routing_clear_pending = None;
-                    self.routing_revision = self.routing_revision.wrapping_add(1);
-                    RoutingSaveOutcome {
-                        rolled_back: true,
-                        error: Some(err),
-                    }
-                } else {
-                    RoutingSaveOutcome {
-                        rolled_back: false,
-                        error: Some(err),
-                    }
-                }
-            }
+            Err(err) => RoutingSaveOutcome {
+                rolled_back: false,
+                error: Some(err),
+            },
         }
     }
 
@@ -681,51 +634,12 @@ impl PreferencesWorkflow {
     }
 }
 
-pub async fn confirm_discard_runtime_changes(
-    store: &WorkspaceStore,
-    snapshot: &RuntimeConfigSnapshot,
-    expected_baseline: SettingsBaseline,
-) -> Result<AppSettings, String> {
-    let current = store
-        .load_settings()
-        .map_err(|e| format!("load settings for discard: {e}"))?;
-    let mut restored = current;
-    snapshot.restore_settings(&mut restored);
-
-    let saved = store
-        .enqueue_preferences(expected_baseline, restored)
-        .await
-        .map_err(|_| "workspace writer stopped".to_string())?
-        .map_err(|e| format!("discard conflicted or failed: {e}"))?;
-
-    let routing_restore = snapshot.routing.clone();
-    store
-        .enqueue_save_routing_rules(routing_restore)
-        .await
-        .map_err(|_| "workspace writer stopped".to_string())?
-        .map_err(|e| format!("restore routing rules failed: {e}"))?;
-
-    let manual_restore = snapshot.restore_manual_nodes();
-    store
-        .enqueue_update_manual_nodes(move |nodes| {
-            *nodes = manual_restore;
-        })
-        .await
-        .map_err(|_| "workspace writer stopped".to_string())?
-        .map_err(|e| format!("restore manual nodes failed: {e}"))?;
-
-    Ok((*saved).clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use v2ray_rs_core::models::{
-        DnsRuleMatch, ManualNode, ProxyNode, RuleAction, RuleMatch, ShadowsocksConfig,
-        SubscriptionNode, TrojanConfig, ValidationError, VlessConfig, VmessConfig,
+        DnsRuleMatch, ProxyNode, RoutingRule, RuleAction, RuleMatch, SubscriptionNode, VlessConfig,
     };
-    use v2ray_rs_core::persistence::AppPaths;
-    use v2ray_rs_core::profile::AppProfile;
 
     #[test]
     fn bypass_argv_matches_shell_quoting_without_shell_evaluation() {
@@ -755,62 +669,6 @@ mod tests {
             Err(ArgvParseError::TrailingBackslash)
         );
         assert_eq!(parse_bypass_argv("   "), Err(ArgvParseError::Empty));
-    }
-
-    #[test]
-    fn generated_config_preview_redacts_node_credentials() {
-        let node = ProxyNode::Shadowsocks(ShadowsocksConfig {
-            address: "192.0.2.1".into(),
-            port: 8388,
-            method: "aes-256-gcm".into(),
-            password: "super-secret-password".into(),
-            remark: None,
-        });
-        let nodes = ResolvedNodeSet::new(&node, &[]);
-        let preview = generate_config_preview(&nodes, &[], &AppSettings::default()).unwrap();
-        assert!(preview.raw.contains("super-secret-password"));
-        assert!(!preview.redacted.contains("super-secret-password"));
-        assert!(preview.redacted.contains("********"));
-    }
-
-    #[test]
-    fn preview_rejects_invalid_inputs_and_keeps_raw_values_out_of_redacted_error() {
-        let invalid_node = ProxyNode::Shadowsocks(ShadowsocksConfig {
-            address: "192.0.2.1".into(),
-            port: 8388,
-            method: "aes-256-gcm".into(),
-            password: String::new(),
-            remark: Some("node-secret-marker".into()),
-        });
-        let nodes = ResolvedNodeSet::new(&invalid_node, &[]);
-        let err = generate_config_preview(&nodes, &[], &AppSettings::default()).unwrap_err();
-        assert!(matches!(err, ConfigError::InvalidProxyNode(_)));
-        let (_, redacted) = preview_error_messages(&err, "Failed to generate preview");
-        assert!(!redacted.contains("node-secret-marker"));
-        assert!(redacted.contains("password"), "{redacted}");
-
-        let node = ProxyNode::Shadowsocks(ShadowsocksConfig {
-            address: "192.0.2.1".into(),
-            port: 8388,
-            method: "aes-256-gcm".into(),
-            password: "secret-password-marker".into(),
-            remark: None,
-        });
-        let nodes = ResolvedNodeSet::new(&node, &[]);
-        let mut settings = AppSettings::default();
-        settings.tun.enabled = true;
-        settings.tun.exclude_processes = vec!["secret-process-marker/path".into()];
-        let err = generate_config_preview(&nodes, &[], &settings).unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::InvalidTun(ValidationError::InvalidProcessName(_))
-        ));
-        let (raw, redacted) = preview_error_messages(&err, "Failed to generate preview");
-        assert!(raw.contains("secret-process-marker/path"));
-        assert!(!redacted.contains("secret-process-marker"));
-        assert!(!redacted.contains("secret-password-marker"));
-        assert!(redacted.contains("invalid process name"), "{redacted}");
-        assert!(redacted.starts_with("Failed to generate preview: invalid tun config"));
     }
 
     #[test]
@@ -1045,137 +903,6 @@ mod tests {
         assert_eq!(dns, snapshot);
         assert!(remove_dns_rule(&mut dns, 0));
         assert!(dns.rules.is_empty());
-    }
-
-    #[tokio::test]
-    async fn discard_restores_only_runtime_changes_and_roundtrips_all_protocols_across_frontends() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-        paths.ensure_dirs().unwrap();
-        let store = WorkspaceStore::new(paths.clone());
-
-        let original_settings = store.load_settings().unwrap();
-        let mut routing = RoutingRuleSet::new();
-        routing
-            .add_validated(RoutingRule {
-                id: Uuid::from_u128(101),
-                enabled: true,
-                match_condition: RuleMatch::Domain {
-                    pattern: "example.org".into(),
-                },
-                action: RuleAction::Direct,
-                group: None,
-                via_node: None,
-            })
-            .unwrap();
-        let manual_nodes = vec![
-            ManualNode::new(ProxyNode::Vless(VlessConfig {
-                address: "192.0.2.1".into(),
-                port: 443,
-                uuid: Uuid::from_u128(201).to_string(),
-                encryption: None,
-                flow: Some("xtls-rprx-vision".into()),
-                transport: Default::default(),
-                tls: None,
-                remark: Some("vless-1".into()),
-            })),
-            ManualNode::new(ProxyNode::Vmess(VmessConfig {
-                address: "192.0.2.2".into(),
-                port: 443,
-                uuid: Uuid::from_u128(202).to_string(),
-                alter_id: 0,
-                security: "auto".into(),
-                transport: Default::default(),
-                tls: None,
-                remark: Some("vmess-1".into()),
-            })),
-            ManualNode::new(ProxyNode::Shadowsocks(ShadowsocksConfig {
-                address: "192.0.2.3".into(),
-                port: 8388,
-                method: "2022-blake3-aes-128-gcm".into(),
-                password: "secret".into(),
-                remark: Some("ss-1".into()),
-            })),
-            ManualNode::new(ProxyNode::Trojan(TrojanConfig {
-                address: "192.0.2.4".into(),
-                port: 443,
-                password: "secret".into(),
-                transport: Default::default(),
-                tls: None,
-                remark: Some("trojan-1".into()),
-            })),
-        ];
-
-        store
-            .enqueue_save_routing_rules(routing.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .enqueue_save_manual_nodes(manual_nodes.clone())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let snapshot = RuntimeConfigSnapshot {
-            backend_type: original_settings.backend.backend_type,
-            binary_path: original_settings.backend.binary_path.clone(),
-            config_output_dir: original_settings.backend.config_output_dir.clone(),
-            socks_port: original_settings.socks_port,
-            http_port: original_settings.http_port,
-            listen_address: original_settings.listen_address.clone(),
-            dns: original_settings.dns.clone(),
-            routing: routing.clone(),
-            manual_nodes: manual_nodes.clone(),
-            subscriptions: Vec::new(),
-            auto_resolve_strategy: original_settings.auto_resolve_strategy,
-            use_real_delay_for_lowest_latency: original_settings.real_delay.use_for_lowest_latency,
-            tun: original_settings.tun.clone(),
-            antidpi: original_settings.antidpi.clone(),
-            idle_timeout_secs: original_settings.idle_timeout_secs,
-            ws_heartbeat_secs: original_settings.ws_heartbeat_secs,
-            tcp_keepalive_secs: original_settings.tcp_keepalive_secs,
-            logging: original_settings.logging,
-            timestamp: 0,
-        };
-
-        // User edits both a runtime field (socks_port) AND an unrelated preference (notifications_enabled).
-        let mut edited = original_settings.clone();
-        edited.socks_port = 11808;
-        edited.notifications_enabled = !original_settings.notifications_enabled;
-        let saved_edited = store
-            .enqueue_preferences(SettingsBaseline::new(&original_settings), edited.clone())
-            .await
-            .unwrap()
-            .unwrap();
-
-        // Stale baseline discard must be refused.
-        assert!(
-            confirm_discard_runtime_changes(
-                &store,
-                &snapshot,
-                SettingsBaseline::new(&original_settings)
-            )
-            .await
-            .is_err()
-        );
-
-        // Confirmed discard with current baseline restores socks_port while preserving notifications_enabled.
-        let after = confirm_discard_runtime_changes(
-            &store,
-            &snapshot,
-            SettingsBaseline::new(&saved_edited),
-        )
-        .await
-        .unwrap();
-        assert_eq!(after.socks_port, original_settings.socks_port);
-        assert_eq!(after.notifications_enabled, edited.notifications_enabled);
-
-        // Reopen store sequentially (GTK -> GPUI -> GTK fixture parity check).
-        let reopened = WorkspaceStore::new(paths);
-        assert_eq!(reopened.load_settings().unwrap(), after);
-        assert_eq!(reopened.load_manual_nodes().unwrap(), manual_nodes);
-        assert_eq!(reopened.load_routing_rules().unwrap(), routing);
     }
 
     #[test]
@@ -1465,23 +1192,34 @@ mod tests {
     }
 
     #[test]
-    fn preferences_routing_latest_save_failure_restores_committed_order() {
+    fn preferences_routing_latest_save_failure_retains_draft_and_committed_order() {
         let mut pref = moved_routing_pref();
         let initial = routing_ids(&pref.routing);
         let run = pref.routing_run_of(&Uuid::from_u128(1)).unwrap();
         let revision = pref.routing_revision;
         pref.move_routing_row(Uuid::from_u128(4), &run, Uuid::from_u128(1), true, revision)
             .unwrap();
+        let draft_revision = pref.routing_revision;
+        let moved = routing_ids(&pref.routing);
         let snapshot = pref.routing.clone();
         let (save_revision, _) = pref.begin_routing_save(snapshot);
 
         let outcome = pref.on_routing_saved(save_revision, Err("workspace writer stopped".into()));
-        assert!(outcome.rolled_back);
+        assert!(!outcome.rolled_back);
         assert_eq!(outcome.error.as_deref(), Some("workspace writer stopped"));
-        assert_eq!(routing_ids(&pref.routing), initial);
-        assert_eq!(pref.committed_routing, pref.routing);
+        assert_eq!(routing_ids(&pref.routing), moved);
+        assert_eq!(routing_ids(&pref.committed_routing), initial);
         assert!(pref.pending_routing_saves.is_empty());
-        assert_ne!(pref.routing_revision, save_revision);
+        assert_eq!(pref.routing_revision, draft_revision);
+
+        let snapshot = pref.routing.clone();
+        let (retry_revision, _) = pref.begin_routing_save(snapshot);
+        let outcome = pref.on_routing_saved(retry_revision, Ok(()));
+        assert!(!outcome.rolled_back);
+        assert!(outcome.error.is_none());
+        assert_eq!(routing_ids(&pref.routing), moved);
+        assert_eq!(routing_ids(&pref.committed_routing), moved);
+        assert_eq!(pref.routing_revision, draft_revision);
     }
 
     #[test]

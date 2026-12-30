@@ -10,8 +10,9 @@ use v2ray_rs_core::models::{AppSettings, BackendType, SubscriptionSource};
 
 use crate::desktop::decode_import_link;
 use crate::i18n::tr;
-use crate::subscriptions::{SubscriptionSourceInput, subscription_source_from_inputs};
-use v2ray_rs_subscription::subscription_url_is_public;
+use crate::subscriptions::{
+    SubscriptionSourceInput, subscription_source_from_inputs, subscription_url_is_public,
+};
 
 pub struct OnboardingWizard {
     settings: AppSettings,

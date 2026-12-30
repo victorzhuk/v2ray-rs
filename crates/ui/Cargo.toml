@@ -6,8 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 v2ray-rs-core = { workspace = true, features = ["workspace"] }
-v2ray-rs-process.workspace = true
-v2ray-rs-subscription.workspace = true
+v2ray-rs-protocol.workspace = true
 v2ray-rs-tray.workspace = true
 relm4 = { workspace = true, optional = true }
 gpui-kit = { workspace = true, optional = true }
@@ -29,7 +28,6 @@ v2ray-rs-core = { workspace = true, features = ["workspace", "test-utils"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-v2ray-rs-process = { workspace = true, features = ["test-utils"] }
 v2ray-rs-ui = { path = ".", default-features = false, features = ["gpui-test-support"] }
 
 [features]

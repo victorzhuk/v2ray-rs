@@ -55,6 +55,7 @@ pub enum Method {
     },
     SubscriptionUpdate {
         subscription: Subscription,
+        expected: u64,
     },
     SubscriptionRemove {
         id: String,
@@ -581,6 +582,10 @@ pub struct RawRequest {
 }
 
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "feature-dependent variant layout: the lint fires in GTK/headless builds and not GPUI; boxing a variant would add a heap allocation on event paths, and this public enum is matched by pattern across crates"
+)]
 pub enum RawFrame {
     Request(RawRequest),
     Response(Response),

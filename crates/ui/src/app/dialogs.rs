@@ -1,19 +1,33 @@
 use super::*;
-/// Confirmed escape hatch for leftover TUN state the ownership checks refuse
-/// to touch: the elevated helper force-removes the device and its routing
-/// rules. Runs only on the explicit "recover" response.
+use v2ray_rs_protocol::RecoveryKind;
+
+/// Confirmed escape hatch for leftover daemon recovery state the automatic
+/// pass refuses to touch. Runs only on the explicit "recover" response.
 pub(super) fn show_recover_tun_dialog(
     window: &adw::ApplicationWindow,
-    iface: &str,
+    kind: &RecoveryKind,
     sender: &ComponentSender<App>,
 ) {
     let sender = sender.clone();
+    let (heading, body) = match kind {
+        RecoveryKind::Tun => (
+            "Recover TUN routes",
+            "Force-remove the TUN device, its routing rules, and the routing \
+             reservation? Use this only when no v2ray-rs tunnel is active.",
+        ),
+        RecoveryKind::AntiDpi => (
+            "Recover anti-DPI state",
+            "Force-remove leftover anti-DPI interception state? Use this only \
+             when no v2ray-rs tunnel is active.",
+        ),
+        RecoveryKind::Import => (
+            "Release leftover session state",
+            "Release leftover daemon session state so a new connection can start?",
+        ),
+    };
     let dialog = adw::AlertDialog::builder()
-        .heading("Recover TUN routes")
-        .body(format!(
-            "Force-remove the TUN device {iface}, its routing rules, and the \
-             routing reservation? Use this only when no v2ray-rs tunnel is active."
-        ))
+        .heading(heading)
+        .body(body)
         .build();
 
     dialog.add_response("cancel", "Cancel");

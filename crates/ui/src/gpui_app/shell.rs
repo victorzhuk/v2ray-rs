@@ -30,11 +30,11 @@ use v2ray_rs_core::models::{
     ThemePreference, VerdictRecord,
 };
 use v2ray_rs_core::resolve::LatencySnapshot;
-use v2ray_rs_process::ProcessState;
 
-use crate::desktop::privileges::BypassProbe;
+use crate::desktop::bridge::{BridgePhase, RECONNECT_MAX_ATTEMPTS};
+use crate::desktop::privileges::{BYPASS_USER, BypassProbe};
 use crate::desktop::{
-    ConnectOrigin, Desktop, LatencyWriteState, ProbeKind, ProbeSample, ProbeTarget,
+    Desktop, LatencyWriteState, ProbeKind, ProbeSample, ProbeTarget, ProcessState,
     current_probe_targets,
 };
 use crate::gpui_app::lifecycle::{BoundedLogView, WindowLifecycle};
@@ -181,7 +181,6 @@ pub(crate) struct ProbeInputs<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) enum SubscriptionMutation {
-    Add(Box<Subscription>),
     UpdateMeta {
         id: Uuid,
         name: String,
@@ -203,15 +202,18 @@ pub(crate) enum SubscriptionMutation {
     MoveSubscription {
         source_id: Uuid,
         target_id: Uuid,
+        expected_revision: u64,
     },
     MoveSubscriptionStep {
         id: Uuid,
         delta: isize,
+        expected_revision: u64,
     },
     MoveNode {
         sub_id: Uuid,
         source_node: Uuid,
         target_node: Uuid,
+        expected_revision: u64,
     },
     Delete(Uuid),
     SortByLatency(Uuid),
@@ -243,11 +245,6 @@ pub(crate) fn apply_subscription_mutations(
 ) {
     for mutation in mutations {
         match mutation {
-            SubscriptionMutation::Add(sub) => {
-                if !target.iter().any(|existing| existing.id == sub.id) {
-                    target.push(sub.as_ref().clone());
-                }
-            }
             SubscriptionMutation::UpdateMeta { id, name, source } => {
                 if let Some(slot) = target.iter_mut().find(|sub| sub.id == *id) {
                     slot.name = name.clone();
@@ -283,10 +280,15 @@ pub(crate) fn apply_subscription_mutations(
             SubscriptionMutation::MoveSubscription {
                 source_id,
                 target_id,
+                expected_revision: _,
             } => {
                 reorder_by_id(target, |sub| sub.id, *source_id, *target_id);
             }
-            SubscriptionMutation::MoveSubscriptionStep { id, delta } => {
+            SubscriptionMutation::MoveSubscriptionStep {
+                id,
+                delta,
+                expected_revision: _,
+            } => {
                 if let Some(pos) = target.iter().position(|sub| sub.id == *id) {
                     let next = pos as isize + delta;
                     if next >= 0 && (next as usize) < target.len() {
@@ -298,6 +300,7 @@ pub(crate) fn apply_subscription_mutations(
                 sub_id,
                 source_node,
                 target_node,
+                expected_revision: _,
             } => {
                 if let Some(sub) = target.iter_mut().find(|sub| sub.id == *sub_id) {
                     reorder_by_id(&mut sub.nodes, |node| node.id, *source_node, *target_node);
@@ -320,14 +323,19 @@ pub(crate) fn apply_subscription_mutations(
 }
 
 fn is_http_url(raw: &str) -> bool {
-    raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://")
-        || raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://")
+    let bytes = raw.as_bytes();
+    bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://")
+        || bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://")
 }
 
 fn validate_subscription_source(raw_url: &str) -> Result<SubscriptionSource, String> {
     if is_http_url(raw_url) {
-        if !v2ray_rs_subscription::subscription_url_is_public(raw_url) {
-            return Err(tr("Subscription URL must point to a public HTTP(S) host"));
+        let host = raw_url
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
+            .unwrap_or_default();
+        if host.trim().is_empty() {
+            return Err(tr("Subscription URL is missing a host"));
         }
         Ok(SubscriptionSource::Url {
             url: raw_url.to_string(),
@@ -373,6 +381,7 @@ pub struct ShellState {
     pub bypass_wrapper_note: Option<String>,
     pub tun_marker_present: bool,
     pub connect_after_flush: bool,
+    pub barrier_after_collections: bool,
     pub themes_dir_display: String,
     pub adding_subscription: bool,
     pub adding_manual_node: bool,
@@ -470,6 +479,7 @@ impl ShellState {
             bypass_wrapper_note: None,
             tun_marker_present: false,
             connect_after_flush: false,
+            barrier_after_collections: false,
             themes_dir_display: "~/.config/v2ray-rs/themes".to_string(),
             adding_subscription: false,
             adding_manual_node: false,
@@ -534,7 +544,7 @@ impl ShellState {
             ProcessState::Running | ProcessState::Starting | ProcessState::Stopping => {
                 tr("Disconnect")
             }
-            ProcessState::Stopped | ProcessState::Error(_) => tr("Connect"),
+            ProcessState::Stopped | ProcessState::Error { .. } => tr("Connect"),
         }
     }
 
@@ -545,7 +555,14 @@ impl ShellState {
         )
     }
 
+    pub fn mutations_enabled(&self) -> bool {
+        self.desktop.can_mutate() && !self.discard_in_flight
+    }
+
     pub fn connect_button_enabled(&self) -> bool {
+        if !self.desktop.can_mutate() {
+            return false;
+        }
         if self.desktop.cleanup_pending
             || self.desktop.pending_exit
             || self.desktop.exit_issued
@@ -570,13 +587,22 @@ impl ShellState {
                 tr("Cleanup failed; session rules may remain installed")
             };
         }
-        if self.desktop.reconnect_pending {
-            return format!(
-                "{} ({}/{})",
-                tr("Reconnecting"),
-                self.desktop.auto_reconnect_attempts,
-                crate::desktop::MAX_AUTO_RECONNECTS
-            );
+        if let Some(error) = &self.desktop.bridge_error {
+            return format!("{}: {error}", tr("Daemon error"));
+        }
+        match self.desktop.phase {
+            BridgePhase::Connecting => return tr("Connecting to daemon..."),
+            BridgePhase::Syncing => return tr("Syncing workspace..."),
+            BridgePhase::Reconnecting { attempt } => {
+                return format!(
+                    "{} ({}/{})",
+                    tr("Reconnecting"),
+                    attempt,
+                    RECONNECT_MAX_ATTEMPTS
+                );
+            }
+            BridgePhase::Failed { .. } => return tr("Daemon unavailable"),
+            BridgePhase::Ready => {}
         }
         match &self.desktop.process_state {
             ProcessState::Stopped => tr("Disconnected"),
@@ -589,8 +615,12 @@ impl ShellState {
                 }
             }
             ProcessState::Stopping => tr("Stopping..."),
-            ProcessState::Error(msg) => format!("{}: {msg}", tr("Error")),
+            ProcessState::Error { message } => format!("{}: {message}", tr("Error")),
         }
+    }
+
+    pub fn bridge_retry_visible(&self) -> bool {
+        !matches!(self.desktop.phase, BridgePhase::Ready) || self.desktop.bridge_error.is_some()
     }
 
     pub fn toggle_source_tab(&mut self, tab: SourceTab) {
@@ -600,7 +630,7 @@ impl ShellState {
     pub fn open_preferences(&mut self, section: PreferencesSection) {
         self.menu_open = false;
         self.preferences_feedback = None;
-        self.preferences_error = None;
+        self.preferences_error = self.desktop.routing_save_error.clone();
         self.settings_baseline = SettingsBaseline::new(&self.committed_settings);
         self.modal = ModalView::Preferences(section);
     }
@@ -625,7 +655,7 @@ impl ShellState {
     pub fn close_modal(&mut self) {
         self.lifecycle.drafts.preview_revealed = false;
         self.preferences_feedback = None;
-        self.preferences_error = None;
+        self.preferences_error = self.desktop.routing_save_error.clone();
         self.clear_dns_edit();
         self.modal = ModalView::None;
     }
@@ -672,10 +702,15 @@ impl ShellState {
 
     pub fn confirm_settings_repair(&mut self) {
         self.desktop.settings = AppSettings::default();
+        self.desktop.settings_save_error = None;
+        self.pending_feedback.clear();
         self.lifecycle.minimize_to_tray = self.desktop.settings.minimize_to_tray;
         self.committed_settings = self.desktop.settings.clone();
         self.settings_baseline = SettingsBaseline::new(&self.committed_settings);
         self.repair_error = None;
+        if self.desktop.settings_save_error.is_none() && self.desktop.routing_save_error.is_none() {
+            self.lifecycle.drafts.failed_save_error = None;
+        }
         if self.routing_repair_error.is_none() {
             self.surface = PrimarySurface::Workspace;
         }
@@ -684,7 +719,18 @@ impl ShellState {
 
     pub fn confirm_routing_repair(&mut self) {
         self.routing_rules = RoutingRuleSet::new();
+        if let Some(error) = self.desktop.routing_save_error.take() {
+            if self.preferences_error.as_deref() == Some(error.as_str()) {
+                self.preferences_error = None;
+            }
+            if self.status_notice.as_deref() == Some(error.as_str()) {
+                self.status_notice = None;
+            }
+        }
         self.routing_repair_error = None;
+        if self.desktop.settings_save_error.is_none() && self.desktop.routing_save_error.is_none() {
+            self.lifecycle.drafts.failed_save_error = None;
+        }
         if self.repair_error.is_none() {
             self.surface = PrimarySurface::Workspace;
         }
@@ -721,7 +767,7 @@ impl ShellState {
             self.bypass_wrapper_note = Some(format!(
                 "{} `{}` {}",
                 tr("System user"),
-                v2ray_rs_process::BYPASS_USER,
+                BYPASS_USER,
                 tr("is missing; install or repair the distribution package")
             ));
         } else {
@@ -731,16 +777,15 @@ impl ShellState {
     }
 
     pub fn tun_active_for_probes(&self) -> bool {
-        self.desktop.tun_release_in_flight
-            || self.tun_marker_present
+        self.tun_marker_present
             || (matches!(
                 self.desktop.process_state,
                 ProcessState::Starting | ProcessState::Running | ProcessState::Stopping
             ) && self
                 .desktop
-                .runtime_snapshot
+                .launched
                 .as_ref()
-                .is_some_and(|snap| snap.tun.enabled && snap.backend_type != BackendType::V2ray))
+                .is_some_and(|launched| launched.tun_enabled))
     }
 
     pub fn real_delay_available(&self) -> bool {
@@ -794,6 +839,11 @@ impl ShellState {
         match result {
             Ok(committed) => {
                 self.desktop.note_settings_saved(seq);
+                if self.desktop.settings_save_error.is_none()
+                    && self.desktop.routing_save_error.is_none()
+                {
+                    self.lifecycle.drafts.failed_save_error = None;
+                }
                 let feedback = self.pending_feedback.remove(&seq).unwrap_or_default();
                 if seq == self.desktop.settings_saved_seq {
                     self.committed_settings = (*committed).clone();
@@ -823,10 +873,7 @@ impl ShellState {
                     if durable != self.committed_settings {
                         self.committed_settings = durable;
                     }
-                    let mut restored = self.committed_settings.clone();
-                    Self::keep_newer_last_success(&mut restored, &self.desktop.settings);
-                    self.desktop.settings = restored;
-                    self.lifecycle.minimize_to_tray = self.desktop.settings.minimize_to_tray;
+                    self.lifecycle.minimize_to_tray = self.committed_settings.minimize_to_tray;
                     self.preferences_error =
                         Some(format!("{}: {err}", tr("Failed to save settings")));
                     self.preferences_feedback = None;
@@ -1009,20 +1056,13 @@ impl ShellState {
                     {
                         node.last_real_delay_ms = delay;
                     }
-                    if let Some(sample) = &egress_sample {
-                        self.node_egress.insert(key, sample.clone());
+                    if let Some(sample) = egress_sample {
+                        self.node_egress.insert(key, sample);
                     }
                     if !verdict_map.is_empty() {
-                        self.node_verdicts.insert(key, verdict_map.clone());
+                        self.node_verdicts.insert(key, verdict_map);
                     }
-                    samples.push((
-                        key,
-                        ProbeSample::RealDelay {
-                            delay_ms: delay,
-                            egress: egress_sample,
-                            verdicts: verdict_map,
-                        },
-                    ));
+                    samples.push((key, ProbeSample::RealDelay { delay_ms: delay }));
                 }
             }
         }
@@ -1166,6 +1206,7 @@ impl ShellState {
             .retain(|&seq| seq > cutoff);
         self.desktop.pending_routing = None;
         self.desktop.routing_save_error = None;
+        self.lifecycle.drafts.failed_save_error = None;
         self.subscriptions_save_revision = self.subscriptions_save_revision.wrapping_add(1);
         self.manual_nodes_save_revision = self.manual_nodes_save_revision.wrapping_add(1);
         self.sync_save_baselines();
@@ -1176,6 +1217,15 @@ impl ShellState {
         self.sources.subscriptions = self.subscriptions.clone();
         self.sources.manual_nodes = self.manual_nodes.clone();
         self.sources.expanded_subs = self.expanded_subs.clone();
+    }
+
+    pub fn collections_pending(&self) -> bool {
+        self.pending_subscriptions_save.is_some()
+            || !self.pending_subscription_saves.is_empty()
+            || !self.pending_subscription_mutations.is_empty()
+            || !self.pending_sub_mutation_batches.is_empty()
+            || self.pending_manual_nodes_save.is_some()
+            || !self.pending_manual_nodes_saves.is_empty()
     }
 
     pub fn collection_revision(&self) -> u64 {
@@ -1423,16 +1473,21 @@ impl ShellState {
         }
         self.subscriptions.swap(pos, target as usize);
         self.pending_subscription_mutations
-            .push(SubscriptionMutation::MoveSubscriptionStep { id, delta });
+            .push(SubscriptionMutation::MoveSubscriptionStep {
+                id,
+                delta,
+                expected_revision: self.desktop.snapshot_revision,
+            });
         self.bump_collection_revision();
         true
     }
 
-    pub fn move_subscription_to(
+    pub(crate) fn move_subscription_to_rendered(
         &mut self,
         source_id: Uuid,
         target_id: Uuid,
         expected_revision: u64,
+        daemon_revision: u64,
     ) -> Result<u64, String> {
         if self.moves_blocked() {
             return Err("moves are disabled while a filter is active".to_string());
@@ -1450,6 +1505,7 @@ impl ShellState {
             .push(SubscriptionMutation::MoveSubscription {
                 source_id,
                 target_id,
+                expected_revision: daemon_revision,
             });
         self.recompute_active_nodes();
         Ok(revision)
@@ -1470,18 +1526,27 @@ impl ShellState {
             return false;
         }
         let target_id = sub.nodes[target as usize].id;
-        let revision = self.sources.collection_revision;
-        self.move_subscription_node_to(sub_id, node_id, sub_id, target_id, revision)
-            .is_ok()
+        let collection_revision = self.sources.collection_revision;
+        let daemon_revision = self.desktop.snapshot_revision;
+        self.move_subscription_node_to_rendered(
+            sub_id,
+            node_id,
+            sub_id,
+            target_id,
+            collection_revision,
+            daemon_revision,
+        )
+        .is_ok()
     }
 
-    pub fn move_subscription_node_to(
+    pub(crate) fn move_subscription_node_to_rendered(
         &mut self,
         source_sub: Uuid,
         source_node: Uuid,
         target_sub: Uuid,
         target_node: Uuid,
         expected_revision: u64,
+        daemon_revision: u64,
     ) -> Result<u64, String> {
         if self.moves_blocked() {
             return Err("moves are disabled while a filter is active".to_string());
@@ -1507,6 +1572,7 @@ impl ShellState {
                 sub_id: source_sub,
                 source_node,
                 target_node,
+                expected_revision: daemon_revision,
             });
         self.recompute_active_nodes();
         Ok(revision)
@@ -1638,12 +1704,13 @@ impl ShellState {
 
 pub type StateCallback = Box<dyn Fn(&mut ShellState) + 'static>;
 pub type QuitAppCallback = Box<dyn Fn(&mut ShellState, &mut gpui_kit::App) -> bool + 'static>;
-pub type ConnectNodeCallback =
-    Box<dyn Fn(&mut ShellState, ConnectionNodeRef, ConnectOrigin) + 'static>;
+pub type ConnectNodeCallback = Box<dyn Fn(&mut ShellState, ConnectionNodeRef) + 'static>;
 pub type SaveSettingsCallback = Box<dyn Fn(&mut ShellState, AppSettings, u64) + 'static>;
 pub type UuidCallback = Box<dyn Fn(&mut ShellState, Uuid) + 'static>;
 pub type StringCallback = Box<dyn Fn(&mut ShellState, String) + 'static>;
 pub type BackendCallback = Box<dyn Fn(&mut ShellState, BackendType) + 'static>;
+pub type ImportManualUriCallback = Box<dyn Fn(&mut ShellState, Option<Uuid>, String) + 'static>;
+pub type ImportSubscriptionCallback = Box<dyn Fn(&mut ShellState, String, String) + 'static>;
 
 pub struct ShellCallbacks {
     pub on_toggle_connect: StateCallback,
@@ -1651,6 +1718,7 @@ pub struct ShellCallbacks {
     pub on_apply_restart: StateCallback,
     pub on_discard_restart: StateCallback,
     pub on_retry_cleanup: StateCallback,
+    pub on_retry_daemon: StateCallback,
     pub on_reset_settings: StateCallback,
     pub on_reset_routing_rules: StateCallback,
     pub on_reset_subscriptions: StateCallback,
@@ -1658,6 +1726,8 @@ pub struct ShellCallbacks {
     pub on_save_settings: SaveSettingsCallback,
     pub on_save_subscriptions: StateCallback,
     pub on_save_manual_nodes: StateCallback,
+    pub on_import_manual_uri: ImportManualUriCallback,
+    pub on_import_subscription: ImportSubscriptionCallback,
     pub on_save_routing_rules: StateCallback,
     pub on_save_custom_preset: StringCallback,
     pub on_delete_custom_preset: StringCallback,
@@ -1681,13 +1751,14 @@ impl Default for ShellCallbacks {
     fn default() -> Self {
         Self {
             on_toggle_connect: Box::new(|_| {}),
-            on_connect_node: Box::new(|_, _, _| {}),
+            on_connect_node: Box::new(|_, _| {}),
             on_apply_restart: Box::new(|_| {}),
             on_discard_restart: Box::new(|state| {
                 state.request_discard_restart();
                 state.complete_discard(Ok(()));
             }),
             on_retry_cleanup: Box::new(|_| {}),
+            on_retry_daemon: Box::new(|_| {}),
             on_reset_settings: Box::new(|state| state.confirm_settings_repair()),
             on_reset_routing_rules: Box::new(|state| state.confirm_routing_repair()),
             on_reset_subscriptions: Box::new(|state| state.confirm_subscriptions_repair()),
@@ -1697,6 +1768,8 @@ impl Default for ShellCallbacks {
             }),
             on_save_subscriptions: Box::new(|_| {}),
             on_save_manual_nodes: Box::new(|_| {}),
+            on_import_manual_uri: Box::new(|_, _, _| {}),
+            on_import_subscription: Box::new(|_, _, _| {}),
             on_save_routing_rules: Box::new(|_| {}),
             on_save_custom_preset: Box::new(|_, _| {}),
             on_delete_custom_preset: Box::new(|_, _| {}),
@@ -2334,6 +2407,12 @@ impl ShellView {
             cx.notify();
             return;
         }
+        if !self.state.mutations_enabled() {
+            self.state.preferences_feedback = None;
+            self.state.preferences_error = Some(tr("Daemon unavailable; changes are disabled"));
+            cx.notify();
+            return;
+        }
         if self.state.discard_in_flight {
             self.state.preferences_feedback = None;
             self.state.preferences_error = Some(tr(
@@ -2581,13 +2660,10 @@ impl ShellView {
                         tr("Cleanup failed; session rules may remain installed")
                     });
                 let needs_operator = self.state.desktop.cleanup_recovery;
-                let foreign_owner = self.state.desktop.foreign_tun_owner.is_some();
                 let confirming = self.state.confirming_operator_recovery;
-                let retry_allowed = !needs_operator
-                    && !foreign_owner
-                    && !self.state.desktop.cleanup_retry_in_flight;
-                let operator_busy = self.state.desktop.tun_operator_in_flight;
-                let hide_operator = needs_operator && foreign_owner;
+                let operator_busy = self.state.desktop.recovery_in_flight
+                    || self.state.desktop.cleanup_retry_in_flight;
+                let retry_allowed = !needs_operator && !operator_busy;
                 col.child(
                     h_flex()
                         .id("cleanup-pending-banner")
@@ -2601,8 +2677,7 @@ impl ShellView {
                         .border_b_1()
                         .border_color(border)
                         .child(Label::new(message).text_sm())
-                        .when(!hide_operator, |row| {
-                            row.child(if needs_operator && confirming {
+                        .child(if needs_operator && confirming {
                                 h_flex()
                                     .flex_none()
                                     .gap_2()
@@ -2657,7 +2732,6 @@ impl ShellView {
                                         cx.notify();
                                     }))
                                     .into_any_element()
-                            })
                         }),
                 )
             })
@@ -2687,13 +2761,16 @@ impl ShellView {
                                     Button::new("banner-download-geodata")
                                         .primary()
                                         .small()
-                                        .disabled(busy)
+                                        .disabled(busy || !self.state.mutations_enabled())
                                         .label(if busy {
                                             tr("Downloading...")
                                         } else {
                                             tr("Download Geodata")
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.state.mutations_enabled() {
+                                                return;
+                                            }
                                             (this.callbacks.on_download_geodata)(&mut this.state);
                                             cx.notify();
                                         })),
@@ -2751,6 +2828,7 @@ impl ShellView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let card_bg = cx.theme().secondary;
+        let online = self.state.mutations_enabled();
 
         v_flex()
             .id("onboarding-wizard")
@@ -2804,8 +2882,12 @@ impl ShellView {
                                 Button::new(id)
                                     .when(detected.is_some(), |b| b.primary())
                                     .when(detected.is_none(), |b| b.ghost())
+                                    .disabled(!online)
                                     .label(full_label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         (this.callbacks.on_complete_onboarding)(
                                             &mut this.state,
                                             backend,
@@ -2819,6 +2901,7 @@ impl ShellView {
     }
 
     fn render_settings_repair(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let online = self.state.mutations_enabled();
         let settings_error = self.state.repair_error.clone().or_else(|| {
             self.state
                 .routing_repair_error
@@ -2843,8 +2926,12 @@ impl ShellView {
                 .child(
                     Button::new("repair-reset-settings")
                         .danger()
+                        .disabled(!online)
                         .label(tr("Reset Settings to Defaults"))
                         .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.state.mutations_enabled() {
+                                return;
+                            }
                             (this.callbacks.on_reset_settings)(&mut this.state);
                             this.inputs.sync_from_settings(
                                 &this.state.desktop.settings,
@@ -2865,8 +2952,12 @@ impl ShellView {
                 .child(
                     Button::new("repair-reset-routing-rules")
                         .danger()
+                        .disabled(!online)
                         .label(tr("Reset routing rules"))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.state.mutations_enabled() {
+                                return;
+                            }
                             (this.callbacks.on_reset_routing_rules)(&mut this.state);
                             cx.notify();
                         })),
@@ -2962,24 +3053,49 @@ impl ShellView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Plus)
-                                    .disabled(self.state.subscriptions_repair_error.is_some())
+                                    .disabled(
+                                        self.state.subscriptions_repair_error.is_some()
+                                            || !self.state.mutations_enabled(),
+                                    )
                                     .label(tr("Add Subscription"))
                                     .accessibility_label(tr("Add Subscription"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.adding_subscription =
-                                            !this.state.adding_subscription;
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
+                                        let opening = !this.state.adding_subscription;
+                                        this.state.adding_subscription = opening;
+                                        if opening {
+                                            this.inputs.sub_name.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                            this.inputs.sub_url.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                        }
                                         cx.notify();
                                     })),
                                 SourceTab::Nodes => Button::new("page-add-node")
                                     .ghost()
                                     .small()
                                     .icon(IconName::Plus)
-                                    .disabled(self.state.manual_nodes_repair_error.is_some())
+                                    .disabled(
+                                        self.state.manual_nodes_repair_error.is_some()
+                                            || !self.state.mutations_enabled(),
+                                    )
                                     .label(tr("Add Node"))
                                     .accessibility_label(tr("Add Node"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.adding_manual_node =
-                                            !this.state.adding_manual_node;
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
+                                        let opening = !this.state.adding_manual_node;
+                                        this.state.adding_manual_node = opening;
+                                        if opening {
+                                            this.inputs.manual_uri.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                        }
                                         cx.notify();
                                     })),
                             }),
@@ -3036,8 +3152,9 @@ impl ShellView {
                         Button::new("add-sub-submit")
                             .primary()
                             .small()
+                            .disabled(!self.state.mutations_enabled())
                             .label(tr("Add"))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 let name = this.inputs.sub_name.read(cx).value().trim().to_string();
                                 let raw_url = crate::desktop::decode_import_link(
                                     this.inputs.sub_url.read(cx).value().trim(),
@@ -3045,6 +3162,17 @@ impl ShellView {
                                 if raw_url.is_empty() {
                                     this.state.status_notice =
                                         Some(tr("Enter a subscription URL or local file path"));
+                                    cx.notify();
+                                    return;
+                                }
+                                if !this.state.mutations_enabled() {
+                                    this.state.status_notice =
+                                        Some(tr("Daemon unavailable; changes are disabled"));
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Err(msg) = validate_subscription_source(&raw_url) {
+                                    this.state.status_notice = Some(msg);
                                     cx.notify();
                                     return;
                                 }
@@ -3057,37 +3185,11 @@ impl ShellView {
                                 } else {
                                     name
                                 };
-                                let source = match validate_subscription_source(&raw_url) {
-                                    Ok(source) => source,
-                                    Err(msg) => {
-                                        this.state.status_notice = Some(msg);
-                                        cx.notify();
-                                        return;
-                                    }
-                                };
-                                let sub = match source {
-                                    SubscriptionSource::Url { url } => {
-                                        Subscription::new_from_url(sub_name, url)
-                                    }
-                                    SubscriptionSource::File { path } => {
-                                        Subscription::new_from_file(sub_name, path)
-                                    }
-                                };
-                                let sub_id = sub.id;
-                                this.state
-                                    .pending_subscription_mutations
-                                    .push(SubscriptionMutation::Add(Box::new(sub.clone())));
-                                this.state.subscriptions.push(sub);
-                                this.state.bump_collection_revision();
-                                this.state.adding_subscription = false;
-                                this.inputs
-                                    .sub_name
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.inputs
-                                    .sub_url
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                (this.callbacks.on_save_subscriptions)(&mut this.state);
-                                (this.callbacks.on_refresh_subscription)(&mut this.state, sub_id);
+                                (this.callbacks.on_import_subscription)(
+                                    &mut this.state,
+                                    sub_name,
+                                    raw_url,
+                                );
                                 cx.notify();
                             })),
                     )
@@ -3145,7 +3247,11 @@ impl ShellView {
                                 .child(
                                     Switch::new("edit-sub-use-profile")
                                         .checked(use_profile)
+                                        .disabled(!self.state.mutations_enabled())
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.state.mutations_enabled() {
+                                                return;
+                                            }
                                             if let Some(slot) = this
                                                 .state
                                                 .subscriptions
@@ -3175,6 +3281,7 @@ impl ShellView {
                         Button::new("edit-sub-save")
                             .primary()
                             .small()
+                            .disabled(!self.state.mutations_enabled())
                             .label(tr("Save"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let name = this
@@ -3190,6 +3297,12 @@ impl ShellView {
                                 if name.is_empty() || raw_url.is_empty() {
                                     this.state.status_notice =
                                         Some(tr("Subscription name and source are required"));
+                                    cx.notify();
+                                    return;
+                                }
+                                if !this.state.mutations_enabled() {
+                                    this.state.status_notice =
+                                        Some(tr("Daemon unavailable; changes are disabled"));
                                     cx.notify();
                                     return;
                                 }
@@ -3256,37 +3369,22 @@ impl ShellView {
                 Button::new("add-node-submit")
                     .primary()
                     .small()
+                    .disabled(!self.state.mutations_enabled())
                     .label(tr("Import URI"))
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         let raw = this.inputs.manual_uri.read(cx).value().trim().to_string();
                         if raw.is_empty() {
                             this.state.status_notice = Some(tr("Paste a proxy URI first"));
                             cx.notify();
                             return;
                         }
-                        match v2ray_rs_subscription::parse_uri(&raw) {
-                            Ok(node) => {
-                                if let Err(err) = node.validate() {
-                                    this.state.status_notice =
-                                        Some(format!("{}: {err}", tr("Invalid proxy node")));
-                                    cx.notify();
-                                    return;
-                                }
-                                this.state.manual_nodes.push(ManualNode::new(node));
-                                this.state.bump_collection_revision();
-                                this.state.recompute_active_nodes();
-                                this.state.adding_manual_node = false;
-                                this.inputs
-                                    .manual_uri
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                (this.callbacks.on_save_manual_nodes)(&mut this.state);
-                                this.state.status_notice = Some(tr("Manual node added"));
-                            }
-                            Err(err) => {
-                                this.state.status_notice =
-                                    Some(format!("{}: {err}", tr("Invalid proxy URI")));
-                            }
+                        if !this.state.mutations_enabled() {
+                            this.state.status_notice =
+                                Some(tr("Daemon unavailable; changes are disabled"));
+                            cx.notify();
+                            return;
                         }
+                        (this.callbacks.on_import_manual_uri)(&mut this.state, None, raw);
                         cx.notify();
                     })),
             )
@@ -3338,8 +3436,9 @@ impl ShellView {
                 Button::new("edit-node-save")
                     .primary()
                     .small()
+                    .disabled(!self.state.mutations_enabled())
                     .label(tr("Save"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let raw = this
                             .inputs
                             .edit_manual_uri
@@ -3352,38 +3451,13 @@ impl ShellView {
                             cx.notify();
                             return;
                         }
-                        match v2ray_rs_subscription::parse_uri(&raw) {
-                            Ok(parsed) => {
-                                if let Err(err) = parsed.validate() {
-                                    this.state.status_notice =
-                                        Some(format!("{}: {err}", tr("Invalid proxy node")));
-                                    cx.notify();
-                                    return;
-                                }
-                                if let Some(slot) =
-                                    this.state.manual_nodes.iter_mut().find(|n| n.id == node_id)
-                                {
-                                    slot.node = parsed;
-                                    this.state.editing_manual_node = None;
-                                    this.state
-                                        .clear_node_samples(ConnectionNodeRef::Manual { node_id });
-                                    this.state.bump_collection_revision();
-                                    this.inputs
-                                        .edit_manual_uri
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    (this.callbacks.on_clear_manual_node_samples)(
-                                        &mut this.state,
-                                        node_id,
-                                    );
-                                    (this.callbacks.on_save_manual_nodes)(&mut this.state);
-                                    this.state.status_notice = Some(tr("Manual node updated"));
-                                }
-                            }
-                            Err(err) => {
-                                this.state.status_notice =
-                                    Some(format!("{}: {err}", tr("Invalid proxy URI")));
-                            }
+                        if !this.state.mutations_enabled() {
+                            this.state.status_notice =
+                                Some(tr("Daemon unavailable; changes are disabled"));
+                            cx.notify();
+                            return;
                         }
+                        (this.callbacks.on_import_manual_uri)(&mut this.state, Some(node_id), raw);
                         cx.notify();
                     })),
             )
@@ -3534,6 +3608,7 @@ impl ShellView {
     fn sub_focus_order(&self, rows: &[SubListRow]) -> Vec<(SubFocusKey, usize)> {
         let sub_count = self.state.subscriptions.len();
         let moves_blocked = self.state.moves_blocked();
+        let online = self.state.mutations_enabled();
         let tun_active = self.state.tun_active_for_probes();
         let real_delay_available = self.state.real_delay_available();
         let connect_enabled = self.state.connect_button_enabled();
@@ -3555,39 +3630,47 @@ impl ShellView {
                     push(SubFocusControl::Expand, true);
                     push(
                         SubFocusControl::Refresh,
-                        !self.state.refreshing_subs.contains(&sub_id),
+                        online && !self.state.refreshing_subs.contains(&sub_id),
                     );
                     let has_nodes = !sub.nodes.is_empty();
                     push(
                         SubFocusControl::Ping,
-                        !self.state.pinging_subs.contains(&sub_id) && has_nodes && !tun_active,
+                        online
+                            && !self.state.pinging_subs.contains(&sub_id)
+                            && has_nodes
+                            && !tun_active,
                     );
                     push(
                         SubFocusControl::RealDelay,
-                        !self.state.real_delay_subs.contains(&sub_id)
+                        online
+                            && !self.state.real_delay_subs.contains(&sub_id)
                             && has_nodes
                             && real_delay_available
                             && !tun_active,
                     );
                     push(
                         SubFocusControl::Availability,
-                        !self.state.availability_subs.contains(&sub_id)
+                        online
+                            && !self.state.availability_subs.contains(&sub_id)
                             && has_nodes
                             && real_delay_available
                             && !tun_active,
                     );
-                    push(SubFocusControl::Edit, true);
+                    push(SubFocusControl::Edit, online);
                     push(
                         SubFocusControl::Sort,
-                        !moves_blocked && sub.nodes.len() >= 2,
+                        online && !moves_blocked && sub.nodes.len() >= 2,
                     );
-                    push(SubFocusControl::Up, !moves_blocked && sub_index != 0);
+                    push(
+                        SubFocusControl::Up,
+                        online && !moves_blocked && sub_index != 0,
+                    );
                     push(
                         SubFocusControl::Down,
-                        !moves_blocked && sub_index + 1 < sub_count,
+                        online && !moves_blocked && sub_index + 1 < sub_count,
                     );
-                    push(SubFocusControl::Delete, true);
-                    push(SubFocusControl::Toggle, true);
+                    push(SubFocusControl::Delete, online);
+                    push(SubFocusControl::Toggle, online);
                 }
                 SubListRow::Node {
                     sub_index,
@@ -3610,16 +3693,16 @@ impl ShellView {
                     };
                     push(
                         SubFocusControl::NodeUp,
-                        !moves_blocked && visible_index != 0,
+                        online && !moves_blocked && visible_index != 0,
                     );
                     push(
                         SubFocusControl::NodeDown,
-                        !moves_blocked && visible_index + 1 < visible_count,
+                        online && !moves_blocked && visible_index + 1 < visible_count,
                     );
-                    push(SubFocusControl::NodeToggle, true);
+                    push(SubFocusControl::NodeToggle, online);
                     push(
                         SubFocusControl::NodeConnect,
-                        sub.enabled && node.enabled && connect_enabled,
+                        online && sub.enabled && node.enabled && connect_enabled,
                     );
                 }
             }
@@ -3927,8 +4010,12 @@ impl ShellView {
                             Button::new("repair-reset-subscriptions")
                                 .danger()
                                 .small()
+                                .disabled(!self.state.mutations_enabled())
                                 .label(tr("Reset Data"))
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.state.mutations_enabled() {
+                                        return;
+                                    }
                                     (this.callbacks.on_reset_subscriptions)(&mut this.state);
                                     cx.notify();
                                 })),
@@ -4008,8 +4095,10 @@ impl ShellView {
                         let success_fg = cx.theme().success;
                         let info_fg = cx.theme().info;
                         let sub_count = this.state.subscriptions.len();
-                        let moves_blocked = this.state.moves_blocked();
+                        let online = this.state.mutations_enabled();
+                        let moves_blocked = !online || this.state.moves_blocked();
                         let collection_rev = this.state.collection_revision();
+                        let rendered_revision = this.state.desktop.snapshot_revision;
 
                         let mut elements = Vec::with_capacity(range.len());
                         for ix in range {
@@ -4073,12 +4162,15 @@ impl ShellView {
                                                     })
                                                     .on_drop(cx.listener(
                                                         move |this, drag: &SourceDrag, _, cx| {
-                                                            if this.moves_blocked(cx) {
+                                                            if !this.state.mutations_enabled()
+                                                                || this.moves_blocked(cx)
+                                                            {
                                                                 return;
                                                             }
                                                             let SourceDrag::Subscription {
                                                                 subscription_id: source_id,
                                                                 revision,
+                                                                daemon_revision,
                                                             } = *drag
                                                             else {
                                                                 return;
@@ -4088,8 +4180,11 @@ impl ShellView {
                                                             }
                                                             if this
                                                                 .state
-                                                                .move_subscription_to(
-                                                                    source_id, sub_id, revision,
+                                                                .move_subscription_to_rendered(
+                                                                    source_id,
+                                                                    sub_id,
+                                                                    revision,
+                                                                    daemon_revision,
                                                                 )
                                                                 .is_ok()
                                                             {
@@ -4120,6 +4215,8 @@ impl ShellView {
                                                                                     sub_id,
                                                                                 revision:
                                                                                     collection_rev,
+                                                                                daemon_revision:
+                                                                                    rendered_revision,
                                                                             },
                                                                             drag_preview(
                                                                                 sub.name.clone(),
@@ -4184,12 +4281,15 @@ impl ShellView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .icon(IconName::RefreshCw)
-                                                                .disabled(is_refreshing)
+                                                                .disabled(is_refreshing || !online)
                                                                 .accessibility_label(tr(
                                                                     "Refresh Subscription",
                                                                 ))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         (this.callbacks
                                                                             .on_refresh_subscription)(
                                                                             &mut this.state,
@@ -4212,12 +4312,16 @@ impl ShellView {
                                                                     "Ping"
                                                                 })
                                                                 .disabled(
-                                                                    is_pinging
+                                                                    !online
+                                                                        || is_pinging
                                                                         || sub.nodes.is_empty()
                                                                         || tun_active,
                                                                 )
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         (this.callbacks
                                                                             .on_ping_subscription)(
                                                                             &mut this.state,
@@ -4240,13 +4344,17 @@ impl ShellView {
                                                                     "Delay"
                                                                 })
                                                                 .disabled(
-                                                                    is_real_delay
+                                                                    !online
+                                                                        || is_real_delay
                                                                         || sub.nodes.is_empty()
                                                                         || !real_delay_available
                                                                         || tun_active,
                                                                 )
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         (this.callbacks
                                                                             .on_real_delay_subscription)(
                                                                             &mut this.state,
@@ -4269,13 +4377,17 @@ impl ShellView {
                                                                     "Check"
                                                                 })
                                                                 .disabled(
-                                                                    is_availability
+                                                                    !online
+                                                                        || is_availability
                                                                         || sub.nodes.is_empty()
                                                                         || !real_delay_available
                                                                         || tun_active,
                                                                 )
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         (this.callbacks
                                                                             .on_availability_subscription)(
                                                                             &mut this.state,
@@ -4293,11 +4405,15 @@ impl ShellView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .icon(IconName::Settings2)
+                                                                .disabled(!online)
                                                                 .accessibility_label(tr(
                                                                     "Edit Subscription",
                                                                 ))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, window, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         this.state
                                                                             .editing_subscription =
                                                                             Some(sub_id);
@@ -4423,11 +4539,15 @@ impl ShellView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .icon(IconName::Delete)
+                                                                .disabled(!online)
                                                                 .accessibility_label(tr(
                                                                     "Delete Subscription",
                                                                 ))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         if this
                                                                             .state
                                                                             .delete_subscription(
@@ -4449,6 +4569,7 @@ impl ShellView {
                                                                     sub_id.as_u128() as u64,
                                                                 ))
                                                                 .checked(sub.enabled)
+                                                                .disabled(!online)
                                                                 .accessibility_label(format!(
                                                                     "{} {}",
                                                                     tr("Enable"),
@@ -4456,6 +4577,9 @@ impl ShellView {
                                                                 ))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         this.state
                                                                             .toggle_subscription_enabled(
                                                                                 sub_id,
@@ -4550,7 +4674,9 @@ impl ShellView {
                                                     })
                                                     .on_drop(cx.listener(
                                                         move |this, drag: &SourceDrag, _, cx| {
-                                                            if this.moves_blocked(cx) {
+                                                            if !this.state.mutations_enabled()
+                                                                || this.moves_blocked(cx)
+                                                            {
                                                                 return;
                                                             }
                                                             match *drag {
@@ -4558,6 +4684,7 @@ impl ShellView {
                                                                     subscription_id: source_sub,
                                                                     node_id: source_node,
                                                                     revision,
+                                                                    daemon_revision,
                                                                 } => {
                                                                     if source_sub != sub_id
                                                                         || source_node == node_id
@@ -4566,12 +4693,13 @@ impl ShellView {
                                                                     }
                                                                     if this
                                                                         .state
-                                                                        .move_subscription_node_to(
+                                                                        .move_subscription_node_to_rendered(
                                                                             source_sub,
                                                                             source_node,
                                                                             sub_id,
                                                                             node_id,
                                                                             revision,
+                                                                            daemon_revision,
                                                                         )
                                                                         .is_ok()
                                                                     {
@@ -4585,15 +4713,18 @@ impl ShellView {
                                                                 SourceDrag::Subscription {
                                                                     subscription_id: source_id,
                                                                     revision,
+                                                                    daemon_revision,
                                                                 } => {
                                                                     if source_id == sub_id {
                                                                         return;
                                                                     }
                                                                     if this
                                                                         .state
-                                                                        .move_subscription_to(
-                                                                            source_id, sub_id,
+                                                                        .move_subscription_to_rendered(
+                                                                            source_id,
+                                                                            sub_id,
                                                                             revision,
+                                                                            daemon_revision,
                                                                         )
                                                                         .is_ok()
                                                                     {
@@ -4620,6 +4751,8 @@ impl ShellView {
                                                                         subscription_id: sub_id,
                                                                         node_id,
                                                                         revision: collection_rev,
+                                                                        daemon_revision:
+                                                                            rendered_revision,
                                                                     },
                                                                     drag_preview(
                                                                         drag_label.clone(),
@@ -4758,8 +4891,12 @@ impl ShellView {
                                                                     node_id.as_u128() as u64,
                                                                 ))
                                                                 .checked(node.enabled)
+                                                                .disabled(!online)
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        if !this.state.mutations_enabled() {
+                                                                            return;
+                                                                        }
                                                                         this.state
                                                                             .toggle_subscription_node_enabled(
                                                                                 sub_id, node_id,
@@ -4782,7 +4919,8 @@ impl ShellView {
                                                                 .icon(IconName::Play)
                                                                 .label(tr("Connect"))
                                                                 .disabled(
-                                                                    !sub.enabled
+                                                                    !online
+                                                                        || !sub.enabled
                                                                         || !node.enabled
                                                                         || !this
                                                                             .state
@@ -4794,7 +4932,6 @@ impl ShellView {
                                                                             .on_connect_node)(
                                                                             &mut this.state,
                                                                             target,
-                                                                            ConnectOrigin::User,
                                                                         );
                                                                         cx.notify();
                                                                     },
@@ -4857,8 +4994,12 @@ impl ShellView {
                         Button::new("repair-reset-manual-nodes")
                             .danger()
                             .small()
+                            .disabled(!self.state.mutations_enabled())
                             .label(tr("Reset Data"))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.state.mutations_enabled() {
+                                    return;
+                                }
                                 (this.callbacks.on_reset_manual_nodes)(&mut this.state);
                                 cx.notify();
                             })),
@@ -4884,7 +5025,8 @@ impl ShellView {
         }
 
         let manual_count = self.state.manual_nodes.len();
-        let moves_blocked = self.state.moves_blocked();
+        let online = self.state.mutations_enabled();
+        let moves_blocked = !online || self.state.moves_blocked();
         let tun_active = self.state.tun_active_for_probes();
         let success_fg = cx.theme().success;
         let visible_indices =
@@ -4929,7 +5071,7 @@ impl ShellView {
                     .justify_between()
                     .drag_over::<SourceDrag>(|style, _, _, cx| style.bg(cx.theme().drop_target))
                     .on_drop(cx.listener(move |this, drag: &SourceDrag, _, cx| {
-                        if this.moves_blocked(cx) {
+                        if !this.state.mutations_enabled() || this.moves_blocked(cx) {
                             return;
                         }
                         let SourceDrag::ManualNode {
@@ -5021,8 +5163,12 @@ impl ShellView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Settings2)
+                                    .disabled(!online)
                                     .accessibility_label(tr("Edit Node URI"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         this.state.editing_manual_node = Some(node_id);
                                         this.inputs
                                             .edit_manual_uri
@@ -5035,8 +5181,11 @@ impl ShellView {
                                     .ghost()
                                     .xsmall()
                                     .label("Ping")
-                                    .disabled(tun_active)
+                                    .disabled(!online || tun_active)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         (this.callbacks.on_ping_manual_node)(
                                             &mut this.state,
                                             node_id,
@@ -5049,8 +5198,12 @@ impl ShellView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Delete)
+                                    .disabled(!online)
                                     .accessibility_label(tr("Delete Node"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         if this.state.delete_manual_node(node_id) {
                                             (this.callbacks.on_clear_manual_node_samples)(
                                                 &mut this.state,
@@ -5064,7 +5217,11 @@ impl ShellView {
                             .child(
                                 Switch::new(("manual-enable", node_id.as_u128() as u64))
                                     .checked(node.enabled)
+                                    .disabled(!online)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
                                         this.state.toggle_manual_node_enabled(node_id);
                                         (this.callbacks.on_save_manual_nodes)(&mut this.state);
                                         cx.notify();
@@ -5076,13 +5233,16 @@ impl ShellView {
                                     .small()
                                     .icon(IconName::Play)
                                     .label(tr("Connect"))
-                                    .disabled(!node.enabled || !self.state.connect_button_enabled())
+                                    .disabled(
+                                        !online
+                                            || !node.enabled
+                                            || !self.state.connect_button_enabled(),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        (this.callbacks.on_connect_node)(
-                                            &mut this.state,
-                                            target,
-                                            ConnectOrigin::User,
-                                        );
+                                        if !this.state.mutations_enabled() {
+                                            return;
+                                        }
+                                        (this.callbacks.on_connect_node)(&mut this.state, target);
                                         cx.notify();
                                     })),
                             ),
@@ -5282,7 +5442,7 @@ impl ShellView {
         let dot_color = match self.state.desktop.process_state {
             ProcessState::Running => cx.theme().success,
             ProcessState::Starting | ProcessState::Stopping => cx.theme().warning,
-            ProcessState::Error(_) => cx.theme().danger,
+            ProcessState::Error { .. } => cx.theme().danger,
             ProcessState::Stopped => muted,
         };
         let label = self.state.connect_button_label();
@@ -5326,16 +5486,32 @@ impl ShellView {
                     .child(Label::new(proxy_summary).text_xs().text_color(muted)),
             )
             .child(
-                Button::new("connect-toggle-btn")
-                    .when(destructive, |b| b.danger())
-                    .when(!destructive, |b| b.primary())
-                    .icon(icon)
-                    .label(label)
-                    .disabled(!enabled)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        (this.callbacks.on_toggle_connect)(&mut this.state);
-                        cx.notify();
-                    })),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .when(self.state.bridge_retry_visible(), |row| {
+                        row.child(
+                            Button::new("daemon-retry-btn")
+                                .small()
+                                .label(tr("Retry daemon"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    (this.callbacks.on_retry_daemon)(&mut this.state);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("connect-toggle-btn")
+                            .when(destructive, |b| b.danger())
+                            .when(!destructive, |b| b.primary())
+                            .icon(icon)
+                            .label(label)
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                (this.callbacks.on_toggle_connect)(&mut this.state);
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
@@ -5479,11 +5655,13 @@ enum SourceDrag {
     Subscription {
         subscription_id: Uuid,
         revision: u64,
+        daemon_revision: u64,
     },
     Node {
         subscription_id: Uuid,
         node_id: Uuid,
         revision: u64,
+        daemon_revision: u64,
     },
     ManualNode {
         node_id: Uuid,
@@ -5514,22 +5692,6 @@ fn drag_preview(
     move |_, _, _, cx| {
         let label = label.clone();
         cx.new(move |_| DragPreview { label })
-    }
-}
-
-pub fn clear_tcp_signal(snapshot: &mut LatencySnapshot, node_ref: ConnectionNodeRef) {
-    let Some(sample) = snapshot.get(node_ref).cloned() else {
-        return;
-    };
-    snapshot.remove(node_ref);
-    if let Some(real) = sample.real_delay_ms {
-        snapshot.upsert_real_delay(node_ref, real, sample.measured_at);
-    }
-    if let Some(egress) = sample.egress {
-        snapshot.upsert_egress(node_ref, egress.address, egress.location, egress.checked_at);
-    }
-    if !sample.verdicts.is_empty() {
-        snapshot.upsert_verdicts(node_ref, sample.verdicts, sample.measured_at);
     }
 }
 
@@ -5669,16 +5831,12 @@ impl Render for ShellView {
 mod tests {
     use std::collections::HashMap;
 
+    use super::{BoundedLogView, LogMatchCache, NodeFilterMode, ProbeInputs, ShellState};
     use uuid::Uuid;
     use v2ray_rs_core::geo_probe::AvailabilityVerdict;
     use v2ray_rs_core::models::{
         AppSettings, ConnectionNodeRef, ManualNode, ProxyNode, Subscription, SubscriptionNode,
         VerdictRecord, VlessConfig,
-    };
-    use v2ray_rs_core::resolve::LatencySnapshot;
-
-    use super::{
-        BoundedLogView, LogMatchCache, NodeFilterMode, ProbeInputs, ShellState, clear_tcp_signal,
     };
 
     fn proxy_node(remark: &str) -> ProxyNode {
@@ -5864,24 +6022,6 @@ mod tests {
         assert!(state.node_reachable(real_ref));
         assert!(state.node_reachable(verdict_ref));
         assert!(!state.node_reachable(only_ref));
-
-        let now = chrono::Utc::now();
-        let mut snapshot = LatencySnapshot::new();
-        snapshot.upsert(real_ref, 50, now);
-        snapshot.upsert_real_delay(real_ref, 111, now);
-        snapshot.upsert(verdict_ref, 60, now);
-        snapshot.upsert_verdicts(verdict_ref, verdicts.clone(), now);
-        snapshot.upsert(only_ref, 70, now);
-        clear_tcp_signal(&mut snapshot, real_ref);
-        clear_tcp_signal(&mut snapshot, verdict_ref);
-        clear_tcp_signal(&mut snapshot, only_ref);
-        let real_sample = snapshot.get(real_ref).expect("real delay survives");
-        assert_eq!(real_sample.latency_ms, None);
-        assert_eq!(real_sample.real_delay_ms, Some(111));
-        let verdict_sample = snapshot.get(verdict_ref).expect("verdict survives");
-        assert_eq!(verdict_sample.latency_ms, None);
-        assert_eq!(verdict_sample.verdicts, verdicts);
-        assert!(snapshot.get(only_ref).is_none());
     }
 
     #[test]
@@ -5955,11 +6095,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let initial = node_ids(&state);
+        let daemon_revision = state.desktop.snapshot_revision;
 
         state.filter_mode = NodeFilterMode::Enabled;
         assert!(
             state
-                .move_subscription_node_to(sub_id, first, sub_id, third, revision)
+                .move_subscription_node_to_rendered(
+                    sub_id,
+                    first,
+                    sub_id,
+                    third,
+                    revision,
+                    daemon_revision,
+                )
                 .is_err()
         );
         assert_eq!(node_ids(&state), initial);
@@ -5969,7 +6117,14 @@ mod tests {
         state.bump_collection_revision();
         assert!(
             state
-                .move_subscription_node_to(sub_id, first, sub_id, third, revision)
+                .move_subscription_node_to_rendered(
+                    sub_id,
+                    first,
+                    sub_id,
+                    third,
+                    revision,
+                    daemon_revision,
+                )
                 .is_err()
         );
         assert_eq!(node_ids(&state), initial);
@@ -5978,28 +6133,49 @@ mod tests {
         let current = state.collection_revision();
         assert!(
             state
-                .move_subscription_node_to(sub_id, first, sub_id, third, current)
+                .move_subscription_node_to_rendered(
+                    sub_id,
+                    first,
+                    sub_id,
+                    third,
+                    current,
+                    daemon_revision,
+                )
                 .is_ok()
         );
         assert_eq!(node_ids(&state), vec![second, third, first]);
     }
 
     #[test]
-    fn failed_edit_restores_the_last_committed_settings() {
+    fn failed_edit_retains_the_draft_until_retry_or_discard() {
         let mut state = ShellState::new(AppSettings::default());
         let committed = state.desktop.settings.clone();
+        let mut draft = committed.clone();
+        draft.http_port = committed.http_port.wrapping_add(1);
         let seq = state.desktop.begin_settings_write();
-        state.desktop.settings.http_port = committed.http_port.wrapping_add(1);
+        state.desktop.settings = draft.clone();
         state.preferences_feedback = Some("Port saved".to_string());
 
         assert!(!state.on_settings_saved(seq, Err("disk full".to_string())));
-        assert_eq!(state.desktop.settings, committed);
+        assert_eq!(state.desktop.settings, draft);
+        assert_eq!(state.committed_settings, committed);
+        assert_eq!(state.lifecycle.minimize_to_tray, committed.minimize_to_tray);
         assert_eq!(
             state.preferences_error.as_deref(),
             Some("Failed to save settings: disk full")
         );
         assert!(state.preferences_feedback.is_none());
         assert!(state.inputs_stale);
+
+        state.lifecycle.drafts.failed_save_error = Some("blocked".to_string());
+        let retry = state.desktop.begin_settings_write();
+        let mut saved = draft.clone();
+        saved.http_port = draft.http_port.wrapping_add(1);
+        assert!(state.on_settings_saved(retry, Ok(std::sync::Arc::new(saved.clone()))));
+        assert_eq!(state.committed_settings, saved);
+        assert_eq!(state.desktop.settings, saved);
+        assert!(state.desktop.settings_save_error.is_none());
+        assert!(state.lifecycle.drafts.failed_save_error.is_none());
     }
 
     #[test]
@@ -6030,10 +6206,12 @@ mod tests {
         let newer = state.desktop.begin_settings_write();
         let mut saved = committed.clone();
         saved.http_port = committed.http_port.wrapping_add(2);
-        state.desktop.settings.http_port = committed.http_port.wrapping_add(1);
+        let mut draft = committed.clone();
+        draft.http_port = committed.http_port.wrapping_add(1);
+        state.desktop.settings = draft.clone();
 
         assert!(!state.on_settings_saved(newer, Err("disk full".to_string())));
-        assert_eq!(state.desktop.settings, committed);
+        assert_eq!(state.desktop.settings, draft);
         assert!(state.on_settings_saved(older, Ok(std::sync::Arc::new(saved.clone()))));
         assert_eq!(state.committed_settings, saved);
         assert_eq!(state.desktop.settings, saved);
@@ -6052,13 +6230,15 @@ mod tests {
         state.desktop.settings = external.clone();
         state.settings_baseline.restore(&external);
         let seq = state.desktop.begin_settings_write();
-        state.desktop.settings.http_port = external.http_port.wrapping_add(1);
+        let mut draft = external.clone();
+        draft.http_port = external.http_port.wrapping_add(1);
+        state.desktop.settings = draft.clone();
 
         assert!(
             !state.on_settings_saved(seq, Err("Settings changed in another dialog.".to_string()))
         );
         assert_eq!(state.committed_settings, external);
-        assert_eq!(state.desktop.settings, external);
+        assert_eq!(state.desktop.settings, draft);
         assert!(state.preferences_error.is_some());
     }
 
@@ -6329,12 +6509,22 @@ mod tests {
     }
 
     #[test]
-    fn subscription_source_validation_accepts_case_insensitive_public_http_and_rejects_private() {
+    fn subscription_source_validation_checks_http_syntax_only() {
         assert!(super::is_http_url("HTTPS://example.com/sub"));
         assert!(super::is_http_url("Http://example.com/sub"));
-        assert!(super::validate_subscription_source("HTTPS://example.com/sub").is_ok());
-        assert!(super::validate_subscription_source("HTTP://127.0.0.1/sub").is_err());
-        assert!(super::validate_subscription_source("http://192.168.1.1/sub").is_err());
+        assert!(matches!(
+            super::validate_subscription_source("HTTPS://example.com/sub"),
+            Ok(v2ray_rs_core::models::SubscriptionSource::Url { .. })
+        ));
+        assert!(matches!(
+            super::validate_subscription_source("HTTP://127.0.0.1/sub"),
+            Ok(v2ray_rs_core::models::SubscriptionSource::Url { .. })
+        ));
+        assert!(matches!(
+            super::validate_subscription_source("http://192.168.1.1/sub"),
+            Ok(v2ray_rs_core::models::SubscriptionSource::Url { .. })
+        ));
+        assert!(super::validate_subscription_source("http://").is_err());
         assert!(matches!(
             super::validate_subscription_source("/tmp/sub.txt"),
             Ok(v2ray_rs_core::models::SubscriptionSource::File { .. })

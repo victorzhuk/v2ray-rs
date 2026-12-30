@@ -1,4 +1,5 @@
 use super::*;
+
 /// Opens the availability results view: probed nodes against the built-in
 /// services, one badge per verdict with its checked-at time, and the node's
 /// last known egress next to blocked verdicts.
@@ -267,50 +268,6 @@ pub(super) fn subscription_form_error(
     }
 }
 
-pub(super) fn write_subscription_blob(
-    paths: &AppPaths,
-    content: &str,
-) -> Result<std::path::PathBuf, PersistenceError> {
-    paths.ensure_dirs()?;
-    let path = paths
-        .subscription_blobs_dir()
-        .join(format!("{}.json", Uuid::new_v4()));
-    v2ray_rs_core::fs::atomic_write(&path, content.as_bytes()).map_err(PersistenceError::Io)?;
-    Ok(path)
-}
-
-/// A pasted payload lands on disk before the subscription service parses it,
-/// so the size and node limits must hold here; otherwise a paste the service
-/// would refuse to import still persists credential-bearing content.
-pub(super) fn write_pasted_subscription_blob(
-    paths: &AppPaths,
-    content: &str,
-) -> Result<std::path::PathBuf, String> {
-    let len = content.len();
-    if len as u64 > MAX_SUBSCRIPTION_SIZE {
-        return Err(format!(
-            "Pasted subscription is {len} bytes, exceeding the limit of {MAX_SUBSCRIPTION_SIZE}"
-        ));
-    }
-    let nodes = parse_json_subscription(content)
-        .ok_or_else(|| {
-            "Pasted content is not a valid subscription bundle (JSON expected)".to_string()
-        })?
-        .result
-        .nodes
-        .len();
-    if nodes == 0 {
-        return Err("Pasted subscription contains no valid nodes".to_string());
-    }
-    if nodes > MAX_SUBSCRIPTION_NODES {
-        return Err(format!(
-            "Pasted subscription imports {nodes} nodes, exceeding the limit of {MAX_SUBSCRIPTION_NODES}"
-        ));
-    }
-    write_subscription_blob(paths, content)
-        .map_err(|err| format!("Failed to save pasted subscription: {err}"))
-}
-
 pub(super) fn show_rename_dialog(
     id: Uuid,
     current_name: &str,
@@ -403,24 +360,6 @@ pub(super) fn show_delete_dialog(id: Uuid, sender: ComponentSender<Subscriptions
 mod tests {
     use super::*;
     use base64::Engine;
-    use v2ray_rs_core::profile::AppProfile;
-
-    #[test]
-    fn write_subscription_blob_writes_owner_only_mode_0600() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-        let path = write_subscription_blob(&paths, r#"{"outbounds":[]}"#).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            r#"{"outbounds":[]}"#
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-    }
 
     #[test]
     fn form_rejects_private_subscription_urls() {
@@ -472,120 +411,5 @@ mod tests {
                 .unwrap_or_else(|| panic!("file path bypassed empty-decoded link: {raw}"));
             assert!(err.contains("not a valid subscription URL"), "{raw}: {err}");
         }
-    }
-
-    #[test]
-    fn oversized_paste_is_refused_before_a_blob_is_written() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-        let bundle: Vec<serde_json::Value> = (0..=MAX_SUBSCRIPTION_NODES)
-            .map(|i| {
-                serde_json::json!({
-                    "remarks": format!("N{i}"),
-                    "outbounds": [{
-                        "protocol": "vless",
-                        "settings": {
-                            "vnext": [{
-                                "address": format!("node{i}.example.com"),
-                                "port": 443,
-                                "users": [{"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]
-                            }]
-                        }
-                    }]
-                })
-            })
-            .collect();
-        let payload = serde_json::to_string(&bundle).unwrap();
-
-        let err = write_pasted_subscription_blob(&paths, &payload)
-            .expect_err("oversized paste must be refused before touching disk");
-        assert!(
-            err.contains(&MAX_SUBSCRIPTION_NODES.to_string()),
-            "refusal must report the limit: {err}"
-        );
-
-        let created = std::fs::read_dir(paths.subscription_blobs_dir())
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert_eq!(
-            created, 0,
-            "no blob file may be written for a refused paste"
-        );
-    }
-
-    #[test]
-    fn unparseable_paste_is_refused_without_writing_a_blob() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-
-        let err = write_pasted_subscription_blob(&paths, "not a bundle")
-            .expect_err("unparseable paste must be refused before touching disk");
-        assert!(err.contains("not a valid subscription bundle"), "{err}");
-
-        let created = std::fs::read_dir(paths.subscription_blobs_dir())
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert_eq!(
-            created, 0,
-            "no blob file may be written for a refused paste"
-        );
-    }
-
-    #[test]
-    fn empty_bundle_paste_is_refused_without_writing_a_blob() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-        let payload = serde_json::to_string(&serde_json::json!([{
-            "remarks": "no proxy outbound",
-            "outbounds": [{"protocol": "blackhole", "settings": {}}]
-        }]))
-        .unwrap();
-
-        let err = write_pasted_subscription_blob(&paths, &payload)
-            .expect_err("a bundle without valid nodes must be refused before touching disk");
-        assert!(err.contains("no valid nodes"), "{err}");
-
-        let created = std::fs::read_dir(paths.subscription_blobs_dir())
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert_eq!(
-            created, 0,
-            "no blob file may be written for a refused paste"
-        );
-    }
-
-    #[test]
-    fn oversized_payload_bytes_are_refused_before_a_blob_is_written() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
-        let payload = serde_json::to_string(&serde_json::json!([{
-            "remarks": "x".repeat(MAX_SUBSCRIPTION_SIZE as usize + 1),
-            "outbounds": [{
-                "protocol": "vless",
-                "settings": {
-                    "vnext": [{
-                        "address": "node.example.com",
-                        "port": 443,
-                        "users": [{"id": "fixture-uuid", "encryption": "none"}]
-                    }]
-                }
-            }]
-        }]))
-        .unwrap();
-
-        let err = write_pasted_subscription_blob(&paths, &payload)
-            .expect_err("oversized payload must be refused before touching disk");
-        assert!(
-            err.contains(&MAX_SUBSCRIPTION_SIZE.to_string()),
-            "refusal must report the limit: {err}"
-        );
-
-        let created = std::fs::read_dir(paths.subscription_blobs_dir())
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert_eq!(
-            created, 0,
-            "no blob file may be written for a refused paste"
-        );
     }
 }

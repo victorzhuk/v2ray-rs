@@ -1,23 +1,4 @@
 use super::*;
-pub(super) fn refresh_probe_labels(
-    node_widgets: &HashMap<(Uuid, Uuid), NodeWidgets>,
-    subscription: &Subscription,
-    egress_samples: &HashMap<(Uuid, Uuid), EgressSample>,
-) {
-    for node in &subscription.nodes {
-        let key = (subscription.id, node.id);
-        let Some(widgets) = node_widgets.get(&key) else {
-            continue;
-        };
-
-        widgets.row.set_subtitle(&format_node_subtitle(
-            &widgets.address,
-            egress_samples.get(&key),
-        ));
-        update_latency_label(&widgets.latency, node.last_latency_ms);
-        update_real_delay_label(&widgets.real_delay, node.last_real_delay_ms);
-    }
-}
 
 pub(super) fn update_latency_label(label: &gtk::Label, latency_ms: Option<u64>) {
     label.remove_css_class("success");
@@ -153,7 +134,6 @@ pub(super) fn render_list(
     sender: &ComponentSender<SubscriptionsPage>,
     sub_expanders: &mut HashMap<Uuid, adw::ExpanderRow>,
     node_widgets: &mut HashMap<(Uuid, Uuid), NodeWidgets>,
-    subscription_menus: &mut HashMap<Uuid, gtk::MenuButton>,
     state: RenderState<'_>,
 ) {
     while let Some(child) = container.first_child() {
@@ -161,7 +141,6 @@ pub(super) fn render_list(
     }
     sub_expanders.clear();
     node_widgets.clear();
-    subscription_menus.clear();
 
     if subs.is_empty() {
         let empty = adw::StatusPage::builder()
@@ -179,15 +158,8 @@ pub(super) fn render_list(
     }
 
     for (idx, sub) in subs.iter().enumerate() {
-        let expander = build_subscription_group(
-            sub,
-            idx,
-            sender,
-            &state,
-            sub_expanders,
-            node_widgets,
-            subscription_menus,
-        );
+        let expander =
+            build_subscription_group(sub, idx, sender, &state, sub_expanders, node_widgets);
         container.append(&expander);
     }
 }
@@ -199,7 +171,6 @@ pub(super) fn build_subscription_group(
     state: &RenderState<'_>,
     sub_expanders: &mut HashMap<Uuid, adw::ExpanderRow>,
     node_widgets: &mut HashMap<(Uuid, Uuid), NodeWidgets>,
-    subscription_menus: &mut HashMap<Uuid, gtk::MenuButton>,
 ) -> adw::ExpanderRow {
     let expander = build_expander_header(sub, state.expanded_subs.contains(&sub.id), sender);
     attach_drag_handle(&expander, sub_idx, sender, state.locked);
@@ -212,13 +183,12 @@ pub(super) fn build_subscription_group(
     menu.add_css_class("flat");
     menu.set_popover(Some(&build_subscription_popover(sub, sender, state)));
     expander.add_suffix(&menu);
-    subscription_menus.insert(sub.id, menu);
     sub_expanders.insert(sub.id, expander.clone());
 
     for (idx, node) in sub.nodes.iter().enumerate() {
         let active = state.active_node == Some((sub.id, node.id));
         let egress = state.egress_samples.get(&(sub.id, node.id));
-        let (row, toggle, latency, real_delay, address) =
+        let (row, toggle, latency) =
             build_node_row(sub.id, idx, node, sender, state.locked, active, egress);
         expander.add_row(&row);
         node_widgets.insert(
@@ -226,9 +196,7 @@ pub(super) fn build_subscription_group(
             NodeWidgets {
                 row,
                 toggle,
-                address,
                 latency,
-                real_delay,
             },
         );
     }
@@ -659,7 +627,7 @@ pub(super) fn build_node_row(
     locked: bool,
     active: bool,
     egress: Option<&EgressSample>,
-) -> (adw::ActionRow, gtk::Switch, gtk::Label, gtk::Label, String) {
+) -> (adw::ActionRow, gtk::Switch, gtk::Label) {
     let protocol = match &node.node {
         v2ray_rs_core::models::ProxyNode::Vless(_) => "VLESS",
         v2ray_rs_core::models::ProxyNode::Vmess(_) => "VMESS",
@@ -822,7 +790,7 @@ pub(super) fn build_node_row(
     }
     row.add_suffix(&node_toggle);
 
-    (row, node_toggle, latency_label, real_label, address)
+    (row, node_toggle, latency_label)
 }
 
 pub(super) fn truncate(s: &str, max: usize) -> String {
