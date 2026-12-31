@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-31
+
 ### Added
 - Add `v2ray-rsd`, a headless daemon that manages workspace data and backend sessions over an authorized Unix socket in user or system mode.
 - Add `v2ray-rsd import-user-data` to copy a user workspace into the system workspace while both daemons are stopped. Use `--force` only to replace files in a non-empty target. A pending import blocks daemon startup until you run `v2ray-rsd import-user-data --recover` with the same target directory overrides. Recovery preserves later edits and does not undo completed imports.
@@ -48,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Filter empty optional strings across URI/VMess parsers, default empty VMess `scy` to `"auto"`, accept string/checked `u32` `alterId`, preserve `:` in Trojan passwords, share one whitespace/padding-tolerant base64 decoder with a single decode pass, enforce JSON bundle element/node caps early without per-element `routing`/`dns` cloning, require config objects before bundle mode, and read object-form DNS `port` values.
 - Remove public `From<tonic::...>` trait impls and unused `Timeout` from `ObservatoryError`, pre-mark omitted probe indices as settled in `observatory_delays`, and skip omitted Clash API requests while surfacing total API failure diagnostics in `singbox_delays`.
 - Harden `v2ray-rs-tray`: route desktop notifications through a single dedicated `v2ray-rs-notify` worker thread with a bounded queue (cap 8) and 5-second D-Bus timeout, escape markup only in notification `body`, initialize `AppTray` from `snapshot_rx.borrow_and_update()`, shut down the SNI service in `Drop for TrayHandle`, exit the snapshot listener when `handle.update()` returns `None`, escape HTML in `ToolTip.description`, and demultiply `resvg` pixels to straight ARGB32.
+- Apply `AppearanceSettings` to the GPUI window on daemon snapshot, discard, settings reset, and save rollback, initialize GPUI on the Workspace surface before the first snapshot arrives, and start the development qualification workload once subscription snapshots arrive in GPUI and GTK.
+- Fail fast in `pkg/services/sysv/v2ray-rsd` when `v2ray-rsd` exits before becoming ready, check smoke-user group membership upfront in `scripts/test-sysv-init.sh`, fix bookworm/deb smoke scripts (`python-yaml`, `v2ray-rs:x:0:` order in `test-deb-hook-namespace.sh`), and document the Debian 12 Mesa 22.3.6 Lavapipe Xvfb EGL/GL `llvmpipe` fallback.
+- Remove the unused `v2ray-rs-daemon` entry from root `[workspace.dependencies]` and avoid PID file inode reuse in `crates/daemon/src/readiness.rs` tests.
 
 ### Security
 - Escape shell and fish metacharacters in `setup_path`, reject relative or `..`-segment `V2RAY_RS_INSTALL_DIR` values, resolve symlinked ancestors in `is_nosuid`, exit `130`/`143` on `SIGINT`/`SIGTERM` after cleaning up temp directories, guard `install_license` on piped `curl | sh` runs, and omit `%U` from generated AppImage `.desktop` entries across `scripts/install.sh` and `scripts/install-appimage.sh`.
@@ -59,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Harden `v2ray-rs-tun-session`: pin `/proc/self/ns/pid` `(dev, ino)` in `Ownership`, reject PIDs outside `2..=i32::MAX` and `ppid <= 1`, confirm `/proc/<pid>/stat` `NotFound` with `kill(pid, 0) == ESRCH`, check `libc::geteuid()` in `read_with_owner()`, move `tempfile` to dev-dependencies, and write journals via a pinned, owner-only `0700` parent directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `(dev, ino)` check, `openat`/`renameat`).
 - Harden `v2ray-rs-netctl` and `v2ray-rs-antidpi`: move `netctl` locking after CLI and journal validation onto a per-euid, per-netns lock inside a verified `0700` runtime directory with strict `0600` owner/link checks, require `IFF_TUN` and reject `IFF_TAP` across sysfs and netlink (`InfoData::Tun`), reject `/0`, link-local, and IPv4-mapped IPv6 TUN addresses, verify `InfoKind::Dummy` and empty/matching alias before tagging `v2ray-rs-own`, persist `device_ifindex` and `Phase::Applying` before marking `IfAlias`, pass `ifindex` in legacy `xray-down`, tighten `antidpi` `owner_pid_valid` to `2..=i32::MAX`, require absolute `V2RAYRS_ANTIDPI_STATE`, unlink anti-DPI journals through pinned parent `unlinkat`, and use `checked_add` in `nft.rs` offset decoding.
 - Enforce fail-closed TLS/security parsing across VLESS, VMess, Trojan, and JSON import, call `ProxyNode::validate()` inside `parse_uri()`, reject SIP002 `?plugin=`, allowlist supported JSON routing rule keys and require string `"type"`, reject private/local domains in imported `dns.hosts`, and block additional RFC 6890 non-public IP prefixes (`192.0.0.0/24`, `fec0::/10`, `2001::/32`, `100::/64`, `2001:2::/48`) in subscription SSRF checks.
+- Update `zbus` (`5.19.2`, `6.11.1`) and `zvariant` (`5.15.2`) for `RUSTSEC-2026-0724`, `RUSTSEC-2026-0740`, and `RUSTSEC-2026-0741`, and update yanked `pin-project-lite` (`0.2.19`) and `serde` (`1.0.230`).
 
 ## [0.23.1] - 2026-12-25
 
@@ -1134,7 +1140,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Makefile for build automation
 - GitHub Actions CI configuration
 - CLAUDE.md development guidelines
-[Unreleased]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/victorzhuk/v2ray-rs/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/victorzhuk/v2ray-rs/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/victorzhuk/v2ray-rs/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/victorzhuk/v2ray-rs/releases/tag/v0.22.1

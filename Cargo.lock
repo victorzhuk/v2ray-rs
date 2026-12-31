@@ -8699,7 +8699,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-antidpi"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "clap",
  "env_logger",
@@ -8716,7 +8716,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-cli"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "clap",
  "libc",
@@ -8730,7 +8730,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-core"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "chrono",
  "directories",
@@ -8754,7 +8754,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-daemon"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "clap",
  "libc",
@@ -8775,7 +8775,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-netctl"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "clap",
  "futures",
@@ -8789,7 +8789,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-process"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "chrono",
  "futures",
@@ -8808,7 +8808,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-protocol"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "libc",
  "serde",
@@ -8821,14 +8821,14 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-run"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "v2ray-rs-subscription"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -8855,7 +8855,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-tray"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "chrono",
  "ksni",
@@ -8870,7 +8870,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-tun-session"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "libc",
  "serde",
@@ -8881,7 +8881,7 @@ dependencies = [
 
 [[package]]
 name = "v2ray-rs-ui"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
