@@ -121,7 +121,8 @@ enum UiEvent {
         revision: u64,
         latency_ms: Option<u64>,
     },
-    PrivilegesFinished(Result<PrivilegesReport, String>),
+    PrivilegesProbed(Result<PrivilegesReport, String>),
+    PrivilegesGranted(Result<PrivilegesReport, String>),
     QualWorkloadTick(
         crate::qual_workload::WorkloadTick,
         Arc<crate::qual_workload::WorkloadStats>,
@@ -188,6 +189,9 @@ impl LiveRuntime {
     }
 
     fn request_daemon_status(&self, attachment: u64) {
+        if self.bridge.phase() != crate::desktop::BridgePhase::Ready {
+            return;
+        }
         let bridge = Arc::clone(&self.bridge);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
@@ -197,6 +201,9 @@ impl LiveRuntime {
     }
 
     fn spawn_privileges_probe(self: &Arc<Self>) {
+        if self.bridge.phase() != crate::desktop::BridgePhase::Ready {
+            return;
+        }
         let bridge = Arc::clone(&self.bridge);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
@@ -204,7 +211,7 @@ impl LiveRuntime {
                 .probe_privileges()
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(UiEvent::PrivilegesFinished(result));
+            let _ = tx.send(UiEvent::PrivilegesProbed(result));
         });
     }
 
@@ -235,6 +242,9 @@ impl LiveRuntime {
             return;
         };
         let node_ref = first.node_ref;
+        if self.bridge.phase() != crate::desktop::BridgePhase::Ready {
+            return;
+        }
         let bridge = Arc::clone(&self.bridge);
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
@@ -333,7 +343,6 @@ impl LiveRuntime {
         self.update_restart_banner(shell);
         shell.desktop.refresh_controls();
         self.publish_tray(shell);
-        self.request_daemon_status(shell.desktop.attachment);
         appearance_update
     }
 
@@ -624,7 +633,6 @@ pub fn run_production_gpui() -> Result<(), String> {
             let _ = tx.send(UiEvent::BackendsDetected(detect_all()));
         });
     }
-    live.spawn_privileges_probe();
     {
         let tx = ui_tx.clone();
         rt.spawn_blocking(move || {
@@ -2024,5 +2032,97 @@ mod tests {
             }),
             "daemon snapshot must apply Light theme mode and Workspace surface"
         );
+    }
+
+    #[test]
+    fn startup_rpc_failure_during_connecting_does_not_force_reconnecting() {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = test_runtime();
+        let (live, _ui_rx) = test_live_with_ui(paths, rt.handle().clone());
+
+        assert_eq!(live.bridge.phase(), BridgePhase::Connecting);
+        let result = rt.block_on(live.bridge.probe_privileges());
+        assert!(result.is_err(), "missing socket RPC must fail");
+        assert_eq!(
+            live.bridge.phase(),
+            BridgePhase::Connecting,
+            "out-of-band RPC failure during Connecting must not enter Reconnecting"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn startup_with_daemon_stays_ready_loads_preview_without_privilege_error(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let fixture = daemon_fixture::Fixture::start();
+        let rt = test_runtime_with_workers();
+
+        let sub_file = fixture.paths.data_dir().join("preview-sub.txt");
+        let mut lines = String::new();
+        for index in 0..5 {
+            lines.push_str(&format!(
+                "vless://{}@127.0.0.1:{}#sub-node-{index}\n",
+                daemon_fixture::FIXTURE_NODE_UUID,
+                12_000 + index
+            ));
+        }
+        std::fs::write(&sub_file, lines).expect("write subscription fixture");
+        let sub_arg = sub_file.to_string_lossy().to_string();
+        let mut add = fixture.ctl_command(&["sub", "add", "preview-sub", "--file", &sub_arg]);
+        let output = rt
+            .block_on(async { tokio::time::timeout(daemon_fixture::STEP, add.output()).await })
+            .expect("sub add timed out")
+            .expect("run sub add");
+        assert!(
+            output.status.success(),
+            "sub add failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let added: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("decode sub add response");
+        let sub_id = added["id"].as_str().expect("subscription id");
+        let mut refresh = fixture.ctl_command(&["sub", "refresh", sub_id]);
+        let output = rt
+            .block_on(async { tokio::time::timeout(daemon_fixture::STEP, refresh.output()).await })
+            .expect("sub refresh timed out")
+            .expect("run sub refresh");
+        assert!(
+            output.status.success(),
+            "sub refresh failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let (live, mut ui_rx) = test_live_with_bridge(fixture.paths.clone(), rt.handle().clone());
+        let mut initial = ShellState::new(AppSettings::default());
+        initial.surface = PrimarySurface::Workspace;
+        let view = open_main_window_for_test(cx, &live, initial);
+
+        assert!(
+            pump_until(cx, &live, &rt, &mut ui_rx, daemon_fixture::STEP, |cx| {
+                live.bridge.phase() == BridgePhase::Ready
+                    && read_state(cx, &view, |state| {
+                        state.config_preview_json.contains("\"outbounds\"")
+                            && state.tun_capability_message.is_some()
+                    })
+            }),
+            "startup must reach Ready, load preview, and finish passive privilege probe"
+        );
+        assert_eq!(live.bridge.phase(), BridgePhase::Ready);
+        let (status_notice, prefs_error, prefs_feedback, phase) = read_state(cx, &view, |state| {
+            (
+                state.status_notice.clone(),
+                state.preferences_error.clone(),
+                state.preferences_feedback.clone(),
+                state.desktop.phase,
+            )
+        });
+        assert_eq!(phase, BridgePhase::Ready);
+        assert_eq!(
+            status_notice, None,
+            "passive startup probe must not raise a status notice"
+        );
+        assert_eq!(prefs_error, None);
+        assert_eq!(prefs_feedback, None);
     }
 }

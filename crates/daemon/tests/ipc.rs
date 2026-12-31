@@ -1569,6 +1569,138 @@ async fn config_preview_redacts_node_credentials() {
 }
 
 #[tokio::test]
+async fn config_preview_uses_effective_profile_and_only_referenced_via_nodes() {
+    use v2ray_rs_core::models::{
+        DnsConfig, DnsProtocol, DnsServerConfig, RoutingRule, RuleAction, RuleMatch,
+    };
+
+    let via_enabled = make_manual_node("via-enabled");
+    let via_disabled = make_manual_node("via-disabled");
+    let unrelated_manual = make_manual_node("unrelated-manual");
+    let via_enabled_id = via_enabled.id;
+    let via_disabled_id = via_disabled.id;
+
+    let mut sub = make_subscription("large-preview-sub", 200);
+    sub.nodes[1].node = serde_json::from_value(json!({
+        "protocol": "vless",
+        "address": "insecure-unrelated.example.com",
+        "port": 443,
+        "uuid": "550e8400-e29b-41d4-a716-446655440000",
+        "tls": {
+            "server_name": "insecure-unrelated.example.com",
+            "verify": false,
+        },
+        "remark": "unrelated-insecure",
+    }))
+    .expect("valid insecure unrelated node fixture");
+    sub.use_imported_profile = true;
+    let rules = vec![
+        RoutingRule {
+            id: Uuid::new_v4(),
+            match_condition: RuleMatch::Domain {
+                pattern: "via-on.example".into(),
+            },
+            action: RuleAction::Proxy,
+            enabled: true,
+            group: None,
+            via_node: Some(ConnectionNodeRef::Manual {
+                node_id: via_enabled_id,
+            }),
+        },
+        RoutingRule {
+            id: Uuid::new_v4(),
+            match_condition: RuleMatch::Domain {
+                pattern: "via-off.example".into(),
+            },
+            action: RuleAction::Proxy,
+            enabled: false,
+            group: None,
+            via_node: Some(ConnectionNodeRef::Manual {
+                node_id: via_disabled_id,
+            }),
+        },
+    ];
+    let dns = DnsConfig {
+        enabled: true,
+        servers: vec![DnsServerConfig {
+            tag: "imported-dns".into(),
+            protocol: DnsProtocol::Udp,
+            address: "9.9.9.9".into(),
+            port: Some(53),
+            detour: Some("direct".into()),
+        }],
+        ..DnsConfig::default()
+    };
+    sub.imported_profile = Some(
+        serde_json::from_value(json!({
+            "rules": rules,
+            "dns": dns,
+            "skipped": [],
+            "imported_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("valid imported profile fixture"),
+    );
+    let sub_id = sub.id;
+    let primary_id = sub.nodes[0].id;
+
+    let h = Harness::start(move |paths| {
+        let settings = AppSettings {
+            backend: BackendConfig {
+                backend_type: BackendType::Xray,
+                ..BackendConfig::default()
+            },
+            ..AppSettings::default()
+        };
+        save_settings(paths, &settings).expect("save explicit xray settings");
+        save_manual_nodes(paths, &[via_enabled, via_disabled, unrelated_manual])
+            .expect("save manual node fixtures");
+        save_subscriptions(paths, &[sub]).expect("save subscription fixture");
+    })
+    .await;
+
+    let mut client = connect_hello(&h.socket).await;
+    let preview: ConfigPreviewResult = rpc_value(
+        &mut client,
+        Method::ConfigPreview {
+            node_ref: ConnectionNodeRef::Subscription {
+                subscription_id: sub_id,
+                node_id: primary_id,
+            },
+        },
+        "config_preview",
+    )
+    .await
+    .expect("scoped config preview must succeed");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&preview.config).expect("parse config preview");
+    let proxy_tags: Vec<&str> = parsed["outbounds"]
+        .as_array()
+        .expect("outbounds array")
+        .iter()
+        .filter(|outbound| outbound["protocol"] == json!("vless"))
+        .filter_map(|outbound| outbound["tag"].as_str())
+        .collect();
+    assert_eq!(
+        proxy_tags,
+        vec!["proxy-0-large-preview-sub-0", "proxy-1-via-enabled"],
+        "preview must emit only the primary node and enabled via_node"
+    );
+    assert!(
+        preview.config.contains("9.9.9.9"),
+        "preview must apply the active imported profile DNS: {}",
+        preview.config
+    );
+    assert!(
+        !preview.config.contains("unrelated-insecure")
+            && !preview.config.contains("via-disabled")
+            && !preview.config.contains("unrelated-manual"),
+        "preview must exclude unrelated and disabled-rule nodes"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn moves_reorder_collections_and_refuse_stale_or_missing_targets() {
     let sub_a = make_subscription("sub-a", 2);
     let sub_b = make_subscription("sub-b", 2);

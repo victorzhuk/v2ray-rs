@@ -489,6 +489,10 @@ fn apply_appearance_to_window(
 pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
     match event {
         UiEvent::Bridge(event) => {
+            let became_ready = matches!(
+                event,
+                BridgeEvent::Phase(crate::desktop::BridgePhase::Ready)
+            );
             let error_message = match &event {
                 BridgeEvent::Error(message) => Some(message.clone()),
                 _ => None,
@@ -619,6 +623,9 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
             });
             if let Some(appearance) = updated_appearance {
                 apply_appearance_to_window(live, &appearance, cx);
+            }
+            if became_ready {
+                live.spawn_privileges_probe();
             }
         }
         UiEvent::TrayWake => {
@@ -839,6 +846,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                             .unwrap()
                             .retain(|seq, _| *seq > cutoff);
                         updated_appearance = live.refresh_snapshot(shell);
+                        live.request_daemon_status(shell.desktop.attachment);
                         crate::gpui_app::preferences::invalidate_routing_saves(
                             cx,
                             &shell.routing_rules,
@@ -1310,7 +1318,13 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                 });
             });
         }
-        UiEvent::PrivilegesFinished(result) => {
+        UiEvent::PrivilegesProbed(result) => {
+            with_main_shell(live, cx, |shell, _| match result {
+                Ok(report) => apply_privileges_report(live, shell, &report),
+                Err(error) => log::warn!("privilege probe failed: {error}"),
+            });
+        }
+        UiEvent::PrivilegesGranted(result) => {
             with_main_shell(live, cx, |shell, _| match result {
                 Ok(report) => {
                     apply_privileges_report(live, shell, &report);
@@ -1513,5 +1527,113 @@ mod tests {
                 .is_some_and(|message| message.contains("boom")),
             "discard failure must surface the error: {error:?}"
         );
+    }
+
+    fn sample_privileges_report() -> PrivilegesReport {
+        PrivilegesReport {
+            helper: v2ray_rs_protocol::HelperAccess::Ready,
+            helper_path: "/usr/local/lib/v2ray-rs/v2ray-rs-netctl".into(),
+            antidpi_path: "/usr/local/lib/v2ray-rs/v2ray-rs-antidpi".into(),
+            antidpi_access: v2ray_rs_protocol::HelperAccess::Ready,
+            antidpi_caps: true,
+            antidpi_caps_error: None,
+            net_admin: true,
+            net_admin_error: None,
+            backend_net_admin: true,
+            backend_net_admin_error: None,
+            grant_eligible: false,
+            host_ipv6: false,
+            helper_stale: false,
+            antidpi_stale: false,
+            relocation_required: false,
+            bypass_wrapper_on_disk: true,
+            bypass_user_exists: true,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn passive_privilege_probe_does_not_overwrite_grant_feedback_or_notice(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = test_runtime();
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+        let view = open_main_window_for_test(cx, &live, ShellState::new(AppSettings::default()));
+
+        cx.update(|cx| {
+            handle_ui_event(
+                UiEvent::PrivilegesProbed(Ok(sample_privileges_report())),
+                &live,
+                cx,
+            );
+        });
+        let (notice, err, feedback, tun_msg) = cx.update(|cx| {
+            view.update(cx, |view, _| {
+                (
+                    view.state.status_notice.clone(),
+                    view.state.preferences_error.clone(),
+                    view.state.preferences_feedback.clone(),
+                    view.state.tun_capability_message.clone(),
+                )
+            })
+        });
+        assert!(tun_msg.is_some());
+        assert_eq!(notice, None);
+        assert_eq!(err, None);
+        assert_eq!(feedback, None);
+
+        cx.update(|cx| {
+            handle_ui_event(UiEvent::PrivilegesProbed(Err("enoent".into())), &live, cx);
+        });
+        let (notice, err, feedback) = cx.update(|cx| {
+            view.update(cx, |view, _| {
+                (
+                    view.state.status_notice.clone(),
+                    view.state.preferences_error.clone(),
+                    view.state.preferences_feedback.clone(),
+                )
+            })
+        });
+        assert_eq!(notice, None);
+        assert_eq!(err, None);
+        assert_eq!(feedback, None);
+
+        cx.update(|cx| {
+            handle_ui_event(
+                UiEvent::PrivilegesGranted(Ok(sample_privileges_report())),
+                &live,
+                cx,
+            );
+        });
+        let (notice, err, feedback) = cx.update(|cx| {
+            view.update(cx, |view, _| {
+                (
+                    view.state.status_notice.clone(),
+                    view.state.preferences_error.clone(),
+                    view.state.preferences_feedback.clone(),
+                )
+            })
+        });
+        assert_eq!(notice, None);
+        assert_eq!(err, None);
+        assert!(feedback.is_some());
+
+        cx.update(|cx| {
+            handle_ui_event(UiEvent::PrivilegesGranted(Err("denied".into())), &live, cx);
+        });
+        let (notice, err, feedback) = cx.update(|cx| {
+            view.update(cx, |view, _| {
+                (
+                    view.state.status_notice.clone(),
+                    view.state.preferences_error.clone(),
+                    view.state.preferences_feedback.clone(),
+                )
+            })
+        });
+        assert!(notice.as_deref().is_some_and(|s| s.contains("denied")));
+        assert_eq!(err.as_deref(), Some("denied"));
+        assert_eq!(feedback, None);
     }
 }

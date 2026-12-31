@@ -1288,7 +1288,7 @@ pub(super) fn build_live_callbacks(live: Arc<LiveRuntime>) -> ShellCallbacks {
                         .privilege_grant()
                         .await
                         .map_err(|err| err.to_string());
-                    let _ = ui_tx.send(UiEvent::PrivilegesFinished(result));
+                    let _ = ui_tx.send(UiEvent::PrivilegesGranted(result));
                 });
             })
         },

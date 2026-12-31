@@ -1127,20 +1127,23 @@ fn config_preview(
         .subscriptions_snapshot()
         .map_err(|_| ErrorBody::internal("failed to load subscriptions for config preview"))?;
     let primary = resolve_node(&manual_nodes, &subscriptions, &node_ref)?;
-    let mut all: Vec<_> = manual_nodes.iter().map(|node| node.node.clone()).collect();
-    for sub in subscriptions.iter() {
-        all.extend(sub.nodes.iter().map(|node| node.node.clone()));
-    }
-    let mut nodes = Vec::with_capacity(1 + all.len());
-    nodes.push(primary);
-    for node in all {
-        nodes.push(node);
-    }
-    let resolved = ResolvedNodeSet::from_nodes(&nodes).map_err(config_preview_error)?;
-    let rules_slice = rules.rules();
-    validate_runtime_inputs(&resolved, rules_slice, &settings).map_err(config_preview_error)?;
-    let generated = generator_for(settings.backend.backend_type)
-        .generate(&resolved, rules_slice, &settings)
+    let global_rules: Vec<_> = rules.enabled_rules().cloned().collect();
+    let (mut effective_rules, effective_settings) = v2ray_rs_core::models::resolve_effective_config(
+        &node_ref,
+        &subscriptions,
+        &global_rules,
+        &settings,
+    );
+    let via_nodes = v2ray_rs_core::resolve::resolve_via_nodes(
+        &mut effective_rules,
+        &subscriptions,
+        &manual_nodes,
+    );
+    let resolved = ResolvedNodeSet::new(&primary, &via_nodes);
+    validate_runtime_inputs(&resolved, &effective_rules, &effective_settings)
+        .map_err(config_preview_error)?;
+    let generated = generator_for(effective_settings.backend.backend_type)
+        .generate(&resolved, &effective_rules, &effective_settings)
         .map_err(config_preview_error)?;
     let text = serde_json::to_string_pretty(&generated)
         .map_err(|_| ErrorBody::internal("failed to serialize config preview"))?;

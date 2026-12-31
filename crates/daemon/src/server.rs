@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -359,6 +360,21 @@ async fn handle_connection(
     }
 }
 
+async fn write_encoded(
+    writer: &mut FrameWriter<OwnedWriteHalf>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let write = async {
+        writer.get_mut().write_all(bytes).await?;
+        writer.get_mut().flush().await
+    };
+    match tokio::time::timeout(WRITE_TIMEOUT, write).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("client write timed out".to_string()),
+    }
+}
+
 async fn write_frame(
     writer: &mut FrameWriter<OwnedWriteHalf>,
     frame: &Frame,
@@ -438,8 +454,28 @@ async fn writer_loop(write_half: OwnedWriteHalf, mut cmd_rx: mpsc::Receiver<Stre
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(StreamCmd::Reply(response)) => {
-                        if write_frame(&mut writer, &Frame::Response(response)).await.is_err() {
-                            break;
+                        let id = response.id;
+                        let method = response.method.clone();
+                        match v2ray_rs_protocol::encode_frame(&Frame::Response(response)) {
+                            Ok(bytes) => {
+                                if write_encoded(&mut writer, &bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(v2ray_rs_protocol::ProtocolError::PayloadTooLarge { limit }) => {
+                                let fallback =
+                                    error_response(id, method, ErrorBody::payload_too_large(limit));
+                                if write_frame(&mut writer, &Frame::Response(fallback))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("encode daemon response: {err}");
+                                break;
+                            }
                         }
                     }
                     Some(StreamCmd::Snapshot(events)) => {
@@ -956,5 +992,68 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_returns_payload_too_large_and_keeps_stream_alive() {
+        let (peer, server) = UnixStream::pair().expect("unix socket pair");
+        let (_, write_half) = server.into_split();
+        let mut reader = FrameReader::new(peer);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let writer = tokio::spawn(writer_loop(write_half, cmd_rx));
+
+        let oversized = Response::success(
+            7,
+            Success::ConfigPreview(v2ray_rs_protocol::ConfigPreviewResult {
+                config: "x".repeat(v2ray_rs_protocol::MAX_FRAME_BYTES + 1024),
+            }),
+        )
+        .expect("serialize oversized response");
+        let followup = Response::success(
+            8,
+            Success::ConfigPreview(v2ray_rs_protocol::ConfigPreviewResult {
+                config: "{}".into(),
+            }),
+        )
+        .expect("serialize follow-up response");
+        cmd_tx.send(StreamCmd::Reply(oversized)).await.unwrap();
+        cmd_tx.send(StreamCmd::Reply(followup)).await.unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), reader.read_raw())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match first {
+            RawFrame::Response(response) => {
+                assert_eq!(response.id, 7);
+                assert_eq!(response.method.as_deref(), Some("config_preview"));
+                let error = response.error.expect("oversized reply must return error");
+                assert_eq!(error.code, v2ray_rs_protocol::ErrorCode::PayloadTooLarge);
+            }
+            other => panic!("expected PayloadTooLarge response, got {other:?}"),
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(5), reader.read_raw())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match second {
+            RawFrame::Response(response) => {
+                assert_eq!(response.id, 8);
+                assert!(response.error.is_none(), "follow-up reply must succeed");
+                let preview: v2ray_rs_protocol::ConfigPreviewResult =
+                    response.decode("config_preview").expect("decode follow-up");
+                assert_eq!(preview.config, "{}");
+            }
+            other => panic!("expected follow-up response, got {other:?}"),
+        }
+
+        cmd_tx.send(StreamCmd::Close).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

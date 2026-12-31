@@ -471,16 +471,10 @@ impl BridgeInner {
 
     fn note_connection_failure(&self) {
         let phase = self.phase();
-        match phase {
-            BridgePhase::Ready => {
-                self.set_phase(BridgePhase::Reconnecting { attempt: 1 });
-                let next = self.force_reconnect_tx.borrow().wrapping_add(1);
-                self.force_reconnect_tx.send_replace(next);
-            }
-            BridgePhase::Connecting | BridgePhase::Syncing => {
-                self.set_phase(BridgePhase::Reconnecting { attempt: 1 });
-            }
-            BridgePhase::Reconnecting { .. } | BridgePhase::Failed { .. } => {}
+        if matches!(phase, BridgePhase::Ready) {
+            self.set_phase(BridgePhase::Reconnecting { attempt: 1 });
+            let next = self.force_reconnect_tx.borrow().wrapping_add(1);
+            self.force_reconnect_tx.send_replace(next);
         }
     }
 
