@@ -63,7 +63,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm base-devel pkgconf gtk4 libadwaita gettext protobuf \
             libxcb libxkbcommon libxkbcommon-x11 fontconfig mesa vulkan-swrast \
-            curl unzip xorg-server-xvfb xorg-xauth dbus
+            curl unzip xorg-server-xvfb xorg-xauth dbus python-yaml
           pacman -S --noconfirm glibc-locales
           locale -a | grep -qi '^ru_RU.utf8$' || { echo '::error::ru_RU.UTF-8 locale is unavailable'; locale -a; exit 1; }
       - name: Install pinned proxy backends

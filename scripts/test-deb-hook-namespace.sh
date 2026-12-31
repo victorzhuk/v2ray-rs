@@ -12,7 +12,7 @@ mkdir -p "$root/etc" "$root/case/usr/bin" "$root/case/etc/v2ray-rs" \
     "$root/case/var/lib/v2ray-rs/data" "$root/case/var/cache/v2ray-rs"
 printf 'etc-sentinel\n' >"$root/case/etc/v2ray-rs/sentinel"
 printf 'data-sentinel\n' >"$root/case/var/lib/v2ray-rs/data/sentinel"
-printf 'root:x:0:\nv2ray-rs:x:0:\n' >"$root/etc/group"
+printf 'v2ray-rs:x:0:\nroot:x:0:\n' >"$root/etc/group"
 printf 'root:x:0:0:root:/root:/bin/sh\nv2ray-rs:x:0:0::/nonexistent:/usr/sbin/nologin\nv2ray-rs-bypass:x:0:0::/nonexistent:/usr/sbin/nologin\n' >"$root/etc/passwd"
 
 for hook in postinst prerm postrm; do

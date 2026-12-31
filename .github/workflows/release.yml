@@ -241,6 +241,10 @@ jobs:
             --daemon "$prefix/bin/v2ray-rsd" --ctl "$prefix/bin/v2ray-rsctl" \
             --script /usr/local/sbin/v2ray-rsd
           rmdir /run/v2ray-rs
+          # Mesa 22.3.6 Lavapipe (Debian 12 bookworm) presents blank frames on
+          # uncomposited depth-24 Xvfb with a 32-bit visual; disable Vulkan ICDs
+          # here so gpui_wgpu exercises its Mesa EGL/GL llvmpipe fallback.
+          export VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
             --bin "$prefix/bin/v2ray-rs" --ctl "$prefix/bin/v2ray-rsctl" \
             --backend x11 --locale ru_RU.UTF-8
@@ -408,14 +412,20 @@ jobs:
           locale -a | grep -qi '^ru_RU\.utf-\?8$'
           locale -a | grep -qi '^en_US\.utf-\?8$'
 
-          useradd -m -s /bin/bash sysvsmoke
+          useradd -m -g v2ray-rs -s /bin/bash sysvsmoke
           test ! -e /run/v2ray-rs
-          install -d -m750 -o sysvsmoke -g sysvsmoke /run/v2ray-rs
+          install -d -m750 -o sysvsmoke -g v2ray-rs /run/v2ray-rs
           runuser -u sysvsmoke -- env V2RAY_RS_SYSV_SMOKE=1 scripts/test-sysv-init.sh \
             --daemon /usr/bin/v2ray-rsd --ctl /usr/bin/v2ray-rsctl \
             --script /etc/init.d/v2ray-rsd
           rmdir /run/v2ray-rs
 
+          if grep -q '^VERSION_CODENAME=bookworm$' /etc/os-release; then
+            # Mesa 22.3.6 Lavapipe presents blank frames on uncomposited depth-24
+            # Xvfb with a 32-bit visual; use gpui_wgpu's EGL/GL llvmpipe fallback
+            # on Debian 12 while trixie and Ubuntu 24.04/26.04 keep Lavapipe Vulkan.
+            export VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null
+          fi
           dbus-run-session -- bash scripts/smoke-gpui-package.sh \
             --bin /usr/bin/v2ray-rs --ctl /usr/bin/v2ray-rsctl \
             --backend x11 --locale ru_RU.UTF-8
