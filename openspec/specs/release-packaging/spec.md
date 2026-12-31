@@ -38,22 +38,53 @@ The install hook SHALL tighten privileged helper permissions and preserve system
 - **AND** `package()` SHALL install `v2ray-rsd` and `v2ray-rsctl` under `/usr/bin` with mode `755`
 - **AND** `package()` SHALL include the systemd system and user units, `sysusers.d`, and `tmpfiles.d` without enabling any service
 
-### Requirement: Debian package metadata covers assets and helpers
-`[package.metadata.deb]` in `crates/ui/Cargo.toml` SHALL reference existing icon, desktop, and service files.
-It SHALL include `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` with mode `755`.
-It SHALL include the systemd system and user units, `sysusers.d`, `tmpfiles.d`, and `/etc/init.d/v2ray-rsd`.
-The systemd and SysV services SHALL be disabled by default.
-It SHALL declare runtime shared-library dependencies.
+### Requirement: Debian package repacks verified release payload with fail-closed hooks
+`pkg/debian/` (`control.in`, `conffiles`, `postinst`, `prerm`, `postrm`) and `scripts/build-deb.sh` SHALL repack the release tarball via `dpkg-deb -Zxz --root-owner-group --build` into `v2ray-rs-amd64.deb` and bare-filename `.sha256`.
+Services SHALL stay disabled by default; POSIX `/bin/sh` (`dash`-clean) hooks SHALL prepend `/usr/sbin:/sbin` to `PATH`, handle `dpkg` rollback actions, fail closed on privilege errors without bricking removal, leave system FHS directories uncreated until operator opt-in, retain accounts/data, and clear only `/var/cache/v2ray-rs` on `purge`.
 
-#### Scenario: Debian package metadata references existing assets and helpers
-- **WHEN** `[package.metadata.deb]` in `crates/ui/Cargo.toml` is validated against repository paths and release binaries
-- **THEN** every static icon, desktop, and service asset path SHALL exist in the repository
-- **AND** `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` SHALL map to `/usr/bin/` with mode `755`
+#### Scenario: Debian package builds from verified tarball without GTK or dynamic helpers
+- **WHEN** `scripts/build-deb.sh` repacks the verified release tarball (including under `umask 0077`)
+- **THEN** it SHALL run under `umask 022` with `0755` `DEBIAN/` and staged directory modes, map SemVer pre-release `-` to Debian `~`, validate `Version`, and produce `v2ray-rs-amd64.deb` (`xz` compression) and bare-filename `v2ray-rs-amd64.deb.sha256` with `Architecture: amd64`, `Maintainer: Victor Zhuk <zhuk@pm.me>`, mandatory `Description:`, and matching Debian `Version`
+- **AND** `DEBIAN/control` SHALL declare `libc6 (>= 2.36)`, `libgcc-s1`, `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, `libwayland-cursor0`, `libfontconfig1`, `fonts-dejavu-core`, `libdbus-1-3`, `libcap2`, `libcap2-bin`, and `passwd` in `Depends` plus `libvulkan1 | libegl1, mesa-vulkan-drivers | libgl1-mesa-dri, pkexec | policykit-1` in `Recommends` and backends in `Suggests`
+- **AND** it SHALL reject missing, empty, non-regular, or symlinked payload files or parent directories and generate `DEBIAN/md5sums` covering regular packaged files excluding conffiles
+- **AND** `/usr/bin/v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-netctl`, `v2ray-rs-run`, and `v2ray-rs-antidpi` SHALL be mode `755`, matching the tarball binaries with zero `libgtk-4`/`libadwaita` `NEEDED` entries on `v2ray-rs`, `v2ray-rsd`, and `v2ray-rsctl`, and zero `NEEDED` entries on the three helpers
+- **AND** the package SHALL include systemd system and user units, `sysusers.d`, `tmpfiles.d`, `/etc/init.d/v2ray-rsd` in `conffiles`, freshly `msgfmt`-compiled `en_US`/`ru_RU` `.mo` catalogs, desktop entry, icons, and `/usr/share/doc/v2ray-rs/copyright`
+
+#### Scenario: Post-install provisions restricted helper privileges and leaves services disabled
+- **WHEN** `postinst configure` runs on a host where `/usr/sbin` is absent from the caller's `PATH`
+- **THEN** it SHALL check accounts via POSIX `getent` (failing on NSS errors other than exit `2`) and create or preserve the `v2ray-rs` group, `v2ray-rs` service user, and `v2ray-rs-bypass` user with `--home-dir /nonexistent`
+- **AND** it SHALL set and verify `root:v2ray-rs` ownership with mode `0750` and `cap_net_admin=ep` on `/usr/bin/v2ray-rs-netctl`, mode `0750` and `cap_net_admin=ep cap_net_raw=ep` on `/usr/bin/v2ray-rs-antidpi`, and mode `4750` on `/usr/bin/v2ray-rs-run`
+- **AND** it SHALL NOT create `/etc/v2ray-rs`, `/var/lib/v2ray-rs`, `/var/cache/v2ray-rs`, or `/run/v2ray-rs`, SHALL run best-effort `systemctl daemon-reload` only when `/run/systemd/system` exists, and SHALL never enable, start, or restart systemd units or `/etc/init.d/v2ray-rsd`
+- **AND** it SHALL print opt-in enrollment, `sudo systemd-tmpfiles --create` (required before `v2ray-rsd import-user-data`), service, and migration instructions
+
+#### Scenario: Aborted removal or deconfiguration restores helper privileges
+- **WHEN** `postinst abort-remove`, `postinst abort-deconfigure`, or `postinst abort-upgrade` runs
+- **THEN** `postinst` SHALL apply and verify the restricted helper ownership, modes, and capabilities just like `configure`
+- **AND** `postinst` SHALL reject unknown actions with a non-zero exit status
+
+#### Scenario: Partial post-install privilege failure fails closed
+- **WHEN** ownership, mode, capability grant, or final `getcap`/`stat` verification fails for any helper during `postinst configure`
+- **THEN** `postinst` SHALL revoke any partially applied capabilities or setuid bits, reset helper modes to `0750` (accepting `root:v2ray-rs` or `root:root` at `0750` with verified absent capabilities as clean revocation), report any unverified revocation, and exit non-zero
+
+#### Scenario: Removal revokes helper privileges while preserving system identities and data
+- **WHEN** `prerm remove` or `prerm deconfigure` runs
+- **THEN** it SHALL remove file capabilities and reset modes to `0750` on all three helpers and verify absence via `getcap` and `stat` (accepting `root:v2ray-rs` or `root:root` at `0750` with verified absent capabilities, and treating already-missing non-symlink helpers as absent so broken installs remain removable), failing closed if revocation cannot be verified
+- **AND** it SHALL retain the `v2ray-rs` group, `v2ray-rs` user, `v2ray-rs-bypass` user, `/etc/v2ray-rs`, and `/var/lib/v2ray-rs`
+- **AND** it SHALL print guidance noting that prior system-backend capability grants are not automatically revoked
+- **AND** `prerm upgrade` and `prerm failed-upgrade` SHALL be no-ops while unknown actions exit non-zero
+
+#### Scenario: Purge clears expendable cache while preserving system workspace and identities
+- **WHEN** `postrm remove` runs
+- **THEN** it SHALL run best-effort `systemctl daemon-reload` only when `/run/systemd/system` exists plus best-effort `update-desktop-database` and `gtk-update-icon-cache`
+- **WHEN** `postrm purge` runs
+- **THEN** it SHALL remove `/var/cache/v2ray-rs` only when it is a non-symlink directory (while `dpkg` removes conffile `/etc/init.d/v2ray-rsd`) and run best-effort `update-rc.d v2ray-rsd remove` when available
+- **AND** it SHALL preserve `/etc/v2ray-rs`, `/var/lib/v2ray-rs`, the `v2ray-rs` group and user, and the `v2ray-rs-bypass` user, printing manual cleanup paths for operators retiring the service
+- **AND** `postrm` SHALL treat `upgrade`, `failed-upgrade`, `abort-install`, `abort-upgrade`, and `disappear` as no-ops while rejecting unknown actions
 
 ### Requirement: Makefile covers all workspace crates
-The root `Makefile` SHALL define `build-*` and `test-*` targets for all 12 crates: `core`, `subscription`, `process`, `netctl`, `run`, `tun-session`, `tray`, `protocol`, `daemon`, `cli`, `ui`, and `antidpi`.
-Aggregate check, lint, fix, and documentation targets SHALL pass `--workspace`.
-The `dist` target SHALL stage `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, static musl helpers, and Linux service files.
+The root `Makefile` SHALL define `build-*` and `test-*` targets for all 12 crates (`core`, `subscription`, `process`, `netctl`, `run`, `tun-session`, `tray`, `protocol`, `daemon`, `cli`, `ui`, `antidpi`) and pass `--workspace` on aggregate targets.
+`dist` SHALL stage binaries, static musl helpers, and service files.
+`deb` (depending on `dist`, listed in `.PHONY`) SHALL build `dist/v2ray-rs-amd64.deb` and `.sha256` via `scripts/build-deb.sh`, and `test-installers` SHALL run Debian hook tests alongside installer and Arch hook checks.
 
 #### Scenario: Aggregate check and per-crate targets cover every crate
 - **WHEN** a developer runs `make check`, `make check-all`, or per-crate `make build-<crate>` / `make test-<crate>` targets
@@ -69,26 +100,33 @@ The `dist` target SHALL stage `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, static mus
 - **WHEN** `make dist` completes and the tarball is listed
 - **THEN** the staged release tree SHALL contain `bin/v2ray-rsd`, `bin/v2ray-rsctl`, and the shipped systemd and SysV service templates
 
+#### Scenario: deb target packages the release tarball
+- **WHEN** a developer runs `make deb` on a host with `dpkg-deb`
+- **THEN** `deb` SHALL depend on `dist` and produce `dist/v2ray-rs-amd64.deb` and `dist/v2ray-rs-amd64.deb.sha256` via `scripts/build-deb.sh`
+
+#### Scenario: test-installers exercises Debian maintainer hooks
+- **WHEN** `make test-installers` runs
+- **THEN** it SHALL execute `scripts/test-deb-hooks.sh` and `scripts/test-deb-hook-namespace.sh` alongside the existing installer and Arch hook tests
+
 ### Requirement: Repository documentation reflects workspace boundaries and release assets
-`AGENTS.md` and `docs/ARCHITECTURE.md` SHALL map source modules and all 12 workspace crates.
-They SHALL describe the daemon, IPC, CLI, and thin GUI boundaries.
-`docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `README.md`, and `CONTRIBUTING.md` SHALL describe systemd and SysV setup, `v2ray-rsctl`, `import-user-data`, and packaged assets.
+`AGENTS.md` and `docs/ARCHITECTURE.md` SHALL map source modules and all 12 crates, including daemon, IPC, CLI, and thin GUI boundaries.
+`docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `docs/TUN_ACCEPTANCE.md`, `README.md`, `CONTRIBUTING.md`, and `CHANGELOG.md` SHALL document systemd/SysV setup, `v2ray-rsctl`, `import-user-data`, `v2ray-rs-amd64.deb`, `pkg/debian/`, `scripts/build-deb.sh`, `install.sh --deb`, `sudo systemd-tmpfiles --create` before `import-user-data`, `GLIBC_MAX=2.36`, and `.deb` rollback.
 
 #### Scenario: Architecture and contributor docs match Cargo manifests and file tree
 - **WHEN** source modules, workspace boundaries, or release assets change
-- **THEN** documentation SHALL match module declarations, Cargo manifests, service units, and packaged files
+- **THEN** documentation SHALL match module declarations, Cargo manifests, service units, `pkg/debian/`, and packaged files
 - **AND** `AGENTS.md` and `docs/ARCHITECTURE.md` SHALL distinguish direct Cargo dependencies from external executables
 - **AND** documentation SHALL cover `v2ray-rsd`, `v2ray-rsctl`, `v2ray-rs-protocol`, systemd and SysV setup, and `import-user-data`
-- **AND** documentation SHALL cover process supervision, DNS pinning, `WorkspaceStore`, `subscription_blobs/`, and `v2ray-rs.install`
-- **AND** documentation SHALL cover the tested compiler floor, `protobuf-compiler`, bounded tests, and `.agents/skills/` paths
+- **AND** documentation SHALL cover process supervision, DNS pinning, `WorkspaceStore`, `subscription_blobs/`, `v2ray-rs.install`, and Debian maintainer hooks
+- **AND** documentation SHALL cover the tested compiler floor, `protobuf-compiler`, bounded tests, `.agents/skills/` paths, `v2ray-rs-amd64.deb`, `install.sh --deb`, `sudo systemd-tmpfiles --create` before `import-user-data`, `GLIBC_MAX=2.36`, and `.deb` rollback
 
 #### Scenario: Existing documentation remains accurate
-- **WHEN** service packaging changes the workspace
+- **WHEN** Debian packaging changes the workspace
 - **THEN** the module map SHALL identify the shared `desktop/` controller and distinguish production code from test-only code
-- **AND** `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `README.md`, and `CONTRIBUTING.md` SHALL match current workspace and release behavior
+- **AND** `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `docs/TUN_ACCEPTANCE.md`, `README.md`, and `CONTRIBUTING.md` SHALL match current workspace and release behavior
 - **AND** `docs/real-delay-privacy.md`, `docs/TUN_ACCEPTANCE.md`, Makefile help, and `PKGBUILD` comments SHALL match shipped behavior
-- **AND** release guidance SHALL describe AppImage locale bundling, tarball extraction by the `appimage` job, and `check-pkgbuild-version.sh` arguments
-- **AND** Arch hook guidance SHALL identify `groupadd` and `useradd`, not `systemd-sysusers`, as the hook's identity provisioning commands
+- **AND** release guidance SHALL describe AppImage locale bundling, tarball extraction by the `appimage` job, `check-pkgbuild-version.sh` arguments, `scripts/build-deb.sh`, and `deb-smoke`
+- **AND** Arch hook guidance SHALL identify `groupadd` and `useradd`, not `systemd-sysusers`, as the hook's identity provisioning commands and note that `pkg/archlinux/v2ray-rs.install` does not call `systemctl`
 - **AND** related guidance SHALL retain pixmap-only tray rendering, Real Delay under `Preferences → Network`, the three-argument `grant()`, and `netctl reserve`
 
 #### Scenario: Renderer adoption changes the compiler requirement
@@ -97,15 +135,20 @@ They SHALL describe the daemon, IPC, CLI, and thin GUI boundaries.
 - **AND** default, alternate, and combined feature selections SHALL build on that toolchain while both frontends exist
 
 ### Requirement: Installers require verified downloads
-Both release installers SHALL verify the payload SHA-256 before extraction, execution, or prefix modification.
+Both release installers SHALL verify the payload SHA-256 before extraction, execution, package installation, or prefix modification.
+In `--deb` or `V2RAY_RS_INSTALL_METHOD=deb` mode, `scripts/install.sh` SHALL normalize leading `v` on `V2RAY_RS_VERSION`, verify `v2ray-rs-amd64.deb` against the `DEB_SHA256` baked by `scripts/gen-installer.sh`, fall back to the `.deb.sha256` sidecar (logging `v2ray-rs-amd64.deb.sha256`) only when overriding version or `V2RAY_RS_DOWNLOAD_URL` or running unpinned, and fail closed before invoking `apt-get`.
 
 #### Scenario: Verification unavailable or unsuccessful
-- **WHEN** the verifier is missing, hashing fails, or the expected digest is unavailable, malformed, or mismatched
-- **THEN** installation SHALL exit unsuccessfully and preserve the existing installation, including in quiet mode
+- **WHEN** the verifier is missing, hashing fails, or the expected digest is unavailable, malformed, or mismatched (for tarball, AppImage, or `.deb`)
+- **THEN** installation SHALL exit unsuccessfully without running `apt-get` and preserve the existing installation, including in quiet mode
 
 #### Scenario: Verified alternative version
 - **WHEN** an explicitly selected version has a matching release checksum
 - **THEN** both installers SHALL accept its verified payload
+
+#### Scenario: Generated installer bakes tarball and Debian digests
+- **WHEN** `scripts/gen-installer.sh` generates `install.sh` from a version, tarball, and `.deb`
+- **THEN** it SHALL verify `sha256sum` exit status for both artifacts and write valid `APP_VERSION`, 64-hex `ARTIFACT_SHA256`, and 64-hex `DEB_SHA256` assignments with no remaining placeholders
 
 ### Requirement: Arch helper privileges require restricted access
 Arch installation and upgrade SHALL verify root ownership, the v2ray-rs group, and restricted execute permissions before enabling helper privileges. The anti-DPI helper SHALL be provisioned with `root:v2ray-rs` ownership, mode `0750`, and file capabilities `cap_net_admin,cap_net_raw+ep`, verified via `getcap` before the hook reports success.
@@ -149,11 +192,11 @@ The UI SHALL verify the receipt destinations with a fresh probe before reporting
 - **AND** a terminal anti-DPI verdict SHALL fail confirmation
 
 ### Requirement: AppImage installer TUN guidance names the tarball installer and tolerates unset USER
-When the AppImage installer prints post-install TUN setup instructions, the system-wide install command SHALL reference the release tarball installer URL (`install.sh`) rather than the AppImage installer URL, and group-enrollment guidance SHALL succeed under strict unset-variable shell execution when `USER` is unset in the environment.
+When the AppImage installer prints post-install TUN setup instructions, the system-wide install command SHALL reference the release tarball installer URL (`install.sh`) rather than the AppImage installer URL, distribution package guidance SHALL reference both Debian/Ubuntu (`sudo sh -s -- --deb`) and Arch (`yay -S v2ray-rs-bin`), and group-enrollment guidance SHALL succeed under strict unset-variable shell execution when `USER` is unset in the environment.
 
 #### Scenario: Fresh install in a minimal environment without USER or v2ray-rs group
 - **WHEN** `install-appimage.sh` runs with `USER` unset on a system where the `v2ray-rs` group does not exist
-- **THEN** the installer SHALL exit with status `0` after printing TUN instructions whose system-wide install command points to `.../install.sh`
+- **THEN** the installer SHALL exit with status `0` after printing TUN instructions whose system-wide install command points to `.../install.sh` and whose distribution guidance names both Debian/Ubuntu (`sudo sh -s -- --deb`) and Arch (`yay -S v2ray-rs-bin`)
 
 ### Requirement: Release workflow verifies PKGBUILD versions and stamps release asset checksums
 Before publishing a tag, the release SHALL verify that both Arch recipe versions match the workspace and tag.
@@ -180,10 +223,8 @@ Uploaded `PKGBUILD` and `PKGBUILD-bin` SHALL contain concrete SHA-256 digests, n
 - **AND** `PKGBUILD-bin` SHALL carry the built Linux tarball's 64-hex digest
 
 ### Requirement: Installers validate the complete payload before writing
-Installers SHALL normalize explicit versions and apply payload-specific runtime checks, asset requirements, and guidance.
-The tarball installer SHALL validate all required binaries and share files before writing to the prefix.
-The AppImage installer SHALL extract the verified payload, validate its assets, and pass its self-check before writing to the prefix.
-Failed checks SHALL leave existing installations intact.
+Installers SHALL normalize versions, apply payload-specific runtime checks and guidance, and validate all required payload files (or AppImage assets and self-check) before writing to the prefix.
+`scripts/install.sh` SHALL default to non-root tarball install in `$HOME/.local`, never run `sudo`, offer opt-in `--deb` / `V2RAY_RS_INSTALL_METHOD=deb` root installation via version-aware `apt-get`, and mention Debian/Ubuntu and Arch packages in non-root guidance.
 
 #### Scenario: Install prefix is relative
 - **WHEN** `V2RAY_RS_INSTALL_DIR` is relative
@@ -238,6 +279,37 @@ Failed checks SHALL leave existing installations intact.
 - **THEN** the desktop entry SHALL pass the absolute AppImage path as a positional argument to a fixed `exec "$@"` command without evaluating it as shell source or environment assignments
 - **AND** the entry SHALL pass desktop validation and launch through GLib with the original path intact
 
+#### Scenario: Non-root --deb fails closed without invoking sudo
+- **WHEN** `install.sh --deb` or `V2RAY_RS_INSTALL_METHOD=deb install.sh` runs as a non-root user
+- **THEN** it SHALL exit non-zero without downloading or invoking `sudo`
+- **AND** it SHALL print the `sudo sh -s -- --deb` command for the user
+
+#### Scenario: Non-apt host rejects --deb
+- **WHEN** `install.sh --deb` runs as root on a host missing `apt-get`, `dpkg`, `dpkg-deb`, or `dpkg-query`
+- **THEN** it SHALL exit non-zero before downloading or modifying the system
+
+#### Scenario: Conflicting --deb flags or overrides fail closed
+- **WHEN** `install.sh --deb` is combined with `--uninstall`, an explicit `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_INSTALL_USER_UNIT` other than unset/empty/`0`, or explicit `V2RAY_RS_INSTALL_METHOD=tarball` (or unknown `V2RAY_RS_INSTALL_METHOD`)
+- **THEN** it SHALL exit non-zero before downloading or invoking `apt-get`
+- **AND** for `--deb --uninstall` it SHALL direct the user to `sudo apt remove v2ray-rs` or `sudo apt purge v2ray-rs`
+- **AND** `--no-modify-path` / `V2RAY_RS_NO_MODIFY_PATH` SHALL be accepted as no-ops in `--deb` mode
+
+#### Scenario: Root --deb handles unset HOME and relative TMPDIR safely
+- **WHEN** `install.sh --deb` runs as root under `set -u` with `HOME` unset and a relative `TMPDIR`
+- **THEN** it SHALL defer `PREFIX` default expansion, skip `validate_prefix`, canonicalize `_tmp_dir` to an absolute path, and grant `_apt`-readable permissions (`0755` on `_tmp_dir`, `0644` on the `.deb`) before invoking `apt-get`
+
+#### Scenario: Root --deb verifies digest and installs via version-aware apt-get
+- **WHEN** `install.sh --deb` runs as root on an `amd64` Debian/Ubuntu host with a matching SHA-256 digest
+- **THEN** it SHALL invoke `apt-get install -y` on the temporary `.deb` for fresh installs or upgrades
+- **AND** it SHALL pass `--reinstall` when the candidate version equals the installed version
+- **AND** it SHALL pass `--allow-downgrades` only when `V2RAY_RS_VERSION` or `V2RAY_RS_DOWNLOAD_URL` is explicitly set, refusing accidental downgrades on default/latest runs without invoking `apt-get`
+- **AND** if the initial `apt-get install` fails and `dpkg-query` does NOT report `v2ray-rs` as `half-configured` or `unpacked`, it SHALL fall back once to `apt-get update && apt-get install`; otherwise it SHALL fail immediately without retrying
+- **AND** it SHALL remove temporary files on exit or interruption signal and emit a non-fatal warning if `v2ray-rs`, `v2ray-rsd`, or `v2ray-rsctl` exists outside `/usr/bin` on `PATH`
+
+#### Scenario: Non-root tarball guidance names Debian/Ubuntu and Arch packages
+- **WHEN** `install.sh` completes a non-root tarball install
+- **THEN** its post-install guidance SHALL reference both Debian/Ubuntu (`sudo sh -s -- --deb`) and Arch (`yay -S v2ray-rs-bin`)
+
 ### Requirement: Arch removal distinguishes verified revocation
 The Arch hook SHALL treat command success and the postcondition independently: a failed `setcap -r` or `chmod`, or a `getcap` invocation that cannot produce a verdict, SHALL be reported as unverified rather than as absence, for provisioning cleanup and for package removal.
 
@@ -251,13 +323,6 @@ The release staging step SHALL compile each shipped `.mo` from the tracked `.po`
 #### Scenario: Newly translated key reaches the staged payload
 - **WHEN** a new user-facing string is added to the catalogs and a release tree is staged
 - **THEN** `msgunfmt` on the staged `ru_RU` catalog SHALL contain that key
-
-### Requirement: Debian asset sources resolve from the crate manifest
-`[package.metadata.deb]` asset source paths that are not Cargo target artifacts SHALL be relative to the crate directory containing the manifest, and every one SHALL exist there. Cargo target artifacts SHALL keep their `target/release/...` form.
-
-#### Scenario: Debian asset set resolves
-- **WHEN** the Debian metadata is resolved from `crates/ui/Cargo.toml`
-- **THEN** every static asset path SHALL resolve to an existing repository file and every listed binary SHALL resolve to the release artifact
 
 ### Requirement: CI checks all privileged test features and uninstallers report accurate cleanup
 CI SHALL type-check `v2ray-rs-antidpi/privileged-tests` alongside `v2ray-rs-process` and `v2ray-rs-netctl`, `scripts/install.sh --uninstall` SHALL report relocated helper cleanup instead of `setcap -r` on already-deleted prefix binaries, and AppImage scripts and `docs/RELEASE.md` SHALL document `v2ray-rs-antidpi` parity.
@@ -282,10 +347,9 @@ The AUR workflow SHALL accept only a release workflow call, declare `permissions
 - **THEN** the release SHALL NOT publish to AUR
 
 ### Requirement: Package smoke exercises installed graphical clients
-Release checks SHALL install the staged tarball and AppImage with their generated installers and launch the installed entries.
-AppImage checks SHALL NOT substitute manual extraction.
+Release checks SHALL install the tarball and AppImage via their generated installers (never manual AppImage extraction) and pass X11 and native Wayland smoke.
 Both Arch recipes SHALL pass a bounded installed GUI launch.
-The tarball and AppImage SHALL pass interactive smoke on X11 and native Wayland before publication.
+A `deb-smoke` matrix (`debian:bookworm`, `debian:trixie`, `ubuntu:24.04`, `ubuntu:26.04`) SHALL install `v2ray-rs-amd64.deb` via uploaded `install.sh --deb` and gate release publication.
 
 #### Scenario: No-display hang or crash fails smoke check
 - **WHEN** the no-display probe in `smoke-gpui-package.sh` runs
@@ -315,6 +379,14 @@ The tarball and AppImage SHALL pass interactive smoke on X11 and native Wayland 
 - **THEN** the AppImage SHALL install through its generated installer and launch through its installed entry
 - **AND** both installed Arch packages SHALL open a GUI within the deadline
 
+#### Scenario: Debian package smoke matrix verifies lifecycle and GUI
+- **WHEN** `deb-smoke` runs across `debian:bookworm`, `debian:trixie`, `ubuntu:24.04`, and `ubuntu:26.04`
+- **THEN** each leg SHALL download both `tarball` and `deb` artifacts, assert baked `DEB_SHA256` inside `install.sh` matches `v2ray-rs-amd64.deb.sha256`, verify non-root `install.sh --deb` rejection, and install `v2ray-rs-amd64.deb` via uploaded `install.sh --deb` on a clean container (only `curl` and `ca-certificates` pre-installed, before any `.deb` `Depends` or GUI smoke tools)
+- **AND** each leg SHALL verify `--help` on all three binaries, `dpkg -s`, `dpkg -L`, `dpkg --verify`, `/etc/init.d/v2ray-rsd` in `Conffiles`, zero GTK/libadwaita linkage on `v2ray-rs`/`v2ray-rsd`/`v2ray-rsctl`, static musl helpers, `postinst` helper ownership/modes/capabilities, and disabled services (`! -e /run/v2ray-rs`)
+- **AND** each leg SHALL prove same-version `--reinstall` restores a stripped capability on `v2ray-rs-netctl` and verify an explicit downgrade (`0.0.1` fixture `.deb`) and upgrade cycle back to the candidate `.deb` with sentinels in `/etc/v2ray-rs` and `/var/lib/v2ray-rs/data` intact
+- **AND** `scripts/smoke-gpui-package.sh` SHALL adapt Weston flags for Weston 10 on `debian:bookworm` so every leg and `tarball-smoke` generate locales cleanly for Debian and Ubuntu and exercise both X11 and native Wayland (`ru_RU.UTF-8`) plus SysV init lifecycle smoke
+- **AND** each leg SHALL run `apt-get remove -y v2ray-rs`, asserting `Privilege cleanup verified` in its output, helper binaries deleted (`! -e`), and conffile, sentinels, and accounts retained, then run `apt-get purge -y v2ray-rs`, asserting `/var/cache/v2ray-rs` and `/etc/init.d/v2ray-rsd` are removed while `/etc/v2ray-rs`, `/var/lib/v2ray-rs/data`, and accounts remain
+
 ### Requirement: Linux frontend promotion requires package evidence
 
 The source tree MAY default to GPUI during qualification. The published GTK release SHALL remain current until unpublished GPUI packages pass the full application workflow, graphics, performance, installation and rollback checks. After promotion, standard builds and release packages SHALL select only GPUI with geodata fetching enabled. GTK SHALL remain selectable for source builds. Publication SHALL require passing quality and packaging checks for the tagged revision.
@@ -335,7 +407,10 @@ The source tree MAY default to GPUI during qualification. The published GTK rele
 
 ### Requirement: Linux packages declare the selected runtime
 
-The GPUI tarball SHALL require no glibc symbol newer than 2.41. Arch recipes, Debian metadata, installer checks and installation instructions SHALL match the tested runtime for their payload. GPUI packages SHALL work without GTK4 and libadwaita installed. The AppImage SHALL run on Ubuntu 24.04 with the documented host dependencies.
+Tarball and `.deb` GNU binaries (`v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`) SHALL require glibc `<= 2.36` (`debian:bookworm`, built with isolated `Swatinem/rust-cache` `prefix-key: v1-bookworm`).
+Packaging metadata, installer checks, and docs SHALL match the tested runtime without GTK4 or libadwaita.
+The AppImage SHALL build on `debian:bookworm` (`libfuse2`) and run on Ubuntu 24.04.
+The `.deb` SHALL run on Debian 12/13 and Ubuntu 24.04/26.04.
 
 #### Scenario: Installing on a clean host
 
@@ -346,6 +421,11 @@ The GPUI tarball SHALL require no glibc symbol newer than 2.41. Arch recipes, De
 
 - **WHEN** the current installer selects a verified GTK release by version
 - **THEN** dependency checks SHALL reflect that release and a missing required runtime SHALL be reported before replacing an existing installation
+
+#### Scenario: GNU release binaries stay within glibc 2.36
+
+- **WHEN** the `tarball` job verifies `v2ray-rs-ui`, `v2ray-rsd`, and `v2ray-rsctl` with `readelf -d` and `objdump -T`
+- **THEN** no binary SHALL fail ELF inspection, link GTK/libadwaita, or reference a `GLIBC_` symbol newer than `2.36`
 
 ### Requirement: Packaged graphical sessions must be usable
 
