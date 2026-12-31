@@ -268,9 +268,12 @@ mod tests {
     fn remove_keeps_replaced_pid_file_inode() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("v2ray-rsd.pid");
+        let replacement = tmp.path().join("v2ray-rsd.pid.replacement");
         let mut pid_file = write_pid_file(&path, 4242).unwrap();
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, "replacement\n").unwrap();
+        // Create replacement while path still holds the original inode so the
+        // filesystem cannot recycle the freed inode number across remove+write.
+        fs::write(&replacement, "replacement\n").unwrap();
+        fs::rename(&replacement, &path).unwrap();
         pid_file.remove();
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement\n");
     }
