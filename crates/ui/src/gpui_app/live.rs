@@ -259,6 +259,7 @@ impl LiveRuntime {
     fn refresh_routing_dependents(&self, shell: &mut ShellState) {
         self.refresh_config_preview(shell);
         self.update_restart_banner(shell);
+        events::sync_geodata_notice(shell);
     }
 
     fn refresh_snapshot(&self, shell: &mut ShellState) -> Option<AppearanceSettings> {
@@ -342,6 +343,7 @@ impl LiveRuntime {
         self.refresh_config_preview(shell);
         self.update_restart_banner(shell);
         shell.desktop.refresh_controls();
+        events::sync_geodata_notice(shell);
         self.publish_tray(shell);
         appearance_update
     }
@@ -2109,15 +2111,21 @@ mod tests {
             "startup must reach Ready, load preview, and finish passive privilege probe"
         );
         assert_eq!(live.bridge.phase(), BridgePhase::Ready);
-        let (status_notice, prefs_error, prefs_feedback, phase) = read_state(cx, &view, |state| {
-            (
-                state.status_notice.clone(),
-                state.preferences_error.clone(),
-                state.preferences_feedback.clone(),
-                state.desktop.phase,
-            )
-        });
+        let (status_notice, prefs_error, prefs_feedback, phase, missing_geodata_notice) =
+            read_state(cx, &view, |state| {
+                (
+                    state.status_notice.clone(),
+                    state.preferences_error.clone(),
+                    state.preferences_feedback.clone(),
+                    state.desktop.phase,
+                    state.missing_geodata_notice,
+                )
+            });
         assert_eq!(phase, BridgePhase::Ready);
+        assert!(
+            !missing_geodata_notice,
+            "missing-geodata banner must stay hidden when no rules require geodata"
+        );
         assert_eq!(
             status_notice, None,
             "passive startup probe must not raise a status notice"

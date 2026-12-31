@@ -2,7 +2,9 @@ use super::*;
 
 use std::sync::Arc;
 use uuid::Uuid;
-use v2ray_rs_core::models::ProxyNode;
+use v2ray_rs_core::models::{
+    BackendType, DnsConfig, DnsRuleMatch, ProxyNode, RoutingRule, RuleMatch,
+};
 use v2ray_rs_protocol::{PrivilegesReport, RuntimeMode};
 
 use crate::desktop::privileges::Privileges;
@@ -120,9 +122,51 @@ fn request_tray_disconnect(live: &Arc<LiveRuntime>, shell: &mut ShellState) {
     );
 }
 
+fn rule_needs_geodata(rule: &RoutingRule) -> bool {
+    rule.enabled
+        && matches!(
+            rule.match_condition,
+            RuleMatch::GeoIp { .. } | RuleMatch::GeoSite { .. }
+        )
+}
+
+fn dns_needs_geodata(dns: &DnsConfig) -> bool {
+    dns.enabled
+        && dns.use_custom_rules
+        && dns
+            .rules
+            .iter()
+            .any(|rule| matches!(rule.match_condition, DnsRuleMatch::GeoSite { .. }))
+}
+
+fn geodata_required(shell: &ShellState) -> bool {
+    if shell.desktop.settings.backend.backend_type == BackendType::SingBox {
+        return false;
+    }
+    shell.routing_rules.enabled_rules().any(rule_needs_geodata)
+        || dns_needs_geodata(&shell.desktop.settings.dns)
+        || shell.subscriptions.iter().any(|sub| {
+            sub.enabled
+                && sub.use_imported_profile
+                && sub.imported_profile.as_ref().is_some_and(|profile| {
+                    profile.rules.iter().any(rule_needs_geodata)
+                        || profile.dns.as_ref().is_some_and(dns_needs_geodata)
+                })
+        })
+}
+
 fn apply_geodata_status(shell: &mut ShellState, status: &GeodataStatus) {
     shell.downloading_geodata = status.updating;
-    shell.missing_geodata_notice = !status.geoip_present || !status.geosite_present;
+    shell.missing_geodata_notice =
+        (!status.geoip_present || !status.geosite_present) && geodata_required(shell);
+}
+
+pub(super) fn sync_geodata_notice(shell: &mut ShellState) {
+    if let Some(status) = shell.desktop.geodata.clone() {
+        apply_geodata_status(shell, &status);
+    } else {
+        shell.missing_geodata_notice = false;
+    }
 }
 
 pub(super) fn apply_recovery_continuation(
@@ -413,6 +457,7 @@ pub(super) fn apply_routing_saved(
     }
     let decision = shell.desktop.resume_deferred_flush();
     let quit = apply_flush_decision(live, shell, cx, decision);
+    sync_geodata_notice(shell);
     live.publish_tray(shell);
     quit
 }
@@ -883,6 +928,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                 shell.downloading_geodata = false;
                 match result {
                     Ok(status) => {
+                        shell.desktop.geodata = Some(status.clone());
                         apply_geodata_status(shell, &status);
                         shell.preferences_error = None;
                         shell.preferences_feedback = Some(tr("Geodata updated").to_string());
@@ -938,6 +984,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     live.spawn_privileges_probe();
                     live.refresh_config_preview(shell);
                     live.update_restart_banner(shell);
+                    sync_geodata_notice(shell);
                     live.publish_tray(shell);
                 }
                 Err(error) => {
@@ -961,6 +1008,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     live.refresh_routing_dependents(shell);
                     live.refresh_config_preview(shell);
                     live.update_restart_banner(shell);
+                    sync_geodata_notice(shell);
                     live.publish_tray(shell);
                 }
                 Err(error) => {
@@ -979,6 +1027,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     shell.bump_collection_revision();
                     live.refresh_config_preview(shell);
                     live.update_restart_banner(shell);
+                    sync_geodata_notice(shell);
                     live.publish_tray(shell);
                 }
                 Err(error) => {
@@ -1043,6 +1092,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                                 }
                                 live.update_restart_banner(shell);
                                 live.refresh_config_preview(shell);
+                                sync_geodata_notice(shell);
                                 live.publish_tray(shell);
                                 shell.status_notice = Some(format!(
                                     "{name}: {} {}",
@@ -1085,6 +1135,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     live.spawn_privileges_probe();
                     live.refresh_config_preview(shell);
                     live.update_restart_banner(shell);
+                    sync_geodata_notice(shell);
                 } else {
                     live.set_tray_notifications_enabled(
                         shell.desktop.settings.notifications_enabled,
@@ -1113,6 +1164,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     }
                     live.refresh_config_preview(shell);
                     live.update_restart_banner(shell);
+                    sync_geodata_notice(shell);
                 }
                 resume_collection_barrier(live, shell);
             });
@@ -1635,5 +1687,128 @@ mod tests {
         assert!(notice.as_deref().is_some_and(|s| s.contains("denied")));
         assert_eq!(err.as_deref(), Some("denied"));
         assert_eq!(feedback, None);
+    }
+
+    #[gpui_kit::test]
+    fn geodata_notice_tracks_missing_files_only_when_rules_require_geodata(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use v2ray_rs_core::models::{DnsRule, ImportedProfile, RuleAction, SubscriptionSource};
+
+        let missing = GeodataStatus {
+            geoip_present: false,
+            geosite_present: false,
+            metadata: None,
+            updating: false,
+        };
+        let present = GeodataStatus {
+            geoip_present: true,
+            geosite_present: true,
+            metadata: None,
+            updating: false,
+        };
+
+        let mut shell = ShellState::new(AppSettings::default());
+        shell.desktop.settings.backend.backend_type = BackendType::Xray;
+        shell.desktop.geodata = Some(missing.clone());
+
+        sync_geodata_notice(&mut shell);
+        assert!(!shell.missing_geodata_notice);
+
+        let geoip_rule = RoutingRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            match_condition: RuleMatch::GeoIp {
+                country_code: "RU".to_string(),
+            },
+            action: RuleAction::Direct,
+            group: None,
+            via_node: None,
+        };
+        shell
+            .routing_rules
+            .add_validated(geoip_rule)
+            .expect("valid geoip rule");
+        sync_geodata_notice(&mut shell);
+        assert!(shell.missing_geodata_notice);
+
+        shell.routing_rules.rules_mut()[0].enabled = false;
+        sync_geodata_notice(&mut shell);
+        assert!(!shell.missing_geodata_notice);
+
+        shell.routing_rules.rules_mut()[0].enabled = true;
+        shell.desktop.settings.backend.backend_type = BackendType::SingBox;
+        sync_geodata_notice(&mut shell);
+        assert!(!shell.missing_geodata_notice);
+
+        shell.routing_rules = RoutingRuleSet::new();
+        shell.desktop.settings.backend.backend_type = BackendType::Xray;
+        shell.desktop.settings.dns.enabled = true;
+        shell.desktop.settings.dns.use_custom_rules = true;
+        shell.desktop.settings.dns.rules.push(DnsRule {
+            match_condition: DnsRuleMatch::GeoSite {
+                category: "cn".to_string(),
+            },
+            server_tag: "direct".to_string(),
+        });
+        sync_geodata_notice(&mut shell);
+        assert!(shell.missing_geodata_notice);
+
+        shell.desktop.settings.dns.rules.clear();
+        shell.desktop.settings.dns.enabled = false;
+        shell.subscriptions.push(Subscription {
+            id: Uuid::new_v4(),
+            name: "geo-sub".to_string(),
+            source: SubscriptionSource::File {
+                path: "geo.txt".to_string(),
+            },
+            nodes: Vec::new(),
+            last_updated: None,
+            auto_update_interval_secs: None,
+            enabled: true,
+            use_imported_profile: true,
+            imported_profile: Some(ImportedProfile {
+                rules: vec![RoutingRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    match_condition: RuleMatch::GeoSite {
+                        category: "cn".to_string(),
+                    },
+                    action: RuleAction::Direct,
+                    group: None,
+                    via_node: None,
+                }],
+                dns: None,
+                skipped: Vec::new(),
+                imported_at: chrono::Utc::now(),
+            }),
+        });
+        sync_geodata_notice(&mut shell);
+        assert!(shell.missing_geodata_notice);
+
+        let tmp = TempDir::new().expect("temporary profile directory");
+        let paths = AppPaths::for_profile_in(AppProfile::Test, tmp.path());
+        let rt = test_runtime();
+        let _guard = rt.enter();
+        let live = test_live(paths, rt.handle().clone());
+        let view = open_main_window_for_test(cx, &live, shell);
+
+        cx.update(|cx| {
+            handle_ui_event(UiEvent::GeodataFinished(Ok(present.clone())), &live, cx);
+        });
+        let (notice_after, stored_geodata) = cx.update(|cx| {
+            view.update(cx, |view, _| {
+                let after_finish = view.state.missing_geodata_notice;
+                sync_geodata_notice(&mut view.state);
+                assert!(!view.state.missing_geodata_notice);
+                (after_finish, view.state.desktop.geodata.clone())
+            })
+        });
+        assert!(!notice_after);
+        assert!(
+            stored_geodata
+                .as_ref()
+                .is_some_and(|status| status.geoip_present && status.geosite_present)
+        );
     }
 }

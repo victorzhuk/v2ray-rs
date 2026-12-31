@@ -438,6 +438,7 @@ fn save_subscriptions_now(live: &Arc<LiveRuntime>, shell: &mut ShellState) {
     let mutations = shell.take_pending_subscription_mutations();
     shell.record_subscription_mutation_batch(revision, mutations.clone());
     live.update_restart_banner(shell);
+    super::events::sync_geodata_notice(shell);
     live.refresh_config_preview(shell);
     let bridge = Arc::clone(&live.bridge);
     let ui_tx = live.ui_tx.clone();
