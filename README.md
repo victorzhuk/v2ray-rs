@@ -30,7 +30,7 @@
 
 ## Installation
 
-Prebuilt release tarballs ship the GPUI client, require **glibc 2.41 or newer**, and link neither GTK4 nor libadwaita. The host provides `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack. Use a native Wayland session or X11, including XWayland.
+Prebuilt release tarballs and `.deb` packages ship the GPUI client, require **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+), and link neither GTK4 nor libadwaita. The host provides `libxcb.so.1`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libwayland-client0`, `libwayland-cursor0`, fontconfig, D-Bus, and a Vulkan loader with a driver or an EGL stack. Use a native Wayland session or X11, including XWayland.
 
 The desktop client (`v2ray-rs`), daemon (`v2ray-rsd`), and control CLI (`v2ray-rsctl`) ship together in current packages. The desktop client needs a daemon, but you do not have to enable a service: the client can start a user daemon on demand. Quitting the client does not stop the tunnel. Use **Disconnect** or `v2ray-rsctl disconnect`.
 
@@ -60,20 +60,22 @@ Behavior and requirements:
 - **Pre-write payload validation**: normalizes explicit versions (accepting an optional leading `v` in `V2RAY_RS_VERSION`), validates every required binary (including `v2ray-rs-antidpi` for releases newer than `0.21.0`), desktop entry, icon, message catalog, and `LICENSE` file, and rejects symlinks, empty files, or unreadable files before writing to the prefix.
 - **Payload-specific runtime checks**: checks `libxcb.so.1`, `libxkbcommon.so.0`, and `libxkbcommon-x11.so.0` for GPUI releases newer than `0.22.1` without requiring development packages. Explicit pins at or below `0.22.1` run the historical GTK4 (`>= 4.18`) / libadwaita (`>= 1.7`) runtime check instead.
 - **PATH handling**: rejects relative `V2RAY_RS_INSTALL_DIR` values, shell-escapes special characters in `env`, `env.fish`, and shell rc source lines, exits non-zero on `SIGINT`/`SIGTERM` after temp cleanup, and adds `bin/` to `PATH` only when missing (appending to `~/.profile`, `~/.bashrc`, and `~/.zshrc` without creating a `~/.bash_profile` that would shadow `~/.profile`).
-- **Privileges**: never runs `sudo`. Non-root installs skip `v2ray-rs-run` because setuid requires root ownership, so *Run Command with Bypass* (xray TUN) needs the Arch package or a root install. TUN and Anti-DPI require **Grant TUN Privileges** (or a distribution package).
+- **Privileges**: never runs `sudo`. Non-root tarball installs skip `v2ray-rs-run` because setuid requires root ownership, so *Run Command with Bypass* (xray TUN) needs the Debian/Ubuntu `.deb`, the Arch package, or a root install. TUN and Anti-DPI require **Grant TUN Privileges** (or a distribution package).
+- **Opt-in Debian/Ubuntu `.deb` mode**: pass `--deb` or set `V2RAY_RS_INSTALL_METHOD=deb` as root (`sudo sh -s -- --deb`) to download, verify (`DEB_SHA256` or `v2ray-rs-amd64.deb.sha256`), and install `v2ray-rs-amd64.deb` via `apt-get`. `--reinstall` is automatic on equal version; `--allow-downgrades` is passed only when `V2RAY_RS_VERSION` or `V2RAY_RS_DOWNLOAD_URL` is explicitly set. `--no-modify-path` / `V2RAY_RS_NO_MODIFY_PATH` are accepted as no-ops; `--deb --uninstall`, `V2RAY_RS_INSTALL_DIR`, and `V2RAY_RS_INSTALL_USER_UNIT=1` are rejected.
 - **Uninstall**: stop the daemon and disable any service you enabled before running `--uninstall`. The installer does neither. It removes binaries, desktop assets, and service templates. It removes generated service files only if they still match the templates for that prefix. Workspace data, relocated privileged helpers, and backend capabilities remain.
 
 ```bash
-V2RAY_RS_INSTALL_DIR=/usr/local sh install.sh   # different prefix
+curl -fsSL https://github.com/victorzhuk/v2ray-rs/releases/latest/download/install.sh | sudo sh -s -- --deb
+V2RAY_RS_INSTALL_DIR=/usr/local sh install.sh   # different prefix (tarball mode)
 V2RAY_RS_VERSION=0.22.1 sh install.sh           # pin a historical GTK release (with or without leading v)
 V2RAY_RS_NO_MODIFY_PATH=1 sh install.sh         # leave shell rc files alone
 sh install.sh -v                                # verbose output
 sh install.sh -q                                # quiet output
 sh install.sh --no-modify-path                  # leave shell rc files alone
-sh install.sh --uninstall                       # remove installed files
+sh install.sh --uninstall                       # remove installed tarball files
 ```
 
-Supported environment variables: `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_VERSION`, `V2RAY_RS_NO_MODIFY_PATH`, `V2RAY_RS_DOWNLOAD_URL`, and `V2RAY_RS_INSTALL_USER_UNIT`.
+Supported environment variables: `V2RAY_RS_INSTALL_DIR`, `V2RAY_RS_INSTALL_METHOD` (`tarball` default or `deb`), `V2RAY_RS_VERSION`, `V2RAY_RS_NO_MODIFY_PATH`, `V2RAY_RS_DOWNLOAD_URL`, and `V2RAY_RS_INSTALL_USER_UNIT`.
 
 #### Service file eligibility
 
@@ -186,9 +188,30 @@ sudo usermod -aG v2ray-rs "$USER"
 
 Disable any enabled unit before removing either package. Removal revokes helper capabilities and resets modes to `0750` while keeping the `v2ray-rs` group and `v2ray-rs-bypass` user intact.
 
-### Debian packaging metadata
+### Debian / Ubuntu (`.deb`)
 
-The Debian asset list includes all three binaries, both systemd units, both fragments, and `/etc/init.d/v2ray-rsd`. The GitHub release workflow does not publish a `.deb`.
+GitHub Releases publish `v2ray-rs-amd64.deb` and `v2ray-rs-amd64.deb.sha256` built from `pkg/debian/` and `scripts/build-deb.sh` (`make deb`) by repacking the verified release tarball with `dpkg-deb -Zxz --root-owner-group --build`. It targets Debian 12/13 and Ubuntu 24.04/26.04 (`amd64`, glibc `>= 2.36`).
+
+Install via the opt-in installer mode (never invokes `sudo` itself):
+
+```bash
+curl -fsSL https://github.com/victorzhuk/v2ray-rs/releases/latest/download/install.sh | sudo sh -s -- --deb
+```
+
+Or download `v2ray-rs-amd64.deb` and verify `v2ray-rs-amd64.deb.sha256` directly, then run `sudo apt-get install ./v2ray-rs-amd64.deb`.
+
+What the Debian maintainer scripts (`pkg/debian/{postinst,prerm,postrm}`) do:
+
+1. Prepend `/usr/sbin:/sbin` to `PATH`, create or preserve the `v2ray-rs` group/user and `v2ray-rs-bypass` user (`--home-dir /nonexistent`), and apply/verify `root:v2ray-rs` with `0750` + `cap_net_admin=ep` on `v2ray-rs-netctl`, `0750` + `cap_net_admin=ep cap_net_raw=ep` on `v2ray-rs-antidpi`, and `4750` on `v2ray-rs-run`.
+2. Leave services disabled and unstarted and do not create `/etc/v2ray-rs`, `/var/lib/v2ray-rs`, `/var/cache/v2ray-rs`, or `/run/v2ray-rs`. `postinst` and `postrm remove` run best-effort `systemctl daemon-reload` only when `/run/systemd/system` exists.
+3. On `remove` / `deconfigure`, `prerm` revokes helper capabilities and resets modes to `0750` (treating already-missing non-symlink helpers as absent so broken installs stay removable) while preserving accounts, `/etc/v2ray-rs`, and `/var/lib/v2ray-rs`.
+4. On `purge`, `postrm` removes non-symlink `/var/cache/v2ray-rs` and runs best-effort `update-rc.d v2ray-rsd remove` (`dpkg` removes conffile `/etc/init.d/v2ray-rsd`) while retaining `/etc/v2ray-rs`, `/var/lib/v2ray-rs`, and system accounts.
+
+**Required post-install step for TUN/Anti-DPI:** `sudo usermod -aG v2ray-rs "$USER"`, then log out and back in.
+
+**Before `v2ray-rsd import-user-data`:** Debian `dpkg` has no automatic `tmpfiles.d` trigger, so run `sudo systemd-tmpfiles --create` first to provision `/etc/v2ray-rs`, `/var/lib/v2ray-rs`, `/var/cache/v2ray-rs`, and `/run/v2ray-rs`.
+
+**Rollback:** `sudo env V2RAY_RS_VERSION=<prev> sh install.sh --deb` or `sudo apt-get install --allow-downgrades ./v2ray-rs-amd64.deb`. To uninstall, run `sudo apt remove v2ray-rs` (or `sudo apt purge v2ray-rs`).
 
 ### From Source
 
@@ -252,6 +275,7 @@ TUN mode creates a virtual network interface that becomes the system default rou
 
 TUN requires `CAP_NET_ADMIN` on the backend binary (`sing-box` or `xray`) and on `v2ray-rs-netctl`. The **Preferences -> TUN -> TUN Mode & Privileges -> Grant TUN Privileges** action runs `setcap` via `pkexec` (applying `cap_net_admin,cap_net_bind_service,cap_net_raw+ep` to the selected backend binary, `cap_net_admin+ep` to `v2ray-rs-netctl`, `cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`, and mode `4750` to `v2ray-rs-run` where present) and re-checks capabilities before each start.
 
+- **Debian / Ubuntu (`.deb`)**: `pkg/debian/postinst` installs the same helper ownership, modes, and capabilities as Arch while leaving services disabled and unstarted. Join the `v2ray-rs` group (`sudo usermod -aG v2ray-rs "$USER"`) and log out and back in. Run `sudo systemd-tmpfiles --create` before `v2ray-rsd import-user-data` if enabling the system service.
 - **Arch Linux**: `v2ray-rs.install` installs `v2ray-rs-netctl` (`cap_net_admin+ep`), `v2ray-rs-antidpi` (`cap_net_admin,cap_net_raw+ep`), and setuid `v2ray-rs-run` (`4750`), all owned by `root:v2ray-rs`. Join the `v2ray-rs` group (`sudo usermod -aG v2ray-rs "$USER"`) and log out and back in; the install hook grants capabilities to the helpers, while **Grant TUN Privileges** in **Preferences -> TUN** grants `CAP_NET_ADMIN` to the selected proxy backend binary if it lacks it.
 - **AppImage**: **Grant TUN Privileges** relocates both `v2ray-rs-netctl` and `v2ray-rs-antidpi` to `/usr/local/lib/v2ray-rs/` and grants capabilities there alongside backend binary capabilities.
 - **From source**: build the workspace so `v2ray-rs-netctl` and `v2ray-rs-antidpi` sit alongside `v2ray-rs-ui` (or `v2ray-rs`), then run **Grant TUN Privileges** or configure root ownership, group membership, and capabilities on the helpers and backend binary.
@@ -392,7 +416,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check                                      # verify formatting
 ```
 
-Makefile targets: `make build`, `make check-all`, `make clippy` (locked full feature matrix), `make test`, `make test-<crate>`, `make test-installers`, `make test-qualification`, `make lint`, `make dist`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
+Makefile targets: `make build`, `make check-all`, `make clippy` (locked full feature matrix), `make test`, `make test-<crate>`, `make test-installers`, `make test-qualification`, `make lint`, `make dist`, `make deb`. See [CONTRIBUTING.md](CONTRIBUTING.md) for workspace boundaries, compiler floor details, and bounded test practices.
 
 Build the protocol, daemon, and CLI crates with `make build-protocol build-daemon build-cli`. Their focused checks are `make test-protocol test-daemon test-cli`.
 

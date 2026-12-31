@@ -11,11 +11,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The build container is debian:trixie. Its glibc sets the binary floor at
-  # 2.41 and keeps the binary usable on Debian 13+, Ubuntu 25.04+, Fedora 42+,
-  # and Arch. `container:` cannot read a workflow env value, so raising the
-  # floor means editing both job containers and this.
-  GLIBC_MAX: '2.41'
+  # The build container is debian:bookworm. Its glibc sets the binary floor at
+  # 2.36 and keeps the binary usable on Debian 12+, Ubuntu 24.04+, Fedora,
+  # and Arch. `container:` cannot read a workflow env value, so changing the
+  # floor means editing the job containers and this.
+  GLIBC_MAX: '2.36'
 
 defaults:
   run:
@@ -72,7 +72,7 @@ jobs:
     name: Tarball
     needs: helpers
     runs-on: ubuntu-latest
-    container: debian:trixie
+    container: debian:bookworm
     steps:
       - name: Install build dependencies
         run: |
@@ -84,6 +84,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v1-bookworm
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: helpers
@@ -96,29 +98,32 @@ jobs:
           # and a failed readelf must fail the gate instead of passing an empty
           # check. Capture before grepping so a broken ELF cannot slip through.
           set -o pipefail
-          if ! readelf_out=$(readelf -d target/release/v2ray-rs-ui); then
-            echo "::error::readelf -d failed for v2ray-rs-ui; the ELF is broken or unreadable"
-            exit 1
-          fi
-          if printf '%s\n' "$readelf_out" | grep -qiE 'libgtk-4|libadwaita'; then
-            echo "::error::v2ray-rs-ui unexpectedly links GTK or libadwaita"
-            printf '%s\n' "$readelf_out"
-            exit 1
-          fi
-          # Without pipefail the pipeline's status is tail's, always 0, so a
-          # failed objdump would leave max empty -- and an empty max sorts below
-          # the limit, passing the very check it exists to fail.
-          max=$(objdump -T target/release/v2ray-rs-ui \
-            | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
-          if [ -z "$max" ]; then
-            echo "::error::read no GLIBC symbols from the binary; cannot verify the floor"
-            exit 1
-          fi
-          echo "highest glibc symbol: $max (limit ${GLIBC_MAX})"
-          if [ "$(printf '%s\n%s\n' "$max" "$GLIBC_MAX" | sort -V | tail -1)" != "$GLIBC_MAX" ]; then
-            echo "::error::binary requires glibc $max, above the ${GLIBC_MAX} floor"
-            exit 1
-          fi
+          for bin in v2ray-rs-ui v2ray-rsd v2ray-rsctl; do
+            path="target/release/$bin"
+            if ! readelf_out=$(readelf -d "$path"); then
+              echo "::error::readelf -d failed for $bin; the ELF is broken or unreadable"
+              exit 1
+            fi
+            if printf '%s\n' "$readelf_out" | grep -qiE 'libgtk-4|libadwaita'; then
+              echo "::error::$bin unexpectedly links GTK or libadwaita"
+              printf '%s\n' "$readelf_out"
+              exit 1
+            fi
+            # Without pipefail the pipeline's status is tail's, always 0, so a
+            # failed objdump would leave max empty -- and an empty max sorts below
+            # the limit, passing the very check it exists to fail.
+            max=$(objdump -T "$path" \
+              | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+            if [ -z "$max" ]; then
+              echo "::error::read no GLIBC symbols from $bin; cannot verify the floor"
+              exit 1
+            fi
+            echo "$bin highest glibc symbol: $max (limit ${GLIBC_MAX})"
+            if [ "$(printf '%s\n%s\n' "$max" "$GLIBC_MAX" | sort -V | tail -1)" != "$GLIBC_MAX" ]; then
+              echo "::error::$bin requires glibc $max, above the ${GLIBC_MAX} floor"
+              exit 1
+            fi
+          done
       - name: Metadata
         id: meta
         run: |
@@ -144,10 +149,17 @@ jobs:
           tar -C dist -czf "v2ray-rs-x86_64-linux.tar.gz" \
             "v2ray-rs-${{ steps.meta.outputs.version }}-x86_64-linux"
           sha256sum -b v2ray-rs-x86_64-linux.tar.gz >v2ray-rs-x86_64-linux.tar.gz.sha256
+      - name: Build Debian package
+        run: |
+          command -v dpkg-deb >/dev/null 2>&1 || { echo "::error::dpkg-deb is unavailable"; exit 1; }
+          scripts/build-deb.sh \
+            --tarball v2ray-rs-x86_64-linux.tar.gz \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out .
       - name: Generate installer
         run: |
           scripts/gen-installer.sh "${{ steps.meta.outputs.version }}" \
-            v2ray-rs-x86_64-linux.tar.gz install.sh
+            v2ray-rs-x86_64-linux.tar.gz v2ray-rs-amd64.deb install.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tarball
@@ -155,6 +167,13 @@ jobs:
             v2ray-rs-x86_64-linux.tar.gz
             v2ray-rs-x86_64-linux.tar.gz.sha256
             install.sh
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deb
+          path: |
+            v2ray-rs-amd64.deb
+            v2ray-rs-amd64.deb.sha256
           if-no-files-found: error
 
   qualification:
@@ -181,10 +200,10 @@ jobs:
             --executable "v2ray-rs-${version}-x86_64-linux/bin/v2ray-rs"
 
   tarball-smoke:
-    name: Tarball smoke (Debian 13, X11 + Wayland)
+    name: Tarball smoke (Debian 12, X11 + Wayland)
     needs: tarball
     runs-on: ubuntu-latest
-    container: debian:trixie
+    container: debian:bookworm
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install GPUI runtime and display smoke tools (no GTK)
@@ -229,11 +248,215 @@ jobs:
             --bin "$prefix/bin/v2ray-rs" --ctl "$prefix/bin/v2ray-rsctl" \
             --backend wayland --locale ru_RU.UTF-8
 
+  deb-smoke:
+    name: Debian package smoke (${{ matrix.image }})
+    needs: tarball
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm', 'debian:trixie', 'ubuntu:24.04', 'ubuntu:26.04']
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tarball
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: deb
+      - name: Install minimal installer prerequisites
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sed -i -e 's|http://archive.ubuntu.com/ubuntu/|http://azure.archive.ubuntu.com/ubuntu/|g' \
+              -e 's|http://security.ubuntu.com/ubuntu/|http://azure.archive.ubuntu.com/ubuntu/|g' \
+              -e 's/^Components:.*/Components: main universe/' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 update
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 install -y --no-install-recommends \
+            curl ca-certificates
+      - name: Verify digest, non-root rejection, install, privileges, reinstall, downgrade, and upgrade
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sha256sum -c v2ray-rs-x86_64-linux.tar.gz.sha256
+          sha256sum -c v2ray-rs-amd64.deb.sha256
+          sidecar_sha=$(awk 'NR==1 {print $1}' v2ray-rs-amd64.deb.sha256)
+          baked_sha=$(sed -n 's/^DEB_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)
+          test -n "$baked_sha"
+          test "$baked_sha" = "$sidecar_sha"
+
+          useradd -m -s /bin/bash debnonroot
+          set +e
+          runuser -u debnonroot -- sh install.sh --deb >nonroot.log 2>&1
+          nonroot_rc=$?
+          set -e
+          test "$nonroot_rc" -ne 0
+          grep -Fq 'sudo sh -s -- --deb' nonroot.log
+          ! dpkg-query -W v2ray-rs >/dev/null 2>&1
+
+          V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-amd64.deb" sh install.sh --deb
+
+          for bin in /usr/bin/v2ray-rs /usr/bin/v2ray-rsd /usr/bin/v2ray-rsctl; do
+            "$bin" --help >/dev/null
+          done
+
+          dpkg -s v2ray-rs
+          dpkg-query -W -f='${Conffiles}\n' v2ray-rs | grep -Fq '/etc/init.d/v2ray-rsd '
+          dpkg --verify v2ray-rs
+          listing=$(dpkg -L v2ray-rs)
+          for path in \
+            /usr/bin/v2ray-rs \
+            /usr/bin/v2ray-rsd \
+            /usr/bin/v2ray-rsctl \
+            /usr/bin/v2ray-rs-netctl \
+            /usr/bin/v2ray-rs-run \
+            /usr/bin/v2ray-rs-antidpi \
+            /usr/lib/systemd/system/v2ray-rsd.service \
+            /usr/lib/systemd/user/v2ray-rsd.service \
+            /usr/lib/sysusers.d/v2ray-rs.conf \
+            /usr/lib/tmpfiles.d/v2ray-rs.conf \
+            /etc/init.d/v2ray-rsd \
+            /usr/share/applications/com.github.v2ray-rs.desktop \
+            /usr/share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg \
+            /usr/share/icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg \
+            /usr/share/icons/hicolor/256x256/apps/com.github.v2ray-rs.png \
+            /usr/share/locale/en_US/LC_MESSAGES/v2ray-rs.mo \
+            /usr/share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo \
+            /usr/share/doc/v2ray-rs/copyright; do
+            printf '%s\n' "$listing" | grep -Fxq "$path"
+          done
+
+          assert_helpers() {
+            test "$(stat -c '%U:%G %a' /usr/bin/v2ray-rs-netctl)" = 'root:v2ray-rs 750'
+            test "$(stat -c '%U:%G %a' /usr/bin/v2ray-rs-run)" = 'root:v2ray-rs 4750'
+            test "$(stat -c '%U:%G %a' /usr/bin/v2ray-rs-antidpi)" = 'root:v2ray-rs 750'
+            getcap /usr/bin/v2ray-rs-netctl | grep -Eq 'cap_net_admin=ep$'
+            getcap /usr/bin/v2ray-rs-antidpi | grep -Eq 'cap_net_admin,cap_net_raw=ep$|cap_net_admin=ep cap_net_raw=ep$'
+          }
+          assert_helpers
+          test ! -e /run/v2ray-rs
+          test ! -e /etc/v2ray-rs
+          test ! -e /var/lib/v2ray-rs
+          test ! -e /var/cache/v2ray-rs
+
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 install -y --no-install-recommends binutils
+          for bin in v2ray-rs v2ray-rsd v2ray-rsctl; do
+            out=$(readelf -d "/usr/bin/$bin")
+            if printf '%s\n' "$out" | grep -qiE 'NEEDED.*(libgtk-4|libadwaita)'; then
+              echo "::error::$bin links GTK or libadwaita"
+              exit 1
+            fi
+          done
+          for helper in v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi; do
+            out=$(readelf -d "/usr/bin/$helper")
+            if printf '%s\n' "$out" | grep -q 'NEEDED'; then
+              echo "::error::$helper is not static"
+              exit 1
+            fi
+          done
+
+          install -d -m 0700 -o v2ray-rs -g v2ray-rs /etc/v2ray-rs /var/lib/v2ray-rs/data
+          printf 'etc-sentinel\n' >/etc/v2ray-rs/sentinel
+          printf 'data-sentinel\n' >/var/lib/v2ray-rs/data/sentinel
+
+          setcap -r /usr/bin/v2ray-rs-netctl
+          test -z "$(getcap /usr/bin/v2ray-rs-netctl)"
+          V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-amd64.deb" sh install.sh --deb
+          assert_helpers
+          test "$(cat /etc/v2ray-rs/sentinel)" = 'etc-sentinel'
+          test "$(cat /var/lib/v2ray-rs/data/sentinel)" = 'data-sentinel'
+
+          cand_ver=$(dpkg-deb -f v2ray-rs-amd64.deb Version)
+          raw_ver=$(scripts/check-pkgbuild-version.sh --print-version)
+          downgrade_work=$(mktemp -d)
+          tar -xzf v2ray-rs-x86_64-linux.tar.gz -C "$downgrade_work"
+          mv "$downgrade_work/v2ray-rs-${raw_ver}-x86_64-linux" "$downgrade_work/v2ray-rs-0.0.1-x86_64-linux"
+          tar -C "$downgrade_work" -czf "$downgrade_work/v2ray-rs-0.0.1.tar.gz" "v2ray-rs-0.0.1-x86_64-linux"
+          scripts/build-deb.sh --tarball "$downgrade_work/v2ray-rs-0.0.1.tar.gz" --version 0.0.1 --out "$downgrade_work/out"
+          V2RAY_RS_DOWNLOAD_URL="file://$downgrade_work/out/v2ray-rs-amd64.deb" sh install.sh --deb
+          test "$(dpkg-query -W -f='${Version}' v2ray-rs)" = '0.0.1'
+          assert_helpers
+          test "$(cat /etc/v2ray-rs/sentinel)" = 'etc-sentinel'
+          test "$(cat /var/lib/v2ray-rs/data/sentinel)" = 'data-sentinel'
+
+          V2RAY_RS_DOWNLOAD_URL="file://$PWD/v2ray-rs-amd64.deb" sh install.sh --deb
+          test "$(dpkg-query -W -f='${Version}' v2ray-rs)" = "$cand_ver"
+          assert_helpers
+          test "$(cat /etc/v2ray-rs/sentinel)" = 'etc-sentinel'
+          test "$(cat /var/lib/v2ray-rs/data/sentinel)" = 'data-sentinel'
+          rm -rf "$downgrade_work"
+      - name: Run X11, Wayland, and SysV smoke
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=2 install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri \
+            xvfb xauth x11-utils xdotool imagemagick weston python3 locales dbus
+          if grep -q '^ID=ubuntu$' /etc/os-release; then
+            locale-gen ru_RU.UTF-8 en_US.UTF-8
+          else
+            sed -i 's/^# *ru_RU.UTF-8/ru_RU.UTF-8/' /etc/locale.gen
+            sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+            locale-gen
+          fi
+          locale -a | grep -qi '^ru_RU\.utf-\?8$'
+          locale -a | grep -qi '^en_US\.utf-\?8$'
+
+          useradd -m -s /bin/bash sysvsmoke
+          test ! -e /run/v2ray-rs
+          install -d -m750 -o sysvsmoke -g sysvsmoke /run/v2ray-rs
+          runuser -u sysvsmoke -- env V2RAY_RS_SYSV_SMOKE=1 scripts/test-sysv-init.sh \
+            --daemon /usr/bin/v2ray-rsd --ctl /usr/bin/v2ray-rsctl \
+            --script /etc/init.d/v2ray-rsd
+          rmdir /run/v2ray-rs
+
+          dbus-run-session -- bash scripts/smoke-gpui-package.sh \
+            --bin /usr/bin/v2ray-rs --ctl /usr/bin/v2ray-rsctl \
+            --backend x11 --locale ru_RU.UTF-8
+          dbus-run-session -- bash scripts/smoke-gpui-package.sh \
+            --bin /usr/bin/v2ray-rs --ctl /usr/bin/v2ray-rsctl \
+            --backend wayland --locale ru_RU.UTF-8
+      - name: Verify apt remove and purge semantics
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          install -d -m 0700 -o v2ray-rs -g v2ray-rs /var/cache/v2ray-rs
+          printf 'cache-sentinel\n' >/var/cache/v2ray-rs/sentinel
+
+          apt-get remove -y v2ray-rs 2>&1 | tee remove.log
+          grep -Fq 'Privilege cleanup verified' remove.log
+          test ! -e /usr/bin/v2ray-rs-netctl
+          test ! -e /usr/bin/v2ray-rs-run
+          test ! -e /usr/bin/v2ray-rs-antidpi
+          test -f /etc/init.d/v2ray-rsd
+          test "$(cat /etc/v2ray-rs/sentinel)" = 'etc-sentinel'
+          test "$(cat /var/lib/v2ray-rs/data/sentinel)" = 'data-sentinel'
+          test "$(cat /var/cache/v2ray-rs/sentinel)" = 'cache-sentinel'
+          getent group v2ray-rs >/dev/null
+          getent passwd v2ray-rs >/dev/null
+          getent passwd v2ray-rs-bypass >/dev/null
+
+          apt-get purge -y v2ray-rs
+          test ! -e /var/cache/v2ray-rs
+          test ! -e /etc/init.d/v2ray-rsd
+          test "$(cat /etc/v2ray-rs/sentinel)" = 'etc-sentinel'
+          test "$(cat /var/lib/v2ray-rs/data/sentinel)" = 'data-sentinel'
+          getent group v2ray-rs >/dev/null
+          getent passwd v2ray-rs >/dev/null
+          getent passwd v2ray-rs-bypass >/dev/null
+
   appimage:
     name: AppImage
     needs: tarball
     runs-on: ubuntu-latest
-    container: debian:trixie
+    container: debian:bookworm
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install AppImage build tools (no GTK)
@@ -242,7 +465,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             pkgconf libxcb1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 \
             desktop-file-utils ca-certificates curl file binutils \
-            fuse3 libfuse2t64 dpkg-dev
+            fuse3 libfuse2 dpkg-dev
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
@@ -539,7 +762,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages, services]
+    needs: [quality, qualification, tarball, tarball-smoke, deb-smoke, appimage, appimage-smoke, arch-packages, services]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -549,6 +772,10 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tarball
+          path: release-assets
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: deb
           path: release-assets
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

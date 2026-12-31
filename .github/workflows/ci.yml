@@ -164,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler iproute2 nftables ethtool openssl jq
+          sudo apt-get install -y protobuf-compiler iproute2 nftables ethtool openssl jq shellcheck dash
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           unshare -rn true
           sudo modprobe tun
@@ -233,6 +233,67 @@ jobs:
       - name: Verify Arch hook scriptlet in private namespaces
         run: |
           sudo env V2RAY_RS_REQUIRE_NETNS=1 timeout 5m /usr/bin/bash scripts/test-arch-hook-namespace.sh
+      - name: Verify Debian maintainer hooks and package builder
+        run: |
+          set -euo pipefail
+          dash -n pkg/debian/postinst pkg/debian/prerm pkg/debian/postrm
+          shellcheck pkg/debian/postinst pkg/debian/prerm pkg/debian/postrm scripts/build-deb.sh
+          sudo env V2RAY_RS_REQUIRE_NETNS=1 timeout 5m /usr/bin/bash scripts/test-deb-hook-namespace.sh
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          root="$work/v2ray-rs-0.24.0-rc.1-x86_64-linux"
+          mkdir -p "$root/bin" \
+            "$root/share/v2ray-rs/services/systemd" \
+            "$root/share/v2ray-rs/services/sysusers" \
+            "$root/share/v2ray-rs/services/tmpfiles" \
+            "$root/share/v2ray-rs/services/sysv" \
+            "$root/share/applications" \
+            "$root/share/icons/hicolor/scalable/apps" \
+            "$root/share/icons/hicolor/symbolic/apps" \
+            "$root/share/icons/hicolor/256x256/apps" \
+            "$root/share/locale/en_US/LC_MESSAGES" \
+            "$root/share/locale/ru_RU/LC_MESSAGES"
+          printf 'int main(void) { return 0; }\n' >"$work/dyn.c"
+          printf 'void _start(void) { __asm__ volatile("mov $60, %%eax; xor %%edi, %%edi; syscall"); }\n' >"$work/stat.c"
+          cc "$work/dyn.c" -o "$work/dyn"
+          cc -nostdlib -static "$work/stat.c" -o "$work/stat"
+          for bin in v2ray-rs v2ray-rsd v2ray-rsctl; do
+            install -m 0755 "$work/dyn" "$root/bin/$bin"
+          done
+          for bin in v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi; do
+            install -m 0755 "$work/stat" "$root/bin/$bin"
+          done
+          for rel in \
+            share/v2ray-rs/services/systemd/v2ray-rsd.service \
+            share/v2ray-rs/services/systemd/v2ray-rsd.user.service \
+            share/v2ray-rs/services/sysusers/v2ray-rs.conf \
+            share/v2ray-rs/services/tmpfiles/v2ray-rs.conf \
+            share/v2ray-rs/services/sysv/v2ray-rsd \
+            share/applications/com.github.v2ray-rs.desktop \
+            share/icons/hicolor/scalable/apps/com.github.v2ray-rs.svg \
+            share/icons/hicolor/symbolic/apps/com.github.v2ray-rs-symbolic.svg \
+            share/icons/hicolor/256x256/apps/com.github.v2ray-rs.png \
+            share/locale/en_US/LC_MESSAGES/v2ray-rs.mo \
+            share/locale/ru_RU/LC_MESSAGES/v2ray-rs.mo \
+            LICENSE; do
+            printf 'fixture\n' >"$root/$rel"
+          done
+          tar -C "$work" -czf "$work/fixture.tar.gz" "v2ray-rs-0.24.0-rc.1-x86_64-linux"
+          (umask 0077 && scripts/build-deb.sh --tarball "$work/fixture.tar.gz" --version 0.24.0-rc.1 --out "$work/out")
+          (cd "$work/out" && sha256sum -c v2ray-rs-amd64.deb.sha256)
+          info=$(dpkg-deb -I "$work/out/v2ray-rs-amd64.deb")
+          printf '%s\n' "$info" | grep -q 'Version: 0.24.0~rc.1'
+          printf '%s\n' "$info" | grep -q 'Description:'
+          contents=$(dpkg-deb -c "$work/out/v2ray-rs-amd64.deb")
+          printf '%s\n' "$contents" | grep -q '\./usr/bin/v2ray-rs$'
+          printf '%s\n' "$contents" | grep -q '\./etc/init.d/v2ray-rsd$'
+          dpkg-deb -I "$work/out/v2ray-rs-amd64.deb" md5sums >"$work/md5sums"
+          test -s "$work/md5sums"
+          ! grep -q 'etc/init.d/v2ray-rsd$' "$work/md5sums"
+          members=$(ar t "$work/out/v2ray-rs-amd64.deb")
+          printf '%s\n' "$members" | grep -Fxq 'control.tar.xz'
+          printf '%s\n' "$members" | grep -Fxq 'data.tar.xz'
 
   audit:
     name: Advisory audit

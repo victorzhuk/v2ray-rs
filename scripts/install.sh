@@ -8,6 +8,7 @@
 #
 # Environment:
 #   V2RAY_RS_INSTALL_DIR    install prefix (default: $HOME/.local)
+#   V2RAY_RS_INSTALL_METHOD install method: tarball (default) or deb (root)
 #   V2RAY_RS_VERSION        pin a release, e.g. 0.16.1 (default: latest)
 #   V2RAY_RS_NO_MODIFY_PATH set to 1 to leave shell rc files alone
 #   V2RAY_RS_DOWNLOAD_URL   override the release asset base URL
@@ -25,15 +26,17 @@ has_local 2>/dev/null || alias local=typeset
 APP_NAME="v2ray-rs"
 REPO="victorzhuk/v2ray-rs"
 ARTIFACT="v2ray-rs-x86_64-linux.tar.gz"
+DEB_ARTIFACT="v2ray-rs-amd64.deb"
 INSTALL_URL="https://github.com/victorzhuk/v2ray-rs/releases/latest/download/install.sh"
 
-# gen-installer.sh rewrites these two assignments at release time. Everything
+# gen-installer.sh rewrites these assignments at release time. Everything
 # downstream tests them by *shape* rather than comparing against the placeholder
 # text: a blanket substitution would otherwise rewrite the comparisons too and
 # turn them into tautologies, silently disabling both pinning and verification.
 # Shape checks also reject a substitution that produced something malformed.
 APP_VERSION="@VERSION@"
 ARTIFACT_SHA256="@SHA256@"
+DEB_SHA256="@DEB_SHA256@"
 
 # Releases up to GTK_LAST_VERSION link GTK4/libadwaita dynamically; newer
 # releases ship the GPUI frontend (libxcb + libxkbcommon).
@@ -41,7 +44,18 @@ GTK_LAST_VERSION="0.22.1"
 GTK_MIN="4.18"
 ADW_MIN="1.7"
 
-PREFIX="${V2RAY_RS_INSTALL_DIR:-$HOME/.local}"
+# Defer $HOME/.local expansion until tarball mode is selected so --deb works
+# when HOME is unset under sudo and set -u.
+if [ -n "${V2RAY_RS_INSTALL_DIR+x}" ]; then
+    PREFIX_EXPLICIT=1
+    PREFIX="$V2RAY_RS_INSTALL_DIR"
+else
+    PREFIX_EXPLICIT=0
+    PREFIX=""
+fi
+INSTALL_METHOD_ENV="${V2RAY_RS_INSTALL_METHOD:-}"
+INSTALL_METHOD="tarball"
+DEB_FLAG=0
 NO_MODIFY_PATH="${V2RAY_RS_NO_MODIFY_PATH:-0}"
 PRINT_QUIET=0
 PRINT_VERBOSE=0
@@ -75,15 +89,17 @@ USAGE:
 OPTIONS:
     -v, --verbose           verbose output
     -q, --quiet             suppress progress output
-        --no-modify-path    do not touch shell rc files
-        --uninstall         remove a previous install from the prefix
+        --deb               install the Debian/Ubuntu .deb package via apt-get (root only)
+        --no-modify-path    do not touch shell rc files (no-op with --deb)
+        --uninstall         remove a previous tarball install from the prefix
     -h, --help              print this help
 
 ENVIRONMENT:
-    V2RAY_RS_INSTALL_DIR    install prefix (default: \$HOME/.local)
+    V2RAY_RS_INSTALL_DIR    install prefix (default: \$HOME/.local; rejected with --deb)
+    V2RAY_RS_INSTALL_METHOD install method: tarball (default) or deb (root only)
     V2RAY_RS_VERSION        pin a release, e.g. 0.16.1
-    V2RAY_RS_NO_MODIFY_PATH set to 1 to leave shell rc files alone
-    V2RAY_RS_INSTALL_USER_UNIT set to 1 to install a systemd user unit
+    V2RAY_RS_NO_MODIFY_PATH set to 1 to leave shell rc files alone (no-op with --deb)
+    V2RAY_RS_INSTALL_USER_UNIT set to 1 to install a systemd user unit (rejected with --deb)
 EOF
 }
 
@@ -121,9 +137,19 @@ ensure() { "$@" || err "command failed: $*"; }
 
 main() {
     parse_args "$@"
-    validate_prefix
+    resolve_install_method
     V2RAY_RS_VERSION=${V2RAY_RS_VERSION:-}
     V2RAY_RS_VERSION=${V2RAY_RS_VERSION#v}
+
+    if [ "$INSTALL_METHOD" = "deb" ]; then
+        install_deb
+        return 0
+    fi
+
+    if [ "$PREFIX_EXPLICIT" -eq 0 ]; then
+        PREFIX="$HOME/.local"
+    fi
+    validate_prefix
 
     if [ "$DO_UNINSTALL" = 1 ]; then
         uninstall
@@ -189,11 +215,155 @@ parse_args() {
             -h|--help) usage; exit 0 ;;
             -v|--verbose) PRINT_VERBOSE=1 ;;
             -q|--quiet) PRINT_QUIET=1 ;;
+            --deb) DEB_FLAG=1 ;;
             --no-modify-path) NO_MODIFY_PATH=1 ;;
             --uninstall) DO_UNINSTALL=1 ;;
             *) err "unknown option $arg (try --help)" ;;
         esac
     done
+}
+
+resolve_install_method() {
+    case "$INSTALL_METHOD_ENV" in
+        ""|tarball|deb) ;;
+        *) err "unknown V2RAY_RS_INSTALL_METHOD: $INSTALL_METHOD_ENV (expected tarball or deb)" ;;
+    esac
+    if [ "$DEB_FLAG" -eq 1 ] && [ "$INSTALL_METHOD_ENV" = "tarball" ]; then
+        err "--deb conflicts with V2RAY_RS_INSTALL_METHOD=tarball"
+    fi
+    if [ "$DEB_FLAG" -eq 1 ] || [ "$INSTALL_METHOD_ENV" = "deb" ]; then
+        INSTALL_METHOD="deb"
+    else
+        INSTALL_METHOD="tarball"
+    fi
+}
+
+deb_artifact_url() {
+    if [ -n "${V2RAY_RS_DOWNLOAD_URL:-}" ]; then
+        echo "$V2RAY_RS_DOWNLOAD_URL"
+    elif [ -n "${V2RAY_RS_VERSION:-}" ]; then
+        echo "https://github.com/$REPO/releases/download/v$V2RAY_RS_VERSION/$DEB_ARTIFACT"
+    elif is_pinned_version; then
+        echo "https://github.com/$REPO/releases/download/v$APP_VERSION/$DEB_ARTIFACT"
+    else
+        echo "https://github.com/$REPO/releases/latest/download/$DEB_ARTIFACT"
+    fi
+}
+
+warn_deb_path_shadowing() {
+    local _name _found _dir _canon
+    for _name in v2ray-rs v2ray-rsd v2ray-rsctl; do
+        _found=$(command -v "$_name" 2>/dev/null) || continue
+        case "$_found" in
+            /*) ;;
+            *) continue ;;
+        esac
+        _dir=$(dirname "$_found")
+        _canon=$(cd -P "$_dir" 2>/dev/null && pwd -P) || _canon="$_dir"
+        if [ "$_canon" != "/usr/bin" ]; then
+            warn "$_found shadows /usr/bin/$_name on PATH (note: sudo PATH may differ from your shell PATH)"
+        fi
+    done
+}
+
+install_deb() {
+    local _file _url _cand_ver _inst_info _inst_status _inst_ver _apt_extra _install_rc _post_status
+
+    if [ "$DO_UNINSTALL" = 1 ]; then
+        err "--uninstall is not supported with --deb; use 'sudo apt remove v2ray-rs' or 'sudo apt purge v2ray-rs'"
+    fi
+    if [ "$PREFIX_EXPLICIT" -eq 1 ]; then
+        err "V2RAY_RS_INSTALL_DIR is not supported with --deb"
+    fi
+    case "${V2RAY_RS_INSTALL_USER_UNIT:-0}" in
+        ""|0) ;;
+        *) err "V2RAY_RS_INSTALL_USER_UNIT is not supported with --deb" ;;
+    esac
+
+    need_cmd id
+    if [ "$(id -u)" -ne 0 ]; then
+        err "--deb installs system-wide and requires root; re-run with:
+    curl -fsSL $INSTALL_URL | sudo sh -s -- --deb"
+    fi
+
+    need_cmd apt-get
+    need_cmd dpkg
+    need_cmd dpkg-deb
+    need_cmd dpkg-query
+    need_cmd uname
+    need_cmd mktemp
+    need_cmd rm
+    need_cmd chmod
+    need_cmd awk
+    need_cmd dirname
+    downloader --check
+    check_cmd sha256sum || err "sha256sum not found; refusing to install an unverified download"
+    check_arch
+
+    _tmp_dir=$(mktemp -d) || err "could not create a temporary directory"
+    trap 'rm -rf "${_tmp_dir:-}"' EXIT
+    trap 'trap - INT TERM; rm -rf "${_tmp_dir:-}"; exit 130' INT
+    trap 'trap - INT TERM; rm -rf "${_tmp_dir:-}"; exit 143' TERM
+    # apt-get treats a relative path as a package name/regex and reads local
+    # packages as the unprivileged _apt user.
+    _tmp_dir=$(cd -P "$_tmp_dir" && pwd -P) || err "could not resolve temporary directory"
+    ensure chmod 0755 "$_tmp_dir"
+    _file="$_tmp_dir/$DEB_ARTIFACT"
+    _url="$(deb_artifact_url)"
+
+    say "downloading $APP_NAME Debian package from $_url"
+    downloader "$_url" "$_file" || err "download failed: $_url"
+    verify_checksum "$_file" "$_url" "$DEB_SHA256" "$DEB_ARTIFACT"
+    ensure chmod 0644 "$_file"
+
+    _cand_ver=$(dpkg-deb -f "$_file" Version) || err "could not read Version from $_file"
+    [ -n "$_cand_ver" ] || err "package $_file has an empty Version field"
+
+    _inst_info=$(dpkg-query -W -f='${db:Status-Status} ${Version}\n' "$APP_NAME" 2>/dev/null || true)
+    _inst_status=${_inst_info%% *}
+    _inst_ver=""
+    if [ "$_inst_info" != "$_inst_status" ]; then
+        _inst_ver=${_inst_info#* }
+    fi
+
+    _apt_extra=""
+    if [ "$_inst_status" = "installed" ] && [ -n "$_inst_ver" ]; then
+        if dpkg --compare-versions "$_cand_ver" eq "$_inst_ver"; then
+            _apt_extra="--reinstall"
+        elif dpkg --compare-versions "$_cand_ver" lt "$_inst_ver"; then
+            if [ -n "${V2RAY_RS_VERSION:-}" ] || [ -n "${V2RAY_RS_DOWNLOAD_URL:-}" ]; then
+                _apt_extra="--allow-downgrades"
+            else
+                err "refusing to downgrade installed $APP_NAME $_inst_ver to $_cand_ver (set V2RAY_RS_VERSION or V2RAY_RS_DOWNLOAD_URL explicitly to allow downgrades)"
+            fi
+        fi
+    fi
+
+    _install_rc=0
+    if [ -n "$_apt_extra" ]; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$_apt_extra" "$_file" || _install_rc=$?
+    else
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$_file" || _install_rc=$?
+    fi
+    if [ "$_install_rc" -ne 0 ]; then
+        _post_status=$(dpkg-query -W -f='${db:Status-Status}\n' "$APP_NAME" 2>/dev/null || true)
+        case "$_post_status" in
+            half-configured|unpacked)
+                err "apt-get install failed with $APP_NAME in state '$_post_status'; not retrying"
+                ;;
+        esac
+        DEBIAN_FRONTEND=noninteractive apt-get update || err "apt-get update failed after apt-get install error"
+        if [ -n "$_apt_extra" ]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "$_apt_extra" "$_file" || err "apt-get install failed after apt-get update"
+        else
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "$_file" || err "apt-get install failed after apt-get update"
+        fi
+    fi
+
+    rm -rf "$_tmp_dir"
+    _tmp_dir=""
+    warn_deb_path_shadowing
+    say "everything's installed"
 }
 
 check_arch() {
@@ -472,11 +642,15 @@ required_bins() {
 }
 
 # A substituted digest is exactly 64 lowercase hex characters.
-is_pinned_sha256() {
-    case "$ARTIFACT_SHA256" in
+is_valid_sha256() {
+    case "$1" in
         "" | *[!0-9a-f]*) return 1 ;;
     esac
-    [ "${#ARTIFACT_SHA256}" -eq 64 ]
+    [ "${#1}" -eq 64 ]
+}
+
+is_pinned_sha256() {
+    is_valid_sha256 "$ARTIFACT_SHA256"
 }
 
 artifact_url() {
@@ -493,29 +667,30 @@ artifact_url() {
 
 # The baked digest describes exactly one artifact, so it only applies when
 # nothing has redirected the download somewhere else.
-baked_digest_applies() {
-    is_pinned_sha256 || return 1
+baked_digest_applies_for() {
+    is_valid_sha256 "$1" || return 1
     [ -z "${V2RAY_RS_DOWNLOAD_URL:-}" ] || return 1
     [ -z "${V2RAY_RS_VERSION:-}" ] || [ "${V2RAY_RS_VERSION:-}" = "$APP_VERSION" ]
 }
 
+baked_digest_applies() {
+    baked_digest_applies_for "$ARTIFACT_SHA256"
+}
+
 # Prefers the digest baked into this script, since that one was fixed when the
 # script was published. Falls back to the `.sha256` published beside the
-# tarball, which only proves the download was not corrupted in transit.
+# artifact, which only proves the download was not corrupted in transit.
 resolve_expected_sha256() {
-    local _url="$1" _side="$2.sha256" _want
+    local _url="$1" _side="$2.sha256" _pinned="${3:-$ARTIFACT_SHA256}" _want
 
-    if baked_digest_applies; then
-        echo "$ARTIFACT_SHA256"
+    if baked_digest_applies_for "$_pinned"; then
+        echo "$_pinned"
         return 0
     fi
 
     if downloader "$_url.sha256" "$_side" 2>/dev/null; then
         _want=$(awk 'NR==1 {print $1}' "$_side")
-        case "$_want" in
-            "" | *[!0-9a-f]*) _want="" ;;
-        esac
-        [ "${#_want}" -eq 64 ] || _want=""
+        is_valid_sha256 "$_want" || _want=""
     fi
 
     [ -n "${_want:-}" ] || return 1
@@ -523,11 +698,11 @@ resolve_expected_sha256() {
 }
 
 verify_checksum() {
-    local _file="$1" _url="$2" _want _got _hashed
+    local _file="$1" _url="$2" _pinned="${3:-$ARTIFACT_SHA256}" _label="${4:-$ARTIFACT}" _want _got _hashed
 
     check_cmd sha256sum || err "sha256sum not found; refusing to install an unverified download"
 
-    _want=$(resolve_expected_sha256 "$_url" "$_file") ||
+    _want=$(resolve_expected_sha256 "$_url" "$_file" "$_pinned") ||
         err "no checksum available for this download; refusing to install it"
 
     # Check the verifier's exit status on the complete output first: parsing a
@@ -541,10 +716,10 @@ verify_checksum() {
     want: $_want
     got:  $_got"
 
-    if baked_digest_applies; then
+    if baked_digest_applies_for "$_pinned"; then
         say_verbose "checksum ok (pinned in this installer)"
     else
-        say "checksum ok (from $ARTIFACT.sha256; not pinned by this installer)"
+        say "checksum ok (from $_label.sha256; not pinned by this installer)"
     fi
 }
 
@@ -1076,7 +1251,7 @@ home-directory install cannot provide. For them, either install system-wide:
 
     curl -fsSL $INSTALL_URL | sudo env V2RAY_RS_INSTALL_DIR=/usr/local sh
 
-or use a distribution package (on Arch: yay -S v2ray-rs-bin), which sets the
+or use a distribution package (on Debian/Ubuntu: curl -fsSL $INSTALL_URL | sudo sh -s -- --deb; on Arch: yay -S v2ray-rs-bin), which sets the
 helper privileges up for you.
 
 You also need a backend: v2ray, xray, or sing-box.

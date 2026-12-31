@@ -4,25 +4,37 @@
 # download only when the release publishes a matching .sha256 beside it.
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-    echo "usage: gen-installer.sh VERSION ARTIFACT_PATH OUTPUT_PATH" >&2
+if [[ $# -ne 4 ]]; then
+    echo "usage: gen-installer.sh VERSION TARBALL_PATH DEB_PATH OUTPUT_PATH" >&2
     exit 2
 fi
 
 version=$1
-artifact=$2
-output=$3
+tarball=$2
+deb=$3
+output=$4
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-[[ -f $artifact ]] || { echo "no such artifact: $artifact" >&2; exit 1; }
-sha=$(sha256sum -b "$artifact" | awk '{print $1}')
+[[ -f $tarball ]] || { echo "no such tarball: $tarball" >&2; exit 1; }
+[[ -f $deb ]] || { echo "no such deb: $deb" >&2; exit 1; }
 
-sed -e "s|@VERSION@|${version}|" -e "s|@SHA256@|${sha}|" \
+hash_file() {
+    local path=$1 out
+    out=$(sha256sum -b "$path") || { echo "sha256sum failed for $path" >&2; exit 1; }
+    printf '%s\n' "$out" | awk 'NR==1 {print $1}'
+}
+
+sha=$(hash_file "$tarball")
+deb_sha=$(hash_file "$deb")
+
+sed -e "s|@VERSION@|${version}|" \
+    -e "s|@SHA256@|${sha}|" \
+    -e "s|@DEB_SHA256@|${deb_sha}|" \
     "$repo/scripts/install.sh" >"$output"
 chmod +x "$output"
 
 # Assert the *result*, not merely that a substitution happened. The generated
-# installer decides whether it is pinned by inspecting the shape of these two
+# installer decides whether it is pinned by inspecting the shape of these
 # values, so that is exactly what has to hold here.
 assert_pinned() {
     local name=$1 pattern=$2 value
@@ -35,10 +47,11 @@ assert_pinned() {
 
 assert_pinned APP_VERSION '^[0-9]'
 assert_pinned ARTIFACT_SHA256 '^[0-9a-f]{64}$'
+assert_pinned DEB_SHA256 '^[0-9a-f]{64}$'
 
-if grep -q '@VERSION@\|@SHA256@' "$output"; then
+if grep -q '@VERSION@\|@SHA256@\|@DEB_SHA256@' "$output"; then
     echo "placeholders left unsubstituted in $output" >&2
     exit 1
 fi
 
-echo "$output ($version, sha256 $sha)"
+echo "$output ($version, sha256 $sha, deb sha256 $deb_sha)"

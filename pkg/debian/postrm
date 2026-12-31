@@ -1,0 +1,50 @@
+#!/bin/sh
+# shellcheck shell=dash
+set -eu
+PATH="/usr/sbin:/sbin:${PATH:-/usr/bin:/bin}"
+export PATH
+
+CACHE_DIR=/var/cache/v2ray-rs
+
+_remove() {
+    local _systemd_run_dir
+    _systemd_run_dir="${V2RAY_RS_SYSTEMD_RUN_DIR:-/run/systemd/system}"
+    if [ -d "$_systemd_run_dir" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -qtf /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
+}
+
+_purge() {
+    if [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
+        rm -rf -- "$CACHE_DIR"
+    fi
+    if command -v update-rc.d >/dev/null 2>&1; then
+        update-rc.d v2ray-rsd remove >/dev/null 2>&1 || true
+    fi
+    echo "==> Retaining /etc/v2ray-rs, /var/lib/v2ray-rs, the v2ray-rs group/user, and the v2ray-rs-bypass user."
+    echo "==> Remove them manually only when retiring the service permanently:"
+    echo "        sudo rm -rf /etc/v2ray-rs /var/lib/v2ray-rs"
+    echo "        sudo userdel v2ray-rs; sudo userdel v2ray-rs-bypass; sudo groupdel v2ray-rs"
+}
+
+case "${1:-}" in
+    remove)
+        _remove
+        ;;
+    purge)
+        _purge
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        exit 0
+        ;;
+    *)
+        echo "postrm called with unknown argument: ${1:-<empty>}" >&2
+        exit 1
+        ;;
+esac

@@ -89,10 +89,13 @@ about an unavailable host tool.
 A missing prerequisite blocks the affected scenario. It never permits a passing
 skip. Record the row as BLOCKED with the reason.
 
-The package recipes are `pkg/archlinux/PKGBUILD` and the `PKGBUILD-bin` produced
-by the release job. Their shared install hook is
-`pkg/archlinux/v2ray-rs.install`, which creates the system group `v2ray-rs` and
-the system user `v2ray-rs-bypass`, then applies `0750 root:v2ray-rs` and
+The Arch package recipes are `pkg/archlinux/PKGBUILD` and the `PKGBUILD-bin`
+produced by the release job, sharing `pkg/archlinux/v2ray-rs.install`. The
+Debian/Ubuntu package (`v2ray-rs-amd64.deb`) is built from `pkg/debian/` and
+`scripts/build-deb.sh`, using maintainer hooks
+`pkg/debian/{postinst,prerm,postrm}`. Both hook sets create the system group
+`v2ray-rs` and the system user `v2ray-rs-bypass` (Debian also creates the
+`v2ray-rs` service user), then apply `0750 root:v2ray-rs` and
 `cap_net_admin+ep` to `v2ray-rs-netctl`, `0750 root:v2ray-rs` and
 `cap_net_admin,cap_net_raw+ep` to `v2ray-rs-antidpi`, and `4750 root:v2ray-rs`
 to `v2ray-rs-run`.

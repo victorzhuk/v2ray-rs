@@ -674,7 +674,7 @@ For the supported TUN path, use the system-wide tarball install:
 
     curl -fsSL $TARBALL_INSTALL_URL | sudo env V2RAY_RS_INSTALL_DIR=/usr/local sh
 
-or a distribution package (on Arch: yay -S v2ray-rs-bin).
+or a distribution package (on Debian/Ubuntu: curl -fsSL $TARBALL_INSTALL_URL | sudo sh -s -- --deb; on Arch: yay -S v2ray-rs-bin).
 
 This script never runs sudo and modifies nothing outside $PREFIX except the
 shell rc source lines above. You also need a backend: v2ray, xray, or sing-box.

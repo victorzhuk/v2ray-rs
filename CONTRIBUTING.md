@@ -22,7 +22,7 @@ All tooling floors are kept aligned across `Cargo.toml`, `rust-toolchain.toml`, 
 - **Protocol Buffers compiler**: `protobuf-compiler` (Debian/Ubuntu) or `protobuf` (Arch Linux) providing `protoc`.
 - **GPUI development libraries**: `pkgconf` and development headers for `xcb`, `xkbcommon`, `xkbcommon-x11`, and `fontconfig`.
 - **Optional GTK4 build libraries**: `gtk4` and `libadwaita` development files are required only when building or testing with `--features gtk-ui,geodata-fetch` or `--all-features`.
-- **Distribution tarball tools**: `gettext` (`msgfmt` and `msgunfmt`) and the `x86_64-unknown-linux-musl` Rust target (`rustup target add x86_64-unknown-linux-musl`) are required for `make dist`.
+- **Distribution packaging tools**: `gettext` (`msgfmt` and `msgunfmt`) and the `x86_64-unknown-linux-musl` Rust target (`rustup target add x86_64-unknown-linux-musl`) are required for `make dist`. `dpkg-deb` is required for `make deb` (`scripts/build-deb.sh`).
 - **Git** and a Linux desktop environment (X11 or Wayland) for running the GUI.
 
 ### First-time Setup
@@ -134,8 +134,8 @@ The desktop and CLI talk to `v2ray-rsd` over a Unix socket rather than linking t
 - **Process supervision and pre-launch TUN DNS pinning**: `crates/process/src/session/` (`supervisor.rs`, `builders.rs`, `health.rs`, `probe.rs`, `cleanup.rs`, `backend_warning.rs`) supervises running proxy backends, delegates `https://` health probes to `v2ray-rs-subscription::HttpHealthProber` (`health_probe.rs`), delivers control events reliably while bounding log channels (dropping excess lines rather than growing memory without bound), tracks health and DNS failure windows for optional failover, and enforces fail-closed cleanup (`CleanupPending`, `CleanupRecoveryRequired`, and `EngineDegraded`) for TUN and Anti-DPI helpers. The same session layer owns pre-launch TUN hostname DNS pinning (`pins_enabled`, `resolve_pins`, `pin_hosts_for`, `pin_hosts`, `apply_pins`, `unpinned_host`, `probe_pins`): it runs **only** when `settings.tun.enabled && settings.backend.backend_type != BackendType::V2ray` (TUN mode with `xray` or `sing-box`, never proxy-only mode and never `v2ray`), resolves node hostnames via OS lookup, writes `HostOverride` entries into `effective_settings.dns.hosts`, and gates xray TUN `capture_dns`.
 - **Effective DNS and host-override rendering**: `crates/core/src/resolve.rs` does not perform DNS pinning (`resolve_via_nodes`, `ConnectionCandidate`, `LatencySnapshot`, `ConnectionPlanner`); `crates/core/src/config/` consumes `settings.dns.hosts` (`HostOverride`), `EffectiveDns`, and `effective_dns_strategy` (enforcing IPv4-only when TUN has no IPv6 tunnel address, protecting reserved server tags `hosts`, `fakeip`, `sys-dns-bootstrap`, `tun-dns-fallback`, and normalizing sing-box domain suffixes via `normalize_domain_suffix`) when emitting generated backend configs for `v2ray`, `xray`, and `sing-box`.
 - **Subscription config bundles (`subscription_blobs/`):** `AppPaths::subscription_blobs_dir()` resolves to `<data-dir>/subscriptions/` for persisted JSON config bundles. User-added local `File` sources outside that directory are not managed bundle files.
-- **Release assets:** `make dist` stages `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, the static helpers, desktop assets, catalogs, the license, and all five templates under `share/v2ray-rs/services/`. The tarball installer requires the daemon, CLI, and templates for releases after the stable `0.23.1` baseline. Both Arch recipes ship the two systemd units and the `sysusers.d` and `tmpfiles.d` fragments. Debian asset metadata also ships `/etc/init.d/v2ray-rsd`. The AppImage bundles the desktop, daemon, and CLI but omits `v2ray-rs-run`. Its installer does not install host services.
-- **Service assets:** Edit the canonical templates in `pkg/services/`. Do not add `NoNewPrivileges` or a directive that implies it to either systemd unit. This would block the privileged helper paths that rely on file capabilities or setuid. Run `v2ray-rsd import-user-data` before enabling a new system service when moving an existing user workspace. See the [release runbook](docs/RELEASE.md#service-opt-in-upgrades-and-rollback) for explicit systemd and SysV opt-in.
+- **Release assets:** `make dist` stages `v2ray-rs`, `v2ray-rsd`, `v2ray-rsctl`, the static helpers, desktop assets, catalogs, the license, and all five templates under `share/v2ray-rs/services/`. `make deb` (`scripts/build-deb.sh`) repacks that tarball with `pkg/debian/` into `v2ray-rs-amd64.deb` and `v2ray-rs-amd64.deb.sha256` (`[package.metadata.deb]` is removed from `crates/ui/Cargo.toml`). The tarball installer requires the daemon, CLI, and templates for releases after the stable `0.23.1` baseline. Both Arch recipes ship the two systemd units and the `sysusers.d` and `tmpfiles.d` fragments. Debian also ships conffile `/etc/init.d/v2ray-rsd`. The AppImage bundles the desktop, daemon, and CLI but omits `v2ray-rs-run`. Its installer does not install host services.
+- **Service assets:** Edit the canonical templates in `pkg/services/`. Do not add `NoNewPrivileges` or a directive that implies it to either systemd unit. This would block the privileged helper paths that rely on file capabilities or setuid. Run `sudo systemd-tmpfiles --create` (required on Debian/Ubuntu because `postinst` leaves FHS workspace directories uncreated) and `v2ray-rsd import-user-data` before enabling a new system service when moving an existing user workspace. See the [release runbook](docs/RELEASE.md#service-opt-in-upgrades-and-rollback) for explicit systemd and SysV opt-in.
 
 Use the per-crate targets and static service checks for changes in this area:
 
@@ -199,7 +199,7 @@ make test-netctl
 make test-run
 make test-tun-session
 make test-antidpi
-make test-installers     # scripts/test-installers.sh, test-arch-hook.sh, test-arch-hook-namespace.sh
+make test-installers     # scripts/test-installers.sh, test-arch-hook.sh, test-arch-hook-namespace.sh, test-deb-hooks.sh, test-deb-hook-namespace.sh
 make test-qualification  # scripts/test-qualification.sh (negative-fixture self-test of check-qualification.py)
 ```
 
@@ -213,7 +213,7 @@ cargo fmt --all
 
 **Verification boundaries**:
 
-- Do not run destructive network-namespace (`netns`) or setuid hook tests directly on a developer host unless inside an isolated disposable environment. CI runs isolated routing acceptance (`singbox_routing`, `v2ray-rs-antidpi` privileged tests in `unshare`, `v2ray-rs-netctl` privileged tests in disposable namespaces, and `scripts/test-arch-hook-namespace.sh`) and compiles gated privileged integration tests (`--features privileged-tests`).
+- Do not run destructive network-namespace (`netns`) or setuid hook tests directly on a developer host unless inside an isolated disposable environment. CI runs isolated routing acceptance (`singbox_routing`, `v2ray-rs-antidpi` privileged tests in `unshare`, `v2ray-rs-netctl` privileged tests in disposable namespaces, `scripts/test-arch-hook-namespace.sh`, `dash -n` + `shellcheck` + `scripts/test-deb-hook-namespace.sh`, and fixture `scripts/build-deb.sh` checks) and compiles gated privileged integration tests (`--features privileged-tests`).
 - When editing documentation, verify all referenced paths, manifests, scripts, and commands statically against the worktree. Documentation may be prepared in advance, but release documentation must not land before CI passes on the target revision.
 
 ### 4. Commit Changes

@@ -1,0 +1,312 @@
+#!/bin/sh
+# shellcheck shell=dash
+set -eu
+PATH="/usr/sbin:/sbin:${PATH:-/usr/bin:/bin}"
+export PATH
+
+# BEGIN SHARED HELPER BLOCK
+NETCTL=/usr/bin/v2ray-rs-netctl
+RUN=/usr/bin/v2ray-rs-run
+ANTIDPI=/usr/bin/v2ray-rs-antidpi
+
+# Canonicalize a capability specification to sorted space-joined "name=flags"
+# pairs with flags sorted as e/i/p, rejecting malformed records, duplicate
+# names or flags, empty comma fields, and non-identifier names.
+_capset_key() {
+    (
+        LC_ALL=C
+        export LC_ALL
+        unset IFS
+        set -f
+
+        _raw="$1"
+        _pairs=""
+        # shellcheck disable=SC2086
+        for _piece in $_raw; do
+            case "$_piece" in
+                *=*)
+                    _clause_names="${_piece%%=*}"
+                    _flags="${_piece#*=}"
+                    ;;
+                *+*)
+                    _clause_names="${_piece%%+*}"
+                    _flags="${_piece#*+}"
+                    ;;
+                *)
+                    exit 1
+                    ;;
+            esac
+
+            [ -n "$_clause_names" ] && [ -n "$_flags" ] || exit 1
+            case "$_flags" in
+                *[!epi]*) exit 1 ;;
+            esac
+            case "$_flags" in
+                *e*e*|*p*p*|*i*i*) exit 1 ;;
+            esac
+
+            _canon_flags=""
+            case "$_flags" in *e*) _canon_flags="${_canon_flags}e" ;; esac
+            case "$_flags" in *i*) _canon_flags="${_canon_flags}i" ;; esac
+            case "$_flags" in *p*) _canon_flags="${_canon_flags}p" ;; esac
+
+            # Iterate with explicit prefix stripping so empty comma-separated
+            # fields (e.g. cap_net_admin,,cap_net_raw=ep) are rejected.
+            _rest="$_clause_names"
+            while :; do
+                case "$_rest" in
+                    *,*)
+                        _name="${_rest%%,*}"
+                        _rest="${_rest#*,}"
+                        _more=1
+                        ;;
+                    *)
+                        _name="$_rest"
+                        _rest=""
+                        _more=0
+                        ;;
+                esac
+                [ -n "$_name" ] || exit 1
+                case "$_name" in
+                    *[!A-Za-z0-9_]*) exit 1 ;;
+                esac
+                case " $_pairs " in
+                    *" $_name="*) exit 1 ;;
+                esac
+                _pairs="${_pairs:+$_pairs }$_name=$_canon_flags"
+                [ "$_more" -eq 1 ] || break
+            done
+        done
+
+        [ -n "$_pairs" ] || exit 1
+        _sorted=$(printf '%s\n' "$_pairs" | tr ' ' '\n' | LC_ALL=C sort) || exit 1
+        _out=$(printf '%s\n' "$_sorted" | tr '\n' ' ') || exit 1
+        printf '%s\n' "${_out% }"
+    )
+}
+
+# Require diagnostic-free single-line getcap readback matching this exact path;
+# anything else classifies as "unverified", never absence.
+_caps_state() {
+    local _bin _out_tmp _err_tmp _st _line _key _lines
+    _bin="$1"
+    _st=0
+    _key=""
+    _lines=0
+
+    _out_tmp=$(mktemp) || { echo unverified; return 0; }
+    _err_tmp=$(mktemp) || { rm -f "$_out_tmp"; echo unverified; return 0; }
+    getcap "$_bin" >"$_out_tmp" 2>"$_err_tmp" || _st=$?
+    if [ "$_st" -ne 0 ] || [ -s "$_err_tmp" ]; then
+        rm -f "$_out_tmp" "$_err_tmp"
+        echo unverified
+        return 0
+    fi
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        [ -n "$_line" ] || continue
+        _lines=$((_lines + 1))
+        [ "$_lines" -eq 1 ] || continue
+        case "$_line" in
+            "$_bin "*)
+                _key=$(_capset_key "${_line#"$_bin "}") || _key=""
+                ;;
+            *)
+                _key=""
+                ;;
+        esac
+    done <"$_out_tmp"
+    rm -f "$_out_tmp" "$_err_tmp"
+    if [ "$_lines" -eq 0 ]; then
+        echo absent
+    elif [ "$_lines" -eq 1 ] && [ -n "$_key" ]; then
+        echo "$_key"
+    else
+        echo unverified
+    fi
+}
+
+# Accept root:v2ray-rs or root:root at mode 0750 so a postinst failure during
+# chown does not block subsequent revocation and apt remove.
+_mode_state() {
+    local _bin _owner _mode _bad
+    _bin="$1"
+    _bad=0
+    _owner=$(stat -c '%U:%G' "$_bin" 2>/dev/null) || _bad=1
+    _mode=$(stat -c '%a' "$_bin" 2>/dev/null) || _bad=1
+    if [ "$_bad" -ne 0 ]; then
+        echo unverified
+    elif [ "$_mode" = "750" ] && { [ "$_owner" = "root:v2ray-rs" ] || [ "$_owner" = "root:root" ]; }; then
+        echo ok
+    else
+        echo present
+    fi
+}
+
+_helper_missing() {
+    [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+_revoke_helpers() {
+    local _allow_missing _present _unverified
+    local _st_netctl _st_antidpi _st_mode1 _st_mode2 _st_mode3
+    local _before _after _st
+    _allow_missing="${1:-0}"
+    _present=""
+    _unverified=""
+    _st_netctl=0
+    _st_antidpi=0
+    _st_mode1=0
+    _st_mode2=0
+    _st_mode3=0
+
+    if [ -L "$NETCTL" ]; then
+        _unverified="${_unverified:+$_unverified and }route helper capability"
+    elif [ "$_allow_missing" = "1" ] && _helper_missing "$NETCTL"; then
+        :
+    else
+        _before=$(_caps_state "$NETCTL")
+        if [ "$_before" != "absent" ]; then
+            _st=0
+            setcap -r "$NETCTL" 2>/dev/null || _st=$?
+            if [ "$_st" -ne 0 ]; then
+                _st_netctl="$_st"
+            fi
+            _after=$(_caps_state "$NETCTL")
+            if [ "$_st" -ne 0 ] || [ "$_after" = "unverified" ]; then
+                _unverified="${_unverified:+$_unverified and }route helper capability"
+            elif [ "$_after" != "absent" ]; then
+                _present="${_present:+$_present and }route helper capability"
+            fi
+        fi
+    fi
+
+    if [ -L "$ANTIDPI" ]; then
+        _unverified="${_unverified:+$_unverified and }anti-DPI helper capability"
+    elif [ "$_allow_missing" = "1" ] && _helper_missing "$ANTIDPI"; then
+        :
+    else
+        _before=$(_caps_state "$ANTIDPI")
+        if [ "$_before" != "absent" ]; then
+            _st=0
+            setcap -r "$ANTIDPI" 2>/dev/null || _st=$?
+            if [ "$_st" -ne 0 ]; then
+                _st_antidpi="$_st"
+            fi
+            _after=$(_caps_state "$ANTIDPI")
+            if [ "$_st" -ne 0 ] || [ "$_after" = "unverified" ]; then
+                _unverified="${_unverified:+$_unverified and }anti-DPI helper capability"
+            elif [ "$_after" != "absent" ]; then
+                _present="${_present:+$_present and }anti-DPI helper capability"
+            fi
+        fi
+    fi
+
+    if [ -L "$NETCTL" ]; then
+        _unverified="${_unverified:+$_unverified and }route helper mode"
+    elif [ "$_allow_missing" = "1" ] && _helper_missing "$NETCTL"; then
+        :
+    else
+        _before=$(_mode_state "$NETCTL")
+        if [ "$_before" != "ok" ]; then
+            _st=0
+            chmod 0750 "$NETCTL" 2>/dev/null || _st=$?
+            if [ "$_st" -ne 0 ]; then
+                _st_mode1="$_st"
+            fi
+            _after=$(_mode_state "$NETCTL")
+            if [ "$_st" -ne 0 ] || [ "$_after" = "unverified" ]; then
+                _unverified="${_unverified:+$_unverified and }route helper mode"
+            elif [ "$_after" != "ok" ]; then
+                _present="${_present:+$_present and }route helper mode"
+            fi
+        fi
+    fi
+
+    if [ -L "$RUN" ]; then
+        _unverified="${_unverified:+$_unverified and }wrapper mode"
+    elif [ "$_allow_missing" = "1" ] && _helper_missing "$RUN"; then
+        :
+    else
+        _before=$(_mode_state "$RUN")
+        if [ "$_before" != "ok" ]; then
+            _st=0
+            chmod 0750 "$RUN" 2>/dev/null || _st=$?
+            if [ "$_st" -ne 0 ]; then
+                _st_mode2="$_st"
+            fi
+            _after=$(_mode_state "$RUN")
+            if [ "$_st" -ne 0 ] || [ "$_after" = "unverified" ]; then
+                _unverified="${_unverified:+$_unverified and }wrapper mode"
+            elif [ "$_after" != "ok" ]; then
+                _present="${_present:+$_present and }wrapper mode"
+            fi
+        fi
+    fi
+
+    if [ -L "$ANTIDPI" ]; then
+        _unverified="${_unverified:+$_unverified and }anti-DPI helper mode"
+    elif [ "$_allow_missing" = "1" ] && _helper_missing "$ANTIDPI"; then
+        :
+    else
+        _before=$(_mode_state "$ANTIDPI")
+        if [ "$_before" != "ok" ]; then
+            _st=0
+            chmod 0750 "$ANTIDPI" 2>/dev/null || _st=$?
+            if [ "$_st" -ne 0 ]; then
+                _st_mode3="$_st"
+            fi
+            _after=$(_mode_state "$ANTIDPI")
+            if [ "$_st" -ne 0 ] || [ "$_after" = "unverified" ]; then
+                _unverified="${_unverified:+$_unverified and }anti-DPI helper mode"
+            elif [ "$_after" != "ok" ]; then
+                _present="${_present:+$_present and }anti-DPI helper mode"
+            fi
+        fi
+    fi
+
+    if [ -n "$_present" ] || [ -n "$_unverified" ]; then
+        if [ -n "$_present" ]; then
+            echo "==> Privileges could not be revoked from: $_present" >&2
+        fi
+        if [ -n "$_unverified" ]; then
+            echo "==> Revocation could not be verified for: $_unverified" >&2
+        fi
+        echo "==> Revocation command statuses (diagnostic): setcap ${_st_netctl}/${_st_antidpi}, chmod ${_st_mode1}/${_st_mode2}/${_st_mode3}" >&2
+        echo "==> Repair the helper permissions manually; TUN mode stays unavailable." >&2
+        return 1
+    fi
+
+    echo "==> Privilege cleanup verified: no capabilities remain and the helpers are mode 0750." >&2
+    return 0
+}
+# END SHARED HELPER BLOCK
+
+_remove() {
+    local _status
+    _status=0
+    if ! _revoke_helpers 1; then
+        echo "==> Unresolved: helper privilege cleanup did not verify; repair manually." >&2
+        _status=1
+    fi
+    # Keep system accounts and workspace directories so reinstall preserves
+    # UID/GID ownership, group memberships, and daemon data.
+    echo "==> Retaining the v2ray-rs group and user, v2ray-rs-bypass user, /etc/v2ray-rs, and /var/lib/v2ray-rs across removal."
+    echo "==> Capabilities granted earlier to your system backend are not revoked automatically;"
+    echo "==> review the actual backend binary with its administrator before relying on them."
+    echo "==> If v2ray-rsd.service was enabled, run: sudo systemctl disable --now v2ray-rsd.service"
+    echo "==> If SysV init was started, run: sudo /etc/init.d/v2ray-rsd stop"
+    return "$_status"
+}
+
+case "${1:-}" in
+    remove|deconfigure)
+        _remove
+        ;;
+    upgrade|failed-upgrade)
+        exit 0
+        ;;
+    *)
+        echo "prerm called with unknown argument: ${1:-<empty>}" >&2
+        exit 1
+        ;;
+esac

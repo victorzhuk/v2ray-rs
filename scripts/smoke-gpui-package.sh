@@ -687,7 +687,13 @@ stop_app() {
     app_pid=""
 }
 
-weston -B x11 --renderer=pixman --shell=kiosk -S "$wl_socket" --no-config \
+weston_help=$(weston --help 2>&1 || true)
+if grep -Fq -- '--renderer' <<<"$weston_help"; then
+    weston_args=(-B x11 --renderer=pixman --shell=kiosk)
+else
+    weston_args=(-B x11-backend.so --use-pixman --shell=kiosk-shell.so)
+fi
+weston "${weston_args[@]}" -S "$wl_socket" --no-config \
     --width=1280 --height=800 --scale=2 >"$weston_log" 2>&1 &
 weston_pid=$!
 app_pid=""

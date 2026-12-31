@@ -80,11 +80,18 @@ setuid bypass wrapper needs `CAP_SETUID` and `CAP_SETGID` to switch identities.
 The bounding set limits which capabilities a child can acquire. It does not
 grant them to the daemon.
 
-Arch installs the systemd units and both fragments. Debian package metadata
-also includes the SysV script. The tarball stages all five assets under
+Arch installs the systemd units and both fragments. Debian packaging
+(`pkg/debian/` and `scripts/build-deb.sh`, producing `v2ray-rs-amd64.deb` and
+validated by `deb-smoke` in `.github/workflows/release.yml`) also includes the
+SysV script as conffile `/etc/init.d/v2ray-rsd`. Its maintainer hooks run
+best-effort `systemctl daemon-reload` only when `/run/systemd/system` exists,
+leave services disabled and unstarted, and leave system workspace directories
+uncreated until `sudo systemd-tmpfiles --create` runs (required before
+`v2ray-rsd import-user-data`). The tarball stages all five assets under
 `share/v2ray-rs/services/`. The tarball installer can install the user unit
-for a non-root user with `V2RAY_RS_INSTALL_USER_UNIT=1`. Installation does not
-start or enable services or migrate a workspace.
+for a non-root user with `V2RAY_RS_INSTALL_USER_UNIT=1`, and supports opt-in
+root `--deb` installation (`V2RAY_RS_INSTALL_METHOD=deb`). Installation does
+not start or enable services or migrate a workspace.
 
 ### Setup and migration
 

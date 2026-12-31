@@ -137,6 +137,13 @@ chmod 0755 "$appimage"
 appimage_sha=$(sha256sum -b "$appimage" | awk '{print $1}')
 printf '%s  v2ray-rs-x86_64.AppImage\n' "$appimage_sha" >"$appimage.sha256"
 
+# --- Debian package fixture ------------------------------------------------
+
+deb_fixture="$fixtures/v2ray-rs-amd64.deb"
+printf 'fixture deb payload\n' >"$deb_fixture"
+deb_sha=$(sha256sum -b "$deb_fixture" | awk '{print $1}')
+printf '%s  v2ray-rs-amd64.deb\n' "$deb_sha" >"$deb_fixture.sha256"
+
 # --- fixture variants ------------------------------------------------------
 
 no_sidecar="$work/no-sidecar"
@@ -146,13 +153,16 @@ for dir in "$no_sidecar" "$malformed" "$mismatch"; do
     mkdir -p "$dir"
     cp "$tarball" "$dir/v2ray-rs-x86_64-linux.tar.gz"
     cp "$appimage" "$dir/v2ray-rs-x86_64.AppImage"
+    cp "$deb_fixture" "$dir/v2ray-rs-amd64.deb"
 done
 : >"$no_sidecar/absent.marker"
 printf 'not-a-digest\n' >"$malformed/v2ray-rs-x86_64-linux.tar.gz.sha256"
 printf 'not-a-digest\n' >"$malformed/v2ray-rs-x86_64.AppImage.sha256"
+printf 'not-a-digest\n' >"$malformed/v2ray-rs-amd64.deb.sha256"
 zeroes=0000000000000000000000000000000000000000000000000000000000000000
 printf '%s  v2ray-rs-x86_64-linux.tar.gz\n' "$zeroes" >"$mismatch/v2ray-rs-x86_64-linux.tar.gz.sha256"
 printf '%s  v2ray-rs-x86_64.AppImage\n' "$zeroes" >"$mismatch/v2ray-rs-x86_64.AppImage.sha256"
+printf '%s  v2ray-rs-amd64.deb\n' "$zeroes" >"$mismatch/v2ray-rs-amd64.deb.sha256"
 
 # --- archive completeness fixtures -------------------------------------------
 
@@ -541,6 +551,8 @@ case "$url" in
     *v2ray-rs-x86_64-linux.tar.gz) cp "$FIXTURE_TARBALL" "$out" ;;
     *v2ray-rs-x86_64.AppImage.sha256) cp "$FIXTURE_APPIMAGE_SHA" "$out" ;;
     *v2ray-rs-x86_64.AppImage) cp "$FIXTURE_APPIMAGE" "$out" ;;
+    *v2ray-rs-amd64.deb.sha256) cp "$FIXTURE_DEB_SHA" "$out" ;;
+    *v2ray-rs-amd64.deb) cp "$FIXTURE_DEB" "$out" ;;
     *) exit 22 ;;
 esac
 EOF
@@ -625,8 +637,19 @@ for rel in \
 done
 
 pinned_installer="$work/install-pinned.sh"
-bash "$repo/scripts/gen-installer.sh" 1.2.3 "$tarball" "$pinned_installer" >/dev/null ||
+bash "$repo/scripts/gen-installer.sh" 1.2.3 "$tarball" "$deb_fixture" "$pinned_installer" >/dev/null ||
     fail "gen-installer failed"
+grep -q "^APP_VERSION=\"1.2.3\"$" "$pinned_installer" || fail "gen-installer: APP_VERSION missing"
+grep -q "^ARTIFACT_SHA256=\"$tarball_sha\"$" "$pinned_installer" || fail "gen-installer: ARTIFACT_SHA256 missing"
+grep -q "^DEB_SHA256=\"$deb_sha\"$" "$pinned_installer" || fail "gen-installer: DEB_SHA256 missing"
+if grep -q '@VERSION@\|@SHA256@\|@DEB_SHA256@' "$pinned_installer"; then
+    fail "gen-installer: unsubstituted placeholder left behind"
+fi
+if env PATH="$failbin:$PATH" bash "$repo/scripts/gen-installer.sh" 1.2.3 "$tarball" "$deb_fixture" "$work/install-gen-fail.sh" >/dev/null 2>&1; then
+    fail "gen-installer: accepted failing sha256sum"
+else
+    pass "gen-installer-sha256-failure"
+fi
 
 : >"$work/curl-log"
 : >"$marker"
@@ -689,7 +712,7 @@ fi
 
 note "archive completeness"
 old_pinned="$work/install-pinned-old.sh"
-bash "$repo/scripts/gen-installer.sh" 1.2.3 "$old_tarball" "$old_pinned" >/dev/null ||
+bash "$repo/scripts/gen-installer.sh" 1.2.3 "$old_tarball" "$deb_fixture" "$old_pinned" >/dev/null ||
     fail "gen-installer-old failed"
 
 # The pinned installer's own release must ship all four binaries: refusing a
@@ -730,7 +753,7 @@ expect_failure "tar-damaged-missing-service" \
 # A pinned installer for a post-baseline release still requires the daemon/CLI
 # payload, even when its baked digest accepts the damaged archive.
 pinned_damaged_cli="$work/install-pinned-damaged-cli.sh"
-bash "$repo/scripts/gen-installer.sh" 1.2.3 "$damaged_missing_cli_tarball" \
+bash "$repo/scripts/gen-installer.sh" 1.2.3 "$damaged_missing_cli_tarball" "$deb_fixture" \
     "$pinned_damaged_cli" >/dev/null || fail "gen-installer-damaged-cli failed"
 
 seed_prefix "$work/p-tar-pinned-dmg-cli"
@@ -753,7 +776,7 @@ fi
 # The last release before system services installs without daemon/CLI/service
 # files when its pinned installer is used.
 pre_daemon_pinned="$work/install-pinned-pre-daemon.sh"
-bash "$repo/scripts/gen-installer.sh" 0.23.1 "$pre_daemon_tarball" \
+bash "$repo/scripts/gen-installer.sh" 0.23.1 "$pre_daemon_tarball" "$deb_fixture" \
     "$pre_daemon_pinned" >/dev/null || fail "gen-installer-pre-daemon failed"
 : >"$work/curl-log"
 : >"$marker"
@@ -1381,6 +1404,10 @@ if env -u USER HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-app-tun" \
     fi
     grep -q 'usermod -aG' "$work/app-tun.log" ||
         fail "appimage-tun-unset-user: usermod guidance missing"
+    grep -q 'sudo sh -s -- --deb' "$work/app-tun.log" ||
+        fail "appimage-tun-unset-user: Debian/Ubuntu --deb guidance missing"
+    grep -q 'yay -S v2ray-rs-bin' "$work/app-tun.log" ||
+        fail "appimage-tun-unset-user: Arch guidance missing"
     pass "appimage-tun-unset-user"
 else
     fail "appimage-tun-unset-user: installer failed: $(tail -n 3 "$work/app-tun.log" | tr '\n' ' ')"
@@ -1464,95 +1491,136 @@ else
     fail "parity-space-in-root: a repository root containing a space was rejected"
 fi
 
-note "deb metadata"
-deb_toml="$repo/crates/ui/Cargo.toml"
-deb_in_section=0
-deb_rows=()
+note "Debian packaging metadata and build-deb.sh"
 deb_ok=1
-if [ -f "$deb_toml" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line%$'\r'}
-        if [ "$deb_in_section" -eq 0 ] &&
-            [[ "$line" =~ ^[[:space:]]*\[package\.metadata\.deb\][[:space:]]*$ ]]; then
-            deb_in_section=1
-            continue
-        fi
-        if [ "$deb_in_section" -eq 1 ] && [[ "$line" =~ ^[[:space:]]*\[ ]]; then
-            if [[ ! "$line" =~ ^[[:space:]]*\[[[:space:]]*\" ]]; then
-                deb_in_section=0
-                continue
-            fi
-        fi
-        [ "$deb_in_section" -eq 1 ] || continue
-        if [[ "$line" =~ ^[[:space:]]*\[[[:space:]]*\"([^\"]+)\"[[:space:]]*,[[:space:]]*\"([^\"]+)\"[[:space:]]*,[[:space:]]*\"([^\"]+)\"[[:space:]]*\][[:space:]]*,?[[:space:]]*$ ]]; then
-            deb_rows+=("${BASH_REMATCH[1]}"$'\t'"${BASH_REMATCH[2]}"$'\t'"${BASH_REMATCH[3]}")
-        fi
-    done <"$deb_toml"
-else
-    fail "deb metadata: crates/ui/Cargo.toml is missing"
+if grep -q 'package\.metadata\.deb' "$repo/crates/ui/Cargo.toml"; then
+    fail "deb metadata: [package.metadata.deb] still present in crates/ui/Cargo.toml"
     deb_ok=0
 fi
-
-has_deb_row() {
-    local want=$1 row
-    for row in "${deb_rows[@]}"; do
-        [ "$row" = "$want" ] && return 0
-    done
-    return 1
-}
-
-for row in "${deb_rows[@]}"; do
-    IFS=$'\t' read -r src dst mode <<<"$row"
-    case "$src" in
-        target/release/*)
-            name=${src#target/release/}
-            if [ -z "$name" ]; then
-                fail "deb metadata: empty target name for $dst"
-                deb_ok=0
-            elif ! grep -rIq --include=Cargo.toml --exclude-dir=target --exclude-dir=.git \
-                -F "name = \"$name\"" "$repo"; then
-                fail "deb metadata: target/release/$name has no name = \"$name\" in a Cargo.toml"
-                deb_ok=0
-            fi
-            ;;
-        *)
-            if [ ! -e "$repo/crates/ui/$src" ]; then
-                fail "deb metadata: source $src does not exist under crates/ui/"
-                deb_ok=0
-            fi
-            ;;
-    esac
-    case "$dst" in
-        usr/bin/*|etc/init.d/*)
-            if [ "$mode" != 755 ]; then
-                fail "deb metadata: $dst has mode $mode, expected 755"
-                deb_ok=0
-            fi
-            ;;
-    esac
-done
-
-required_deb_rows=(
-    "target/release/v2ray-rsd"$'\t'"usr/bin/v2ray-rsd"$'\t'"755"
-    "target/release/v2ray-rsctl"$'\t'"usr/bin/v2ray-rsctl"$'\t'"755"
-    "../../pkg/services/systemd/v2ray-rsd.service"$'\t'"usr/lib/systemd/system/v2ray-rsd.service"$'\t'"644"
-    "../../pkg/services/systemd/v2ray-rsd.user.service"$'\t'"usr/lib/systemd/user/v2ray-rsd.service"$'\t'"644"
-    "../../pkg/services/sysusers/v2ray-rs.conf"$'\t'"usr/lib/sysusers.d/v2ray-rs.conf"$'\t'"644"
-    "../../pkg/services/tmpfiles/v2ray-rs.conf"$'\t'"usr/lib/tmpfiles.d/v2ray-rs.conf"$'\t'"644"
-    "../../pkg/services/sysv/v2ray-rsd"$'\t'"etc/init.d/v2ray-rsd"$'\t'"755"
-)
-for want in "${required_deb_rows[@]}"; do
-    if ! has_deb_row "$want"; then
-        src=${want%%$'\t'*}
-        rest=${want#*$'\t'}
-        dst=${rest%%$'\t'*}
-        mode=${rest#*$'\t'}
-        fail "deb metadata: missing row [\"$src\", \"$dst\", \"$mode\"]"
+for deb_file in control.in conffiles postinst prerm postrm; do
+    if [ ! -f "$repo/pkg/debian/$deb_file" ]; then
+        fail "deb metadata: missing pkg/debian/$deb_file"
         deb_ok=0
     fi
 done
+control_in="$repo/pkg/debian/control.in"
+if [ -f "$control_in" ]; then
+    for needle in \
+        'Package: v2ray-rs' \
+        'Version: @VERSION@' \
+        'Architecture: amd64' \
+        'Maintainer: Victor Zhuk <zhuk@pm.me>' \
+        'Installed-Size: @INSTALLED_SIZE@' \
+        'libc6 (>= 2.36)' \
+        'libgcc-s1' \
+        'libxcb1' \
+        'libxkbcommon0' \
+        'libxkbcommon-x11-0' \
+        'libwayland-client0' \
+        'libwayland-cursor0' \
+        'libfontconfig1' \
+        'fonts-dejavu-core' \
+        'libdbus-1-3' \
+        'libcap2' \
+        'libcap2-bin' \
+        'passwd' \
+        'libvulkan1 | libegl1' \
+        'mesa-vulkan-drivers | libgl1-mesa-dri' \
+        'pkexec | policykit-1' \
+        'Description:'; do
+        grep -Fq "$needle" "$control_in" || {
+            fail "deb metadata: control.in missing '$needle'"
+            deb_ok=0
+        }
+    done
+fi
+if ! grep -Fxq '/etc/init.d/v2ray-rsd' "$repo/pkg/debian/conffiles"; then
+    fail "deb metadata: conffiles missing /etc/init.d/v2ray-rsd"
+    deb_ok=0
+fi
+if [ ! -x "$repo/scripts/build-deb.sh" ]; then
+    fail "deb metadata: scripts/build-deb.sh missing or not executable"
+    deb_ok=0
+fi
+
+# Exercise scripts/build-deb.sh with real dynamic and static ELFs under umask 0077.
+build_deb_work="$work/build-deb-fixture"
+mkdir -p "$build_deb_work"
+deb_stub_bin="$build_deb_work/stubbin"
+mkdir -p "$deb_stub_bin"
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+    cat >"$deb_stub_bin/dpkg-deb" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = "-Zxz" ] && [ "$2" = "--root-owner-group" ] && [ "$3" = "--build" ] || exit 2
+stage=$4
+dst=$5
+[ "$(stat -c %a "$stage/DEBIAN")" = "755" ] || { echo "DEBIAN mode not 755" >&2; exit 3; }
+[ "$(stat -c %a "$stage/usr/bin")" = "755" ] || { echo "usr/bin mode not 755" >&2; exit 3; }
+grep -q '^Description:' "$stage/DEBIAN/control" || { echo "missing Description" >&2; exit 3; }
+grep -q '^Version: 0.24.0~rc.1$' "$stage/DEBIAN/control" || { echo "bad Version" >&2; exit 3; }
+[ -s "$stage/DEBIAN/md5sums" ] || { echo "empty md5sums" >&2; exit 3; }
+! grep -q 'etc/init.d/v2ray-rsd$' "$stage/DEBIAN/md5sums" || { echo "conffile in md5sums" >&2; exit 3; }
+printf 'stub-deb-ok\n' >"$dst"
+EOF
+    chmod 0755 "$deb_stub_bin/dpkg-deb"
+fi
+
+if command -v cc >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1; then
+    printf 'int main(void) { return 0; }\n' >"$build_deb_work/dyn.c"
+    printf 'void _start(void) { __asm__ volatile("mov $60, %%eax; xor %%edi, %%edi; syscall"); }\n' >"$build_deb_work/stat.c"
+    cc "$build_deb_work/dyn.c" -o "$build_deb_work/dyn"
+    cc -nostdlib -static "$build_deb_work/stat.c" -o "$build_deb_work/stat"
+    deb_src_root="$build_deb_work/v2ray-rs-0.24.0-rc.1-x86_64-linux"
+    cp -R "$tar_root" "$deb_src_root"
+    for bin in v2ray-rs v2ray-rsd v2ray-rsctl; do
+        install -m 0755 "$build_deb_work/dyn" "$deb_src_root/bin/$bin"
+    done
+    for bin in v2ray-rs-netctl v2ray-rs-run v2ray-rs-antidpi; do
+        install -m 0755 "$build_deb_work/stat" "$deb_src_root/bin/$bin"
+    done
+    tar -C "$build_deb_work" -czf "$build_deb_work/valid.tar.gz" "v2ray-rs-0.24.0-rc.1-x86_64-linux"
+    if (umask 0077 && PATH="$deb_stub_bin:$PATH" bash "$repo/scripts/build-deb.sh" \
+        --tarball "$build_deb_work/valid.tar.gz" --version 0.24.0-rc.1 --out "$build_deb_work/out" \
+        >"$build_deb_work/build.log" 2>&1); then
+        (cd "$build_deb_work/out" && sha256sum -c v2ray-rs-amd64.deb.sha256 >/dev/null) || {
+            fail "build-deb: sidecar checksum check failed"
+            deb_ok=0
+        }
+        grep -q ' \*v2ray-rs-amd64\.deb$' "$build_deb_work/out/v2ray-rs-amd64.deb.sha256" || {
+            fail "build-deb: sidecar does not use bare filename"
+            deb_ok=0
+        }
+    else
+        fail "build-deb: valid fixture build failed: $(cat "$build_deb_work/build.log")"
+        deb_ok=0
+    fi
+
+    # Negative payload checks: missing file, empty file, symlink, dynamic helper.
+    for neg in missing empty symlink dynhelper; do
+        neg_root="$build_deb_work/neg-$neg/v2ray-rs-0.24.0-rc.1-x86_64-linux"
+        mkdir -p "$build_deb_work/neg-$neg"
+        cp -R "$deb_src_root" "$neg_root"
+        case "$neg" in
+            missing) rm -f "$neg_root/bin/v2ray-rsctl" ;;
+            empty) : >"$neg_root/bin/v2ray-rs-netctl" ;;
+            symlink) rm -f "$neg_root/bin/v2ray-rs"; ln -s /etc/passwd "$neg_root/bin/v2ray-rs" ;;
+            dynhelper) install -m 0755 "$build_deb_work/dyn" "$neg_root/bin/v2ray-rs-netctl" ;;
+        esac
+        tar -C "$build_deb_work/neg-$neg" -czf "$build_deb_work/neg-$neg.tar.gz" "v2ray-rs-0.24.0-rc.1-x86_64-linux"
+        if PATH="$deb_stub_bin:$PATH" bash "$repo/scripts/build-deb.sh" \
+            --tarball "$build_deb_work/neg-$neg.tar.gz" --version 0.24.0-rc.1 --out "$build_deb_work/out-$neg" \
+            >"$build_deb_work/neg-$neg.log" 2>&1; then
+            fail "build-deb-$neg: unexpectedly succeeded"
+            deb_ok=0
+        fi
+    done
+else
+    fail "build-deb: cc or readelf unavailable for ELF fixture checks"
+    deb_ok=0
+fi
 if [ "$deb_ok" -eq 1 ]; then
-    pass "deb metadata"
+    pass "deb metadata and build-deb.sh"
 fi
 
 note "release PKGBUILD checksum stamping"
@@ -1870,7 +1938,7 @@ fi
 # A generated rehearsal installer pins 0.22.1 but, with no override, must use
 # the GPUI check the post-promotion release actually ships.
 promotion_installer="$work/install-promotion.sh"
-bash "$repo/scripts/gen-installer.sh" 0.22.1 "$tarball" "$promotion_installer" >/dev/null ||
+bash "$repo/scripts/gen-installer.sh" 0.22.1 "$tarball" "$deb_fixture" "$promotion_installer" >/dev/null ||
     fail "gen-installer-promotion failed"
 
 if env HOME="$work/home" V2RAY_RS_INSTALL_DIR="$work/p-tar-promo-unpinned" \
@@ -2075,9 +2143,46 @@ if [ -f "$release_workflow" ]; then
     release_block=$(workflow_job_block release)
     needs_line=$(printf '%s\n' "$release_block" | sed -n 's/^ *needs: *//p')
     case "$needs_line" in
-        "[quality, qualification, tarball, tarball-smoke, appimage, appimage-smoke, arch-packages, services]") ;;
-        *) fail "release-gating: release needs '$needs_line', expected all eight gates" ;;
+        "[quality, qualification, tarball, tarball-smoke, deb-smoke, appimage, appimage-smoke, arch-packages, services]") ;;
+        *) fail "release-gating: release needs '$needs_line', expected all nine gates" ;;
     esac
+    grep -Fq 'name: deb' <<<"$release_block" ||
+        fail "release-gating: release job does not download deb artifact"
+    grep -Fq "GLIBC_MAX: '2.36'" "$release_workflow" ||
+        fail "release-gating: GLIBC_MAX is not set to '2.36'"
+    tarball_block=$(workflow_job_block tarball)
+    grep -Fq 'container: debian:bookworm' <<<"$tarball_block" ||
+        fail "release-gating: tarball does not build on debian:bookworm"
+    grep -Fq 'prefix-key: v1-bookworm' <<<"$tarball_block" ||
+        fail "release-gating: tarball rust-cache missing prefix-key: v1-bookworm"
+    grep -Fq 'scripts/build-deb.sh' <<<"$tarball_block" ||
+        fail "release-gating: tarball does not call scripts/build-deb.sh"
+    tarball_smoke_block=$(workflow_job_block tarball-smoke)
+    grep -Fq 'container: debian:bookworm' <<<"$tarball_smoke_block" ||
+        fail "release-gating: tarball-smoke does not run on debian:bookworm"
+    appimage_build_block=$(workflow_job_block appimage)
+    grep -Fq 'container: debian:bookworm' <<<"$appimage_build_block" ||
+        fail "release-gating: appimage does not build on debian:bookworm"
+    grep -Fq 'libfuse2 ' <<<"$appimage_build_block" ||
+        fail "release-gating: appimage does not install libfuse2"
+    deb_smoke_block=$(workflow_job_block deb-smoke)
+    for needle in \
+        'needs: tarball' \
+        'fail-fast: false' \
+        'debian:bookworm' \
+        'debian:trixie' \
+        'ubuntu:24.04' \
+        'ubuntu:26.04' \
+        'DEB_SHA256' \
+        'sh install.sh --deb' \
+        '--backend x11' \
+        '--backend wayland' \
+        'test-sysv-init.sh' \
+        'Privilege cleanup verified' \
+        'apt-get purge -y v2ray-rs'; do
+        grep -Fq -- "$needle" <<<"$deb_smoke_block" ||
+            fail "release-gating: deb-smoke missing '$needle'"
+    done
     grep -Fq "if: startsWith(github.ref, 'refs/tags/')" <<<"$release_block" ||
         fail "release-gating: release job is not tag-gated"
     aur_block=$(workflow_job_block aur)
@@ -2479,6 +2584,401 @@ PY
     pass "workflow-security-audit"
 else
     fail "workflow-security-audit: workflow permissions or SHA-pinning check failed"
+fi
+
+# --- Debian installer (--deb) ----------------------------------------------
+
+note "Debian installer (--deb)"
+deb_bin="$work/deb-stubbin"
+mkdir -p "$deb_bin"
+cat >"$deb_bin/id" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-u" ]; then
+    printf '%s\n' "${FAKE_UID:-0}"
+    exit 0
+fi
+exit 1
+EOF
+cat >"$deb_bin/sudo" <<'EOF'
+#!/bin/sh
+printf 'sudo %s\n' "$*" >>"${DEB_LOG:-/dev/null}"
+printf 'ERROR: install.sh must never invoke sudo\n' >&2
+exit 99
+EOF
+cat >"$deb_bin/apt-get" <<'EOF'
+#!/bin/sh
+printf 'apt-get env_fe=%s %s\n' "${DEBIAN_FRONTEND:-}" "$*" >>"${DEB_LOG:-/dev/null}"
+if [ "${1:-}" = "update" ]; then
+    [ "${APT_UPDATE_FAIL:-0}" = 1 ] && exit 1
+    printf 'updated\n' >"$APT_STATE/updated"
+    exit 0
+fi
+if [ "${1:-}" = "install" ]; then
+    shift
+    deb_path=""
+    for arg in "$@"; do deb_path="$arg"; done
+    printf 'deb_path=%s dir_mode=%s file_mode=%s\n' \
+        "$deb_path" "$(stat -c %a "$(dirname "$deb_path")")" "$(stat -c %a "$deb_path")" >>"${DEB_LOG:-/dev/null}"
+    if [ "${APT_FAIL_FIRST:-0}" = 1 ] && [ ! -f "$APT_STATE/failed_once" ]; then
+        : >"$APT_STATE/failed_once"
+        if [ -n "${APT_FAIL_STATE:-}" ]; then
+            printf '%s\n' "$APT_FAIL_STATE" >"$APT_STATE/status"
+        fi
+        exit 100
+    fi
+    exit 0
+fi
+exit 2
+EOF
+cat >"$deb_bin/dpkg" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "--compare-versions" ] || exit 2
+python3 - "$2" "$3" "$4" <<'PY'
+import re, sys
+a, op, b = sys.argv[1:]
+def key(v):
+    return [int(x) if x.isdigit() else x for x in re.split(r'([0-9]+)', v) if x]
+ka, kb = key(a), key(b)
+res = {"eq": ka == kb, "lt": ka < kb, "gt": ka > kb}[op]
+sys.exit(0 if res else 1)
+PY
+EOF
+cat >"$deb_bin/dpkg-deb" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "-f" ] && [ "${3:-}" = "Version" ] || exit 2
+printf '%s\n' "${DEB_CAND_VERSION:-1.2.3}"
+EOF
+cat >"$deb_bin/dpkg-query" <<'EOF'
+#!/bin/sh
+if [ -f "$APT_STATE/status" ]; then
+    st=$(cat "$APT_STATE/status")
+    printf '%s\n' "$st"
+    exit 0
+fi
+if [ -n "${DEB_INST_STATUS:-}" ]; then
+    if [ "${2:-}" = '-f=${db:Status-Status}\n' ]; then
+        printf '%s\n' "${DEB_INST_STATUS%% *}"
+    else
+        printf '%s\n' "$DEB_INST_STATUS"
+    fi
+    exit 0
+fi
+exit 1
+EOF
+chmod 0755 "$deb_bin"/*
+
+run_deb() {
+    local case_name=$1
+    shift
+    local state="$work/deb-state-$case_name"
+    mkdir -p "$state"
+    : >"$state/log"
+    env -u HOME -u V2RAY_RS_INSTALL_DIR -u V2RAY_RS_INSTALL_USER_UNIT \
+        -u V2RAY_RS_INSTALL_METHOD -u V2RAY_RS_VERSION -u V2RAY_RS_DOWNLOAD_URL \
+        -u V2RAY_RS_NO_MODIFY_PATH \
+        PATH="$deb_bin:$PATH" APT_STATE="$state" DEB_LOG="$state/log" \
+        FAKE_UID=0 DEB_CAND_VERSION=1.2.3 "$@"
+}
+
+# Non-root rejection without sudo or download
+if run_deb nonroot FAKE_UID=1000 V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-nonroot.log" 2>&1; then
+    fail "deb-nonroot: succeeded as non-root"
+elif ! grep -Fq 'sudo sh -s -- --deb' "$work/deb-nonroot.log"; then
+    fail "deb-nonroot: missing sudo command guidance"
+elif grep -q '^sudo ' "$work/deb-state-nonroot/log"; then
+    fail "deb-nonroot: invoked sudo"
+elif grep -q '^apt-get ' "$work/deb-state-nonroot/log"; then
+    fail "deb-nonroot: invoked apt-get"
+else
+    pass "deb-nonroot-rejected"
+fi
+
+# Non-apt host rejection before download
+noapt_bin="$work/noapt-bin"
+nodpkgq_bin="$work/nodpkgq-bin"
+mkdir -p "$noapt_bin" "$nodpkgq_bin"
+for cmd in sh id uname mktemp rm chmod awk dirname curl sha256sum; do
+    if [ -x "$deb_bin/$cmd" ]; then
+        ln -sf "$deb_bin/$cmd" "$noapt_bin/$cmd"
+        ln -sf "$deb_bin/$cmd" "$nodpkgq_bin/$cmd"
+    elif real=$(type -P "$cmd" 2>/dev/null) && [ -n "$real" ]; then
+        ln -sf "$real" "$noapt_bin/$cmd"
+        ln -sf "$real" "$nodpkgq_bin/$cmd"
+    fi
+done
+for cmd in apt-get dpkg dpkg-deb; do
+    ln -sf "$deb_bin/$cmd" "$nodpkgq_bin/$cmd"
+done
+if env -u HOME PATH="$noapt_bin" V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-noapt.log" 2>&1; then
+    fail "deb-non-apt: succeeded without apt-get"
+elif env -u HOME PATH="$nodpkgq_bin" V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-nodpkgq.log" 2>&1; then
+    fail "deb-no-dpkg-query: succeeded without dpkg-query"
+else
+    grep -q "need 'apt-get'" "$work/deb-noapt.log" || fail "deb-non-apt: missing apt-get error"
+    grep -q "need 'dpkg-query'" "$work/deb-nodpkgq.log" || fail "deb-no-dpkg-query: missing dpkg-query error"
+    pass "deb-non-apt-rejected"
+fi
+
+# Conflicting flags and env overrides
+conflict_ok=1
+for spec in \
+    "uninstall|--deb --uninstall|sudo apt remove v2ray-rs" \
+    "install_dir|V2RAY_RS_INSTALL_DIR=/tmp/x --deb|V2RAY_RS_INSTALL_DIR is not supported" \
+    "install_dir_empty|V2RAY_RS_INSTALL_DIR= --deb|V2RAY_RS_INSTALL_DIR is not supported" \
+    "user_unit|V2RAY_RS_INSTALL_USER_UNIT=1 --deb|V2RAY_RS_INSTALL_USER_UNIT is not supported" \
+    "method_conflict|V2RAY_RS_INSTALL_METHOD=tarball --deb|conflicts with V2RAY_RS_INSTALL_METHOD=tarball" \
+    "method_unknown|V2RAY_RS_INSTALL_METHOD=rpm|unknown V2RAY_RS_INSTALL_METHOD"; do
+    IFS='|' read -r cname cspec want <<<"$spec"
+    env_args=()
+    cli_args=()
+    # shellcheck disable=SC2086
+    for tok in $cspec; do
+        case "$tok" in
+            *=*) env_args+=("$tok") ;;
+            *) cli_args+=("$tok") ;;
+        esac
+    done
+    if run_deb "conflict_$cname" "${env_args[@]}" sh "$tar_installer" "${cli_args[@]}" \
+        >"$work/deb-conflict-$cname.log" 2>&1; then
+        fail "deb-conflict-$cname: unexpectedly succeeded"
+        conflict_ok=0
+    elif ! grep -Fq "$want" "$work/deb-conflict-$cname.log"; then
+        fail "deb-conflict-$cname: missing '$want'"
+        conflict_ok=0
+    fi
+done
+[ "$conflict_ok" -eq 1 ] && pass "deb-conflicting-flags"
+
+# Unset HOME, relative TMPDIR canonicalization, _apt modes, --no-modify-path no-op, env method
+reltmp_parent="$work/deb-reltmp-parent"
+mkdir -p "$reltmp_parent/reltmp"
+if (cd "$reltmp_parent" && run_deb reltmp TMPDIR=reltmp \
+    V2RAY_RS_INSTALL_METHOD=deb V2RAY_RS_NO_MODIFY_PATH=1 \
+    V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --no-modify-path >"$work/deb-reltmp.log" 2>&1); then
+    grep -Fq "deb_path=$reltmp_parent/reltmp/" "$work/deb-state-reltmp/log" ||
+        fail "deb-reltmp: path was not canonicalized"
+    grep -Fq "dir_mode=755 file_mode=644" "$work/deb-state-reltmp/log" ||
+        fail "deb-reltmp: temp modes not _apt-readable: $(cat "$work/deb-state-reltmp/log")"
+    grep -Fq "env_fe=noninteractive" "$work/deb-state-reltmp/log" ||
+        fail "deb-reltmp: missing DEBIAN_FRONTEND=noninteractive"
+    grep -Fq "checksum ok (from v2ray-rs-amd64.deb.sha256; not pinned by this installer)" "$work/deb-reltmp.log" ||
+        fail "deb-reltmp: wrong sidecar log message"
+    [ -z "$(ls -A "$reltmp_parent/reltmp")" ] || fail "deb-reltmp: temp dir leaked"
+    pass "deb-unset-home-relative-tmpdir-apt-modes"
+else
+    fail "deb-reltmp: failed: $(cat "$work/deb-reltmp.log")"
+fi
+
+# Digest verification failures must stop before apt-get (including -q)
+deb_sha_ok=1
+for spec in \
+    "missing|file://$no_sidecar/v2ray-rs-amd64.deb|no checksum available|" \
+    "malformed|file://$malformed/v2ray-rs-amd64.deb|no checksum available|" \
+    "mismatch|file://$mismatch/v2ray-rs-amd64.deb|checksum mismatch|" \
+    "mismatch_q|file://$mismatch/v2ray-rs-amd64.deb|checksum mismatch|-q"; do
+    IFS='|' read -r cname url want flag <<<"$spec"
+    extra=()
+    [ -n "$flag" ] && extra+=("$flag")
+    if run_deb "sha_$cname" V2RAY_RS_DOWNLOAD_URL="$url" sh "$tar_installer" --deb "${extra[@]}" \
+        >"$work/deb-sha-$cname.log" 2>&1; then
+        fail "deb-sha-$cname: succeeded"
+        deb_sha_ok=0
+    elif ! grep -Fq "$want" "$work/deb-sha-$cname.log"; then
+        fail "deb-sha-$cname: missing '$want'"
+        deb_sha_ok=0
+    elif grep -q '^apt-get ' "$work/deb-state-sha_$cname/log"; then
+        fail "deb-sha-$cname: invoked apt-get"
+        deb_sha_ok=0
+    fi
+done
+if run_deb sha_fail PATH="$deb_bin:$failbin:$PATH" V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-sha-fail.log" 2>&1; then
+    fail "deb-sha-fail: succeeded with failing sha256sum"
+    deb_sha_ok=0
+elif grep -q '^apt-get ' "$work/deb-state-sha_fail/log"; then
+    fail "deb-sha-fail: invoked apt-get"
+    deb_sha_ok=0
+fi
+deb_nosha_bin="$work/deb-nosha-bin"
+mkdir -p "$deb_nosha_bin"
+for cmd in sh id uname mktemp rm chmod awk dirname curl apt-get dpkg dpkg-deb dpkg-query; do
+    if [ -x "$deb_bin/$cmd" ]; then
+        ln -sf "$deb_bin/$cmd" "$deb_nosha_bin/$cmd"
+    elif real=$(type -P "$cmd" 2>/dev/null) && [ -n "$real" ]; then
+        ln -sf "$real" "$deb_nosha_bin/$cmd"
+    fi
+done
+if env -u HOME PATH="$deb_nosha_bin" V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-nosha.log" 2>&1; then
+    fail "deb-missing-sha256sum: succeeded"
+    deb_sha_ok=0
+elif ! grep -Fq 'sha256sum not found' "$work/deb-nosha.log"; then
+    fail "deb-missing-sha256sum: missing error"
+    deb_sha_ok=0
+fi
+[ "$deb_sha_ok" -eq 1 ] && pass "deb-checksum-failures"
+
+# Pinned installer with leading v uses baked DEB_SHA256 without fetching .sha256
+deb_curl_log="$work/deb-curl.log"
+: >"$deb_curl_log"
+if run_deb pinned PATH="$deb_bin:$fakebin:$PATH" \
+    CURL_LOG="$deb_curl_log" FIXTURE_DEB="$deb_fixture" FIXTURE_DEB_SHA="$deb_fixture.sha256" \
+    V2RAY_RS_VERSION=v1.2.3 sh "$pinned_installer" --deb -v >"$work/deb-pinned.log" 2>&1; then
+    grep -Fq 'pinned in this installer' "$work/deb-pinned.log" || fail "deb-pinned: did not use baked DEB_SHA256"
+    grep -q 'download/v1.2.3/v2ray-rs-amd64.deb' "$deb_curl_log" || fail "deb-pinned: wrong URL"
+    grep -q '\.sha256' "$deb_curl_log" && fail "deb-pinned: unexpectedly fetched sidecar"
+    pass "deb-pinned-v-prefix"
+else
+    fail "deb-pinned: failed: $(cat "$work/deb-pinned.log")"
+fi
+
+# Offline success, single update fallback, and no retry on half-configured / unpacked
+run_deb offline V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" sh "$tar_installer" --deb >"$work/deb-offline.log" 2>&1 ||
+    fail "deb-offline: failed"
+[ "$(grep -c 'apt-get env_fe=noninteractive update' "$work/deb-state-offline/log" || true)" -eq 0 ] ||
+    fail "deb-offline: ran apt-get update unnecessarily"
+pass "deb-offline-install-no-update"
+
+if run_deb fallback APT_FAIL_FIRST=1 V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-fallback.log" 2>&1; then
+    [ "$(grep -c 'apt-get env_fe=noninteractive update' "$work/deb-state-fallback/log" || true)" -eq 1 ] ||
+        fail "deb-fallback: expected 1 apt-get update"
+    [ "$(grep -c 'apt-get env_fe=noninteractive install' "$work/deb-state-fallback/log" || true)" -eq 2 ] ||
+        fail "deb-fallback: expected 2 apt-get install calls"
+    pass "deb-single-update-fallback"
+else
+    fail "deb-fallback: failed: $(cat "$work/deb-fallback.log")"
+fi
+
+for bad_state in half-configured unpacked; do
+    if run_deb "noretry_$bad_state" APT_FAIL_FIRST=1 APT_FAIL_STATE="$bad_state" \
+        V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" sh "$tar_installer" --deb \
+        >"$work/deb-noretry-$bad_state.log" 2>&1; then
+        fail "deb-noretry-$bad_state: unexpectedly succeeded"
+    elif [ "$(grep -c 'apt-get env_fe=noninteractive update' "$work/deb-state-noretry_$bad_state/log" || true)" -ne 0 ]; then
+        fail "deb-noretry-$bad_state: retried with apt-get update"
+    else
+        pass "deb-no-retry-$bad_state"
+    fi
+done
+
+# Version-aware apt flags: reinstall, upgrade, default downgrade refusal, explicit downgrades
+run_deb reinstall DEB_INST_STATUS="installed 1.2.3" DEB_CAND_VERSION=1.2.3 \
+    V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" sh "$tar_installer" --deb >"$work/deb-reinstall.log" 2>&1 ||
+    fail "deb-reinstall: failed"
+grep -Fq 'install -y --reinstall ' "$work/deb-state-reinstall/log" ||
+    fail "deb-reinstall: missing --reinstall"
+pass "deb-reinstall-flag"
+
+run_deb upgrade DEB_INST_STATUS="installed 1.2.0" DEB_CAND_VERSION=1.2.3 \
+    V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" sh "$tar_installer" --deb >"$work/deb-upgrade.log" 2>&1 ||
+    fail "deb-upgrade: failed"
+if grep -Eq -- '--reinstall|--allow-downgrades' "$work/deb-state-upgrade/log"; then
+    fail "deb-upgrade: unexpected extra apt flag"
+fi
+pass "deb-upgrade-plain-install"
+
+: >"$deb_curl_log"
+if run_deb downgrade_refused PATH="$deb_bin:$fakebin:$PATH" \
+    CURL_LOG="$deb_curl_log" FIXTURE_DEB="$deb_fixture" FIXTURE_DEB_SHA="$deb_fixture.sha256" \
+    DEB_INST_STATUS="installed 2.0.0" DEB_CAND_VERSION=1.2.3 \
+    sh "$pinned_installer" --deb >"$work/deb-down-refused.log" 2>&1; then
+    fail "deb-downgrade-default-refused: allowed implicit downgrade"
+elif grep -q '^apt-get ' "$work/deb-state-downgrade_refused/log"; then
+    fail "deb-downgrade-default-refused: invoked apt-get"
+else
+    grep -Fq 'refusing to downgrade' "$work/deb-down-refused.log" || fail "deb-downgrade-default-refused: missing message"
+    pass "deb-downgrade-default-refused"
+fi
+
+run_deb downgrade_url DEB_INST_STATUS="installed 2.0.0" DEB_CAND_VERSION=1.2.3 \
+    V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" sh "$tar_installer" --deb >"$work/deb-down-url.log" 2>&1 ||
+    fail "deb-downgrade-url: failed"
+grep -Fq 'install -y --allow-downgrades ' "$work/deb-state-downgrade_url/log" ||
+    fail "deb-downgrade-url: missing --allow-downgrades"
+pass "deb-downgrade-explicit-url"
+
+run_deb downgrade_ver PATH="$deb_bin:$fakebin:$PATH" \
+    CURL_LOG="$deb_curl_log" FIXTURE_DEB="$deb_fixture" FIXTURE_DEB_SHA="$deb_fixture.sha256" \
+    DEB_INST_STATUS="installed 2.0.0" DEB_CAND_VERSION=1.2.3 \
+    V2RAY_RS_VERSION=1.2.3 sh "$pinned_installer" --deb >"$work/deb-down-ver.log" 2>&1 ||
+    fail "deb-downgrade-ver: failed"
+grep -Fq 'install -y --allow-downgrades ' "$work/deb-state-downgrade_ver/log" ||
+    fail "deb-downgrade-ver: missing --allow-downgrades"
+pass "deb-downgrade-explicit-version"
+
+# PATH-shadow warnings for v2ray-rs, v2ray-rsd, and v2ray-rsctl
+shadow_bin="$work/deb-shadow-bin"
+mkdir -p "$shadow_bin"
+for name in v2ray-rs v2ray-rsd v2ray-rsctl; do
+    printf '#!/bin/sh\nexit 0\n' >"$shadow_bin/$name"
+    chmod 0755 "$shadow_bin/$name"
+done
+run_deb shadow PATH="$shadow_bin:$deb_bin:$PATH" V2RAY_RS_DOWNLOAD_URL="file://$deb_fixture" \
+    sh "$tar_installer" --deb >"$work/deb-shadow.log" 2>&1 || fail "deb-shadow: failed"
+for name in v2ray-rs v2ray-rsd v2ray-rsctl; do
+    grep -Fq "$shadow_bin/$name shadows /usr/bin/$name on PATH" "$work/deb-shadow.log" ||
+        fail "deb-shadow: missing warning for $name"
+done
+pass "deb-path-shadow-warning"
+
+# Signal traps in --deb mode
+for sig_spec in "SIGTERM:143" "SIGINT:130"; do
+    sig_name=${sig_spec%%:*}
+    want_rc=${sig_spec#*:}
+    sigtmp="$work/sigtmp-deb-$sig_name"
+    mkdir -p "$sigtmp"
+    if python3 - "$tar_installer" "file://$deb_fixture" "$deb_bin:$slowbin:$PATH" "$sigtmp" "$sig_name" "$want_rc" <<'PY'; then
+import os, signal, subprocess, sys, time
+script, url, path, sigtmp, sig_name, want_rc = sys.argv[1:]
+want_rc = int(want_rc)
+sig = getattr(signal, sig_name)
+env = {
+    "PATH": path,
+    "TMPDIR": sigtmp,
+    "V2RAY_RS_DOWNLOAD_URL": url,
+    "FAKE_UID": "0",
+}
+proc = subprocess.Popen(["sh", script, "--deb"], env=env,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        start_new_session=True)
+try:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not os.listdir(sigtmp):
+        if proc.poll() is not None:
+            raise SystemExit(f"exited early with {proc.returncode}")
+        time.sleep(0.05)
+    if not os.listdir(sigtmp):
+        raise SystemExit("temp dir never appeared")
+    os.killpg(proc.pid, sig)
+    rc = proc.wait(timeout=10)
+    if rc != want_rc:
+        raise SystemExit(f"got exit {rc}, want {want_rc}")
+    leftover = os.listdir(sigtmp)
+    if leftover:
+        raise SystemExit(f"temp dirs leaked: {leftover}")
+finally:
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+PY
+        pass "deb-trap-$sig_name"
+    else
+        fail "deb-trap-$sig_name: failed"
+    fi
+done
+
+# Non-root tarball guidance mentions both Debian/Ubuntu --deb and Arch
+if [ "$(id -u)" -ne 0 ] && ! grep -q 'mounted nosuid' "$work/tar-sidecar-install.log"; then
+    grep -q 'sudo sh -s -- --deb' "$work/tar-sidecar-install.log" ||
+        fail "tar-nonroot-guidance: missing Debian/Ubuntu --deb hint"
+    grep -q 'yay -S v2ray-rs-bin' "$work/tar-sidecar-install.log" ||
+        fail "tar-nonroot-guidance: missing Arch hint"
+    pass "tar-nonroot-guidance"
 fi
 
 # --- result ----------------------------------------------------------------

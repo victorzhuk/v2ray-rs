@@ -217,6 +217,8 @@ test-installers:
 	scripts/test-installers.sh
 	scripts/test-arch-hook.sh
 	scripts/test-arch-hook-namespace.sh
+	scripts/test-deb-hooks.sh
+	scripts/test-deb-hook-namespace.sh
 
 test-qualification:
 	@printf "$(BLUE)Testing release qualification gate...$(RESET)\n"
@@ -284,7 +286,7 @@ fix:
 # Release Target
 # =============================================================================
 
-.PHONY: release dist
+.PHONY: release dist deb
 
 # `target-cpu=native` is deliberately absent: this profile also feeds `dist`,
 # and a native build is not portable off the machine that produced it.
@@ -323,6 +325,15 @@ dist:
 	cd dist && sha256sum -b v2ray-rs-x86_64-linux.tar.gz \
 		> v2ray-rs-x86_64-linux.tar.gz.sha256
 	@printf "$(GREEN)dist/v2ray-rs-x86_64-linux.tar.gz$(RESET)\n"
+
+deb: VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+deb: dist
+	@printf "$(BLUE)Building Debian package for $(VERSION)...$(RESET)\n"
+	scripts/build-deb.sh \
+		--tarball dist/v2ray-rs-x86_64-linux.tar.gz \
+		--version "$(VERSION)" \
+		--out dist
+	@printf "$(GREEN)dist/v2ray-rs-amd64.deb$(RESET)\n"
 
 # =============================================================================
 # Help Target
@@ -395,6 +406,7 @@ help:
 	@printf "$(BLUE)Release:$(RESET)\n"
 	@echo "  make release        Build optimized release"
 	@echo "  make dist           Build the release tarball + checksum into dist/"
+	@echo "  make deb            Build the Debian amd64 package + checksum into dist/"
 	@echo ""
 	@printf "$(BLUE)Help:$(RESET)\n"
 	@echo "  make help           Show this help message"
