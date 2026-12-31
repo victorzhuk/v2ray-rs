@@ -471,6 +471,21 @@ fn apply_privileges_report(
     shell.antidpi_caps_ready = status.antidpi_ready;
 }
 
+fn apply_appearance_to_window(
+    live: &LiveRuntime,
+    appearance: &AppearanceSettings,
+    cx: &mut gpui_kit::App,
+) {
+    let main = live.main_window.lock().unwrap().clone();
+    if let Some(main) = main {
+        let _ = main.handle.update(cx, |_, window, cx| {
+            theme::apply_theme_preference(appearance, Some(window), cx);
+        });
+    } else {
+        theme::apply_theme_preference(appearance, None, cx);
+    }
+}
+
 pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut gpui_kit::App) {
     match event {
         UiEvent::Bridge(event) => {
@@ -478,6 +493,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                 BridgeEvent::Error(message) => Some(message.clone()),
                 _ => None,
             };
+            let mut updated_appearance = None;
             with_main_shell(live, cx, |shell, cx| {
                 let prev_state = shell.desktop.process_state.clone();
                 let effects = shell.desktop.apply_bridge_event(event);
@@ -494,7 +510,8 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     shell.append_log_batch(update.lines);
                 }
                 if effects.refresh_snapshot {
-                    live.refresh_snapshot(shell);
+                    updated_appearance = live.refresh_snapshot(shell);
+                    live.maybe_start_qual_workload(&shell.subscriptions);
                 }
                 if effects.refresh_status {
                     live.request_daemon_status(shell.desktop.attachment);
@@ -600,6 +617,9 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                 live.publish_tray(shell);
                 cx.notify();
             });
+            if let Some(appearance) = updated_appearance {
+                apply_appearance_to_window(live, &appearance, cx);
+            }
         }
         UiEvent::TrayWake => {
             while let Some(input) = live.runner.take_tray_input() {
@@ -803,6 +823,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
         }
         UiEvent::DiscardFinished { result } => {
             let mut quit = false;
+            let mut updated_appearance = None;
             with_main_shell(live, cx, |shell, cx| {
                 let cutoff = if shell.discard_in_flight {
                     shell.discard_sequence
@@ -817,7 +838,7 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                             .lock()
                             .unwrap()
                             .retain(|seq, _| *seq > cutoff);
-                        live.refresh_snapshot(shell);
+                        updated_appearance = live.refresh_snapshot(shell);
                         crate::gpui_app::preferences::invalidate_routing_saves(
                             cx,
                             &shell.routing_rules,
@@ -842,6 +863,9 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                     }
                 }
             });
+            if let Some(appearance) = updated_appearance {
+                apply_appearance_to_window(live, &appearance, cx);
+            }
             if quit {
                 cx.quit();
             }
@@ -887,14 +911,19 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
             });
         }
         UiEvent::SettingsResetFinished(result) => {
+            let mut updated_appearance = None;
             with_main_shell(live, cx, |shell, _| match result {
                 Ok(settings) => {
+                    let prev_appearance = shell.desktop.settings.appearance.clone();
                     shell.confirm_settings_repair();
                     shell.desktop.settings = (*settings).clone();
                     shell.committed_settings = (*settings).clone();
                     shell.settings_baseline = SettingsBaseline::new(&shell.committed_settings);
                     shell.lifecycle.minimize_to_tray = shell.desktop.settings.minimize_to_tray;
                     shell.inputs_stale = true;
+                    if shell.desktop.settings.appearance != prev_appearance {
+                        updated_appearance = Some(shell.desktop.settings.appearance.clone());
+                    }
                     live.set_tray_notifications_enabled(
                         shell.desktop.settings.notifications_enabled,
                     );
@@ -908,6 +937,9 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                         Some(format!("{}: {error}", tr("Failed to reset settings")));
                 }
             });
+            if let Some(appearance) = updated_appearance {
+                apply_appearance_to_window(live, &appearance, cx);
+            }
         }
         UiEvent::RoutingRulesResetFinished(result) => {
             with_main_shell(live, cx, |shell, cx| match result {
@@ -1024,7 +1056,9 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
             });
         }
         UiEvent::SettingsSaved { seq, result } => {
+            let mut updated_appearance = None;
             with_main_shell(live, cx, |shell, cx| {
+                let prev_appearance = shell.desktop.settings.appearance.clone();
                 let prev_backend = (
                     shell.committed_settings.backend.backend_type,
                     shell.committed_settings.backend.binary_path.clone(),
@@ -1048,12 +1082,18 @@ pub(super) fn handle_ui_event(event: UiEvent, live: &Arc<LiveRuntime>, cx: &mut 
                         shell.desktop.settings.notifications_enabled,
                     );
                 }
+                if shell.desktop.settings.appearance != prev_appearance {
+                    updated_appearance = Some(shell.desktop.settings.appearance.clone());
+                }
                 let decision = shell.desktop.resume_deferred_flush();
                 if apply_flush_decision(live, shell, cx, decision) {
                     cx.quit();
                 }
                 live.publish_tray(shell);
             });
+            if let Some(appearance) = updated_appearance {
+                apply_appearance_to_window(live, &appearance, cx);
+            }
         }
         UiEvent::SubscriptionsSaved { revision, result } => {
             with_main_shell(live, cx, |shell, _| {

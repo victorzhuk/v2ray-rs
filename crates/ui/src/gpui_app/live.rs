@@ -18,8 +18,8 @@ use v2ray_rs_core::backend::{DetectedBackend, detect_all};
 use v2ray_rs_core::config::ConfigWriter;
 use v2ray_rs_core::instance::{CompatibilityResult, InstanceStamp, check_compatibility};
 use v2ray_rs_core::models::{
-    AppSettings, ConnectionNodeRef, EgressSample, ManualNode, RoutingRuleSet, Subscription,
-    VerdictRecord,
+    AppSettings, AppearanceSettings, ConnectionNodeRef, EgressSample, ManualNode, RoutingRuleSet,
+    Subscription, VerdictRecord,
 };
 use v2ray_rs_core::persistence::AppPaths;
 use v2ray_rs_core::resolve::ConnectionPlanner;
@@ -162,6 +162,7 @@ struct LiveRuntime {
     probe_results: Arc<Mutex<ProbeResults<()>>>,
     activation_token: Arc<Mutex<Option<String>>>,
     activation_pending: Arc<AtomicBool>,
+    qual_workload_started: AtomicBool,
     app_id: String,
 }
 
@@ -250,14 +251,21 @@ impl LiveRuntime {
         self.update_restart_banner(shell);
     }
 
-    fn refresh_snapshot(&self, shell: &mut ShellState) {
-        if let Ok(settings) = self.bridge.settings_snapshot()
+    fn refresh_snapshot(&self, shell: &mut ShellState) -> Option<AppearanceSettings> {
+        let prev_appearance = shell.desktop.settings.appearance.clone();
+        let settings_res = self.bridge.settings_snapshot();
+        let has_settings = settings_res.is_ok();
+        let mut appearance_update = None;
+        if let Ok(settings) = settings_res
             && shell.desktop.apply_snapshot_settings(&settings)
         {
             shell.committed_settings = (*settings).clone();
             shell.settings_baseline = SettingsBaseline::new(&shell.committed_settings);
             shell.lifecycle.minimize_to_tray = shell.desktop.settings.minimize_to_tray;
             self.set_tray_notifications_enabled(shell.desktop.settings.notifications_enabled);
+            if shell.desktop.settings.appearance != prev_appearance {
+                appearance_update = Some(shell.desktop.settings.appearance.clone());
+            }
         }
 
         let subscriptions_pending = shell.pending_subscriptions_save.is_some()
@@ -303,19 +311,12 @@ impl LiveRuntime {
         shell.subscriptions_repair_error = error_for(v2ray_rs_protocol::Collection::Subscriptions);
         shell.manual_nodes_repair_error = error_for(v2ray_rs_protocol::Collection::ManualNodes);
         shell.routing_repair_error = error_for(v2ray_rs_protocol::Collection::RoutingRules);
-        if load_errors.is_empty() {
-            if shell.surface == PrimarySurface::SettingsRepair {
-                shell.surface = if shell.desktop.settings.onboarding_complete {
-                    PrimarySurface::Workspace
-                } else {
-                    PrimarySurface::Onboarding
-                };
-            }
-            if shell.surface == PrimarySurface::Onboarding
-                && shell.desktop.settings.onboarding_complete
-            {
-                shell.surface = PrimarySurface::Workspace;
-            }
+        if load_errors.is_empty() && has_settings {
+            shell.surface = if shell.desktop.settings.onboarding_complete {
+                PrimarySurface::Workspace
+            } else {
+                PrimarySurface::Onboarding
+            };
         } else if shell.repair_error.is_some() || shell.routing_repair_error.is_some() {
             shell.surface = PrimarySurface::SettingsRepair;
         }
@@ -333,6 +334,29 @@ impl LiveRuntime {
         shell.desktop.refresh_controls();
         self.publish_tray(shell);
         self.request_daemon_status(shell.desktop.attachment);
+        appearance_update
+    }
+
+    fn maybe_start_qual_workload(&self, subscriptions: &[Subscription]) {
+        if !crate::qual_workload::is_enabled(self.paths.profile()) {
+            return;
+        }
+        let keys = crate::qual_workload::collect_keys(subscriptions);
+        if keys.is_empty() {
+            return;
+        }
+        if self
+            .qual_workload_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let stats = crate::qual_workload::WorkloadStats::from_env();
+        let tx = self.ui_tx.clone();
+        crate::qual_workload::spawn(&self.rt, keys, stats, move |tick, stats| {
+            tx.send(UiEvent::QualWorkloadTick(tick, stats)).is_ok()
+        });
     }
 
     fn flush_workspace(&self, shell: &mut ShellState, kind: PersistenceKind) {
@@ -582,20 +606,17 @@ pub fn run_production_gpui() -> Result<(), String> {
         probe_results: Arc::new(Mutex::new(ProbeResults::default())),
         activation_token,
         activation_pending,
+        qual_workload_started: AtomicBool::new(false),
         app_id: ctx.app_id.clone(),
     });
 
     let mut state = ShellState::new(startup_settings.clone());
     state.themes_dir_display = theme::user_themes_dir(&ctx.paths).display().to_string();
-    state.surface = if startup_settings.onboarding_complete {
-        PrimarySurface::Workspace
-    } else {
-        PrimarySurface::Onboarding
-    };
+    state.surface = PrimarySurface::Workspace;
     state.lifecycle.minimize_to_tray = startup_settings.minimize_to_tray;
     state.lifecycle.tray_service_active = live.tray_handle.lock().unwrap().is_some();
     state.lifecycle.tray_host_registered = false;
-    live.refresh_snapshot(&mut state);
+    let _ = live.refresh_snapshot(&mut state);
 
     {
         let tx = ui_tx.clone();
@@ -623,11 +644,6 @@ pub fn run_production_gpui() -> Result<(), String> {
     let rt_handle = rt.handle().clone();
     let paths_for_theme = ctx.paths.clone();
     let live_for_loop = Arc::clone(&live);
-    let qual_keys = if crate::qual_workload::is_enabled(&ctx.profile) {
-        Some(crate::qual_workload::collect_keys(&state.subscriptions))
-    } else {
-        None
-    };
 
     let startup_error = Arc::new(Mutex::new(None::<String>));
     let startup_error_for_window = Arc::clone(&startup_error);
@@ -658,13 +674,6 @@ pub fn run_production_gpui() -> Result<(), String> {
                     }
                     cx.update(|cx| cx.quit());
                     return;
-                }
-                if let Some(keys) = qual_keys {
-                    let stats = crate::qual_workload::WorkloadStats::from_env();
-                    let tx = live_for_open.ui_tx.clone();
-                    crate::qual_workload::spawn(&rt_for_open, keys, stats, move |tick, stats| {
-                        tx.send(UiEvent::QualWorkloadTick(tick, stats)).is_ok()
-                    });
                 }
                 while let Some(event) = ui_rx.recv().await {
                     let live_ref = Arc::clone(&live_for_loop);
@@ -930,6 +939,7 @@ mod tests {
             probe_results: Arc::new(Mutex::new(ProbeResults::default())),
             activation_token: Arc::new(Mutex::new(None)),
             activation_pending: Arc::new(AtomicBool::new(false)),
+            qual_workload_started: AtomicBool::new(false),
             app_id: "com.github.v2ray-rs.test".to_string(),
         });
         (live, ui_rx)
@@ -984,6 +994,7 @@ mod tests {
             probe_results: Arc::new(Mutex::new(ProbeResults::default())),
             activation_token: Arc::new(Mutex::new(None)),
             activation_pending: Arc::new(AtomicBool::new(false)),
+            qual_workload_started: AtomicBool::new(false),
             app_id: "com.github.v2ray-rs.test".to_string(),
         });
         (live, ui_rx)
@@ -1934,5 +1945,84 @@ mod tests {
             .find(|s| s.id == existing_id)
             .unwrap();
         assert!(!disk_existing.enabled);
+    }
+
+    #[gpui_kit::test]
+    fn snapshot_applies_appearance_and_updates_surface_from_daemon(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::theme::{Theme, ThemeMode};
+        use v2ray_rs_core::models::ThemePreference;
+        use v2ray_rs_core::persistence::{load_settings, save_settings};
+
+        let fixture = daemon_fixture::Fixture::start();
+        let rt = test_runtime_with_workers();
+
+        let import_tmp = TempDir::new().expect("temp import dir");
+        let import_paths = AppPaths::for_profile_in(AppProfile::Test, import_tmp.path());
+        import_paths.ensure_dirs().expect("ensure import dirs");
+
+        let mut dark_settings = load_settings(&fixture.paths).expect("load fixture settings");
+        dark_settings.appearance.theme_mode = ThemePreference::Dark;
+        dark_settings.onboarding_complete = false;
+        save_settings(&import_paths, &dark_settings).expect("write dark settings import");
+        let import_file = import_paths.config_dir().join("settings.toml");
+        let import_arg = import_file.to_string_lossy().to_string();
+        let mut import_dark = fixture.ctl_command(&["settings", "import", &import_arg, "--force"]);
+        let output = rt
+            .block_on(async {
+                tokio::time::timeout(daemon_fixture::STEP, import_dark.output()).await
+            })
+            .expect("settings import timed out")
+            .expect("run settings import");
+        assert!(
+            output.status.success(),
+            "settings import dark failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let (live, mut ui_rx) = test_live_with_bridge(fixture.paths.clone(), rt.handle().clone());
+        let mut initial = ShellState::new(AppSettings::default());
+        initial.surface = PrimarySurface::Workspace;
+        let view = open_main_window_for_test(cx, &live, initial);
+
+        assert!(
+            pump_until(cx, &live, &rt, &mut ui_rx, daemon_fixture::STEP, |cx| {
+                live.bridge.phase() == BridgePhase::Ready
+                    && read_state(cx, &view, |state| {
+                        state.committed_settings.appearance.theme_mode == ThemePreference::Dark
+                            && state.surface == PrimarySurface::Onboarding
+                    })
+                    && cx.update(|cx| Theme::global(cx).mode == ThemeMode::Dark)
+            }),
+            "daemon snapshot must apply Dark theme mode and Onboarding surface"
+        );
+
+        let mut light_settings = dark_settings;
+        light_settings.appearance.theme_mode = ThemePreference::Light;
+        light_settings.onboarding_complete = true;
+        save_settings(&import_paths, &light_settings).expect("write light settings import");
+        let mut import_light = fixture.ctl_command(&["settings", "import", &import_arg, "--force"]);
+        let output = rt
+            .block_on(async {
+                tokio::time::timeout(daemon_fixture::STEP, import_light.output()).await
+            })
+            .expect("settings import light timed out")
+            .expect("run settings import light");
+        assert!(
+            output.status.success(),
+            "settings import light failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert!(
+            pump_until(cx, &live, &rt, &mut ui_rx, daemon_fixture::STEP, |cx| {
+                read_state(cx, &view, |state| {
+                    state.committed_settings.appearance.theme_mode == ThemePreference::Light
+                        && state.surface == PrimarySurface::Workspace
+                }) && cx.update(|cx| Theme::global(cx).mode == ThemeMode::Light)
+            }),
+            "daemon snapshot must apply Light theme mode and Workspace surface"
+        );
     }
 }

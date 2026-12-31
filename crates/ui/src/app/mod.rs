@@ -56,6 +56,7 @@ pub struct App {
     nodes_page: Controller<NodesPage>,
     logs_page: Controller<LogsPage>,
     show_wizard: bool,
+    qual_workload_started: bool,
     settings_load_error: Option<String>,
     wizard: Controller<OnboardingWizard>,
     onboarding_import: Option<AppSettings>,
@@ -353,6 +354,25 @@ impl App {
         }
         if let Some(prefs) = &self.preferences_dialog {
             prefs.refresh_nodes();
+        }
+        if !self.qual_workload_started
+            && crate::qual_workload::is_enabled(self.paths.profile())
+            && let Ok(subscriptions) = self.bridge.subscriptions_snapshot()
+        {
+            let keys = crate::qual_workload::collect_keys(&subscriptions);
+            if !keys.is_empty() {
+                self.qual_workload_started = true;
+                let stats = crate::qual_workload::WorkloadStats::from_env();
+                let s = sender.input_sender().clone();
+                crate::qual_workload::spawn(&self.runtime, keys, stats, move |tick, stats| {
+                    let delivery = crate::qual_workload::WorkloadDelivery::new(stats);
+                    let sent = s.send(AppMsg::QualWorkloadTick(tick, delivery)).is_ok();
+                    if !sent {
+                        log::warn!("qualification workload stopped: application channel closed");
+                    }
+                    sent
+                });
+            }
         }
         if self.desktop.pending_exit && self.desktop.cleanup_pending {
             self.present_recovery();
@@ -1421,25 +1441,6 @@ impl SimpleComponent for App {
                 .unwrap_or_default(),
         );
 
-        if crate::qual_workload::is_enabled(paths.profile()) {
-            let keys = crate::qual_workload::collect_keys(
-                &bridge
-                    .subscriptions_snapshot()
-                    .map(|items| (*items).clone())
-                    .unwrap_or_default(),
-            );
-            let stats = crate::qual_workload::WorkloadStats::from_env();
-            let s = sender.input_sender().clone();
-            crate::qual_workload::spawn(&runtime, keys, stats, move |tick, stats| {
-                let delivery = crate::qual_workload::WorkloadDelivery::new(stats);
-                let sent = s.send(AppMsg::QualWorkloadTick(tick, delivery)).is_ok();
-                if !sent {
-                    log::warn!("qualification workload stopped: application channel closed");
-                }
-                sent
-            });
-        }
-
         let preferences_action = gtk::gio::SimpleAction::new("preferences", None);
         {
             let s = sender.input_sender().clone();
@@ -1460,6 +1461,7 @@ impl SimpleComponent for App {
             nodes_page,
             logs_page,
             show_wizard: false,
+            qual_workload_started: false,
             settings_load_error: None,
             wizard,
             onboarding_import: None,
