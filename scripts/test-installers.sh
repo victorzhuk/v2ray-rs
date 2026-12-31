@@ -2553,7 +2553,14 @@ done
 
 note "workflow permissions and SHA pinning"
 if python3 - "$repo/.github/workflows" <<'PY'; then
-import re, sys, yaml
+import re, sys
+try:
+    import yaml
+except ImportError as exc:
+    raise SystemExit(
+        "PyYAML is required for workflow-security-audit "
+        "(install python-yaml on Arch or python3-yaml on Debian/Ubuntu)"
+    ) from exc
 from pathlib import Path
 
 root = Path(sys.argv[1])

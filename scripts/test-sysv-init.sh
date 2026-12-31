@@ -292,6 +292,12 @@ wait_for_pid_exit() {
 
 unset V2RAY_RS_PROFILE V2RAY_RS_DEV
 
+if [ -z "${V2RAY_RS_PEER_GROUP:-}" ] && getent group v2ray-rs >/dev/null 2>&1; then
+    if ! id -Gn | tr ' ' '\n' | grep -Fxq v2ray-rs; then
+        fail "group 'v2ray-rs' exists; add smoke user '$(id -un)' to group 'v2ray-rs' or set V2RAY_RS_PEER_GROUP"
+    fi
+fi
+
 RUN_DIR=/run/v2ray-rs
 INIT_SOCKET=$RUN_DIR/v2ray-rsd.sock
 if [ ! -d "$RUN_DIR" ] || [ -L "$RUN_DIR" ]; then

@@ -268,6 +268,8 @@ start_daemon() {
         echo "$NAME: failed to launch" >&2
         return 1
     fi
+    _launched_pid=$(read_pid 2>/dev/null || true)
+    _exited=0
     _deadline=$(($(date +%s) + V2RAY_RS_START_TIMEOUT))
     while :; do
         if pid=$(current_pid); then
@@ -276,6 +278,9 @@ start_daemon() {
                 echo "$NAME started (pid $pid)"
                 return 0
             fi
+        elif [ -n "$_launched_pid" ] && ! pid_alive "$_launched_pid"; then
+            _exited=1
+            break
         fi
         if [ "$(date +%s)" -ge "$_deadline" ]; then
             break
@@ -283,7 +288,11 @@ start_daemon() {
         sleep 0.1
     done
     abort_start
-    echo "$NAME: failed to become ready within ${V2RAY_RS_START_TIMEOUT}s" >&2
+    if [ "$_exited" -eq 1 ]; then
+        echo "$NAME: exited before becoming ready (check daemon logs)" >&2
+    else
+        echo "$NAME: failed to become ready within ${V2RAY_RS_START_TIMEOUT}s" >&2
+    fi
     return 1
 }
 

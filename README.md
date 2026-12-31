@@ -213,6 +213,8 @@ What the Debian maintainer scripts (`pkg/debian/{postinst,prerm,postrm}`) do:
 
 **Rollback:** `sudo env V2RAY_RS_VERSION=<prev> sh install.sh --deb` or `sudo apt-get install --allow-downgrades ./v2ray-rs-amd64.deb`. To uninstall, run `sudo apt remove v2ray-rs` (or `sudo apt purge v2ray-rs`).
 
+**Debian 12 software rendering:** On Debian 12 (`bookworm`) hosts without a hardware Vulkan GPU (such as headless X11 or VMs), Mesa 22.3 Lavapipe can render a blank window; launch with `VK_DRIVER_FILES=/dev/null VK_ICD_FILENAMES=/dev/null v2ray-rs` to use GPUI's EGL/GL fallback.
+
 ### From Source
 
 Build requirements match the workspace compiler floor in `Cargo.toml` and `rust-toolchain.toml`:
